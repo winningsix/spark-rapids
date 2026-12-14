@@ -682,26 +682,27 @@ object GpuOverrides extends Logging {
     TrampolineUtil.dataTypeExistsRecursively(dataType, dt => dt == TimestampType)
 
   /** Tries to predict whether an adaptive plan will end up with data on the GPU or not. */
-  def probablyGpuPlan(adaptivePlan: AdaptiveSparkPlanExec, conf: RapidsConf): Boolean = {
-    def findRootProcessingNode(plan: SparkPlan): SparkPlan = plan match {
-      case p: AdaptiveSparkPlanExec => findRootProcessingNode(p.executedPlan)
-      case p: QueryStageExec => findRootProcessingNode(p.plan)
-      case p: ReusedSubqueryExec => findRootProcessingNode(p.child)
-      case p: ReusedExchangeExec => findRootProcessingNode(p.child)
-      case p => p
-    }
+  def probablyGpuPlan(adaptivePlan: AdaptiveSparkPlanExec, conf: RapidsConf): Boolean =
+    adaptivePlan.synchronized {
+      def findRootProcessingNode(plan: SparkPlan): SparkPlan = plan match {
+        case p: AdaptiveSparkPlanExec => findRootProcessingNode(p.executedPlan)
+        case p: QueryStageExec => findRootProcessingNode(p.plan)
+        case p: ReusedSubqueryExec => findRootProcessingNode(p.child)
+        case p: ReusedExchangeExec => findRootProcessingNode(p.child)
+        case p => p
+      }
 
-    val aqeSubPlan = findRootProcessingNode(adaptivePlan.executedPlan)
-    aqeSubPlan match {
-      case _: GpuExec =>
-        // plan is already on the GPU
-        true
-      case p =>
-        // see if the root processing node of the current subplan will translate to the GPU
-        val meta = GpuOverrides.wrapAndTagPlan(p, conf)
-        meta.canThisBeReplaced
+      val aqeSubPlan = findRootProcessingNode(adaptivePlan.executedPlan)
+      aqeSubPlan match {
+        case _: GpuExec =>
+          // plan is already on the GPU
+          true
+        case p =>
+          // see if the root processing node of the current subplan will translate to the GPU
+          val meta = GpuOverrides.wrapAndTagPlan(p, conf)
+          meta.canThisBeReplaced
+      }
     }
-  }
 
   def checkAndTagFloatAgg(dataType: DataType, conf: RapidsConf, meta: RapidsMeta[_,_,_]): Unit = {
     if (!conf.isFloatAggEnabled && isOrContainsFloatingPoint(dataType)) {
@@ -1449,7 +1450,9 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
             }
           }
         }
-        val convertedPlan = GpuOverrides.doConvertPlan(wrap, conf, optimizations)
+        val convertedPlan = SparkShimImpl.applyPostOverrideShimRules(
+          plan,
+          GpuOverrides.doConvertPlan(wrap, conf, optimizations))
         if (conf.isTagLoreIdEnabled) {
           GpuLore.tagForLore(convertedPlan, conf)
         } else {

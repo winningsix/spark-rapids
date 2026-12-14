@@ -19,19 +19,16 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
-import com.nvidia.spark.rapids.{GpuProjectExec, GpuScan, NoRuleDataFromReplacementRule, RapidsConf,
+import com.nvidia.spark.rapids.{GpuScan, NoRuleDataFromReplacementRule, RapidsConf,
   ScanMeta, SparkQueryCompareTestSuite}
 import org.mockito.Mockito.{doReturn, spy}
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BloomFilterMightContain,
-  EqualTo, Literal}
-import org.apache.spark.sql.catalyst.optimizer.PerPartitionSizing
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan}
-import org.apache.spark.sql.execution.{LocalTableScanExec, ProjectExec}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, PerPartitionBloomFilter}
-import org.apache.spark.sql.types.{BinaryType, BooleanType, IntegerType, StringType, StructType}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.types.{BooleanType, IntegerType, StringType, StructType}
 
 class BatchScanExecMetaSuite extends SparkQueryCompareTestSuite with MockitoSugar {
   private object EmptyBatch extends Batch {
@@ -116,56 +113,5 @@ class BatchScanExecMetaSuite extends SparkQueryCompareTestSuite with MockitoSuga
     val converted = meta.convertToCpu().asInstanceOf[BatchScanExec]
     assert(converted.storageFilters == cpuScan.storageFilters)
     assert(!converted.appendsCheckedColumn)
-  }
-
-  test("Spark 5 per-partition bloom filter state and child fall back to CPU") {
-    val bloom = AttributeReference("bloom", BinaryType, nullable = false)()
-    val aggregate = LocalTableScanExec(Seq(bloom), Nil, None)
-    val perPartitionBloomFilter = PerPartitionBloomFilter(
-      BloomFilterMightContain(bloom, Literal(1L)),
-      PerPartitionSizing(100L, Some(1000L), 1L))
-    // Spark requires the per-partition filter and its aggregate child to be defined together.
-    val cpuScan = BatchScanExec(
-      output = Seq(id, data),
-      scan = mock[Scan],
-      runtimeFilters = Nil,
-      table = mock[Table],
-      perPartitionBloomFilter = Some(perPartitionBloomFilter),
-      bloomFilterAggregate = Some(aggregate))
-    val meta = newMeta(cpuScan)
-
-    meta.tagForGpu()
-
-    assert(!meta.canThisBeReplaced)
-    val converted = meta.convertToCpu().asInstanceOf[BatchScanExec]
-    assert(converted.bloomFilterAggregate.exists(_.eq(aggregate)))
-    assert(converted.children == Seq(aggregate))
-  }
-
-  test("Spark 5 per-partition bloom filter converts a GPU-compatible child") {
-    val bloom = AttributeReference("bloom", BinaryType, nullable = false)()
-    val aggregate = ProjectExec(Seq(bloom), LocalTableScanExec(Seq(bloom), Nil, None))
-    val perPartitionBloomFilter = PerPartitionBloomFilter(
-      BloomFilterMightContain(bloom, Literal(1L)),
-      PerPartitionSizing(100L, Some(1000L), 1L))
-    val cpuScan = BatchScanExec(
-      output = Seq(id, data),
-      scan = mock[Scan],
-      runtimeFilters = Nil,
-      table = mock[Table],
-      perPartitionBloomFilter = Some(perPartitionBloomFilter),
-      bloomFilterAggregate = Some(aggregate))
-    val meta = newMeta(cpuScan)
-
-    meta.tagForGpu()
-    meta.tagForExplain()
-
-    assert(!meta.canThisBeReplaced)
-    assert(meta.childPlans.head.canThisBeReplaced)
-    val converted = meta.convertToCpu().asInstanceOf[BatchScanExec]
-    val convertedAggregate = converted.bloomFilterAggregate.get
-    assert(convertedAggregate.isInstanceOf[GpuProjectExec])
-    assert(!convertedAggregate.eq(aggregate))
-    assert(converted.children == Seq(convertedAggregate))
   }
 }

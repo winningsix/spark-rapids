@@ -22,8 +22,8 @@ import org.apache.spark.{MapOutputTrackerMaster, Partition, ShuffleDependency, S
 import org.apache.spark.shuffle.ShuffleReader
 import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, PartialMapperPartitionSpec, PartialReducerPartitionSpec}
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
-import org.apache.spark.sql.rapids.ShuffleManagerShims
 import org.apache.spark.sql.rapids.execution.ShuffledBatchRDDPartition
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.{BlockId, BlockManagerId}
 
@@ -37,22 +37,40 @@ object ShuffledBatchRDDUtil {
   def preferredLocations(
       partition: Partition,
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]): Seq[String] = {
-    val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
-    partition.asInstanceOf[ShuffledBatchRDDPartition].spec match {
-      case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-        // TODO order by partition size.
-        startReducerIndex.until(endReducerIndex).flatMap { reducerIndex =>
-          tracker.getPreferredLocationsForShuffle(dependency, reducerIndex)
-        }
+    if (PipelinedShuffleShims.isPipelinedShuffleDependency(dependency)) {
+      val env = SparkEnv.get
+      val execs = if (env != null && env.blockManager != null && env.blockManager.master != null) {
+        env.blockManager.master.getMemoryStatus.keysIterator
+          .filterNot(_.isDriver)
+          .toArray
+          .sortBy(_.executorId)
+      } else {
+        Array.empty[BlockManagerId]
+      }
+      if (execs.length > 1) {
+        val target = execs(math.floorMod(partition.index, execs.length))
+        Seq(s"executor_${target.host}_${target.executorId}")
+      } else {
+        Nil
+      }
+    } else {
+      val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+      partition.asInstanceOf[ShuffledBatchRDDPartition].spec match {
+        case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
+          // TODO order by partition size.
+          startReducerIndex.until(endReducerIndex).flatMap { reducerIndex =>
+            tracker.getPreferredLocationsForShuffle(dependency, reducerIndex)
+          }
 
-      case PartialReducerPartitionSpec(_, startMapIndex, endMapIndex, _) =>
-        tracker.getMapLocation(dependency, startMapIndex, endMapIndex)
+        case PartialReducerPartitionSpec(_, startMapIndex, endMapIndex, _) =>
+          tracker.getMapLocation(dependency, startMapIndex, endMapIndex)
 
-      case spec: PartialMapperPartitionSpec =>
-        tracker.getMapLocation(dependency, spec.mapIndex, spec.mapIndex + 1)
+        case spec: PartialMapperPartitionSpec =>
+          tracker.getMapLocation(dependency, spec.mapIndex, spec.mapIndex + 1)
 
-      case spec: CoalescedMapperPartitionSpec =>
-        tracker.getMapLocation(dependency, spec.startMapIndex, spec.endMapIndex)
+        case spec: CoalescedMapperPartitionSpec =>
+          tracker.getMapLocation(dependency, spec.startMapIndex, spec.endMapIndex)
+      }
     }
   }
 
@@ -63,85 +81,81 @@ object ShuffledBatchRDDUtil {
     }.sum
   }
 
-  @scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
   def getReaderAndPartSize(
       split: Partition,
       context: TaskContext,
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       sqlMetricsReporter: SQLShuffleReadMetricsReporter):
   (ShuffleReader[Nothing, Nothing], Long) = {
-    split.asInstanceOf[ShuffledBatchRDDPartition].spec match {
-      case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-        val reader = SparkEnv.get.shuffleManager.getReader(
-          dependency.shuffleHandle,
-          startReducerIndex,
-          endReducerIndex,
-          context,
-          sqlMetricsReporter)
+    val isPipelined = PipelinedShuffleShims.isPipelinedShuffleDependency(dependency)
+    def lookupPartSize(
+        startMapIndex: Int,
+        endMapIndex: Int,
+        startReducerIndex: Int,
+        endReducerIndex: Int): Long = {
+      if (isPipelined) {
+        0L
+      } else {
         val blocksByAddress = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
           dependency.shuffleHandle.shuffleId,
+          startMapIndex,
+          endMapIndex,
+          startReducerIndex,
+          endReducerIndex)
+        getPartitionSize(blocksByAddress)
+      }
+    }
+    split.asInstanceOf[ShuffledBatchRDDPartition].spec match {
+      case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
+        val reader = PipelinedShuffleShims.getShuffleReader[Nothing, Nothing](
+          dependency,
           0,
           Int.MaxValue,
           startReducerIndex,
-          endReducerIndex)
-        (reader, getPartitionSize(blocksByAddress))
+          endReducerIndex,
+          context,
+          sqlMetricsReporter,
+          useFullMapRange = true)
+        (reader, lookupPartSize(0, Int.MaxValue, startReducerIndex, endReducerIndex))
       case PartialReducerPartitionSpec(reducerIndex, startMapIndex, endMapIndex, _) =>
-        val reader = ShuffleManagerShims.getReader(
-          SparkEnv.get.shuffleManager,
-          dependency.shuffleHandle,
+        val reader = PipelinedShuffleShims.getShuffleReader[Nothing, Nothing](
+          dependency,
           startMapIndex,
           endMapIndex,
           reducerIndex,
           reducerIndex + 1,
           context,
-          sqlMetricsReporter)
-        val blocksByAddress = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
-          dependency.shuffleHandle.shuffleId,
-          startMapIndex,
-          endMapIndex,
-          reducerIndex,
-          reducerIndex + 1)
-        (reader, getPartitionSize(blocksByAddress))
+          sqlMetricsReporter,
+          useFullMapRange = false)
+        (reader, lookupPartSize(startMapIndex, endMapIndex, reducerIndex, reducerIndex + 1))
       case spec: PartialMapperPartitionSpec =>
         val mapIndex = spec.mapIndex
         val startReducerIndex = spec.startReducerIndex
         val endReducerIndex = spec.endReducerIndex
-        val reader = ShuffleManagerShims.getReader(
-          SparkEnv.get.shuffleManager,
-          dependency.shuffleHandle,
+        val reader = PipelinedShuffleShims.getShuffleReader[Nothing, Nothing](
+          dependency,
           mapIndex,
           mapIndex + 1,
           startReducerIndex,
           endReducerIndex,
           context,
-          sqlMetricsReporter)
-        val blocksByAddress = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
-          dependency.shuffleHandle.shuffleId,
-          mapIndex,
-          mapIndex + 1,
-          startReducerIndex,
-          endReducerIndex)
-        (reader, getPartitionSize(blocksByAddress))
+          sqlMetricsReporter,
+          useFullMapRange = false)
+        (reader, lookupPartSize(mapIndex, mapIndex + 1, startReducerIndex, endReducerIndex))
       case spec: CoalescedMapperPartitionSpec =>
         val startMapIndex = spec.startMapIndex
         val endMapIndex = spec.endMapIndex
         val numReducers = spec.numReducers
-        val reader = ShuffleManagerShims.getReader(
-          SparkEnv.get.shuffleManager,
-          dependency.shuffleHandle,
+        val reader = PipelinedShuffleShims.getShuffleReader[Nothing, Nothing](
+          dependency,
           startMapIndex,
           endMapIndex,
           0,
           numReducers,
           context,
-          sqlMetricsReporter)
-        val blocksByAddress = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
-          dependency.shuffleHandle.shuffleId,
-          startMapIndex,
-          endMapIndex,
-          0,
-          numReducers)
-        (reader, getPartitionSize(blocksByAddress))
+          sqlMetricsReporter,
+          useFullMapRange = false)
+        (reader, lookupPartSize(startMapIndex, endMapIndex, 0, numReducers))
     }
   }
 }

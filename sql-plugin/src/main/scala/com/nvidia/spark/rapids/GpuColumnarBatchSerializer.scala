@@ -35,6 +35,7 @@ import com.nvidia.spark.rapids.jni.kudo.{KudoSerializer, KudoTableHeader, WriteI
 import org.apache.spark.TaskContext
 import org.apache.spark.serializer.{DeserializationStream, SerializationStream, Serializer, SerializerInstance}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_SIZE, METRIC_SHUFFLE_DESER_STREAM_TIME, METRIC_SHUFFLE_SER_COPY_BUFFER_TIME, METRIC_SHUFFLE_SER_STREAM_TIME, METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM}
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.sql.types.{DataType, NullType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -178,19 +179,69 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
   def needsKudoGPUSlicing: Boolean = useKudo && kudoMode == ShuffleKudoMode.GPU
 
   override def newInstance(): SerializerInstance = {
-    if (needsKudoGPUSlicing) {
-      new KudoGpuSerializerInstance(metrics, dataTypes)
-    } else if (useKudo) {
-      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
-    } else {
-      new GpuColumnarBatchSerializerInstance(metrics)
-    }
+    PipelinedShuffleShims.newColumnarBatchSerializerInstance(
+      metrics, dataTypes, useKudo, needsKudoGPUSlicing, kudoMeasureBufferCopy)
   }
 
   override def supportsRelocationOfSerializedObjects: Boolean = true
 }
 
-private class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]) extends
+object GpuColumnarBatchSerializer {
+  /**
+   * Detach a map-side partition slice into an independent host-serialized `ColumnarBatch`
+   * (`KudoSerializedTableColumn` or `SerializedTableColumn`) for in-process pipelined channel
+   * shuffle, where records bypass stream serialization and cross threads directly.
+   */
+  def detachBatchForChannel(
+      batch: ColumnarBatch,
+      serializerInstance: SerializerInstance): ColumnarBatch = {
+    if (batch.numCols() > 0 && batch.column(0).isInstanceOf[SlicedSerializedColumnVector]) {
+      val src = batch.column(0).asInstanceOf[SlicedSerializedColumnVector].getWrap
+      val totalSliceLen = src.getLength.toInt
+      val headerBytes = new Array[Byte](math.min(totalSliceLen, 64))
+      src.getBytes(headerBytes, 0, 0, headerBytes.length)
+      val bais = new ByteArrayInputStream(headerBytes)
+      val dIn = new DataInputStream(bais)
+      val header = KudoTableHeader.readFrom(dIn).orElseThrow(
+        () => new IllegalStateException("Missing KudoTableHeader in SlicedSerializedColumnVector"))
+      val consumedHeaderLen = headerBytes.length - bais.available()
+      val payloadLen = header.getTotalDataLen
+      if (header.getNumColumns > 0) {
+        val buf = withRetryNoSplit[HostMemoryBuffer] {
+          HostMemoryBuffer.allocate(payloadLen, false)
+        }
+        closeOnExcept(buf) { _ =>
+          if (payloadLen > 0) {
+            buf.copyFromHostBuffer(0, src, consumedHeaderLen, payloadLen)
+          }
+          KudoSerializedTableColumn.from(header, buf)
+        }
+      } else {
+        KudoSerializedTableColumn.from(header, null)
+      }
+    } else {
+      val baos = new ByteArrayOutputStream()
+      val serStream = serializerInstance.serializeStream(baos)
+      try {
+        serStream.writeValue(batch)
+        serStream.flush()
+      } finally {
+        serStream.close()
+      }
+      val bytes = baos.toByteArray
+      val deserStream = serializerInstance.deserializeStream(new ByteArrayInputStream(bytes))
+      try {
+        val kvIter = deserStream.asKeyValueIterator
+        require(kvIter.hasNext, "Detached channel batch produced empty serialized payload")
+        kvIter.next()._2.asInstanceOf[ColumnarBatch]
+      } finally {
+        deserStream.close()
+      }
+    }
+  }
+}
+
+class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]) extends
   SerializerInstance {
   private val dataSize = metrics(METRIC_DATA_SIZE)
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
@@ -386,7 +437,7 @@ object SerializedTableColumn {
  * @param dataTypes data types of the columns in the batch
  * @param measureBufferCopyTime whether to measure the buffer copy time
  */
-private class KudoSerializerInstance(
+class KudoSerializerInstance(
     val metrics: Map[String, GpuMetric],
     val dataTypes: Array[DataType],
     val measureBufferCopyTime: Boolean
@@ -548,7 +599,7 @@ private class KudoSerializerInstance(
     throw new UnsupportedOperationException
 }
 
-private class KudoGpuSerializerInstance(
+class KudoGpuSerializerInstance(
     val metrics: Map[String, GpuMetric],
     val dataTypes: Array[DataType],
 ) extends SerializerInstance {

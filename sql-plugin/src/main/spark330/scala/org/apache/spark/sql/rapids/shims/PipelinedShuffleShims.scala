@@ -1,0 +1,107 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["330","350","400","400db173","410db183","420"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializerInstance, GpuMetric, KudoGpuSerializerInstance, KudoSerializerInstance, RapidsConf}
+
+import org.apache.spark.{Partitioner, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.serializer.{Serializer, SerializerInstance}
+import org.apache.spark.shuffle.{ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
+import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.rapids.ShuffleManagerShims
+import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.vectorized.ColumnarBatch
+
+object PipelinedShuffleShims {
+  def supportsUcxPipelinedAutoConfig: Boolean = false
+
+  def initPipelinedShuffleManagerIfNeeded(): Unit = {}
+
+  def isPipelinedShuffleManagerReady(): Boolean = true
+
+  def isUcxPipelinedShuffleAvailable(conf: RapidsConf): Boolean = false
+
+  def isPipelinedShuffleDependency(dep: ShuffleDependency[_, _, _]): Boolean = false
+
+  def pipelinedShuffleRequiresDetachedRecords: Boolean = false
+
+  @scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
+  def getShuffleReader[K, C](
+      dependency: ShuffleDependency[_, _, _],
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter,
+      useFullMapRange: Boolean): ShuffleReader[K, C] = {
+    val manager = SparkEnv.get.shuffleManager
+    if (useFullMapRange) {
+      manager.getReader(
+        dependency.shuffleHandle,
+        startPartition,
+        endPartition,
+        context,
+        metrics)
+    } else {
+      ShuffleManagerShims.getReader(
+        manager,
+        dependency.shuffleHandle,
+        startMapIndex,
+        endMapIndex,
+        startPartition,
+        endPartition,
+        context,
+        metrics)
+    }
+  }
+
+  def createPipelinedShuffleDependency(
+      rdd: RDD[_ <: Product2[Int, ColumnarBatch]],
+      partitioner: Partitioner,
+      sparkTypes: Array[DataType],
+      serializer: Serializer,
+      shuffleWriterProcessor: ShuffleWriteProcessor,
+      metrics: Map[String, SQLMetric],
+      multiplicity: Int,
+      replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+    throw new UnsupportedOperationException(
+      "Pipelined shuffle is not supported on this Spark version")
+  }
+
+  def markPipelinedDependenciesReplayable(rdd: RDD[_]): Boolean = false
+
+  def newColumnarBatchSerializerInstance(
+      metrics: Map[String, GpuMetric],
+      dataTypes: Array[DataType],
+      useKudo: Boolean,
+      needsKudoGPUSlicing: Boolean,
+      kudoMeasureBufferCopy: Boolean): SerializerInstance = {
+    if (needsKudoGPUSlicing) {
+      new KudoGpuSerializerInstance(metrics, dataTypes)
+    } else if (useKudo) {
+      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
+    } else {
+      new GpuColumnarBatchSerializerInstance(metrics)
+    }
+  }
+}

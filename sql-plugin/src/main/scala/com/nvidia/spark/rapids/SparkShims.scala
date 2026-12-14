@@ -228,6 +228,10 @@ trait SparkShims {
 
   def applyShimPlanRules(plan: SparkPlan, conf: RapidsConf): SparkPlan = plan
 
+  def applyPostOverrideShimRules(
+      originalPlan: SparkPlan,
+      convertedPlan: SparkPlan): SparkPlan = convertedPlan
+
   def applyPostShimPlanRules(plan: SparkPlan): SparkPlan = plan
 
   /**

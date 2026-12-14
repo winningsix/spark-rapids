@@ -19,10 +19,13 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
+import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
+import org.apache.spark.sql.execution.{EmptyRelationExec, SparkPlan}
+import org.apache.spark.sql.execution.exchange.{GpuPipelinedShuffleResultExec, RapidsPipelinedExchangeUtils}
 
 object SparkShimImpl extends Spark420PlusShims {
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
@@ -43,4 +46,24 @@ object SparkShimImpl extends Spark420PlusShims {
   // SPARK-57982 changed exact percentile to scale the delta between adjacent endpoints.
   override def exactPercentileInterpolation: PercentileInterpolation =
     PercentileInterpolation.ENDPOINT_DELTA
+
+  override def applyShimPlanRules(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    val base = super.applyShimPlanRules(plan, conf)
+    RapidsPipelinedExchangeUtils.applyPreOverridePlanRules(base)
+  }
+
+  override def applyPostOverrideShimRules(
+      originalPlan: SparkPlan,
+      convertedPlan: SparkPlan): SparkPlan = {
+    RapidsPipelinedExchangeUtils.rewirePipelinedReusedExchanges(originalPlan, convertedPlan)
+  }
+
+  override def applyPostShimPlanRules(plan: SparkPlan): SparkPlan = {
+    RapidsPipelinedExchangeUtils.finalizePipelinedPlan(super.applyPostShimPlanRules(plan))
+  }
+
+  override def skipAssertIsOnTheGpu(plan: SparkPlan): Boolean = plan match {
+    case _: GpuPipelinedShuffleResultExec | _: EmptyRelationExec => true
+    case _ => super.skipAssertIsOnTheGpu(plan)
+  }
 }

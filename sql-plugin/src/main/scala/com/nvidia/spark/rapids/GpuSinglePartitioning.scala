@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.shims.ShimExpression
 
+import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution}
 import org.apache.spark.sql.internal.SQLConf
@@ -40,6 +41,7 @@ sealed abstract class GpuSinglePartitioningBase extends GpuExpression with ShimE
    */
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
     if (batch.numCols == 0) {
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
       Array(batch).zipWithIndex
     } else {
       // Nothing needs to be sliced but a contiguous table is needed for GPU shuffle which

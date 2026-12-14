@@ -107,8 +107,8 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
 
   private lazy val isRapidsShuffleConfigured: Boolean = {
     val conf = SparkEnv.get.conf
-    conf.contains("spark.shuffle.manager") &&
-      conf.get("spark.shuffle.manager") == GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS
+    GpuShuffleEnv.isRapidsShuffleConfigured(conf) ||
+      GpuShuffleEnv.isRapidsPipelinedShuffleConfigured(conf)
   }
 
   lazy val rapidsShuffleCodec: Option[TableCompressionCodec] = {
@@ -174,6 +174,8 @@ object GpuShuffleEnv extends Logging {
 
   val RAPIDS_SHUFFLE_CLASS: String = ShimLoader.getRapidsShuffleManagerClass
 
+  val RAPIDS_PIPELINED_SHUFFLE_CLASS: String = ShimLoader.getRapidsPipelinedShuffleManagerClass
+
   /**
    * Check if the RAPIDS shuffle manager is configured via spark.shuffle.manager
    * and matches the current shim. This check doesn't require the shuffle manager
@@ -182,6 +184,11 @@ object GpuShuffleEnv extends Logging {
   def isRapidsShuffleConfigured(sparkConf: SparkConf): Boolean = {
     sparkConf.contains("spark.shuffle.manager") &&
       sparkConf.get("spark.shuffle.manager") == RAPIDS_SHUFFLE_CLASS
+  }
+
+  def isRapidsPipelinedShuffleConfigured(sparkConf: SparkConf): Boolean = {
+    sparkConf.contains("spark.shuffle.manager.incremental") &&
+      sparkConf.get("spark.shuffle.manager.incremental") == RAPIDS_PIPELINED_SHUFFLE_CLASS
   }
 
   @volatile private var env: GpuShuffleEnv = _

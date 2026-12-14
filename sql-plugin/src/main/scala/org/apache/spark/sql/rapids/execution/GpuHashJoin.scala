@@ -2476,8 +2476,10 @@ trait GpuHashJoin extends GpuJoinExec {
       builtBatch
     }
 
-    val spillableBuiltBatch = withResource(nullFiltered) {
-      LazySpillableColumnarBatch(_, "built")
+    val spillableBuiltBatch = withResource(nullFiltered) { cb =>
+      val lazyBatch = LazySpillableColumnarBatch(cb, "built")
+      lazyBatch.allowSpilling()
+      lazyBatch
     }
 
     val lazyStream = stream.map { cb =>

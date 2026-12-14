@@ -1,0 +1,1303 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.nvidia.spark.rapids.shuffle
+
+import java.nio.{ByteBuffer, ByteOrder}
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
+
+import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
+import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.format.TableMeta
+import com.nvidia.spark.rapids.jni.RmmSpark
+
+import org.apache.spark.TaskContext
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.rapids.RapidsUcxPeerInfo
+import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.vectorized.ColumnarBatch
+
+/**
+ * Direct GPU streaming exchange packet (`cudf::packed_columns` / `TableMeta` +
+ * `DeviceMemoryBuffer`, with automatic startup overflow spill to pageable `HostMemoryBuffer`
+ * before all consumer partitions have launched).
+ */
+final class RapidsUcxPacket(
+    val tableMeta: TableMeta,
+    val serializedMeta: Array[Byte],
+    @volatile private var _devBuf: DeviceMemoryBuffer,
+    @volatile private var _hostBuf: HostMemoryBuffer,
+    val dataSize: Long,
+    val atEnd: Boolean) extends AutoCloseable {
+
+  private val closed = new AtomicBoolean(false)
+
+  def currentDevBuf: DeviceMemoryBuffer = _devBuf
+
+  def currentHostBuf: HostMemoryBuffer = _hostBuf
+
+  def hasPayload: Boolean = dataSize > 0L && (_devBuf != null || _hostBuf != null)
+
+  def deviceDataSize: Long = if (_devBuf != null) dataSize else 0L
+
+  /**
+   * Spill a newly created packet from GPU RMM memory to pageable off-heap host memory before
+   * inserting into `RapidsUcxOutputQueue`. Called only while thread-local to the writer thread.
+   */
+  def attachSpilledHostSlice(hb: HostMemoryBuffer): Unit = {
+    if (!closed.get() && _devBuf != null && _hostBuf == null) {
+      _devBuf.close()
+      _devBuf = null
+      _hostBuf = hb
+    } else {
+      hb.close()
+    }
+  }
+
+  def retainCopy(): RapidsUcxPacket = {
+    val d = _devBuf
+    val h = _hostBuf
+    if (d != null) {
+      d.incRefCount()
+      new RapidsUcxPacket(tableMeta, serializedMeta, d, null, dataSize, atEnd)
+    } else if (h != null) {
+      h.incRefCount()
+      new RapidsUcxPacket(tableMeta, serializedMeta, null, h, dataSize, atEnd)
+    } else {
+      new RapidsUcxPacket(tableMeta, serializedMeta, null, null, dataSize, atEnd)
+    }
+  }
+
+  def toColumnarBatch(sparkTypes: Array[DataType]): ColumnarBatch = {
+    withResource(this) { _ =>
+      if (_devBuf != null) {
+        val bufferMeta = tableMeta.bufferMeta()
+        if (bufferMeta == null || bufferMeta.codecBufferDescrsLength() == 0) {
+          MetaUtils.getBatchFromMeta(_devBuf, tableMeta, sparkTypes)
+        } else {
+          GpuCompressedColumnVector.from(_devBuf, tableMeta)
+        }
+      } else if (_hostBuf != null) {
+        RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
+          withResource(DeviceMemoryBuffer.allocate(dataSize)) { dBuf =>
+            dBuf.copyFromHostBuffer(_hostBuf)
+            val bufferMeta = tableMeta.bufferMeta()
+            if (bufferMeta == null || bufferMeta.codecBufferDescrsLength() == 0) {
+              MetaUtils.getBatchFromMeta(dBuf, tableMeta, sparkTypes)
+            } else {
+              GpuCompressedColumnVector.from(dBuf, tableMeta)
+            }
+          }
+        }
+      } else {
+        val rowCount = tableMeta.rowCount()
+        val packedMeta = tableMeta.packedMetaAsByteBuffer()
+        if (packedMeta != null) {
+          withResource(DeviceMemoryBuffer.allocate(0)) { emptyBuf =>
+            withResource(Table.fromPackedTable(packedMeta, emptyBuf)) { tbl =>
+              GpuColumnVectorFromBuffer.from(tbl, emptyBuf, tableMeta, sparkTypes)
+            }
+          }
+        } else {
+          new ColumnarBatch(Array.empty, rowCount.toInt)
+        }
+      }
+    }
+  }
+
+  override def close(): Unit = {
+    if (closed.compareAndSet(false, true)) {
+      if (_devBuf != null) {
+        _devBuf.close()
+        _devBuf = null
+      }
+      if (_hostBuf != null) {
+        _hostBuf.close()
+        _hostBuf = null
+      }
+    }
+  }
+}
+
+object RapidsUcxPacket {
+  val EndMarker: RapidsUcxPacket =
+    new RapidsUcxPacket(null, Array.emptyByteArray, null, null, 0L, true)
+
+  private def serializeTableMeta(meta: TableMeta): (TableMeta, Array[Byte]) = {
+    val src = meta.getByteBuffer.duplicate()
+    val bytes = new Array[Byte](src.remaining())
+    src.get(bytes)
+    val direct = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.LITTLE_ENDIAN)
+    direct.put(bytes)
+    direct.flip()
+    (TableMeta.getRootAsTableMeta(direct), bytes)
+  }
+
+  def fromDirectMetaBytes(metaBytes: Array[Byte], devBuf: DeviceMemoryBuffer): RapidsUcxPacket = {
+    closeOnExcept(devBuf) { _ =>
+      val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
+      direct.put(metaBytes)
+      direct.flip()
+      val meta = TableMeta.getRootAsTableMeta(direct)
+      val sz = if (devBuf != null) devBuf.getLength else 0L
+      new RapidsUcxPacket(meta, metaBytes, devBuf, null, sz, atEnd = false)
+    }
+  }
+
+  def fromHostMetaBytes(metaBytes: Array[Byte], hostBuf: HostMemoryBuffer): RapidsUcxPacket = {
+    closeOnExcept(hostBuf) { _ =>
+      val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
+      direct.put(metaBytes)
+      direct.flip()
+      val meta = TableMeta.getRootAsTableMeta(direct)
+      val sz = if (hostBuf != null) hostBuf.getLength else 0L
+      new RapidsUcxPacket(meta, metaBytes, null, hostBuf, sz, atEnd = false)
+    }
+  }
+
+  def fromContiguousTable(ct: ContiguousTable): RapidsUcxPacket = {
+    val rawMeta = MetaUtils.buildTableMeta(0, ct)
+    val (directMeta, bytes) = serializeTableMeta(rawMeta)
+    val buf = ct.getBuffer
+    buf.incRefCount()
+    closeOnExcept(buf) { _ =>
+      new RapidsUcxPacket(directMeta, bytes, buf, null, buf.getLength, atEnd = false)
+    }
+  }
+
+  def fromCompressedBatch(cb: ColumnarBatch): RapidsUcxPacket = {
+    val comp = cb.column(0).asInstanceOf[GpuCompressedColumnVector]
+    val (directMeta, bytes) = serializeTableMeta(comp.getTableMeta)
+    val buf = comp.getTableBuffer
+    buf.incRefCount()
+    closeOnExcept(buf) { _ =>
+      new RapidsUcxPacket(directMeta, bytes, buf, null, buf.getLength, atEnd = false)
+    }
+  }
+
+  def fromDegenerateMeta(rawMeta: TableMeta): RapidsUcxPacket = {
+    val (directMeta, bytes) = serializeTableMeta(rawMeta)
+    new RapidsUcxPacket(directMeta, bytes, null, null, 0L, atEnd = false)
+  }
+
+  /**
+   * Spill a batch of newly created packets into a single contiguous pageable `HostMemoryBuffer`
+   * using asynchronous D2H copies and a single stream sync (avoiding per-partition `malloc` and
+   * `cudaStreamSynchronize` overhead when downstream consumer stages are still launching).
+   */
+  def spillBatchToHost(packets: ArrayBuffer[RapidsUcxPacket]): Unit = {
+    var totalBytes = 0L
+    var i = 0
+    while (i < packets.length) {
+      totalBytes += packets(i).deviceDataSize
+      i += 1
+    }
+    if (totalBytes > 0L) {
+      withResource(HostMemoryBuffer.allocate(totalBytes, false)) { superHost =>
+        val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
+        closeOnExcept(slices) { _ =>
+          var off = 0L
+          var k = 0
+          while (k < packets.length) {
+            val p = packets(k)
+            val db = p.currentDevBuf
+            if (db != null && p.dataSize > 0L) {
+              val hs = superHost.slice(off, p.dataSize)
+              slices += hs
+              hs.copyFromDeviceBufferAsync(db, Cuda.DEFAULT_STREAM)
+              off += p.dataSize
+            }
+            k += 1
+          }
+          Cuda.DEFAULT_STREAM.sync()
+        }
+        var sIdx = 0
+        var m = 0
+        while (m < packets.length) {
+          val p = packets(m)
+          if (p.currentDevBuf != null && p.dataSize > 0L) {
+            p.attachSpilledHostSlice(slices(sIdx))
+            sIdx += 1
+          }
+          m += 1
+        }
+      }
+    }
+  }
+}
+
+final case class RapidsPacketBatch(
+    packets: Array[RapidsUcxPacket],
+    nextCursor: Int,
+    atEnd: Boolean) {
+  def closeAll(): Unit = {
+    var i = 0
+    while (i < packets.length) {
+      packets(i).close()
+      i += 1
+    }
+  }
+}
+
+trait RapidsBatchCallback {
+  def onBatch(batch: RapidsPacketBatch): Unit
+}
+
+/**
+ * Per-destination queue inside `RapidsUcxOutputQueue`, mirroring Velox/Rapids `UcxDestinationQueue`
+ * with work-conserving adaptive super-packet coalescing:
+ * - When a consumer stream is ready (`requestBatch`), immediately dispatches all currently
+ *   queued chunks (1 or more, up to `MAX_BATCH_BYTES = 32 MiB`, `MAX_BATCH_CHUNKS = 128`,
+ *   `MAX_META_PAYLOAD_BYTES = 192 KiB`) with zero artificial latency barrier.
+ * - While an in-flight UCX DMA is active, new map slices naturally accumulate in the queue and
+ *   coalesce into multi-megabyte super-packets on the next `requestBatch`.
+ */
+final class RapidsUcxDestinationQueue {
+  import RapidsUcxDestinationQueue._
+
+  private val singleUseQueue = new ArrayDeque[RapidsUcxPacket]()
+  private var singleUseUnreadBytes: Long = 0L
+  private val retainedHistory = new ArrayBuffer[RapidsUcxPacket]()
+  private val retainedPrefixBytes = new ArrayBuffer[Long]()
+  private var retainHistoryMode = false
+  private var noMoreData = false
+  private val waiters = new ArrayBuffer[(Boolean, Int, RapidsBatchCallback)]()
+
+  private def switchToRetainModeIfNeeded(): Unit = {
+    if (!retainHistoryMode) {
+      retainHistoryMode = true
+      while (!singleUseQueue.isEmpty) {
+        val p = singleUseQueue.removeFirst()
+        val prev = if (retainedPrefixBytes.isEmpty) 0L else retainedPrefixBytes.last
+        retainedHistory += p
+        retainedPrefixBytes += (prev + p.dataSize)
+      }
+      singleUseUnreadBytes = 0L
+    }
+  }
+
+  def enqueue(
+      pkt: RapidsUcxPacket,
+      retainForReplay: Boolean,
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): (Long, Long) = {
+    if (retainForReplay) {
+      switchToRetainModeIfNeeded()
+    }
+    val addedDevBytes = pkt.deviceDataSize
+    if (retainHistoryMode) {
+      val prev = if (retainedPrefixBytes.isEmpty) 0L else retainedPrefixBytes.last
+      retainedHistory += pkt
+      retainedPrefixBytes += (prev + pkt.dataSize)
+    } else {
+      singleUseQueue.addLast(pkt)
+      singleUseUnreadBytes += pkt.dataSize
+    }
+    val freedDevBytes = drainWaiters(toFire)
+    (addedDevBytes, freedDevBytes)
+  }
+
+  def markNoMoreData(
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+    noMoreData = true
+    drainWaiters(toFire)
+  }
+
+  def requestBatch(
+      singleUse: Boolean,
+      cursor: Int,
+      cb: RapidsBatchCallback,
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+    if (!singleUse) {
+      switchToRetainModeIfNeeded()
+    }
+    tryBuildBatch(singleUse && !retainHistoryMode, cursor) match {
+      case Some((batch, freedBytes)) =>
+        toFire += ((cb, batch))
+        freedBytes
+      case None =>
+        waiters += ((singleUse && !retainHistoryMode, cursor, cb))
+        0L
+    }
+  }
+
+  private def canAppendPacket(
+      currentCount: Int,
+      currentDataBytes: Long,
+      currentMetaBytes: Int,
+      nextPkt: RapidsUcxPacket): Boolean = {
+    val pktMeta = 16 + nextPkt.serializedMeta.length
+    if (currentCount == 0) {
+      true
+    } else {
+      currentCount < MAX_BATCH_CHUNKS &&
+        (currentDataBytes + align256(nextPkt.dataSize)) <= MAX_BATCH_BYTES &&
+        (currentMetaBytes + pktMeta) <= MAX_META_PAYLOAD_BYTES
+    }
+  }
+
+  private def tryBuildBatch(
+      useDestructive: Boolean,
+      cursor: Int): Option[(RapidsPacketBatch, Long)] = {
+    if (!useDestructive) {
+      val totalLen = retainedHistory.length
+      if (cursor >= totalLen) {
+        if (noMoreData) {
+          Some((RapidsPacketBatch(Array.empty, cursor, atEnd = true), 0L))
+        } else {
+          None
+        }
+      } else {
+        val out = new ArrayBuffer[RapidsUcxPacket](math.min(totalLen - cursor, MAX_BATCH_CHUNKS))
+        var cur = cursor
+        var batchAlignedBytes = 0L
+        var batchMetaBytes = 0
+        while (cur < totalLen &&
+            canAppendPacket(out.length, batchAlignedBytes, batchMetaBytes, retainedHistory(cur))) {
+          val cp = retainedHistory(cur).retainCopy()
+          out += cp
+          batchAlignedBytes += align256(cp.dataSize)
+          batchMetaBytes += (16 + cp.serializedMeta.length)
+          cur += 1
+        }
+        val reachedEnd = noMoreData && cur >= totalLen
+        Some((RapidsPacketBatch(out.toArray, cur, reachedEnd), 0L))
+      }
+    } else {
+      if (singleUseQueue.isEmpty) {
+        if (noMoreData) {
+          Some((RapidsPacketBatch(Array.empty, cursor, atEnd = true), 0L))
+        } else {
+          None
+        }
+      } else {
+        val out = new ArrayBuffer[RapidsUcxPacket](math.min(singleUseQueue.size(), MAX_BATCH_CHUNKS))
+        var batchDevBytes = 0L
+        var batchAlignedBytes = 0L
+        var batchMetaBytes = 0
+        while (!singleUseQueue.isEmpty &&
+            canAppendPacket(
+              out.length, batchAlignedBytes, batchMetaBytes, singleUseQueue.peekFirst())) {
+          val head = singleUseQueue.removeFirst()
+          out += head
+          batchDevBytes += head.deviceDataSize
+          batchAlignedBytes += align256(head.dataSize)
+          batchMetaBytes += (16 + head.serializedMeta.length)
+          singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - head.dataSize)
+        }
+        val reachedEnd = noMoreData && singleUseQueue.isEmpty
+        Some((RapidsPacketBatch(out.toArray, cursor + out.length, reachedEnd), batchDevBytes))
+      }
+    }
+  }
+
+  private def drainWaiters(
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+    if (waiters.isEmpty) {
+      0L
+    } else {
+      var totalFreed = 0L
+      val remaining = new ArrayBuffer[(Boolean, Int, RapidsBatchCallback)]()
+      var i = 0
+      while (i < waiters.length) {
+        val (wDestructive, wCursor, wCb) = waiters(i)
+        tryBuildBatch(wDestructive && !retainHistoryMode, wCursor) match {
+          case Some((batch, freed)) =>
+            totalFreed += freed
+            toFire += ((wCb, batch))
+          case None =>
+            remaining += waiters(i)
+        }
+        i += 1
+      }
+      waiters.clear()
+      waiters ++= remaining
+      totalFreed
+    }
+  }
+
+  def clearAndClose(
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+    var freed = 0L
+    while (!singleUseQueue.isEmpty) {
+      val p = singleUseQueue.removeFirst()
+      freed += p.deviceDataSize
+      p.close()
+    }
+    singleUseUnreadBytes = 0L
+    var i = 0
+    while (i < retainedHistory.length) {
+      val p = retainedHistory(i)
+      freed += p.deviceDataSize
+      p.close()
+      i += 1
+    }
+    retainedHistory.clear()
+    retainedPrefixBytes.clear()
+    var w = 0
+    while (w < waiters.length) {
+      toFire += ((waiters(w)._3, RapidsPacketBatch(Array.empty, waiters(w)._2, atEnd = true)))
+      w += 1
+    }
+    waiters.clear()
+    noMoreData = true
+    freed
+  }
+}
+
+object RapidsUcxDestinationQueue {
+  val MAX_BATCH_BYTES: Long = 30L * 1024L * 1024L
+  val MAX_BATCH_CHUNKS: Int = 128
+  val MAX_META_PAYLOAD_BYTES: Int = 192 * 1024
+
+  @inline private def align256(x: Long): Long = if (x <= 0L) 0L else (x + 255L) & ~255L
+}
+
+/**
+ * Bounded per-shuffle GPU output queue on an executor, mirroring Rapids `UcxOutputQueue`, with
+ * automatic overflow spill to pageable `HostMemoryBuffer` so GPU VRAM per shuffle never exceeds
+ * `maxOutputBufferBytes` even while downstream consumer stages are still acquiring slots.
+ */
+final class RapidsUcxOutputQueue(
+    val shuffleId: Int,
+    initialPartitions: Int,
+    val maxOutputBufferBytes: Long) {
+
+  private val lock = new Object()
+  private val backpressureBytes: Long = math.max(1L, (maxOutputBufferBytes * 3L) / 4L)
+  private val continueBytes: Long = math.max(0L, maxOutputBufferBytes / 2L)
+  // Adaptive pure-producer concurrency: 8 permits for single-hop pipelined shuffles (`q1`, `q14`,
+  // `q19`) to saturate NVMe/Parquet decode, stepping down to 4 permits when >= 2 pipelined
+  // shuffles are active concurrently (`q5` multi-join chains) so downstream consumer joins always
+  // retain half of the 8 GPU semaphore slots without sawtooth oscillation.
+  private val activePureProducers = new java.util.concurrent.atomic.AtomicInteger(0)
+  private val producerGateLock = new Object()
+  private var queues: Array[RapidsUcxDestinationQueue] =
+    Array.fill(math.max(1, initialPartitions))(new RapidsUcxDestinationQueue())
+  private var expectedPartitions: Int = math.max(1, initialPartitions)
+  private val connectedPartitions = new java.util.BitSet(math.max(1, initialPartitions))
+  @volatile private var queuedBytes: Long = 0L
+  private var retainForReplay: Boolean = false
+  private var activeLocalWriters: Int = 0
+  private var globalAllMappersDone: Boolean = false
+  private var publishedNoMoreData: Boolean = false
+  @volatile private var closed: Boolean = false
+  @volatile private var awaitingConsumerLaunchFlag: Boolean = false
+
+  @inline private def allPartitionsConnectedLocked: Boolean =
+    connectedPartitions.cardinality() >= expectedPartitions
+
+  @inline private def refreshAwaitingFlagLocked(): Unit = {
+    awaitingConsumerLaunchFlag =
+      !closed && !publishedNoMoreData && activeLocalWriters > 0 && !allPartitionsConnectedLocked
+  }
+
+  def isAwaitingConsumerLaunch: Boolean = awaitingConsumerLaunchFlag
+
+  private def ensurePartitionsLocked(minParts: Int): Unit = {
+    if (minParts > expectedPartitions) {
+      expectedPartitions = minParts
+    }
+    if (minParts > queues.length) {
+      val grown = new Array[RapidsUcxDestinationQueue](minParts)
+      System.arraycopy(queues, 0, grown, 0, queues.length)
+      var i = queues.length
+      while (i < minParts) {
+        grown(i) = new RapidsUcxDestinationQueue()
+        if (publishedNoMoreData) {
+          val dummy = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+          grown(i).markNoMoreData(dummy)
+        }
+        i += 1
+      }
+      queues = grown
+    }
+    refreshAwaitingFlagLocked()
+  }
+
+  def isWideShuffle: Boolean = !closed && !publishedNoMoreData && expectedPartitions >= 16
+
+  @inline private def currentPureProducerLimit: Int = {
+    if (RapidsUcxOutputQueueManager.activeWideShuffleCount >= 2) 4 else 8
+  }
+
+  private def tryAcquireAdaptiveProducer(): Boolean = producerGateLock.synchronized {
+    val cur = activePureProducers.get()
+    if (cur < currentPureProducerLimit) {
+      activePureProducers.incrementAndGet()
+      true
+    } else {
+      false
+    }
+  }
+
+  def acquirePureProducerPermit(context: TaskContext): Boolean = {
+    if (closed) {
+      false
+    } else {
+      if (!tryAcquireAdaptiveProducer()) {
+        val heldSemaphore = GpuSemaphore.isHoldingSemaphore(context)
+        if (heldSemaphore) {
+          GpuSemaphore.releaseIfNecessary(context)
+        }
+        try {
+          var acquired = false
+          while (!acquired) {
+            producerGateLock.synchronized {
+              if (tryAcquireAdaptiveProducer()) {
+                acquired = true
+              } else {
+                if (closed || (context != null && context.isInterrupted())) {
+                  throw new InterruptedException(
+                    "Interrupted while waiting for Rapids producer gate")
+                }
+                producerGateLock.wait(25L)
+              }
+            }
+          }
+        } finally {
+          if (heldSemaphore && context != null && !context.isInterrupted()) {
+            GpuSemaphore.acquireIfNecessary(context)
+          }
+        }
+      }
+      true
+    }
+  }
+
+  def releasePureProducerPermit(): Unit = producerGateLock.synchronized {
+    activePureProducers.decrementAndGet()
+    producerGateLock.notifyAll()
+  }
+
+  def beginLocalWriter(
+      numPartitions: Int,
+      isSingleUse: Boolean,
+      context: TaskContext): Unit = lock.synchronized {
+    if (context == null || !context.isInterrupted()) {
+      ensurePartitionsLocked(numPartitions)
+      if (!isSingleUse) {
+        retainForReplay = true
+      }
+      activeLocalWriters += 1
+      refreshAwaitingFlagLocked()
+    } else {
+      throw new InterruptedException("Interrupted before starting Rapids UCX writer")
+    }
+  }
+
+  def endLocalWriter(): Unit = {
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    lock.synchronized {
+      activeLocalWriters = math.max(0, activeLocalWriters - 1)
+      if (activeLocalWriters == 0 && globalAllMappersDone && !publishedNoMoreData) {
+        publishedNoMoreData = true
+        var freed = 0L
+        var i = 0
+        while (i < queues.length) {
+          freed += queues(i).markNoMoreData(toFire)
+          i += 1
+        }
+        queuedBytes = math.max(0L, queuedBytes - freed)
+      }
+      refreshAwaitingFlagLocked()
+      lock.notifyAll()
+    }
+    fireCallbacks(toFire)
+  }
+
+  def enqueueBatch(
+      partIds: Array[Int],
+      packets: Array[RapidsUcxPacket],
+      isSingleUse: Boolean): Unit = {
+    val toSpill = new ArrayBuffer[RapidsUcxPacket]()
+    lock.synchronized {
+      if (!closed) {
+        if (!isSingleUse) {
+          retainForReplay = true
+        }
+        var projected = queuedBytes
+        var sIdx = 0
+        while (sIdx < packets.length) {
+          val pkt = packets(sIdx)
+          // Strictly cap GPU RMM residency per shuffle at maxOutputBufferBytes; spill only
+          // overflow above maxOutputBufferBytes into a single coalesced HostMemoryBuffer.
+          if (pkt.deviceDataSize > 0L &&
+              (projected + pkt.deviceDataSize) > maxOutputBufferBytes) {
+            toSpill += pkt
+          } else {
+            projected += pkt.deviceDataSize
+          }
+          sIdx += 1
+        }
+      }
+    }
+    if (toSpill.nonEmpty) {
+      RapidsUcxPacket.spillBatchToHost(toSpill)
+    }
+
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    lock.synchronized {
+      if (closed) {
+        packets.foreach(_.close())
+      } else {
+        if (!isSingleUse) {
+          retainForReplay = true
+        }
+        var idx = 0
+        while (idx < partIds.length) {
+          val pid = partIds(idx)
+          val pkt = packets(idx)
+          ensurePartitionsLocked(pid + 1)
+          val (added, freed) = queues(pid).enqueue(pkt, retainForReplay, toFire)
+          queuedBytes = math.max(0L, queuedBytes + added - freed)
+          idx += 1
+        }
+        if (queuedBytes <= continueBytes) {
+          lock.notifyAll()
+        }
+      }
+    }
+    fireCallbacks(toFire)
+  }
+
+  def awaitCapacityIfOverloaded(context: TaskContext): Unit = {
+    var releasedSemaphore = false
+    try {
+      lock.synchronized {
+        if (!closed && !retainForReplay &&
+            allPartitionsConnectedLocked &&
+            RapidsUcxOutputQueueManager.allActiveOutputsConnected &&
+            queuedBytes >= backpressureBytes) {
+          var drainedEnough = false
+          while (!closed && !retainForReplay &&
+              allPartitionsConnectedLocked &&
+              RapidsUcxOutputQueueManager.allActiveOutputsConnected &&
+              !drainedEnough) {
+            if (!releasedSemaphore) {
+              GpuSemaphore.releaseIfNecessary(context)
+              releasedSemaphore = true
+            }
+            if (context != null && context.isInterrupted()) {
+              throw new InterruptedException(
+                "Interrupted while waiting on Rapids UCX output queue")
+            }
+            RmmSpark.currentThreadStartRetryBlock()
+            try {
+              lock.wait(25L)
+            } finally {
+              RmmSpark.currentThreadEndRetryBlock()
+            }
+            if (queuedBytes <= continueBytes) {
+              drainedEnough = true
+            }
+          }
+        }
+      }
+    } finally {
+      if (releasedSemaphore && context != null) {
+        GpuSemaphore.acquireIfNecessary(context)
+      }
+    }
+  }
+
+  def requestBatch(reduceId: Int, singleUse: Boolean, cursor: Int, cb: RapidsBatchCallback): Unit = {
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    lock.synchronized {
+      if (closed) {
+        toFire += ((cb, RapidsPacketBatch(Array.empty, cursor, atEnd = true)))
+      } else {
+        ensurePartitionsLocked(reduceId + 1)
+        connectedPartitions.set(reduceId)
+        refreshAwaitingFlagLocked()
+        if (!singleUse) {
+          retainForReplay = true
+        }
+        val freed = queues(reduceId).requestBatch(
+          singleUse && !retainForReplay, cursor, cb, toFire)
+        if (freed > 0L) {
+          queuedBytes = math.max(0L, queuedBytes - freed)
+          if (queuedBytes <= continueBytes) {
+            lock.notifyAll()
+          }
+        }
+      }
+    }
+    fireCallbacks(toFire)
+  }
+
+  def markGlobalAllMappersDone(numPartitions: Int): Unit = {
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    lock.synchronized {
+      ensurePartitionsLocked(numPartitions)
+      globalAllMappersDone = true
+      if (activeLocalWriters == 0 && !publishedNoMoreData) {
+        publishedNoMoreData = true
+        var freed = 0L
+        var i = 0
+        while (i < queues.length) {
+          freed += queues(i).markNoMoreData(toFire)
+          i += 1
+        }
+        queuedBytes = math.max(0L, queuedBytes - freed)
+      }
+      refreshAwaitingFlagLocked()
+      lock.notifyAll()
+    }
+    fireCallbacks(toFire)
+  }
+
+  def closeAndRelease(): Unit = {
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    lock.synchronized {
+      if (!closed) {
+        closed = true
+        awaitingConsumerLaunchFlag = false
+        var i = 0
+        while (i < queues.length) {
+          queues(i).clearAndClose(toFire)
+          i += 1
+        }
+        queuedBytes = 0L
+        lock.notifyAll()
+      }
+    }
+    fireCallbacks(toFire)
+  }
+
+  private def fireCallbacks(items: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Unit = {
+    var i = 0
+    while (i < items.length) {
+      val (cb, batch) = items(i)
+      try {
+        cb.onBatch(batch)
+      } catch {
+        case NonFatal(_) =>
+          batch.closeAll()
+      }
+      i += 1
+    }
+  }
+}
+
+object RapidsUcxOutputQueueManager extends Logging {
+  val DEFAULT_MAX_OUTPUT_BUFFER_BYTES: Long = 1536L * 1024L * 1024L
+
+  private val queues = new ConcurrentHashMap[Int, RapidsUcxOutputQueue]()
+  private val completedShuffles = new ConcurrentHashMap[Int, Integer]()
+  private val removedShuffles = ConcurrentHashMap.newKeySet[Int]()
+
+  def activeWideShuffleCount: Int = {
+    var cnt = 0
+    val it = queues.values().iterator()
+    while (it.hasNext) {
+      if (it.next().isWideShuffle) {
+        cnt += 1
+      }
+    }
+    cnt
+  }
+
+  def allActiveOutputsConnected: Boolean = {
+    val it = queues.values().iterator()
+    var allConnected = true
+    while (it.hasNext && allConnected) {
+      if (it.next().isAwaitingConsumerLaunch) {
+        allConnected = false
+      }
+    }
+    allConnected
+  }
+
+  def prepareShuffle(shuffleId: Int, numPartitions: Int): RapidsUcxOutputQueue = {
+    removedShuffles.remove(shuffleId)
+    getOrCreate(shuffleId, numPartitions)
+  }
+
+  def getOrCreate(
+      shuffleId: Int,
+      numPartitions: Int,
+      maxOutputBytes: Long = DEFAULT_MAX_OUTPUT_BUFFER_BYTES): RapidsUcxOutputQueue = {
+    val q = queues.computeIfAbsent(shuffleId, _ => {
+      new RapidsUcxOutputQueue(shuffleId, math.max(1, numPartitions), maxOutputBytes)
+    })
+    if (removedShuffles.contains(shuffleId)) {
+      q.closeAndRelease()
+    } else {
+      val doneParts = completedShuffles.get(shuffleId)
+      if (doneParts != null) {
+        q.markGlobalAllMappersDone(math.max(numPartitions, doneParts.intValue()))
+      }
+    }
+    q
+  }
+
+  def markAllMappersDone(shuffleId: Int, numPartitions: Int): Unit = {
+    if (!removedShuffles.contains(shuffleId)) {
+      completedShuffles.put(shuffleId, Integer.valueOf(numPartitions))
+      val q = getOrCreate(shuffleId, numPartitions)
+      q.markGlobalAllMappersDone(numPartitions)
+    }
+  }
+
+  def unregisterShuffle(shuffleId: Int): Boolean = {
+    removedShuffles.add(shuffleId)
+    completedShuffles.remove(shuffleId)
+    val removed = queues.remove(shuffleId)
+    if (removed != null) {
+      GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+      removed.closeAndRelease()
+      true
+    } else {
+      false
+    }
+  }
+
+  def clearAll(): Unit = {
+    val it = queues.entrySet().iterator()
+    while (it.hasNext) {
+      val entry = it.next()
+      it.remove()
+      try {
+        entry.getValue.closeAndRelease()
+      } catch {
+        case NonFatal(_) =>
+      }
+    }
+    completedShuffles.clear()
+    removedShuffles.clear()
+  }
+}
+
+trait RapidsExchangeSourceHandle extends AutoCloseable {
+  def resumeFromBackpressure(): Unit
+}
+
+/**
+ * Consumer-side bounded prefetch queue per reduce task, mirroring Rapids `UcxExchangeQueue`
+ * (`maxInFlightBytes = 64 MiB` per task, with atomic `pausedSources` registration under `lock`
+ * so consumer wakeups can never race with source backpressure).
+ */
+final class RapidsUcxExchangeQueue(
+    val shuffleId: Int = -1,
+    val highWaterMark: Int = 256,
+    val lowWaterMark: Int = 128,
+    val maxInFlightBytes: Long = 104L * 1024L * 1024L) extends AutoCloseable {
+
+  private val resumeBytesThreshold: Long = (maxInFlightBytes * 3L) / 4L
+  private val lock = new Object()
+  private val queue = new ArrayDeque[RapidsUcxPacket]()
+  private val sources = new ArrayBuffer[RapidsExchangeSourceHandle]()
+  private val pausedSources = new java.util.LinkedHashSet[RapidsExchangeSourceHandle]()
+  private var queuedBytes: Long = 0L
+  private var pendingRecvBytes: Long = 0L
+  private var expectedSources: Int = 0
+  private var completedSources: Int = 0
+  private var noMoreSources: Boolean = false
+  private var closed: Boolean = false
+  private var errorMsg: String = _
+
+  def registerSource(src: RapidsExchangeSourceHandle): Unit = lock.synchronized {
+    sources += src
+    expectedSources += 1
+  }
+
+  def markNoMoreSources(): Unit = lock.synchronized {
+    noMoreSources = true
+    lock.notifyAll()
+  }
+
+  private def popPausedSourcesLocked(): Array[RapidsExchangeSourceHandle] = {
+    if (pausedSources.isEmpty) {
+      null
+    } else {
+      val arr = pausedSources.toArray(new Array[RapidsExchangeSourceHandle](pausedSources.size()))
+      pausedSources.clear()
+      arr
+    }
+  }
+
+  def acquireFetchPermit(src: RapidsExchangeSourceHandle): Boolean = lock.synchronized {
+    if (closed) {
+      false
+    } else if (queue.isEmpty ||
+        (queue.size() < highWaterMark && (queuedBytes + pendingRecvBytes) < maxInFlightBytes)) {
+      true
+    } else {
+      pausedSources.add(src)
+      false
+    }
+  }
+
+  def tryReserveReceive(src: RapidsExchangeSourceHandle, bytes: Long): Boolean = lock.synchronized {
+    if (closed) {
+      false
+    } else if ((queuedBytes + pendingRecvBytes) == 0L ||
+        (queuedBytes + pendingRecvBytes + bytes) <= maxInFlightBytes) {
+      pendingRecvBytes += bytes
+      true
+    } else {
+      pausedSources.add(src)
+      false
+    }
+  }
+
+  def releaseReservedReceive(bytes: Long): Unit = lock.synchronized {
+    if (bytes > 0L) {
+      pendingRecvBytes = math.max(0L, pendingRecvBytes - bytes)
+    }
+  }
+
+  def enqueueBatch(
+      packets: Array[RapidsUcxPacket],
+      atEnd: Boolean,
+      reservedBytes: Long): Unit = lock.synchronized {
+    if (reservedBytes > 0L) {
+      pendingRecvBytes = math.max(0L, pendingRecvBytes - reservedBytes)
+    }
+    if (closed) {
+      var i = 0
+      while (i < packets.length) {
+        packets(i).close()
+        i += 1
+      }
+    } else {
+      var i = 0
+      while (i < packets.length) {
+        val pkt = packets(i)
+        if (!pkt.atEnd) {
+          queue.addLast(pkt)
+          queuedBytes += pkt.dataSize
+        }
+        i += 1
+      }
+      if (atEnd) {
+        completedSources += 1
+      }
+      lock.notifyAll()
+    }
+  }
+
+  def fail(msg: String): Unit = lock.synchronized {
+    if (errorMsg == null) {
+      errorMsg = msg
+    }
+    lock.notifyAll()
+  }
+
+  def pollNext(context: TaskContext, timeoutMs: Long): (Option[RapidsUcxPacket], Long) = {
+    var waitedMs = 0L
+    var result: Option[RapidsUcxPacket] = None
+    var toResume: Array[RapidsExchangeSourceHandle] = null
+    var done = false
+
+    while (!done) {
+      var needWait = false
+      lock.synchronized {
+        if (errorMsg != null) {
+          throw new RuntimeException(s"Rapids UCX exchange stream failed: $errorMsg")
+        } else if (closed) {
+          result = None
+          done = true
+        } else if (!queue.isEmpty) {
+          val pkt = queue.removeFirst()
+          queuedBytes = math.max(0L, queuedBytes - pkt.dataSize)
+          if (queue.isEmpty ||
+              (queue.size() <= lowWaterMark &&
+                (queuedBytes + pendingRecvBytes) <= resumeBytesThreshold)) {
+            toResume = popPausedSourcesLocked()
+          }
+          result = Some(pkt)
+          done = true
+        } else if (noMoreSources && completedSources >= expectedSources) {
+          result = None
+          done = true
+        } else {
+          toResume = popPausedSourcesLocked()
+          needWait = true
+        }
+      }
+
+      if (toResume != null) {
+        var i = 0
+        while (i < toResume.length) {
+          toResume(i).resumeFromBackpressure()
+          i += 1
+        }
+        toResume = null
+      }
+
+      if (needWait) {
+        GpuSemaphore.releaseIfNecessary(context)
+        val start = System.currentTimeMillis()
+        def waitStep(): Unit = lock.synchronized {
+          if (errorMsg == null && !closed && queue.isEmpty &&
+              !(noMoreSources && completedSources >= expectedSources)) {
+            lock.wait(25L)
+          }
+        }
+        if (context != null) {
+          RmmSpark.currentThreadStartRetryBlock()
+          try {
+            waitStep()
+          } finally {
+            RmmSpark.currentThreadEndRetryBlock()
+          }
+        } else {
+          waitStep()
+        }
+        val elapsed = math.max(0L, System.currentTimeMillis() - start)
+        waitedMs += elapsed
+        if (context != null && context.isInterrupted()) {
+          throw new InterruptedException("Task interrupted waiting on Rapids UCX exchange queue")
+        }
+        if (waitedMs > timeoutMs) {
+          throw new RuntimeException(
+            s"Rapids UCX exchange timed out after ${waitedMs}ms " +
+              s"(completedSources=$completedSources/$expectedSources)")
+        }
+      }
+    }
+    (result, waitedMs)
+  }
+
+  /**
+   * Drain all currently queued packets (up to `maxPackets`) in a single lock acquisition without
+   * artificial delay, releasing `GpuSemaphore` only when waiting on an empty queue.
+   */
+  def pollAvailable(
+      context: TaskContext,
+      maxPackets: Int,
+      timeoutMs: Long): (Array[RapidsUcxPacket], Long) = {
+    var waitedMs = 0L
+    val out = new ArrayBuffer[RapidsUcxPacket](16)
+    var done = false
+
+    try {
+      while (!done) {
+        var toResume: Array[RapidsExchangeSourceHandle] = null
+        var needEmptyWait = false
+
+        lock.synchronized {
+          if (errorMsg != null) {
+            throw new RuntimeException(s"Rapids UCX exchange stream failed: $errorMsg")
+          } else if (closed) {
+            done = true
+          } else if (!queue.isEmpty) {
+            while (!queue.isEmpty && out.length < maxPackets) {
+              val pkt = queue.removeFirst()
+              queuedBytes = math.max(0L, queuedBytes - pkt.dataSize)
+              out += pkt
+            }
+            if (queue.isEmpty ||
+                (queue.size() <= lowWaterMark &&
+                  (queuedBytes + pendingRecvBytes) <= resumeBytesThreshold)) {
+              toResume = popPausedSourcesLocked()
+            }
+            done = true
+          } else if (noMoreSources && completedSources >= expectedSources) {
+            done = true
+          } else {
+            toResume = popPausedSourcesLocked()
+            needEmptyWait = true
+          }
+        }
+
+        if (toResume != null) {
+          var i = 0
+          while (i < toResume.length) {
+            toResume(i).resumeFromBackpressure()
+            i += 1
+          }
+        }
+
+        if (needEmptyWait) {
+          GpuSemaphore.releaseIfNecessary(context)
+          val start = System.currentTimeMillis()
+          def waitStep(): Unit = lock.synchronized {
+            if (errorMsg == null && !closed && queue.isEmpty &&
+                !(noMoreSources && completedSources >= expectedSources)) {
+              lock.wait(25L)
+            }
+          }
+          if (context != null) {
+            RmmSpark.currentThreadStartRetryBlock()
+            try {
+              waitStep()
+            } finally {
+              RmmSpark.currentThreadEndRetryBlock()
+            }
+          } else {
+            waitStep()
+          }
+          val elapsed = math.max(0L, System.currentTimeMillis() - start)
+          waitedMs += elapsed
+          if (context != null && context.isInterrupted()) {
+            throw new InterruptedException("Task interrupted waiting on Rapids UCX exchange queue")
+          }
+          if (waitedMs > timeoutMs) {
+            throw new RuntimeException(
+              s"Rapids UCX exchange timed out after ${waitedMs}ms " +
+                s"(completedSources=$completedSources/$expectedSources)")
+          }
+        }
+      }
+      (out.toArray, waitedMs)
+    } catch {
+      case t: Throwable =>
+        var k = 0
+        while (k < out.length) {
+          out(k).close()
+          k += 1
+        }
+        throw t
+    }
+  }
+
+  override def close(): Unit = {
+    var srcs: Array[RapidsExchangeSourceHandle] = null
+    lock.synchronized {
+      if (!closed) {
+        closed = true
+        srcs = sources.toArray
+        sources.clear()
+        pausedSources.clear()
+        while (!queue.isEmpty) {
+          queue.removeFirst().close()
+        }
+        queuedBytes = 0L
+        pendingRecvBytes = 0L
+        lock.notifyAll()
+      }
+    }
+    if (srcs != null) {
+      var i = 0
+      while (i < srcs.length) {
+        try {
+          srcs(i).close()
+        } catch {
+          case NonFatal(_) =>
+        }
+        i += 1
+      }
+    }
+  }
+}
+
+/**
+ * Zero-copy intra-executor source (`producerExecId == consumerExecId`), mirroring Rapids
+ * `IntraNodeTransferRegistry`.
+ */
+final class RapidsLocalIntraSource(
+    shuffleId: Int,
+    numPartitions: Int,
+    reduceId: Int,
+    singleUse: Boolean,
+    exchangeQueue: RapidsUcxExchangeQueue)
+  extends RapidsExchangeSourceHandle with RapidsBatchCallback {
+
+  private val stateLock = new Object()
+  private val closed = new AtomicBoolean(false)
+  private val endDelivered = new AtomicBoolean(false)
+  private var inFlight = false
+  private var curCursor = 0
+
+  def start(): Unit = {
+    maybeRequestNext()
+  }
+
+  private def maybeRequestNext(): Unit = {
+    if (closed.get()) {
+      deliverEndOnce()
+    } else {
+      var doRequest = false
+      var reqCur = 0
+      stateLock.synchronized {
+        if (!closed.get() && !inFlight && exchangeQueue.acquireFetchPermit(this)) {
+          inFlight = true
+          reqCur = curCursor
+          doRequest = true
+        }
+      }
+      if (doRequest) {
+        val outQ = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, numPartitions)
+        outQ.requestBatch(reduceId, singleUse, reqCur, this)
+      }
+    }
+  }
+
+  override def onBatch(batch: RapidsPacketBatch): Unit = {
+    if (closed.get()) {
+      batch.closeAll()
+      deliverEndOnce()
+    } else {
+      stateLock.synchronized {
+        curCursor = batch.nextCursor
+        inFlight = false
+      }
+      val done = batch.atEnd && endDelivered.compareAndSet(false, true)
+      exchangeQueue.enqueueBatch(batch.packets, done, 0L)
+      if (!batch.atEnd) {
+        maybeRequestNext()
+      }
+    }
+  }
+
+  override def resumeFromBackpressure(): Unit = {
+    maybeRequestNext()
+  }
+
+  private def deliverEndOnce(): Unit = {
+    if (endDelivered.compareAndSet(false, true)) {
+      exchangeQueue.enqueueBatch(Array.empty, atEnd = true, 0L)
+    }
+  }
+
+  override def close(): Unit = {
+    if (closed.compareAndSet(false, true)) {
+      deliverEndOnce()
+    }
+  }
+}
+
+trait RapidsUcxTransportBridge extends AutoCloseable {
+  def startListener(bindHost: String): Int
+  def setLocalPeerIndex(peerIndex: Int): Unit
+  def connectPeer(peer: RapidsUcxPeerInfo): Unit
+  def openRemoteSource(
+      peer: RapidsUcxPeerInfo,
+      shuffleId: Int,
+      numPartitions: Int,
+      reduceId: Int,
+      singleUse: Boolean,
+      exchangeQueue: RapidsUcxExchangeQueue): RapidsExchangeSourceHandle
+}
+
+object RapidsUcxTransportBridge {
+  val IMPL_CLASS = "com.nvidia.spark.rapids.shuffle.ucx.RapidsUcxStreamingCommunicator"
+
+  def create(rapidsConf: RapidsConf): RapidsUcxTransportBridge = {
+    val clazz = ShimReflectionUtils.loadClass(IMPL_CLASS)
+    clazz.getConstructor(classOf[RapidsConf])
+      .newInstance(rapidsConf)
+      .asInstanceOf[RapidsUcxTransportBridge]
+  }
+}

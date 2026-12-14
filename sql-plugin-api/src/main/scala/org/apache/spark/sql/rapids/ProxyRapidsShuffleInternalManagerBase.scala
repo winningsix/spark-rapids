@@ -19,7 +19,9 @@ package org.apache.spark.sql.rapids
 import com.nvidia.spark.rapids.ShimLoader
 
 import org.apache.spark.{ShuffleDependency, SparkConf, TaskContext}
+import org.apache.spark.rpc.RpcEndpointRef
 import org.apache.spark.shuffle._
+import org.apache.spark.storage.BlockManagerId
 
 
 /**
@@ -47,6 +49,139 @@ trait ProxyShuffleReaderDelegate {
 
   def shuffleBlockResolver: ShuffleBlockResolver
 }
+
+trait RapidsPipelinedShuffleManagerLike extends RapidsShuffleManagerLike
+
+trait RapidsPipelinedShuffleDelegate {
+  def registerShuffle[K, V, C](
+      shuffleId: Int,
+      dependency: ShuffleDependency[K, V, C]): ShuffleHandle
+
+  def getWriter[K, V](
+      handle: ShuffleHandle,
+      mapId: Long,
+      context: TaskContext,
+      metrics: ShuffleWriteMetricsReporter): ShuffleWriter[K, V]
+
+  def getReaderImpl[K, C](
+      handle: ShuffleHandle,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C]
+
+  def unregisterShuffle(shuffleId: Int): Boolean
+
+  def startRun(epoch: Int): Unit
+
+  def endRun(epoch: Int): Unit
+
+  def holdsShuffle(shuffleId: Int): Boolean
+
+  def eagerInit(): Unit
+
+  def stop(): Unit
+}
+
+final case class PublishedUcxChunk(
+    syntheticMapId: Long,
+    mapIndex: Int,
+    reduceId: Int,
+    serverId: BlockManagerId,
+    byteSize: Long) extends Serializable
+
+sealed trait RapidsUcxCoordMessage extends Serializable
+
+final case class RegisterUcxExecutorEndpoint(
+    executorId: String,
+    serverId: BlockManagerId,
+    endpointRef: RpcEndpointRef) extends RapidsUcxCoordMessage
+
+final case class UcxPeerJoined(
+    serverId: BlockManagerId) extends RapidsUcxCoordMessage
+
+final case class RegisterUcxPipelinedShuffle(
+    shuffleId: Int,
+    numMaps: Int,
+    numPartitions: Int,
+    multiplicity: Int,
+    replayLeases: Int) extends RapidsUcxCoordMessage
+
+final case class PublishUcxMapBatch(
+    shuffleId: Int,
+    mapIndex: Int,
+    chunkSeq: Int,
+    serverId: BlockManagerId,
+    reduceIds: Array[Int],
+    byteSizes: Array[Long],
+    mapperDone: Boolean) extends RapidsUcxCoordMessage
+
+final case class PollUcxReduceChunks(
+    shuffleId: Int,
+    jobEpoch: Int,
+    startReduceId: Int,
+    endReduceId: Int,
+    cursors: Array[Int]) extends RapidsUcxCoordMessage
+
+final case class PollUcxReduceReply(
+    chunks: Array[PublishedUcxChunk],
+    updatedCursors: Array[Int],
+    allMappersDone: Boolean,
+    singleUse: Boolean) extends Serializable
+
+final case class EvictConsumedUcxBlocks(
+    shuffleId: Int,
+    serverExecId: String,
+    syntheticMapIds: Array[Long],
+    reduceIds: Array[Int]) extends RapidsUcxCoordMessage
+
+final case class CleanupUcxPipelinedShuffle(
+    shuffleId: Int) extends RapidsUcxCoordMessage
+
+final case class FetchCpuPipelinedBlocks(
+    shuffleId: Int,
+    serverExecId: String,
+    syntheticMapIds: Array[Long],
+    reduceIds: Array[Int]) extends RapidsUcxCoordMessage
+
+final case class RapidsUcxPeerInfo(
+    executorId: String,
+    peerIndex: Int,
+    host: String,
+    ucxPort: Int) extends Serializable
+
+final case class RegisterRapidsUcxExecutor(
+    executorId: String,
+    host: String,
+    ucxPort: Int,
+    endpointRef: RpcEndpointRef) extends RapidsUcxCoordMessage
+
+final case class RegisterRapidsUcxExecutorReply(
+    assignedPeerIndex: Int,
+    existingPeers: Array[RapidsUcxPeerInfo]) extends Serializable
+
+final case class RapidsPeerJoined(
+    peer: RapidsUcxPeerInfo) extends RapidsUcxCoordMessage
+
+final case class RapidsQueryShuffleMeta(
+    shuffleId: Int,
+    jobEpoch: Int) extends RapidsUcxCoordMessage
+
+final case class RapidsShuffleMetaReply(
+    peers: Array[RapidsUcxPeerInfo],
+    numPartitions: Int,
+    allMappersDone: Boolean,
+    singleUse: Boolean) extends Serializable
+
+final case class RapidsMapperFinished(
+    shuffleId: Int,
+    mapIndex: Int) extends RapidsUcxCoordMessage
+
+final case class RapidsAllMappersDone(
+    shuffleId: Int,
+    numPartitions: Int) extends RapidsUcxCoordMessage
 
 /**
  * A simple proxy wrapper allowing to delay loading of the

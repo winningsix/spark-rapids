@@ -156,6 +156,8 @@ class UCX(transport: UCXShuffleTransport, executor: BlockManagerId, rapidsConf: 
         workerParams = workerParams
           .requestWakeupTagSend()
           .requestWakeupTagRecv()
+          .requestWakeupTX()
+          .requestWakeupRX()
       }
 
       worker = context.newWorker(workerParams)

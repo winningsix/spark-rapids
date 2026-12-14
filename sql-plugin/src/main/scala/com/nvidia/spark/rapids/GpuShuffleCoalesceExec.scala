@@ -69,6 +69,18 @@ case class KudoBuffers[T <: MemoryBuffer](data: T, offsets: T)
 case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
   extends ShimUnaryExecNode with GpuExec {
 
+  private var pipelinedFlag: Boolean = false
+
+  def isPipelined: Boolean = pipelinedFlag
+
+  def withPipelined(enabled: Boolean): GpuShuffleCoalesceExec = {
+    pipelinedFlag = enabled
+    this
+  }
+
+  override def withNewChildInternal(newChild: SparkPlan): GpuShuffleCoalesceExec =
+    copy(child = newChild).withPipelined(pipelinedFlag)
+
   import GpuMetric._
   import GpuShuffleCoalesceUtils._
 
@@ -96,7 +108,7 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
     val metricsMap = allMetrics
     val targetSize = targetBatchByteSize
     val dataTypes = GpuColumnVector.extractTypes(schema)
-    val readOption = CoalesceReadOption(conf)
+    val readOption = CoalesceReadOption(conf).withReleaseSemaphoreOnInputWait(isPipelined)
 
     child.executeColumnar().mapPartitions { iter =>
       getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
@@ -107,7 +119,23 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
 
 /** A case class to pack some options. */
 case class CoalesceReadOption private(
-    kudoEnabled: Boolean, kudoMode: RapidsConf.ShuffleKudoMode.Value, useAsync: Boolean)
+    kudoEnabled: Boolean,
+    kudoMode: RapidsConf.ShuffleKudoMode.Value,
+    useAsync: Boolean) {
+  private var releaseSemOnWait: Boolean = false
+
+  def releaseSemaphoreOnInputWait: Boolean = releaseSemOnWait
+
+  def withReleaseSemaphoreOnInputWait(enabled: Boolean): CoalesceReadOption = {
+    if (enabled == releaseSemOnWait) {
+      this
+    } else {
+      val copied = CoalesceReadOption(kudoEnabled, kudoMode, useAsync)
+      copied.releaseSemOnWait = enabled
+      copied
+    }
+  }
+}
 
 object CoalesceReadOption extends Logging {
 
@@ -229,7 +257,7 @@ object GpuShuffleCoalesceUtils {
       }
     } else {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
-        inRowsMetric, readThrottlingMetric)
+        inRowsMetric, readThrottlingMetric, readOption.releaseSemaphoreOnInputWait)
     }
     val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
       val bufferedIter = new CloseableBufferedIterator(hostIter)
@@ -466,7 +494,8 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     inputRowsMetric: GpuMetric,
     readThrottlingMetric: GpuMetric,
     useAsync: Boolean = false,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    releaseSemaphoreOnInputWait: Boolean = false
 ) extends Iterator[R] with AutoCloseable {
   protected[this] val serializedTables = new util.ArrayDeque[T]
   @volatile protected[this] var numTablesInBatch: Int = 0
@@ -554,27 +583,56 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     }
   }
 
+  protected def checkHasNextInput(): Boolean = {
+    if (!releaseSemaphoreOnInputWait || !serializedTables.isEmpty) {
+      iter.hasNext
+    } else {
+      val tc = TaskContext.get()
+      val wasHolding = GpuSemaphore.isHoldingSemaphore(tc)
+      if (wasHolding) {
+        GpuSemaphore.releaseIfNecessary(tc)
+      }
+      val more = iter.hasNext
+      if (!more && wasHolding) {
+        // Restore the caller's semaphore invariant before finalization when input ends.
+        GpuSemaphore.acquireIfNecessary(tc)
+      }
+      more
+    }
+  }
+
   protected def bufferNextBatch(): Unit = {
     if (numTablesInBatch == serializedTables.size()) {
-      var batchCanGrow = batchByteSize < targetBatchByteSize
-      while (batchCanGrow && iter.hasNext) {
-        closeOnExcept(iter.next()) { batch =>
-          inputBatchesMetric += 1
-          // don't bother tracking empty tables
-          if (batch.numRows > 0) {
-            inputRowsMetric += batch.numRows()
-            val tableColumn = batch.column(0).asInstanceOf[T]
-            batchCanGrow = canAddToBatch(tableColumn)
-            serializedTables.addLast(tableColumn)
-            // always add the first table to the batch even if its beyond the target limits
-            if (batchCanGrow || numTablesInBatch == 0) {
-              numTablesInBatch += 1
-              numRowsInBatch += tableOperator.getNumRows(tableColumn)
-              batchByteSize += tableOperator.getDataLen(tableColumn)
+      val tc = if (releaseSemaphoreOnInputWait) TaskContext.get() else null
+      val wasHolding = tc != null && GpuSemaphore.isHoldingSemaphore(tc)
+      if (wasHolding) {
+        GpuSemaphore.releaseIfNecessary(tc)
+      }
+      try {
+        var batchCanGrow = batchByteSize < targetBatchByteSize
+        while (batchCanGrow && iter.hasNext) {
+          closeOnExcept(iter.next()) { batch =>
+            inputBatchesMetric += 1
+            // don't bother tracking empty tables
+            if (batch.numRows > 0) {
+              inputRowsMetric += batch.numRows()
+              val tableColumn = batch.column(0).asInstanceOf[T]
+              batchCanGrow = canAddToBatch(tableColumn)
+              serializedTables.addLast(tableColumn)
+              // always add the first table to the batch even if its beyond the target limits
+              if (batchCanGrow || numTablesInBatch == 0) {
+                numTablesInBatch += 1
+                numRowsInBatch += tableOperator.getNumRows(tableColumn)
+                batchByteSize += tableOperator.getDataLen(tableColumn)
+              }
+            } else {
+              batch.close()
             }
-          } else {
-            batch.close()
           }
+        }
+      } finally {
+        if (wasHolding && serializedTables.isEmpty) {
+          GpuSemaphore.acquireIfNecessary(tc)
         }
       }
     }
@@ -625,10 +683,12 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     inputRowsMetric: GpuMetric,
     readThrottlingMetric: GpuMetric,
     useAsync: Boolean = false,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    releaseSemaphoreOnInputWait: Boolean = false
 ) extends CoalesceIteratorBase[T, CoalescedHostResult](
     iter, targetBatchByteSize, concatTimeMetric, inputBatchesMetric,
-    inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize) {
+    inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize,
+    releaseSemaphoreOnInputWait) {
 
   private var executor: Option[ThrottlingExecutor] = None
 
@@ -685,7 +745,7 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
       // GpuShuffleAsyncCoalesceIterator.
       // Suppose "iter.hasNext" reads in only a header which should be small
       // enough to make this a very lightweight operation.
-      bufferingFuture.isDefined || !serializedTables.isEmpty || iter.hasNext
+      bufferingFuture.isDefined || !serializedTables.isEmpty || checkHasNextInput()
     }
   }
 
@@ -732,10 +792,12 @@ abstract class GpuCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     inputRowsMetric: GpuMetric,
     readThrottlingMetric: GpuMetric,
     useAsync: Boolean = false,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    releaseSemaphoreOnInputWait: Boolean = false
 ) extends CoalesceIteratorBase[T, ColumnarBatch](
     iter, targetBatchByteSize, concatTimeMetric, inputBatchesMetric,
-    inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize) {
+    inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize,
+    releaseSemaphoreOnInputWait) {
 
   protected val tableOperator: SerializedTableOperator[T, ColumnarBatch]
 
@@ -749,7 +811,7 @@ abstract class GpuCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     if (pendingResultIter.exists(_.hasNext)) {
       true
     } else {
-      !serializedTables.isEmpty || iter.hasNext
+      !serializedTables.isEmpty || checkHasNextInput()
     }
   }
 
@@ -781,9 +843,11 @@ class HostShuffleCoalesceIterator(
     concatTimeMetric: GpuMetric = NoopMetric,
     inputBatchesMetric: GpuMetric = NoopMetric,
     inputRowsMetric: GpuMetric = NoopMetric,
-    readThrottlingMetric: GpuMetric = NoopMetric)
+    readThrottlingMetric: GpuMetric = NoopMetric,
+    releaseSemaphoreOnInputWait: Boolean = false)
   extends HostCoalesceIteratorBase[SerializedTableColumn](iter, targetBatchSize,
-    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric) {
+    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric,
+    releaseSemaphoreOnInputWait = releaseSemaphoreOnInputWait) {
   override protected val tableOperator = new JCudfTableOperator
 }
 
@@ -800,7 +864,8 @@ class KudoHostShuffleCoalesceIterator(
     )
   extends HostCoalesceIteratorBase[KudoSerializedTableColumn](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
-    readThrottlingMetric, readOption.useAsync, minSplitSize) {
+    readThrottlingMetric, readOption.useAsync, minSplitSize,
+    readOption.releaseSemaphoreOnInputWait) {
 
   override protected val tableOperator = {
     val kudoSer = if (dataTypes.nonEmpty) {
@@ -832,7 +897,8 @@ class KudoGpuShuffleCoalesceIterator(
     )
   extends GpuCoalesceIteratorBase[KudoSerializedTableColumn](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
-    readThrottlingMetric, readOption.useAsync, minSplitSize) {
+    readThrottlingMetric, readOption.useAsync, minSplitSize,
+    readOption.releaseSemaphoreOnInputWait) {
 
   override protected val tableOperator:
     SerializedTableOperator[KudoSerializedTableColumn, ColumnarBatch] =

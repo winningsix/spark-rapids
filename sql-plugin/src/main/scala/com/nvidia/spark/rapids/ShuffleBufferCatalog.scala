@@ -104,6 +104,18 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
     removeAndCloseBuffers(bufferIds)
   }
 
+  def removeBlock(blockId: ShuffleBlockId): Unit = {
+    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+    val info = activeShuffles.get(blockId.shuffleId)
+    if (info != null) {
+      val removedBufs = info.blocks.remove(blockId)
+      if (removedBufs != null) {
+        val snap = removedBufs.synchronized { removedBufs.toArray }
+        removeAndCloseBuffers(snap)
+      }
+    }
+  }
+
   /**
    * Removes the lookup entries of buffers already detached from their blocks, then closes
    * every removed handle, even if one close fails. Once `isStopped` reads true it closes no

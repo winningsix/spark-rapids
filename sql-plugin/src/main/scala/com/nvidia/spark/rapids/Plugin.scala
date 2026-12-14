@@ -59,6 +59,7 @@ case class CudfVersionMismatchException(errorMsg: String) extends PluginExceptio
 
 object RapidsShuffleManagerAutoConfigurator {
   private val SHUFFLE_MANAGER_KEY = "spark.shuffle.manager"
+  private val SHUFFLE_INCREMENTAL_MANAGER_KEY = "spark.shuffle.manager.incremental"
   private val SHUFFLE_DATA_IO_PLUGIN_KEY = "spark.shuffle.sort.io.plugin.class"
   private val RAPIDS_SHUFFLE_DATA_IO_CLASS_SUFFIX = "RapidsLocalDiskShuffleDataIO"
   private val DATAPROC_ENGINE_KEY = "spark.dataproc.engine"
@@ -66,10 +67,19 @@ object RapidsShuffleManagerAutoConfigurator {
   def configure(conf: SparkConf): Unit = {
     if (ShuffleManagerShimUtils.supportsAutoConfiguration &&
         !conf.contains(DATAPROC_ENGINE_KEY) &&
-        !conf.contains(SHUFFLE_MANAGER_KEY) &&
         conf.getOption(SHUFFLE_DATA_IO_PLUGIN_KEY)
           .forall(_.endsWith(RAPIDS_SHUFFLE_DATA_IO_CLASS_SUFFIX))) {
-      conf.set(SHUFFLE_MANAGER_KEY, ShimLoader.getRapidsShuffleManagerClass)
+      if (!conf.contains(SHUFFLE_MANAGER_KEY)) {
+        conf.set(SHUFFLE_MANAGER_KEY, ShimLoader.getRapidsShuffleManagerClass)
+      }
+      if (!conf.contains(SHUFFLE_INCREMENTAL_MANAGER_KEY) &&
+          org.apache.spark.sql.rapids.shims.PipelinedShuffleShims.supportsUcxPipelinedAutoConfig &&
+          conf.getOption(RapidsConf.SHUFFLE_MANAGER_MODE.key)
+            .exists(_.equalsIgnoreCase("UCX"))) {
+        conf.set(
+          SHUFFLE_INCREMENTAL_MANAGER_KEY,
+          ShimLoader.getRapidsPipelinedShuffleManagerClass)
+      }
     }
   }
 }
@@ -573,6 +583,28 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
       GpuShuffleEnv.initShuffleManager()
     }
+    org.apache.spark.sql.rapids.shims.PipelinedShuffleShims.initPipelinedShuffleManagerIfNeeded()
+    if (sparkConf.contains("spark.shuffle.manager.incremental")) {
+      val driverInitThread = new Thread("rapids-pipelined-shuffle-driver-eager-init") {
+        override def run(): Unit = {
+          var attempts = 0
+          var done = false
+          while (!done && attempts < 300) {
+            if (org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+                .isPipelinedShuffleManagerReady()) {
+              org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+                .initPipelinedShuffleManagerIfNeeded()
+              done = true
+            } else {
+              attempts += 1
+              Thread.sleep(50L)
+            }
+          }
+        }
+      }
+      driverInitThread.setDaemon(true)
+      driverInitThread.start()
+    }
     // Use isRapidsShuffleConfigured (SparkConf-only, no SparkEnv dependency) to gate
     // heartbeat manager creation. On Spark 4.x, DriverPlugin.init is called before SparkEnv
     // is fully initialized, causing isRapidsShuffleAvailable to return false and leaving
@@ -752,6 +784,31 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           GpuShuffleEnv.initShuffleManager()
         }
+        if (sparkConf.contains("spark.shuffle.manager.incremental")) {
+          val capturedEnv = org.apache.spark.SparkEnv.get
+          val initThread = new Thread("rapids-pipelined-shuffle-eager-init") {
+            override def run(): Unit = {
+              if (capturedEnv != null && org.apache.spark.SparkEnv.get == null) {
+                org.apache.spark.SparkEnv.set(capturedEnv)
+              }
+              var attempts = 0
+              var done = false
+              while (!done && attempts < 300) {
+                if (org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+                    .isPipelinedShuffleManagerReady()) {
+                  org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+                    .initPipelinedShuffleManagerIfNeeded()
+                  done = true
+                } else {
+                  attempts += 1
+                  Thread.sleep(50L)
+                }
+              }
+            }
+          }
+          initThread.setDaemon(true)
+          initThread.start()
+        }
         // Mirror the driver-side fix: use isRapidsShuffleConfigured (SparkConf-only) so
         // heartbeat endpoint creation does not depend on SparkEnv being initialized.
         if (GpuShuffleEnv.isRapidsShuffleConfigured(sparkConf) &&
@@ -791,7 +848,18 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       logDebug("Loading extra executor plugins: " +
         s"${extraExecutorPlugins.map(_.getClass.getName).mkString(",")}")
       extraExecutorPlugins.foreach(_.init(pluginContext, extraConf))
-      GpuSemaphore.initialize(conf.maxConcurrentGpuTasks)
+      val effectiveMaxConcurrentGpuTasks = if (conf.maxConcurrentGpuTasks > 0) {
+        conf.maxConcurrentGpuTasks.intValue()
+      } else if (sparkConf.contains("spark.shuffle.manager.incremental")) {
+        // Pipelined shuffle executors configure high `spark.executor.cores` (e.g. 64) to
+        // co-schedule concurrent producer and consumer stages. Bound dynamic GPU semaphore
+        // expansion to 6..8 tasks per GPU so multi-stage pipelines saturate SM occupancy
+        // without over-committing VRAM across 1 GiB scan batches.
+        math.max(6, math.min(8, conf.concurrentGpuTasks.map(_.intValue() * 2).getOrElse(6)))
+      } else {
+        conf.maxConcurrentGpuTasks.intValue()
+      }
+      GpuSemaphore.initialize(effectiveMaxConcurrentGpuTasks)
       FileCache.init(pluginContext)
       TrafficController.initialize(conf)
     } catch {

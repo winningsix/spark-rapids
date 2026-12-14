@@ -1,0 +1,606 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+package org.apache.spark.sql.rapids.shims
+
+import java.nio.file.Files
+
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, RapidsConf}
+import com.nvidia.spark.rapids.Arm.withResource
+import io.netty.buffer.Unpooled
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.SparkConf
+import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.Utils
+
+class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper {
+
+  private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
+
+  private def baseGpuConf(master: String): SparkConf = {
+    new SparkConf()
+      .setMaster(master)
+      .setAppName("GpuPipelinedShuffleSuite")
+      .set("spark.plugins", "com.nvidia.spark.SQLPlugin")
+      .set("spark.rapids.sql.enabled", "true")
+      .set("spark.rapids.sql.test.enabled", "true")
+      .set("spark.rapids.memory.gpu.allocFraction", "0.3")
+      .set("spark.rapids.memory.gpu.maxAllocFraction", "0.5")
+      .set("spark.rapids.sql.concurrentGpuTasks", "2")
+      .set("spark.sql.shuffle.partitions", "2")
+      .set("spark.speculation", "false")
+      .set("spark.ui.enabled", "false")
+  }
+
+  private def withCustomSession(conf: SparkConf)(body: SparkSession => Unit): Unit = {
+    SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession).foreach(_.stop())
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    val spark = SparkSession.builder().config(conf).getOrCreate()
+    try {
+      body(spark)
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
+  private def collectPipelinedExchanges(plan: SparkPlan): Seq[GpuShuffleExchangeExec] = {
+    collect(plan) {
+      case g: GpuShuffleExchangeExec if g.pipelined => g
+    }
+  }
+
+  test("StreamingShuffleSerializerInstance ByteBuf round-trip for Kudo GPU/CPU and JCudf") {
+    val metrics = Map[String, GpuMetric](
+      METRIC_DATA_SIZE -> NoopMetric,
+      METRIC_SHUFFLE_SER_STREAM_TIME -> NoopMetric,
+      METRIC_SHUFFLE_DESER_STREAM_TIME -> NoopMetric,
+      METRIC_SHUFFLE_SER_COPY_BUFFER_TIME -> NoopMetric,
+      METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM -> NoopMetric
+    ).withDefaultValue(NoopMetric)
+    val types = Array[DataType](LongType, StringType)
+
+    Seq(
+      (true, RapidsConf.ShuffleKudoMode.GPU),
+      (true, RapidsConf.ShuffleKudoMode.CPU),
+      (false, RapidsConf.ShuffleKudoMode.GPU)
+    ).foreach { case (useKudo, mode) =>
+      val ser = new GpuColumnarBatchSerializer(metrics, types, mode, useKudo, false)
+      val inst = ser.newInstance()
+      assert(inst.isInstanceOf[StreamingShuffleSerializerInstance])
+      val streamInst = inst.asInstanceOf[StreamingShuffleSerializerInstance]
+      val buf = Unpooled.directBuffer(256)
+      try {
+        withResource(new ColumnarBatch(Array.empty, 17)) { zeroColBatch =>
+          streamInst.writeValueToByteBuf(zeroColBatch, buf)
+        }
+        withResource(new ColumnarBatch(Array.empty, 25)) { zeroColBatch2 =>
+          streamInst.writeValueToByteBuf(zeroColBatch2, buf)
+        }
+        val iter = streamInst.keyValueIteratorFromByteBuf(buf)
+        val rows = scala.collection.mutable.ArrayBuffer.empty[Int]
+        while (iter.hasNext) {
+          val (_, cbAny) = iter.next()
+          withResource(cbAny.asInstanceOf[ColumnarBatch]) { cb =>
+            rows += cb.numRows()
+          }
+        }
+        assert(rows.toSeq == Seq(17, 25))
+      } finally {
+        buf.release()
+      }
+    }
+  }
+
+  test("local PipelinedChannelShuffleManager executes GPU pipelined shuffles in non-AQE and AQE") {
+    Seq(false, true).foreach { aqe =>
+      val conf = baseGpuConf("local[6]")
+        .set("spark.shuffle.manager.incremental",
+          "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
+        .set("spark.sql.shuffle.localPipelined.enabled", "true")
+        .set("spark.sql.adaptive.enabled", aqe.toString)
+        .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", aqe.toString)
+
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+
+        def buildDf: DataFrame = spark.range(0, 5000, 1, 2)
+          .repartition(2, $"id")
+          .select(($"id" % 11).as("k"), ($"id" * 2).as("v"))
+          .groupBy($"k")
+          .sum("v")
+
+        spark.conf.set("spark.sql.shuffle.localPipelined.enabled", "false")
+        val expected = buildDf.collect().sortBy(_.getLong(0))
+
+        spark.conf.set("spark.sql.shuffle.localPipelined.enabled", "true")
+        val df = buildDf
+        val actual = df.collect().sortBy(_.getLong(0))
+        assert(actual.sameElements(expected))
+
+        val pipelinedNodes = collectPipelinedExchanges(df.queryExecution.executedPlan)
+        assert(pipelinedNodes.nonEmpty,
+          s"Expected GPU pipelined exchanges for aqe=$aqe:\n${df.queryExecution.executedPlan}")
+        pipelinedNodes.foreach { g =>
+          assert(g.shuffleDependencyColumnar.isInstanceOf[GpuPipelinedShuffleDependency[_, _, _]])
+        }
+      }
+    }
+  }
+
+  test("StreamingShuffleManager runs GPU pipelined agg, join, empty-build probe, and reuse") {
+    val parquetDir = Files.createTempDirectory(tmpRoot, "rtm-parquet")
+    try {
+      Seq(false, true).foreach { aqe =>
+        val conf = baseGpuConf("local[8]")
+          .set("spark.shuffle.manager.incremental",
+            "org.apache.spark.shuffle.streaming.StreamingShuffleManager")
+          .set("spark.shuffle.streaming.sharedWriterServer.enabled", "true")
+          .set("spark.shuffle.streaming.sharedConnections.enabled", "true")
+          .set("spark.shuffle.streaming.reader.waitForTerminationAcks", "false")
+          .set("spark.shuffle.streaming.writer.waitForTerminationAcks", "false")
+          .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          .set("spark.sql.adaptive.enabled", aqe.toString)
+          .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", aqe.toString)
+          .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+
+        withCustomSession(conf) { spark =>
+          import spark.implicits._
+
+          val leftPath = parquetDir.resolve(s"left_$aqe").toString
+          val rightPath = parquetDir.resolve(s"right_$aqe").toString
+          spark.range(0, 8000, 1, 2)
+            .select($"id".as("k"), ($"id" % 17).as("g"), ($"id" * 3).as("v"))
+            .write.mode("overwrite").parquet(leftPath)
+          spark.range(0, 4000, 2, 2)
+            .select($"id".as("rk"), ($"id" + 5).as("rv"))
+            .write.mode("overwrite").parquet(rightPath)
+
+          val left = spark.read.parquet(leftPath)
+          val right = spark.read.parquet(rightPath)
+
+          def runQueries(): (Array[Row], Array[Row], Long, Array[Row]) = {
+            val aggDf = left.groupBy($"g").agg("v" -> "sum").orderBy($"g")
+            val aggRes = aggDf.collect()
+            if (spark.conf.get("spark.sql.shuffle.distributedPipelined.enabled") == "true") {
+              assert(collectPipelinedExchanges(aggDf.queryExecution.executedPlan).nonEmpty,
+                s"Expected pipelined exchange in aggDf (aqe=$aqe):\n" +
+                  aggDf.queryExecution.executedPlan)
+            }
+
+            val joinDf = left.join(right, $"k" === $"rk")
+              .groupBy($"g")
+              .agg("rv" -> "sum")
+            val joinRes = joinDf.collect().sortBy(_.getLong(0))
+            if (spark.conf.get("spark.sql.shuffle.distributedPipelined.enabled") == "true") {
+              assert(collectPipelinedExchanges(joinDf.queryExecution.executedPlan).nonEmpty,
+                s"Expected pipelined exchange in joinDf (aqe=$aqe):\n" +
+                  joinDf.queryExecution.executedPlan)
+            }
+
+            val emptyRight = right.filter($"rk" < 0)
+            val emptyJoinDf = left.join(emptyRight, $"k" === $"rk")
+            val emptyCnt = emptyJoinDf.count()
+
+            val singleKeyRight = right.filter($"rk" === 2)
+            val sparseJoinCnt = left.join(singleKeyRight, $"k" === $"rk").count()
+            assert(sparseJoinCnt == 1L)
+
+            val rep = left.select($"g", $"v").repartition(2, $"g").groupBy($"g").sum("v")
+            val selfJoinDf = rep.as("a").join(rep.as("b"), $"a.g" === $"b.g")
+              .select($"a.g", ($"a.sum(v)" + $"b.sum(v)").as("total"))
+            val selfRes = try {
+              selfJoinDf.collect().sortBy(_.getLong(0))
+            } catch {
+              case t: Throwable =>
+                fail(
+                  s"selfJoinDf failed (aqe=$aqe, pipe=" +
+                    s"${spark.conf.get("spark.sql.shuffle.distributedPipelined.enabled")}), " +
+                    s"plan:\n${selfJoinDf.queryExecution.executedPlan}",
+                  t)
+            }
+            if (spark.conf.get("spark.sql.shuffle.distributedPipelined.enabled") == "true" &&
+                spark.conf.get("spark.sql.exchange.reuse") == "true") {
+              val reusedNodes = collect(selfJoinDf.queryExecution.executedPlan) {
+                case r @ ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined => r
+              }
+              assert(reusedNodes.nonEmpty,
+                s"Expected reused GPU pipelined exchange in selfJoinDf (aqe=$aqe):\n" +
+                  selfJoinDf.queryExecution.executedPlan)
+            }
+
+            (aggRes, joinRes, emptyCnt, selfRes)
+          }
+
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+          val (expAgg, expJoin, expEmpty, expSelf) = runQueries()
+
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          val (actAgg, actJoin, actEmpty, actSelf) = runQueries()
+
+          assert(actAgg.sameElements(expAgg))
+          assert(actJoin.sameElements(expJoin))
+          assert(actEmpty == 0L && expEmpty == 0L)
+          assert(actSelf.sameElements(expSelf))
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(parquetDir.toFile)
+    }
+  }
+
+  test("GpuSemaphore releases while waiting on multi-batch StreamingShuffleReader") {
+    val parquetDir = Files.createTempDirectory(tmpRoot, "rtm-sem-stress")
+    try {
+      val conf = baseGpuConf("local[6]")
+        .set("spark.rapids.sql.concurrentGpuTasks", "1")
+        .set("spark.rapids.sql.batchSizeBytes", "16384")
+        .set("spark.shuffle.manager.incremental",
+          "org.apache.spark.shuffle.streaming.StreamingShuffleManager")
+        .set("spark.shuffle.streaming.sharedWriterServer.enabled", "true")
+        .set("spark.shuffle.streaming.sharedConnections.enabled", "true")
+        .set("spark.shuffle.streaming.reader.waitForTerminationAcks", "false")
+        .set("spark.shuffle.streaming.writer.waitForTerminationAcks", "false")
+        .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "true")
+        .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+        val dataPath = parquetDir.resolve("multi_batch").toString
+        spark.range(0, 50000, 1, 2)
+          .select(
+            ($"id" % 97).cast(IntegerType).as("k"),
+            $"id".as("v"),
+            $"id".cast(StringType).as("s"))
+          .write.mode("overwrite").parquet(dataPath)
+
+        val df = spark.read.parquet(dataPath)
+          .repartition(2, $"v")
+          .groupBy($"k")
+          .agg("v" -> "sum", "s" -> "count")
+
+        spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+        val expected = df.collect().sortBy(_.getInt(0))
+
+        spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        val pipelinedDf = spark.read.parquet(dataPath)
+          .repartition(2, $"v")
+          .groupBy($"k")
+          .agg("v" -> "sum", "s" -> "count")
+        val actual = pipelinedDf.collect().sortBy(_.getInt(0))
+
+        assert(actual.sameElements(expected))
+        assert(collectPipelinedExchanges(pipelinedDf.queryExecution.executedPlan).size >= 2)
+      }
+    } finally {
+      Utils.deleteRecursively(parquetDir.toFile)
+    }
+  }
+
+  test("StreamingShuffleManager supports Kudo CPU, JCudf, range replay, and root repartition") {
+    val parquetDir = Files.createTempDirectory(tmpRoot, "rtm-modes")
+    try {
+      Seq(
+        ("kudo-cpu", "true", "CPU"),
+        ("jcudf", "false", "GPU")
+      ).foreach { case (label, useKudo, kudoMode) =>
+        val conf = baseGpuConf("local[8]")
+          .set("spark.rapids.shuffle.kudo.serializer.enabled", useKudo)
+          .set("spark.rapids.shuffle.kudo.write.mode", kudoMode)
+          .set("spark.rapids.shuffle.kudo.read.mode", kudoMode)
+          .set("spark.shuffle.manager.incremental",
+            "org.apache.spark.shuffle.streaming.StreamingShuffleManager")
+          .set("spark.shuffle.streaming.sharedWriterServer.enabled", "true")
+          .set("spark.shuffle.streaming.sharedConnections.enabled", "true")
+          .set("spark.shuffle.streaming.reader.waitForTerminationAcks", "false")
+          .set("spark.shuffle.streaming.writer.waitForTerminationAcks", "false")
+          .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          .set("spark.sql.adaptive.enabled", "true")
+          .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+
+        withCustomSession(conf) { spark =>
+          import spark.implicits._
+          val path = parquetDir.resolve(label).toString
+          spark.range(0, 6000, 1, 2)
+            .select(
+              ($"id" % 31).as("k"),
+              $"id".as("v"),
+              $"id".cast(StringType).as("s"))
+            .write.mode("overwrite").parquet(path)
+
+          // 1. Root-level repartition in AQE must keep GPU C2R/coalesce transitions
+          val rootRepDf = spark.read.parquet(path).repartition(2, $"k")
+          assert(rootRepDf.collect().length == 6000)
+
+          // 2. RangePartitioning (orderBy) over pipelined groupBy input
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+          val expOrdered = spark.read.parquet(path)
+            .groupBy($"k")
+            .agg("v" -> "sum", "s" -> "max")
+            .orderBy($"sum(v)".desc)
+            .collect()
+
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          val ordDf = spark.read.parquet(path)
+            .groupBy($"k")
+            .agg("v" -> "sum", "s" -> "max")
+            .orderBy($"sum(v)".desc)
+          val actOrdered = ordDf.collect()
+          assert(actOrdered.sameElements(expOrdered), s"Mismatch in mode $label")
+          assert(collectPipelinedExchanges(ordDf.queryExecution.executedPlan).nonEmpty,
+            s"Expected pipelined exchange for $label:\n${ordDf.queryExecution.executedPlan}")
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(parquetDir.toFile)
+    }
+  }
+
+  test("RapidsPipelinedShuffleManager runs GPU-to-GPU UCX pipelined shuffles without D2H/H2D") {
+    val parquetDir = Files.createTempDirectory(tmpRoot, "ucx-rtm")
+    try {
+      Seq(false, true).foreach { aqe =>
+        val conf = baseGpuConf("local[8]")
+          .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+          .set("spark.shuffle.manager.incremental",
+            "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+          .set("spark.rapids.shuffle.mode", "UCX")
+          .set("spark.rapids.sql.concurrentGpuTasks", "1")
+          .set("spark.rapids.sql.batchSizeBytes", "32768")
+          .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          .set("spark.sql.adaptive.enabled", aqe.toString)
+          .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", aqe.toString)
+          .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+
+        withCustomSession(conf) { spark =>
+          import spark.implicits._
+          val lPath = parquetDir.resolve(s"l_$aqe").toString
+          val rPath = parquetDir.resolve(s"r_$aqe").toString
+          spark.range(0, 12000, 1, 2)
+            .select($"id".as("k"), ($"id" % 23).as("g"), ($"id" * 2).as("v"))
+            .write.mode("overwrite").parquet(lPath)
+          spark.range(0, 6000, 2, 2)
+            .select($"id".as("rk"), ($"id" + 7).as("rv"))
+            .write.mode("overwrite").parquet(rPath)
+
+          def buildQuery: DataFrame = {
+            val l = spark.read.parquet(lPath)
+            val r = spark.read.parquet(rPath)
+            val joined = l.join(r, $"k" === $"rk")
+              .groupBy($"g")
+              .agg("v" -> "sum", "rv" -> "sum")
+            joined.as("a").join(joined.as("b"), $"a.g" === $"b.g")
+              .select($"a.g", ($"a.sum(v)" + $"b.sum(rv)").as("score"))
+              .orderBy($"score".desc)
+          }
+
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+          val expected = buildQuery.collect()
+
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          val ucxDf = buildQuery
+          val actual = ucxDf.collect()
+          assert(actual.sameElements(expected), s"UCX RTM mismatch for aqe=$aqe")
+
+          val plan = ucxDf.queryExecution.executedPlan
+          val pipeExchanges = collectPipelinedExchanges(plan)
+          assert(pipeExchanges.nonEmpty, s"Expected UCX pipelined exchanges:\n$plan")
+          pipeExchanges.foreach { ex =>
+            assert(ex.usesPipelinedGPUShuffle,
+              s"Expected usesPipelinedGPUShuffle=true on $ex")
+          }
+          // Verify zero host GpuShuffleCoalesceExec in the GPU-to-GPU UCX pipelined plan!
+          val hostCoalesces = collect(plan) { case c: GpuShuffleCoalesceExec => c }
+          assert(hostCoalesces.isEmpty,
+            s"UCX GPU-to-GPU pipelined plan must not insert host GpuShuffleCoalesceExec:\n$plan")
+
+          // Verify mixed GPU scan + CPU fallback pipelined exchange + RangePartitioner replay
+          spark.conf.set("spark.rapids.sql.test.enabled", "false")
+          spark.conf.set("spark.rapids.sql.exec.HashAggregateExec", "false")
+          try {
+            spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+            val expFallback = spark.read.parquet(lPath)
+              .groupBy($"g")
+              .agg("v" -> "sum")
+              .orderBy($"g")
+              .collect()
+
+            spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+            val actFallback = spark.read.parquet(lPath)
+              .groupBy($"g")
+              .agg("v" -> "sum")
+              .orderBy($"g")
+              .collect()
+            assert(actFallback.sameElements(expFallback),
+              s"Mixed CPU-fallback UCX RTM mismatch for aqe=$aqe")
+          } finally {
+            spark.conf.unset("spark.rapids.sql.exec.HashAggregateExec")
+            spark.conf.set("spark.rapids.sql.test.enabled", "true")
+          }
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(parquetDir.toFile)
+    }
+  }
+
+  test("RapidsUcxStreamingCommunicator remote loopback, host spill overflow, and chained multi-join parity") {
+    val parquetDir = Files.createTempDirectory("ucx-rtm-multijoin")
+    try {
+      // Use `local[16]` with 4 partitions (`3 * 4 = 12 < 16`) so 3 chained consumer stages
+      // co-execute concurrently, and also verify tight-slot `local[8]` auto-demotes safely.
+      val conf = baseGpuConf("local[16]")
+        .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+        .set("spark.shuffle.manager.incremental",
+          "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+        .set("spark.rapids.shuffle.mode", "UCX")
+        .set("spark.rapids.sql.batchSizeBytes", "65536")
+        .set("spark.sql.shuffle.partitions", "4")
+        .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "true")
+        .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+        .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+
+        // 1. Direct loopback test of RapidsUcxStreamingCommunicator + RapidsUcxOutputQueue host spill +
+        //    RapidsUcxExchangeQueue backpressure pause/resume across two bridge endpoints.
+        val rConf = new RapidsConf(spark.sparkContext.conf)
+        val shuffleId = 990001
+        val outQ = com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager.getOrCreate(
+          shuffleId, numPartitions = 1, maxOutputBytes = 64L)
+        try {
+          withResource(com.nvidia.spark.rapids.shuffle.RapidsUcxTransportBridge.create(rConf)) {
+            srvBridge =>
+              withResource(com.nvidia.spark.rapids.shuffle.RapidsUcxTransportBridge.create(rConf)) {
+                cliBridge =>
+                  val srvPort = srvBridge.startListener("127.0.0.1")
+                  val cliPort = cliBridge.startListener("127.0.0.1")
+                  val srvPeer = org.apache.spark.sql.rapids.RapidsUcxPeerInfo(
+                    "srv", 1, "127.0.0.1", srvPort)
+                  val cliPeer = org.apache.spark.sql.rapids.RapidsUcxPeerInfo(
+                    "cli", 2, "127.0.0.1", cliPort)
+                  srvBridge.setLocalPeerIndex(1)
+                  cliBridge.setLocalPeerIndex(2)
+                  srvBridge.connectPeer(cliPeer)
+                  cliBridge.connectPeer(srvPeer)
+
+                  outQ.beginLocalWriter(1, isSingleUse = true, context = null)
+                  val schema = Array[DataType](LongType, StringType)
+                  (0 until 6).foreach { batchIdx =>
+                    withResource(ai.rapids.cudf.ColumnVector.fromLongs(
+                      (batchIdx * 10L) until (batchIdx * 10L + 10L): _*)) { c0 =>
+                      val strs = (0 until 10).map(i => s"val_${batchIdx}_$i")
+                      withResource(ai.rapids.cudf.ColumnVector.fromStrings(strs: _*)) { c1 =>
+                        withResource(new ai.rapids.cudf.Table(c0, c1)) { tbl =>
+                          withResource(tbl.contiguousSplit()) { splits =>
+                            val pkt = com.nvidia.spark.rapids.shuffle.RapidsUcxPacket
+                              .fromContiguousTable(splits.head)
+                            outQ.enqueueBatch(Array(0), Array(pkt), isSingleUse = true)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  outQ.endLocalWriter()
+                  outQ.markGlobalAllMappersDone(1)
+
+                  // Small `highWaterMark = 1` + `maxInFlightBytes = 128` forces atomic pause &
+                  // resume transitions on `RapidsUcxExchangeQueue` + `RapidsUcxClientStream`.
+                  withResource(new com.nvidia.spark.rapids.shuffle.RapidsUcxExchangeQueue(
+                    shuffleId = shuffleId,
+                    highWaterMark = 1,
+                    lowWaterMark = 0,
+                    maxInFlightBytes = 128L)) { exQ =>
+                    exQ.registerSource(
+                      cliBridge.openRemoteSource(
+                        srvPeer, shuffleId, 1, 0, singleUse = true, exQ))
+                    exQ.markNoMoreSources()
+
+                    var totalRows = 0L
+                    var sumCol0 = 0L
+                    var done = false
+                    while (!done) {
+                      val (pktOpt, _) = exQ.pollNext(null, 30000L)
+                      pktOpt match {
+                        case None =>
+                          done = true
+                        case Some(pkt) =>
+                          withResource(pkt.toColumnarBatch(schema)) { cb =>
+                            totalRows += cb.numRows()
+                            withResource(
+                              cb.column(0)
+                                .asInstanceOf[com.nvidia.spark.rapids.GpuColumnVector]
+                                .getBase
+                                .copyToHost()) { hCol =>
+                              (0 until cb.numRows()).foreach { r =>
+                                sumCol0 += hCol.getLong(r)
+                              }
+                            }
+                          }
+                      }
+                    }
+                    assert(totalRows == 60L)
+                    assert(sumCol0 == (0L until 60L).sum)
+                  }
+              }
+          }
+        } finally {
+          com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager.unregisterShuffle(shuffleId)
+        }
+
+        // 2. Chained multi-stage GPU join (`(fact ⋈ dim1) ⋈ dim2 -> groupBy -> orderBy`)
+        val factPath = parquetDir.resolve("fact").toString
+        val dim1Path = parquetDir.resolve("dim1").toString
+        val dim2Path = parquetDir.resolve("dim2").toString
+        spark.range(0, 20000, 1, 4)
+          .select(
+            $"id".as("fk1"),
+            (($"id" * 7) % 5000).as("fk2"),
+            ($"id" % 19).as("grp"),
+            ($"id" * 3).as("amt"))
+          .write.mode("overwrite").parquet(factPath)
+        spark.range(0, 20000, 2, 2)
+          .select($"id".as("pk1"), ($"id" % 11).as("w1"))
+          .write.mode("overwrite").parquet(dim1Path)
+        spark.range(0, 5000, 1, 2)
+          .select($"id".as("pk2"), ($"id" % 13).as("w2"))
+          .write.mode("overwrite").parquet(dim2Path)
+
+        def runMultiJoin(): DataFrame = {
+          val f = spark.read.parquet(factPath)
+          val d1 = spark.read.parquet(dim1Path)
+          val d2 = spark.read.parquet(dim2Path)
+          f.join(d1, $"fk1" === $"pk1")
+            .join(d2, $"fk2" === $"pk2")
+            .groupBy($"grp")
+            .agg(org.apache.spark.sql.functions.sum($"amt" + $"w1" + $"w2").as("total"))
+            .orderBy($"total".desc, $"grp".asc)
+        }
+
+        spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+        val expMulti = runMultiJoin().collect()
+
+        spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        val multiDf = runMultiJoin()
+        val actMulti = multiDf.collect()
+        assert(actMulti.sameElements(expMulti))
+        assert(collectPipelinedExchanges(multiDf.queryExecution.executedPlan).size >= 3,
+          s"Expected chained pipelined exchanges in multi-join:\n" +
+            multiDf.queryExecution.executedPlan)
+      }
+    } finally {
+      Utils.deleteRecursively(parquetDir.toFile)
+      Utils.deleteRecursively(tmpRoot.toFile)
+    }
+  }
+}

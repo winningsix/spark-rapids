@@ -266,13 +266,23 @@ case class GpuShuffledHashJoinExec(
 
     val realTarget = realTargetBatchSize()
     val joinOptions = RapidsConf.getJoinOptions(conf, realTarget)
+    val buildPipelined = buildPlan match {
+      case g: org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase =>
+        g.isPipelinedShuffle
+      case org.apache.spark.sql.execution.exchange.ReusedExchangeExec(
+          _, g: org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase) =>
+        g.isPipelinedShuffle
+      case _ => false
+    }
+    val effectiveReadOpt = readOption.withReleaseSemaphoreOnInputWait(buildPipelined)
 
     streamedPlan.executeColumnar().zipPartitions(buildPlan.executeColumnar()) {
       (streamIter, buildIter) => {
         val (buildData, maybeBufferedStreamIter) =
           GpuShuffledHashJoinExec.prepareBuildBatchesForJoin(buildIter,
             new CollectTimeIterator(NvtxRegistry.SHUFFLED_JOIN_STREAM, streamIter, streamTime),
-            realTarget, localBuildOutput, buildGoal, subPartConf, coalesceMetrics, readOption)
+            realTarget, localBuildOutput, buildGoal, subPartConf, coalesceMetrics,
+            effectiveReadOpt)
 
         buildData match {
           case Left(singleBatch) =>

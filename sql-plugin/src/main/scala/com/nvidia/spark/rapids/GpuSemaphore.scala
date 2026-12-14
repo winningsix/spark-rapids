@@ -253,6 +253,17 @@ object GpuSemaphore {
   }
 
   /**
+   * Returns true if the given task currently holds the GPU semaphore.
+   */
+  def isHoldingSemaphore(context: TaskContext): Boolean = {
+    if (context != null && instance != null) {
+      instance.isHoldingSemaphore(context)
+    } else {
+      false
+    }
+  }
+
+  /**
    * Dumps the stack traces for any tasks that have accessed the GPU semaphore
    * and have not completed. The output includes whether the task has the GPU semaphore
    * held at the time of the stack trace.
@@ -606,6 +617,11 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
         taskInfo.releaseSemaphore(semaphore)
       }
     }
+  }
+
+  def isHoldingSemaphore(context: TaskContext): Boolean = {
+    val taskInfo = tasks.get(context.taskAttemptId())
+    taskInfo != null && taskInfo.isHoldingSemaphore
   }
 
   def completeTask(context: TaskContext): Unit = {

@@ -394,8 +394,18 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
   protected def createHostHostSizer(
       readOption: CoalesceReadOption): JoinSizer[HOST_BATCH_TYPE]
 
+  protected def createHostHostSizer(
+      readOption: CoalesceReadOption,
+      eagerMaterializedSide: Option[GpuBuildSide]): JoinSizer[HOST_BATCH_TYPE] =
+    createHostHostSizer(readOption)
+
   protected def createSpillableColumnarBatchSizer(
       startWithLeftSide: Boolean): JoinSizer[SpillableColumnarBatch]
+
+  protected def createSpillableColumnarBatchSizer(
+      startWithLeftSide: Boolean,
+      eagerMaterializedSide: Option[GpuBuildSide]): JoinSizer[SpillableColumnarBatch] =
+    createSpillableColumnarBatchSizer(startWithLeftSide)
 
   override val outputRowsLevel: MetricsLevel = ESSENTIAL_LEVEL
   override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
@@ -440,25 +450,36 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     val localGpuBatchSizeBytes = gpuBatchSizeBytes
     val localJoinOptions = RapidsConf.getJoinOptions(conf, localGpuBatchSizeBytes)
     val localMetrics = allMetrics.withDefaultValue(NoopMetric)
-    val localReadOption = readOption
+    val anyPipelinedInput = stageReadsPipelinedShuffle(left) || stageReadsPipelinedShuffle(right)
+    val localReadOption = readOption.withReleaseSemaphoreOnInputWait(anyPipelinedInput)
+    val leftStagePipe = stageReadsPipelinedShuffle(left)
+    val rightStagePipe = stageReadsPipelinedShuffle(right)
+    val eagerMatSide: Option[GpuBuildSide] = (leftStagePipe, rightStagePipe) match {
+      case (true, false) => Some(GpuBuildRight)
+      case (false, true) => Some(GpuBuildLeft)
+      case _ => None
+    }
+    val preferProbeRightFirst = leftStagePipe && !rightStagePipe
     left.executeColumnar().zipPartitions(right.executeColumnar()) { case (leftIter, rightIter) =>
       val joinInfo = (isLeftHost, isRightHost) match {
         case (true, true) =>
           getHostHostJoinInfo(localJoinType, localLeftKeys, leftOutput, leftIter,
             localRightKeys, rightOutput, rightIter, localCondition,
-            localGpuBatchSizeBytes, localReadOption, localMetrics)
+            localGpuBatchSizeBytes, localReadOption, localMetrics, eagerMatSide)
         case (true, false) =>
           getHostGpuJoinInfo(localJoinType, localLeftKeys, leftOutput, leftIter,
             localRightKeys, rightOutput, rightIter, localCondition,
-            localGpuBatchSizeBytes, localReadOption, localMetrics)
+            localGpuBatchSizeBytes, localReadOption, localMetrics, eagerMatSide)
         case (false, true) =>
           getGpuHostJoinInfo(localJoinType, localLeftKeys, leftOutput, leftIter,
             localRightKeys, rightOutput, rightIter, localCondition,
-            localGpuBatchSizeBytes, localReadOption, localMetrics)
+            localGpuBatchSizeBytes, localReadOption, localMetrics, eagerMatSide)
         case (false, false) =>
           getGpuGpuJoinInfo(localJoinType, localLeftKeys, leftOutput, leftIter,
             localRightKeys, rightOutput, rightIter,
-            localCondition, localGpuBatchSizeBytes, localMetrics)
+            localCondition, localGpuBatchSizeBytes, localMetrics,
+            startWithLeftSide = !preferProbeRightFirst,
+            eagerMatSide)
       }
       val joinIterator = if (joinInfo.buildSize <= localGpuBatchSizeBytes) {
         localMetrics(SMALL_JOIN_COUNT) += 1
@@ -523,7 +544,9 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     }
     val spillableBuiltBatch = withResource(batch) { batch =>
       assertInTests(!buildIter.hasNext, "build side should have a single batch")
-      LazySpillableColumnarBatch(batch, "built")
+      val lazyBatch = LazySpillableColumnarBatch(batch, "built")
+      lazyBatch.allowSpilling()
+      lazyBatch
     }
     createJoinIterator(info, spillableBuiltBatch, lazyStream, joinOptions,
       condition, opTime, metricsMap(JOIN_TIME))
@@ -562,8 +585,9 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       condition: Option[Expression],
       gpuBatchSizeBytes: Long,
       readOption: CoalesceReadOption,
-      metrics: Map[String, GpuMetric]): JoinInfo = {
-    val sizer = createHostHostSizer(readOption)
+      metrics: Map[String, GpuMetric],
+      eagerMatSide: Option[GpuBuildSide]): JoinInfo = {
+    val sizer = createHostHostSizer(readOption, eagerMatSide)
     sizer.getJoinInfo(joinType, leftKeys, leftOutput, leftIter, rightKeys, rightOutput, rightIter,
       condition, gpuBatchSizeBytes, metrics)
   }
@@ -583,8 +607,9 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       condition: Option[Expression],
       gpuBatchSizeBytes: Long,
       readOption: CoalesceReadOption,
-      metrics: Map[String, GpuMetric]): JoinInfo = {
-    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = true)
+      metrics: Map[String, GpuMetric],
+      eagerMatSide: Option[GpuBuildSide]): JoinInfo = {
+    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = true, eagerMatSide)
     val concatMetrics = getConcatMetrics(metrics)
     val leftIter = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
       rawLeftIter,
@@ -611,8 +636,9 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       condition: Option[Expression],
       gpuBatchSizeBytes: Long,
       readOption: CoalesceReadOption,
-      metrics: Map[String, GpuMetric]): JoinInfo = {
-    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = false)
+      metrics: Map[String, GpuMetric],
+      eagerMatSide: Option[GpuBuildSide]): JoinInfo = {
+    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = false, eagerMatSide)
     val concatMetrics = getConcatMetrics(metrics)
     val rightIter = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
       rawRightIter,
@@ -637,10 +663,21 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       rightIter: Iterator[ColumnarBatch],
       condition: Option[Expression],
       gpuBatchSizeBytes: Long,
-      metrics: Map[String, GpuMetric]): JoinInfo = {
-    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = true)
+      metrics: Map[String, GpuMetric],
+      startWithLeftSide: Boolean,
+      eagerMatSide: Option[GpuBuildSide]): JoinInfo = {
+    val sizer = createSpillableColumnarBatchSizer(startWithLeftSide = startWithLeftSide,
+      eagerMatSide)
     sizer.getJoinInfo(joinType, leftKeys, leftOutput, leftIter, rightKeys, rightOutput, rightIter,
       condition, gpuBatchSizeBytes, metrics)
+  }
+
+  private def stageReadsPipelinedShuffle(plan: SparkPlan): Boolean = plan match {
+    case g: GpuShuffleExchangeExecBase => g.isPipelinedShuffle
+    case ReusedExchangeExec(_, g: GpuShuffleExchangeExecBase) => g.isPipelinedShuffle
+    case _: org.apache.spark.sql.execution.adaptive.QueryStageExec => false
+    case _: org.apache.spark.sql.execution.exchange.Exchange => false
+    case other => other.children.exists(stageReadsPipelinedShuffle)
   }
 
   /**
@@ -649,8 +686,28 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
    * @param plan the plan to check
    * @return true if the plan produces batches in host memory, false otherwise
    */
+  private def isPipelinedShuffleInput(plan: SparkPlan): Boolean = plan match {
+    case g: GpuShuffleExchangeExecBase => g.isPipelinedShuffle && !g.usesPipelinedGPUShuffle
+    case ReusedExchangeExec(_, g: GpuShuffleExchangeExecBase) =>
+      g.isPipelinedShuffle && !g.usesPipelinedGPUShuffle
+    case _ => false
+  }
+
+  private def isGpuPipelinedShuffleInput(plan: SparkPlan): Boolean = plan match {
+    case g: GpuShuffleExchangeExecBase => g.usesPipelinedGPUShuffle
+    case ReusedExchangeExec(_, g: GpuShuffleExchangeExecBase) => g.usesPipelinedGPUShuffle
+    case GpuCoalesceBatches(g: GpuShuffleExchangeExecBase, _) => g.usesPipelinedGPUShuffle
+    case GpuCoalesceBatches(ReusedExchangeExec(_, g: GpuShuffleExchangeExecBase), _) =>
+      g.usesPipelinedGPUShuffle
+    case _ => false
+  }
+
   private def isHostBatchProducer(plan: SparkPlan): Boolean = {
-    if (isGpuShuffle) {
+    if (isGpuPipelinedShuffleInput(plan)) {
+      false
+    } else if (isPipelinedShuffleInput(plan)) {
+      true
+    } else if (isGpuShuffle) {
       false
     } else {
       plan match {
@@ -683,6 +740,8 @@ object GpuShuffledSymmetricHashJoinExec {
      */
     val startWithLeftSide: Boolean
 
+    val eagerMaterializedSide: Option[GpuBuildSide] = None
+
     override def getJoinInfo(
         joinType: JoinType,
         leftKeys: Seq[Expression],
@@ -707,6 +766,35 @@ object GpuShuffledSymmetricHashJoinExec {
           var leftSize = 0L
           var rightSize = 0L
           var buildSide: GpuBuildSide = null
+          // When one side is already materialized (`!pipelined`) and the other side is streaming
+          // from an active pipelined shuffle, eagerly drain the materialized side up to
+          // `gpuBatchSizeBytes` first so the build hash table is constructed immediately in
+          // parallel with upstream producer scanning instead of blocking on the first stream batch.
+          eagerMaterializedSide match {
+            case Some(GpuBuildRight) =>
+              while (rightSize <= gpuBatchSizeBytes && rightIter.hasNext) {
+                val rightBatch = rightIter.next()
+                if (getProbeBatchRowCount(rightBatch) > 0) {
+                  rightQueue += rightBatch
+                  rightSize += getProbeBatchDataSize(rightBatch)
+                }
+              }
+              if (!rightIter.hasNext && rightSize <= gpuBatchSizeBytes) {
+                buildSide = GpuBuildRight
+              }
+            case Some(GpuBuildLeft) =>
+              while (leftSize <= gpuBatchSizeBytes && leftIter.hasNext) {
+                val leftBatch = leftIter.next()
+                if (getProbeBatchRowCount(leftBatch) > 0) {
+                  leftQueue += leftBatch
+                  leftSize += getProbeBatchDataSize(leftBatch)
+                }
+              }
+              if (!leftIter.hasNext && leftSize <= gpuBatchSizeBytes) {
+                buildSide = GpuBuildLeft
+              }
+            case None =>
+          }
           while (buildSide == null) {
             if (leftSize < rightSize || (startWithLeftSide && leftSize == rightSize)) {
               if (leftIter.hasNext) {
@@ -743,30 +831,46 @@ object GpuShuffledSymmetricHashJoinExec {
               (leftQueue, leftSize, rightQueue, rawRightIter)
           }
           metrics(BUILD_DATA_SIZE).set(buildSize)
-          val baseBuildIter = setupForJoin(buildQueue, Iterator.empty, exprs.buildTypes,
-            gpuBatchSizeBytes, metrics)
-          val buildIter = if (exprs.buildSideNeedsNullFilter) {
-            new NullFilteredBatchIterator(
-              baseBuildIter, exprs.boundBuildKeys, metrics(OP_TIME_LEGACY))
+          if (joinType.isInstanceOf[InnerLike] && buildSize == 0) {
+            // Drain any remaining stream batches on the host so pipelined shuffle writers
+            // receive credits and termination acknowledgements instead of hanging.
+            buildQueue.safeClose()
+            streamQueue.safeClose()
+            while (rawStreamIter.hasNext) {
+              rawStreamIter.next().close()
+            }
+            JoinInfo(joinType, buildSide, Iterator.empty, 0L, None, Iterator.empty, exprs)
           } else {
-            baseBuildIter
+            val baseBuildIter = setupForJoin(buildQueue, Iterator.empty, exprs.buildTypes,
+              gpuBatchSizeBytes, metrics)
+            val buildIter = if (exprs.buildSideNeedsNullFilter) {
+              new NullFilteredBatchIterator(
+                baseBuildIter, exprs.boundBuildKeys, metrics(OP_TIME_LEGACY))
+            } else {
+              baseBuildIter
+            }
+            val streamIter = new CollectTimeIterator(NvtxRegistry.FETCH_JOIN_STREAM,
+              setupForJoin(
+                streamQueue, rawStreamIter, exprs.streamTypes, gpuBatchSizeBytes, metrics),
+              streamTime)
+            JoinInfo(joinType, buildSide, buildIter, buildSize, None, streamIter, exprs)
           }
-          val streamIter = new CollectTimeIterator(NvtxRegistry.FETCH_JOIN_STREAM,
-            setupForJoin(streamQueue, rawStreamIter, exprs.streamTypes, gpuBatchSizeBytes, metrics),
-            streamTime)
-          JoinInfo(joinType, buildSide, buildIter, buildSize, None, streamIter, exprs)
         }
       }
     }
   }
 
-  class HostHostSymmetricJoinSizer(override val readOption: CoalesceReadOption)
+  class HostHostSymmetricJoinSizer(
+      override val readOption: CoalesceReadOption,
+      override val eagerMaterializedSide: Option[GpuBuildSide] = None)
     extends SymmetricJoinSizer[SpillableHostConcatResult] with HostHostJoinSizer {
 
-    override val startWithLeftSide: Boolean = true
+    override val startWithLeftSide: Boolean = !eagerMaterializedSide.contains(GpuBuildRight)
   }
 
-  class SpillableColumnarBatchSymmetricJoinSizer(override val startWithLeftSide: Boolean)
+  class SpillableColumnarBatchSymmetricJoinSizer(
+      override val startWithLeftSide: Boolean,
+      override val eagerMaterializedSide: Option[GpuBuildSide] = None)
     extends SymmetricJoinSizer[SpillableColumnarBatch] with SpillableColumnarBatchJoinSizer {
   }
 }
@@ -814,9 +918,21 @@ case class GpuShuffledSymmetricHashJoinExec(
     new HostHostSymmetricJoinSizer(readOption)
   }
 
+  override protected def createHostHostSizer(
+      readOption: CoalesceReadOption,
+      eagerMaterializedSide: Option[GpuBuildSide]): JoinSizer[SpillableHostConcatResult] = {
+    new HostHostSymmetricJoinSizer(readOption, eagerMaterializedSide)
+  }
+
   override protected def createSpillableColumnarBatchSizer(
       startWithLeftSide: Boolean): JoinSizer[SpillableColumnarBatch] = {
     new SpillableColumnarBatchSymmetricJoinSizer(startWithLeftSide)
+  }
+
+  override protected def createSpillableColumnarBatchSizer(
+      startWithLeftSide: Boolean,
+      eagerMaterializedSide: Option[GpuBuildSide]): JoinSizer[SpillableColumnarBatch] = {
+    new SpillableColumnarBatchSymmetricJoinSizer(startWithLeftSide, eagerMaterializedSide)
   }
 
   override def outputPartitioning: Partitioning = joinType match {
