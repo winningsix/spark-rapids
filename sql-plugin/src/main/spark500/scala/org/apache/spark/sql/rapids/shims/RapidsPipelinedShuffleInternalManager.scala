@@ -149,6 +149,8 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       var depOpt: Option[PipelinedShuffleDependency[_, _, _]] = None) {
     val completedMappers = new java.util.BitSet(math.max(1, numMaps))
     val activeJobEpochs = mutable.HashSet.empty[Int]
+    val createdAtMs: Long = System.currentTimeMillis()
+    var hadAnyEpoch: Boolean = false
     var broadcastedAllDone: Boolean = numMaps == 0
 
     // Used only by rare CPU fallback shuffles (`RapidsPipelinedCpuFallbackWriter`).
@@ -318,6 +320,8 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   }
 
   def endSqlExecution(execId: Long, localCleanup: Int => Unit): Unit = {
+    org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
+      .clearPendingReservations()
     val toCleanup = new ArrayBuffer[Int]()
     synchronized {
       val set = execToShuffles.remove(execId)
@@ -361,11 +365,17 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   def hasShuffle(shuffleId: Int): Boolean = shuffles.containsKey(shuffleId)
 
   def activeConsumerTaskDemand: Int = synchronized {
+    val nowMs = System.currentTimeMillis()
     var total = 0
     val it = shuffles.values().iterator()
     while (it.hasNext) {
       val st = it.next()
-      if (st.activeJobEpochs.nonEmpty && !st.allMappersDone) {
+      if (st.activeJobEpochs.nonEmpty) {
+        st.hadAnyEpoch = true
+      }
+      val isLiveOrStarting =
+        st.activeJobEpochs.nonEmpty || (!st.hadAnyEpoch && (nowMs - st.createdAtMs) < 15000L)
+      if (isLiveOrStarting && !st.allMappersDone) {
         total += st.numPartitions * math.max(1, st.multiplicity)
       }
     }
@@ -1390,6 +1400,33 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
     found
   }
 
+  private def stageHasUnion(root: org.apache.spark.rdd.RDD[_]): Boolean = {
+    val visited = mutable.HashSet.empty[Int]
+    val stack = mutable.ArrayStack[org.apache.spark.rdd.RDD[_]](root)
+    var found = false
+    while (stack.nonEmpty && !found) {
+      val curr = stack.pop()
+      if (curr != null && visited.add(curr.id)) {
+        if (curr.isInstanceOf[org.apache.spark.rdd.UnionRDD[_]] ||
+            curr.isInstanceOf[org.apache.spark.rdd.PartitionerAwareUnionRDD[_]]) {
+          found = true
+        } else {
+          val deps = curr.dependencies
+          var i = 0
+          while (i < deps.length && !found) {
+            deps(i) match {
+              case narrow: org.apache.spark.NarrowDependency[_] =>
+                stack.push(narrow.rdd)
+              case _ =>
+            }
+            i += 1
+          }
+        }
+      }
+    }
+    found
+  }
+
   override def registerShuffle[K, V, C](
       shuffleId: Int,
       dependency: ShuffleDependency[K, V, C]): ShuffleHandle = {
@@ -1418,7 +1455,9 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
     pipeDep match {
       case gpuDep: GpuPipelinedShuffleDependency[K, V, C] =>
         val pureProducer =
-          numMaps > 64 && numParts >= 16 && !stageReadsPipelined(dependency.rdd)
+          numMaps > 64 && numParts >= 16 &&
+            !stageReadsPipelined(dependency.rdd) &&
+            !stageHasUnion(dependency.rdd)
         new RapidsPipelinedUcxHandle[K, V, C](shuffleId, numMaps, gpuDep, pureProducer)
       case cpuDep =>
         new RapidsPipelinedCpuFallbackHandle[K, V, C](shuffleId, numMaps, cpuDep)

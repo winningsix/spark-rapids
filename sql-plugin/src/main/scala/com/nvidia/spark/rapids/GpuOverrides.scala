@@ -1344,6 +1344,7 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
       // tagging the underlying SparkPlan.
       val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
       DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      SparkShimImpl.prepareAqeQueryStagePrep(plan)
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
     }(sparkPlan)

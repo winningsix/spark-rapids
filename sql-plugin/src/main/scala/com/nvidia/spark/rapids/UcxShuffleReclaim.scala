@@ -130,8 +130,10 @@ private[rapids] object UcxShuffleReclaimExecutor extends Logging {
       sparkConf: SparkConf): Option[ShuffleCleanupEndpoint] = {
     if (UcxShuffleReclaim.refusal(conf, sparkConf, VersionUtils.isDataBricks).isEmpty) {
       logInfo("Initializing shuffle reclaim endpoint for UCX mode")
-      val endpoint = new ShuffleCleanupEndpoint(pluginContext, ucxReclaimer =
-        Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext))))
+      val endpoint = new ShuffleCleanupEndpoint(
+        pluginContext,
+        pollIntervalMs = 50L,
+        ucxReclaimer = Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext))))
       endpoint.start()
       Some(endpoint)
     } else {

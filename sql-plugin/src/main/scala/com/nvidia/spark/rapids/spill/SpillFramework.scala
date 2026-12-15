@@ -973,6 +973,21 @@ object SpillableDeviceBufferHandle {
     SpillFramework.stores.deviceStore.track(handle)
     handle
   }
+
+  def createHostBacked(
+      dmb: DeviceMemoryBuffer,
+      overrideTaskPriority: Long): SpillableDeviceBufferHandle = {
+    withResource(dmb) { _ =>
+      val len = dmb.getLength
+      val hostHandle =
+        SpillableHostBufferHandle.createHostHandleFromDeviceBuff(dmb, overrideTaskPriority)
+      closeOnExcept(hostHandle) { _ =>
+        val handle = new SpillableDeviceBufferHandle(len, dev = None, host = Some(hostHandle))
+        handle.taskPriority = overrideTaskPriority
+        handle
+      }
+    }
+  }
 }
 
 class SpillableDeviceBufferHandle private (
@@ -1226,6 +1241,24 @@ object SpillableColumnarBatchFromBufferHandle {
       sizeInBytes, dev = Some(cb))
     SpillFramework.stores.deviceStore.track(handle)
     handle
+  }
+
+  def createHostBacked(
+      ct: ContiguousTable,
+      priority: Long): SpillableColumnarBatchFromBufferHandle = {
+    withResource(ct) { _ =>
+      val buf = ct.getBuffer
+      val len = buf.getLength
+      val tableMeta = com.nvidia.spark.rapids.MetaUtils.buildTableMeta(0, ct)
+      val hostHandle = SpillableHostBufferHandle.createHostHandleFromDeviceBuff(buf, priority)
+      closeOnExcept(hostHandle) { _ =>
+        val handle = new SpillableColumnarBatchFromBufferHandle(
+          len, dev = None, host = Some(hostHandle))
+        handle.meta = Some(tableMeta)
+        handle.taskPriority = priority
+        handle
+      }
+    }
   }
 }
 

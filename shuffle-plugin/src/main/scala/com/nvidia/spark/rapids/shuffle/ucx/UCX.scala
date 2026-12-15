@@ -176,19 +176,24 @@ class UCX(transport: UCXShuffleTransport, executor: BlockManagerId, rapidsConf: 
         }
       }
 
+      var idleSpins = 0
       while(initialized) {
         try {
-          worker.progress()
-          // else worker.progress returned 0
-          if (rapidsConf.shuffleUcxUseWakeup) {
+          var progressed = 0
+          while ({ val p = worker.progress(); progressed += p; p > 0 }) {}
+          if (progressed > 0 || !workerTasks.isEmpty) {
+            idleSpins = 0
+          } else if (rapidsConf.shuffleUcxUseWakeup) {
             drainWorker()
             if (workerTasks.isEmpty) {
               withResource(new NvtxRange("UCX Sleeping", NvtxColor.PURPLE)) { _ =>
-                // Note that `waitForEvents` checks any events that have occurred, and will
-                // return early in those cases. Therefore, `waitForEvents` is safe to be
-                // called after `worker.signal()`, as it will wake up right away.
                 worker.waitForEvents()
               }
+            }
+          } else {
+            idleSpins += 1
+            if (idleSpins > 64) {
+              java.util.concurrent.locks.LockSupport.parkNanos(50000L)
             }
           }
 

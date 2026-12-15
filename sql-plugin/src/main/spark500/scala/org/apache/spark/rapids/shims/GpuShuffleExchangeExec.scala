@@ -88,11 +88,16 @@ case class GpuShuffleExchangeExec(
 
   override protected def doCanonicalize(): SparkPlan = {
     val canonical = super.doCanonicalize().asInstanceOf[GpuShuffleExchangeExec]
+    val isRapidsUcxPipelined = Option(SparkEnv.get).exists { env =>
+      env.pipelinedShuffleManager != null &&
+        env.pipelinedShuffleManager.isInstanceOf[
+          org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike]
+    }
     val supportsReplay = Option(SparkEnv.get).exists { env =>
       env.pipelinedShuffleManager != null &&
         env.pipelinedShuffleManager.supportsSequentialReplay
     }
-    if (supportsReplay && canonical.pipelined) {
+    if (!isRapidsUcxPipelined && supportsReplay && canonical.pipelined) {
       canonical.copy(pipelined = false)(canonical.outputPartitioning)
     } else {
       canonical

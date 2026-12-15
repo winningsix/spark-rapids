@@ -533,7 +533,11 @@ final class RapidsUcxOutputQueue(
     refreshAwaitingFlagLocked()
   }
 
-  def isWideShuffle: Boolean = !closed && !publishedNoMoreData && expectedPartitions >= 16
+  def isWideShuffle: Boolean =
+    !closed && !publishedNoMoreData && expectedPartitions >= 16
+
+  def isActivelyWritingWideShuffle: Boolean =
+    !closed && !publishedNoMoreData && activeLocalWriters > 0 && expectedPartitions >= 16
 
   @inline private def currentPureProducerLimit: Int = {
     if (RapidsUcxOutputQueueManager.activeWideShuffleCount >= 2) 4 else 8
@@ -815,6 +819,8 @@ object RapidsUcxOutputQueueManager extends Logging {
     }
     cnt
   }
+
+  def hasMultipleActiveWideShuffles: Boolean = activeWideShuffleCount >= 2
 
   def allActiveOutputsConnected: Boolean = {
     val it = queues.values().iterator()

@@ -87,7 +87,12 @@ object RapidsPipelinedExchangeUtils {
   private val gpuResultIdsTag = TreeNodeTag[Set[Int]]("rapids.gpu.batchPipelinedResultIds")
   private val pendingBudgetLock = new Object()
   private val pendingReservations = new java.util.ArrayDeque[(Long, Int)]()
-  private val PENDING_RESERVATION_TTL_MS: Long = 300L
+  private val clusterSlotAdmissionLock = new Object()
+  private val PENDING_RESERVATION_TTL_MS: Long = 400L
+
+  def clearPendingReservations(): Unit = pendingBudgetLock.synchronized {
+    pendingReservations.clear()
+  }
 
   private def pruneExpiredReservationsLocked(nowMs: Long): Unit = {
     while (!pendingReservations.isEmpty &&
@@ -111,16 +116,21 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  private def currentClusterInFlightConsumerTasks(): Int = pendingBudgetLock.synchronized {
-    val nowMs = System.currentTimeMillis()
-    pruneExpiredReservationsLocked(nowMs)
-    var pending = 0
-    val it = pendingReservations.iterator()
-    while (it.hasNext) {
-      pending += it.next()._2
-    }
+  private def currentClusterInFlightConsumerTasks(): Int = {
+    // Query `currentActiveConsumerTaskDemand` OUTSIDE `pendingBudgetLock` so `pendingBudgetLock`
+    // remains a strict leaf lock (avoiding AB-BA lock-order inversion with `registerLocalShuffle`).
     val live = org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
       .currentActiveConsumerTaskDemand
+    val pending = pendingBudgetLock.synchronized {
+      val nowMs = System.currentTimeMillis()
+      pruneExpiredReservationsLocked(nowMs)
+      var total = 0
+      val it = pendingReservations.iterator()
+      while (it.hasNext) {
+        total += it.next()._2
+      }
+      total
+    }
     live + pending
   }
 
@@ -165,10 +175,73 @@ object RapidsPipelinedExchangeUtils {
       !plan.exists(_.logicalLink.exists(_.isStreaming))
   }
 
+  /**
+   * Runs inside `GpuQueryStagePrepOverrides` immediately BEFORE `AQEEnablePipelinedShuffle` on a
+   * distributed GPU cluster. Tags multi-consumer / CTE-reused shuffle subtrees, small (`< 128 MiB`)
+   * leaf dimension shuffles, and `UnionExec` child shuffles with `MATERIALIZE_FOR_REUSE` so
+   * `AQEEnablePipelinedShuffle` leaves them regular and AQE wraps them in `ShuffleQueryStageExec`
+   * (enabling `stageCache` CTE deduplication in TPC-DS Q14/Q23/Q4/Q11, AQE partition coalescing,
+   * and dynamic `BroadcastHashJoin` conversion).
+   */
+  def prepareAqeQueryStagePrep(plan: SparkPlan): Unit = {
+    val conf = plan.conf
+    if (isUcxPipelinedEligible(plan, conf) &&
+        org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
+      val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan)
+      val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
+
+      val dedupScopes = deduped +: deduped.subqueriesAll
+      val directByKey = mutable.HashMap.empty[Int, ShuffleExchangeExec]
+      dedupScopes.foreach { scope =>
+        scope.foreach {
+          case s: ShuffleExchangeExec => directByKey.put(s.pipelinedReuseKey, s)
+          case _ =>
+        }
+      }
+      dedupScopes.foreach { scope =>
+        scope.foreach {
+          case ReusedExchangeExec(_, s: ShuffleExchangeExec)
+              if s.outputPartitioning.numPartitions > 1 =>
+            val target = directByKey.getOrElse(s.pipelinedReuseKey, s)
+            target.foreach {
+              case inner: ShuffleExchangeExec if inner.outputPartitioning.numPartitions > 1 =>
+                mustMaterializeCanon += inner.canonicalized
+              case _ =>
+            }
+          case _ =>
+        }
+      }
+
+      if (mustMaterializeCanon.nonEmpty) {
+        val tag = EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE
+        // Tag `s.logicalLink` in-place (preserving `eq` reference identity required by
+        // `AdaptiveSparkPlanExec.replaceWithQueryStagesInLogicalPlan`).
+        plan.foreachWithSubqueries {
+          case s: ShuffleExchangeExec if mustMaterializeCanon.contains(s.canonicalized) =>
+            s.logicalLink.foreach(_.setTagValue(tag, true))
+          case _ =>
+        }
+      }
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     val conf = plan.conf
     if (conf.adaptiveExecutionEnabled) {
-      sanitizeAqePreOverridePlan(plan, conf)
+      // When AQE materializes a ShuffleQueryStageExec (e.g. CTE stageCache reuse or < 128 MiB
+      // dimension stage) and runs `reOptimize`, newly planned ShuffleExchangeExec nodes in the
+      // final ResultQueryStage start with `pipelined = false`. Re-run `AQEEnablePipelinedShuffle`
+      // on that post-reOptimize CPU plan before `GpuOverrides` converts exchanges to GPU.
+      val reenabled = if (conf.pipelinedShuffleFullPlanAQEEnabled &&
+          isUcxPipelinedEligible(plan, conf) &&
+          !plan.isInstanceOf[Exchange] &&
+          plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec]) &&
+          plan.exists { case s: ShuffleExchangeExec => !s.pipelined; case _ => false }) {
+        org.apache.spark.sql.execution.adaptive.AQEEnablePipelinedShuffle.apply(plan)
+      } else {
+        plan
+      }
+      sanitizeAqePreOverridePlan(reenabled, conf)
     } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
         isUcxPipelinedEligible(plan, conf)) {
       val withReuse = if (conf.exchangeReuseEnabled) {
@@ -207,6 +280,7 @@ object RapidsPipelinedExchangeUtils {
    */
   private def sanitizeAqePreOverridePlan(plan: SparkPlan, conf: SQLConf): SparkPlan = {
     val isSubStage = plan.isInstanceOf[Exchange]
+    val isRapidsUcx = isUcxPipelinedEligible(plan, conf)
     val localPipeKeys = mutable.HashSet.empty[Int]
     val reuseCountByKey = mutable.HashMap.empty[Int, Int]
     plan.foreach {
@@ -219,34 +293,40 @@ object RapidsPipelinedExchangeUtils {
     }
     val demoteKeys = mutable.HashSet.empty[Int]
     reuseCountByKey.foreach { case (k, cnt) =>
-      if (isSubStage || !localPipeKeys.contains(k) || cnt >= 2) {
+      if (isRapidsUcx || isSubStage || !localPipeKeys.contains(k) || cnt >= 2) {
         demoteKeys += k
       }
     }
 
+    val seenSubqueries = new java.util.IdentityHashMap[BaseSubqueryExec, java.lang.Boolean]()
     def unwrapReusedSubquery(sub: BaseSubqueryExec): BaseSubqueryExec = sub match {
       case ReusedSubqueryExec(inner) => unwrapReusedSubquery(inner)
       case other => other
     }
-    def sanitizeSubquery(sub: BaseSubqueryExec): BaseSubqueryExec = sub match {
-      case _: ReusedSubqueryExec =>
-        unwrapReusedSubquery(sub) match {
-          case s: SubqueryExec =>
-            s.child match {
-              case a: org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec =>
-                val clonedAqe = a.copy()
-                clonedAqe.copyTagsFrom(a)
-                val clonedSub = s.copy(child = clonedAqe)
-                clonedSub.copyTagsFrom(s)
-                sanitizeTree(clonedSub).asInstanceOf[BaseSubqueryExec]
-              case _ =>
-                sanitizeTree(s).asInstanceOf[BaseSubqueryExec]
-            }
-          case other =>
-            sanitizeTree(other).asInstanceOf[BaseSubqueryExec]
+    def cloneSubquery(base: BaseSubqueryExec): BaseSubqueryExec = base match {
+      case s: SubqueryExec =>
+        s.child match {
+          case a: org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec =>
+            val clonedAqe = a.copy(inputPlan = a.inputPlan.clone())
+            clonedAqe.copyTagsFrom(a)
+            val clonedSub = s.copy(child = clonedAqe)
+            clonedSub.copyTagsFrom(s)
+            sanitizeTree(clonedSub).asInstanceOf[BaseSubqueryExec]
+          case _ =>
+            sanitizeTree(s.clone()).asInstanceOf[BaseSubqueryExec]
         }
       case other =>
-        sanitizeTree(other).asInstanceOf[BaseSubqueryExec]
+        sanitizeTree(other.clone()).asInstanceOf[BaseSubqueryExec]
+    }
+    def sanitizeSubquery(sub: BaseSubqueryExec): BaseSubqueryExec = sub match {
+      case _: ReusedSubqueryExec =>
+        cloneSubquery(unwrapReusedSubquery(sub))
+      case other =>
+        if (seenSubqueries.put(other, java.lang.Boolean.TRUE) != null) {
+          cloneSubquery(other)
+        } else {
+          sanitizeTree(other).asInstanceOf[BaseSubqueryExec]
+        }
     }
 
     def sanitizeTree(p: SparkPlan): SparkPlan = p.transformUp {
@@ -451,19 +531,25 @@ object RapidsPipelinedExchangeUtils {
       val sc = scOpt.get
       val clusterSlots =
         sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
-      if (clusterSlots <= 0) {
+      if (clusterSlots <= 0 || sc.isLocal) {
         plan
-      } else {
-        val maxClusterConsumerBudget =
-          math.max(1, math.min(clusterSlots - 1, math.floor(clusterSlots * 0.75).toInt))
+      } else clusterSlotAdmissionLock.synchronized {
         val isSubStage = plan.isInstanceOf[Exchange]
-        val remainingClusterBudget = if (isSubStage) {
-          math.max(0, maxClusterConsumerBudget - currentClusterInFlightConsumerTasks())
+        val isPostStageCreation = isSubStage ||
+          plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])
+        val inFlight = if (isPostStageCreation) currentClusterInFlightConsumerTasks() else 0
+        val (singleStageCap, chainedGroupCap) = if (isSubStage || inFlight >= 32) {
+          // Parallel AQE ShuffleQueryStage or concurrent ScalarSubquery waves (e.g. TPC-DS Q23b)
+          // can pack tasks asymmetrically across executors; cap total concurrent wave consumer
+          // tasks at <= 50% of cluster slots (128/256) and <= 64 per wave.
+          val subWaveCap = math.max(1, clusterSlots / 2)
+          val rem = math.max(0, subWaveCap - inFlight)
+          (math.min(64, rem), math.min(64, rem))
         } else {
-          maxClusterConsumerBudget
+          val resultCap =
+            math.max(1, math.min(clusterSlots - 1, math.floor(clusterSlots * 0.75).toInt))
+          (resultCap, resultCap)
         }
-        val singleStageCap = remainingClusterBudget
-        val chainedGroupCap = remainingClusterBudget
         val reusedKeys = mutable.HashSet.empty[Int]
         (plan +: plan.subqueriesAll).foreach { scope =>
           scope.foreach {
@@ -518,6 +604,7 @@ object RapidsPipelinedExchangeUtils {
   private val MAX_REASONABLE_SCAN_BYTES: BigInt = BigInt(1L << 50)
   private val DEFAULT_LEAF_SCAN_BYTES: BigInt = BigInt(64L * 1024L * 1024L)
   private val MAX_JOIN_CONSUMER_STAGES_PER_GROUP: Int = 2
+  private val MAX_PIPELINED_EXCHANGES_PER_SCOPE: Int = 4
 
   private def countSelectiveConjuncts(
       expr: org.apache.spark.sql.catalyst.expressions.Expression): Int = {
@@ -661,7 +748,7 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  private val MIN_WIDE_PIPELINED_EXCHANGE_BYTES: BigInt = BigInt(8L * 1024L * 1024L)
+  private val MIN_WIDE_PIPELINED_EXCHANGE_BYTES: BigInt = BigInt(128L * 1024L * 1024L)
   private val MAX_LOCAL_READ_DEMOTE_BYTES: BigInt = BigInt(4L * 1024L * 1024L * 1024L)
 
   private def isMaterializedQueryStage(node: SparkPlan): Boolean = node match {
@@ -705,7 +792,10 @@ object RapidsPipelinedExchangeUtils {
                 !protectedReuseKeys.contains(g.pipelinedReuseKey)) {
               val isRange = g.gpuOutputPartitioning
                 .isInstanceOf[com.nvidia.spark.rapids.shims.GpuRangePartitioning]
-              if (isRange || estimatedPlanBytes(g.child) < MIN_WIDE_PIPELINED_EXCHANGE_BYTES) {
+              val isLeafSegment = gpuPipelinedFrontier(g.child).isEmpty
+              if (isRange ||
+                  (isLeafSegment &&
+                    estimatedPlanBytes(g.child) < MIN_WIDE_PIPELINED_EXCHANGE_BYTES)) {
                 demoted += g.pipelinedReuseKey
               }
             }
@@ -804,6 +894,15 @@ object RapidsPipelinedExchangeUtils {
       val edges = mutable.ArrayBuffer.empty[PipeEdge]
 
       val frozenStageKeys = mutable.HashSet.empty[Int]
+      // Stage tree edges `(parentStage -> (exchangeKeyOrNeg1, childStage))` so we can compute
+      // exact series-parallel DAGScheduler demand (`max(postBarrierGroup, sum(parallelSiblings))`).
+      val stageChildExchanges = mutable.HashMap.empty[Int, mutable.ArrayBuffer[(Int, Int)]]
+
+      def addStageChild(parentSt: Int, keyOrNeg1: Int, childSt: Int): Unit = {
+        val buf = stageChildExchanges.getOrElseUpdate(
+          parentSt, mutable.ArrayBuffer.empty[(Int, Int)])
+        buf += ((keyOrNeg1, childSt))
+      }
 
       def walk(node: SparkPlan, currentStage: Int, depth: Int, insideFrozen: Boolean): Unit = {
         node match {
@@ -821,7 +920,9 @@ object RapidsPipelinedExchangeUtils {
               currentStage, math.max(stageWidth.getOrElse(currentStage, 1), parts))
             nextStageId += 1
             val prodStage = nextStageId
-            if (g.pipelined && (insideFrozen || !demoted.contains(g.pipelinedReuseKey))) {
+            val canPipe = g.pipelined && (insideFrozen || !demoted.contains(g.pipelinedReuseKey))
+            addStageChild(currentStage, if (canPipe) g.pipelinedReuseKey else -1, prodStage)
+            if (canPipe) {
               if (insideFrozen) {
                 frozenStageKeys += g.pipelinedReuseKey
               }
@@ -844,6 +945,14 @@ object RapidsPipelinedExchangeUtils {
               currentStage, math.max(stageWidth.getOrElse(currentStage, 1), jParts))
             stageHasShuffledJoin += currentStage
             j.children.foreach(walk(_, currentStage, depth + 1, insideFrozen))
+          case u @ (_: UnionExec | _: com.nvidia.spark.rapids.GpuUnionExec) =>
+            u.children.foreach(walk(_, currentStage, depth, insideFrozen))
+            val sumBranchParts = u.children.map { c =>
+              val cp = c.outputPartitioning.numPartitions
+              if (cp > 0) cp else 64
+            }.sum
+            stageWidth.update(
+              currentStage, math.max(stageWidth.getOrElse(currentStage, 1), sumBranchParts))
           case other =>
             val oParts = math.max(1, other.outputPartitioning.numPartitions)
             stageWidth.update(
@@ -856,6 +965,7 @@ object RapidsPipelinedExchangeUtils {
       if (edges.nonEmpty) {
         val parent = Array.tabulate(nextStageId + 1)(identity)
         val compConsumers = Array.fill(nextStageId + 1)(mutable.HashSet.empty[Int])
+        val compExchangeCount = new Array[Int](nextStageId + 1)
 
         def find(x: Int): Int = {
           var r = x
@@ -873,15 +983,86 @@ object RapidsPipelinedExchangeUtils {
             parent(ru) = rv
             compConsumers(rv) ++= compConsumers(ru)
             compConsumers(ru).clear()
+            compExchangeCount(rv) += compExchangeCount(ru)
+            compExchangeCount(ru) = 0
           }
           compConsumers(rv) += e.consumerStage
         }
 
+        val acceptedKeys = mutable.HashSet.empty[Int]
         val byKey = edges.groupBy(_.key)
         // Always accept already-frozen AQE keys first; reused keys still check slot capacity!
         byKey.keysIterator.filter(frozenStageKeys.contains).foreach { k =>
+          acceptedKeys += k
           byKey(k).foreach(acceptEdge)
+          val r = find(byKey(k).head.consumerStage)
+          compExchangeCount(r) += 1
         }
+
+        // Compute whether accepting `candidateKey` keeps every parallel sibling wave in the
+        // DAGScheduler stage tree within slot capacity (using `pigeonholeCap = 2/3 * chainedGroupCap`
+        // = 128 on 256 cores whenever >= 3 sibling regular-shuffle branches launch concurrently,
+        // e.g. TPC-DS Q11/Q4/Q23/Q75, while allowing `chainedGroupCap = 192` on <= 2 branches like
+        // TPC-H Q5/Q8/Q9).
+        val multiSiblingCap = math.max(64, (chainedGroupCap * 2) / 3)
+        def fitsSeriesParallelSchedule(candidateKey: Int): Boolean = {
+          def isPipeKey(k: Int): Boolean = k >= 0 && (k == candidateKey || acceptedKeys.contains(k))
+          def activeWaveTasks(u: Int): Int = {
+            val kids = stageChildExchanges.getOrElse(u, mutable.ArrayBuffer.empty)
+            val pipeChildren = kids.filter { case (k, _) => isPipeKey(k) }.map(_._2)
+            val selfTasks = if (pipeChildren.nonEmpty) stageWidth.getOrElse(u, 1) else 0
+            selfTasks + pipeChildren.map(activeWaveTasks).sum
+          }
+          def collectBarrierFrontiers(u: Int, out: mutable.ArrayBuffer[Int]): Unit = {
+            val kids = stageChildExchanges.getOrElse(u, mutable.ArrayBuffer.empty)
+            kids.foreach { case (k, v) =>
+              if (isPipeKey(k)) {
+                collectBarrierFrontiers(v, out)
+              } else {
+                out += v
+              }
+            }
+          }
+          def checkSubtree(u: Int): (Int, Boolean) = {
+            val ownWave = activeWaveTasks(u)
+            if (ownWave > chainedGroupCap) {
+              (ownWave, false)
+            } else {
+              val frontiers = mutable.ArrayBuffer.empty[Int]
+              collectBarrierFrontiers(u, frontiers)
+              if (frontiers.isEmpty) {
+                (ownWave, true)
+              } else {
+                var sumSiblings = 0
+                var nonZeroSiblings = 0
+                var allOk = true
+                var idx = 0
+                while (idx < frontiers.length && allOk) {
+                  val (d, ok) = checkSubtree(frontiers(idx))
+                  if (!ok) {
+                    allOk = false
+                  } else {
+                    sumSiblings += d
+                    if (d > 0) nonZeroSiblings += 1
+                  }
+                  idx += 1
+                }
+                val sibCap = if (nonZeroSiblings >= 3) {
+                  math.min(chainedGroupCap, multiSiblingCap)
+                } else {
+                  chainedGroupCap
+                }
+                if (!allOk || sumSiblings > sibCap) {
+                  (math.max(ownWave, sumSiblings), false)
+                } else {
+                  (math.max(ownWave, sumSiblings), true)
+                }
+              }
+            }
+          }
+          checkSubtree(0)._2
+        }
+
         val candidates = byKey.keysIterator
           .filterNot(frozenStageKeys.contains)
           .toSeq
@@ -891,7 +1072,7 @@ object RapidsPipelinedExchangeUtils {
             (reusePri, -g.map(_.estBytes).max, -g.map(_.depth).max, k)
           }
 
-        val acceptedStages = mutable.HashSet.empty[Int]
+        val maxComponentStages = mutable.HashSet.empty[Int]
         candidates.foreach { k =>
           val groupEdges = byKey(k)
           val mergedRoots = mutable.HashSet.empty[Int]
@@ -901,30 +1082,49 @@ object RapidsPipelinedExchangeUtils {
             mergedRoots += find(e.consumerStage)
             prospectiveConsumers += e.consumerStage
           }
+          var mergedExchanges = 1
           mergedRoots.foreach { r =>
             prospectiveConsumers ++= compConsumers(r)
+            mergedExchanges += compExchangeCount(r)
           }
-          // Sum consumer tasks across BOTH this component AND any disconnected pipelined
-          // components already accepted in this same plan/wave so total concurrent consumer
-          // tasks across the entire cluster never exceed `remainingClusterBudget`.
-          val allActiveStages = acceptedStages.union(prospectiveConsumers)
-          val totalConsumerTasks = allActiveStages.iterator
+          val maxSingleStageWidth = prospectiveConsumers.iterator
+            .map(s => stageWidth.getOrElse(s, 1))
+            .foldLeft(1)(math.max)
+          val totalConsumerTasks = prospectiveConsumers.iterator
             .map(s => stageWidth.getOrElse(s, 1))
             .sum
           val joinConsumerStages = prospectiveConsumers.count(stageHasShuffledJoin.contains)
           val limit =
-            if (allActiveStages.size <= 1) singleStageCap else chainedGroupCap
-          if (totalConsumerTasks <= limit &&
-              joinConsumerStages <= MAX_JOIN_CONSUMER_STAGES_PER_GROUP) {
+            if (prospectiveConsumers.size <= 1) singleStageCap else chainedGroupCap
+          // Never allow a multi-branch Union stage (`> 64` tasks, which can pack 64 tasks onto a
+          // single 64-core executor and starve local producer tasks, e.g. TPC-DS Q75) to act as a
+          // wide pipelined consumer stage, cap concurrent pipelined exchanges per connected
+          // job subgroup to `<= MAX_PIPELINED_EXCHANGES_PER_SCOPE`, and enforce series-parallel
+          // sibling wave bounds across regular shuffle boundaries.
+          if (mergedExchanges <= MAX_PIPELINED_EXCHANGES_PER_SCOPE &&
+              maxSingleStageWidth <= 64 &&
+              totalConsumerTasks <= limit &&
+              joinConsumerStages <= MAX_JOIN_CONSUMER_STAGES_PER_GROUP &&
+              fitsSeriesParallelSchedule(k)) {
+            acceptedKeys += k
             groupEdges.foreach(acceptEdge)
-            acceptedStages ++= prospectiveConsumers
+            val newRoot = find(groupEdges.head.consumerStage)
+            compExchangeCount(newRoot) = mergedExchanges
+            maxComponentStages ++= prospectiveConsumers
           } else {
             demoted += k
           }
         }
-        if (plan.isInstanceOf[Exchange]) {
-          val newlyReservedTasks = acceptedStages.iterator
-            .map(s => stageWidth.getOrElse(s, 1))
+        if (plan.isInstanceOf[Exchange] ||
+            plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])) {
+          val newlyReservedTasks = acceptedKeys.iterator
+            .filterNot(frozenStageKeys.contains)
+            .map { k =>
+              byKey(k).headOption
+                .map(e => stageWidth.getOrElse(e.consumerStage, 1))
+                .getOrElse(1)
+            }
+            .filter(_ >= 16)
             .sum
           reservePendingConsumerTasks(newlyReservedTasks)
         }

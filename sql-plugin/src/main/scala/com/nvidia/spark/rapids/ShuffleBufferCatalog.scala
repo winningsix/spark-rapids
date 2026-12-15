@@ -68,6 +68,13 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
   /** Tracks the next table identifier */
   private[this] val tableIdCounter = new AtomicInteger(0)
 
+  /** Bound GPU-resident materialized catalog bytes per executor so 100+ GB shuffles (`q18`/`q21`)
+   *  stage excess blocks directly into pinned/host memory without RMM OOM synchronize storms. */
+  private[this] val deviceCachedBytes = new java.util.concurrent.atomic.AtomicLong(0L)
+  private[this] val deviceBackedBufferIds = ConcurrentHashMap.newKeySet[ShuffleBufferId]()
+  private[this] val MAX_DEVICE_CATALOG_BYTES: Long = 10L * 1024L * 1024L * 1024L
+  private[this] val MIN_HOST_BACKED_BLOCK_BYTES: Long = 4L * 1024L * 1024L
+
   /**
    * Shuffles a reclaim removed, for which a later unregister is expected. The set's own monitor
    * guards it, as a leaf lock held for one read or write and never across a free.
@@ -136,6 +143,9 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
       if (handleAndMeta != null) {
         removed += 1
         handleAndMeta._1.foreach { handle =>
+          if (deviceBackedBufferIds.remove(id)) {
+            deviceCachedBytes.addAndGet(-handle.sizeInBytes)
+          }
           handles += handle
           bytes += handle.sizeInBytes
         }
@@ -192,9 +202,19 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
     registerBuffer(blockId) { bufferId =>
       val tableMeta = MetaUtils.buildTableMeta(bufferId.tableId, contigTable)
       val buff = contigTable.getBuffer
+      val len = buff.getLength
       buff.incRefCount()
-      val handle = closeOnExcept(buff)(_ => SpillableDeviceBufferHandle(buff, initialSpillPriority))
-      trackCachedHandle(bufferId, handle, tableMeta)
+      if (len >= MIN_HOST_BACKED_BLOCK_BYTES &&
+          deviceCachedBytes.get() >= MAX_DEVICE_CATALOG_BYTES) {
+        val handle = SpillableDeviceBufferHandle.createHostBacked(buff, initialSpillPriority)
+        trackCachedHandle(bufferId, handle, tableMeta)
+      } else {
+        val handle =
+          closeOnExcept(buff)(_ => SpillableDeviceBufferHandle(buff, initialSpillPriority))
+        deviceBackedBufferIds.add(bufferId)
+        deviceCachedBytes.addAndGet(len)
+        trackCachedHandle(bufferId, handle, tableMeta)
+      }
     }
   }
 

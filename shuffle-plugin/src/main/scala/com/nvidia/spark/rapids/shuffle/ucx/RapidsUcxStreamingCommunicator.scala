@@ -1739,8 +1739,8 @@ object RapidsUcxStreamingCommunicator {
   private val MAX_META_FRAME_BYTES: Int = 256 * 1024
 
   private val DEFAULT_SLAB_BYTES: Long = 32L * 1024L * 1024L
-  private val DEFAULT_SEND_SLABS_LARGE_GPU: Int = 40
-  private val DEFAULT_RECV_SLABS_LARGE_GPU: Int = 28
+  private val DEFAULT_SEND_SLABS_LARGE_GPU: Int = 36
+  private val DEFAULT_RECV_SLABS_LARGE_GPU: Int = 24
   private val SMALL_GPU_SLAB_BYTES: Long = 8L * 1024L * 1024L
   private val DEFAULT_SLABS_SMALL_GPU: Int = 8
   private val MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE: Int = 12
