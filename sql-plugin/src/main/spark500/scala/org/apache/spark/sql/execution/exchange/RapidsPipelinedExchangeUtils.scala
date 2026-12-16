@@ -966,7 +966,7 @@ object RapidsPipelinedExchangeUtils {
         plan
       }
 
-      if (!mainRefCounts.values.exists(_ == 2)) {
+      if (!mainRefCounts.values.exists(_ == 2) && !subRefCounts.values.exists(_ >= 2)) {
         effectivePlan
       } else {
         def hasOuterRefAnywhere(lp: LogicalPlan): Boolean = {
@@ -1026,10 +1026,15 @@ object RapidsPipelinedExchangeUtils {
         val materializeIds = defsById.values.filter { d =>
           val mainRc = mainRefCounts.getOrElse(d.id, 0)
           val subRc = subRefCounts.getOrElse(d.id, 0)
-          if (mainRc != 2 || subRc != 0 || d.materialized.isDefined ||
+          // Repeated membership subqueries can otherwise plan the same intersection
+          // independently in each branch, including its scans and distinct shuffles.
+          val sharedIntersection = mainRc == 0 && subRc >= 2 && d.output.size == 1 &&
+            d.child.exists(_.isInstanceOf[Intersect])
+          val sharedGrouping = mainRc == 2 && subRc == 0 && isGroupedAggTop(d.child)
+          if ((!sharedIntersection && !sharedGrouping) || d.materialized.isDefined ||
               d.maxDepth.isDefined || !d.deterministic) {
             false
-          } else if (!isGroupedAggTop(d.child) || hasOuterRefAnywhere(d.child)) {
+          } else if (hasOuterRefAnywhere(d.child)) {
             false
           } else {
             val hasUnion = d.child.exists(_.isInstanceOf[Union])

@@ -54,6 +54,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
+import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
 import org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
@@ -82,7 +83,7 @@ import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{isTimestampNTZ, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.sources.Filter
+import org.apache.spark.sql.sources.{And, Filter, GreaterThan, GreaterThanOrEqual, IsNotNull, IsNull, LessThan, LessThanOrEqual, Or}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -606,6 +607,14 @@ class HMBInputFile(buffer: HostMemoryBuffer) extends InputFile {
 }
 
 private[parquet] object GpuParquetFileFilterHandler {
+  private def isRangeOrNullCheck(filter: Filter): Boolean = filter match {
+    case _: IsNotNull | _: IsNull | _: LessThan | _: LessThanOrEqual |
+         _: GreaterThan | _: GreaterThanOrEqual => true
+    case And(left, right) => isRangeOrNullCheck(left) && isRangeOrNullCheck(right)
+    case Or(left, right) => isRangeOrNullCheck(left) && isRangeOrNullCheck(right)
+    case _ => false
+  }
+
   def canUseNativeFooterReader(schema: StructType): Boolean =
     !TrampolineUtil.dataTypeExistsRecursively(schema, t => GpuColumnVector.isVariantType(t))
 
@@ -934,12 +943,19 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Use the ParquetFileReader to perform dictionary-level filtering
-          ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          // Range and null tests can prune using the footer alone. Avoid opening the file
+          // again and decoding dictionaries per row group; Spark retains the row predicate.
+          if (filters.forall(GpuParquetFileFilterHandler.isRangeOrNullCheck) &&
+              conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)) {
+            RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
+              footer.getBlocks, fileSchema)
+          } else {
+            ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
           }
         }
       } else {
