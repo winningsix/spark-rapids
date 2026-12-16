@@ -66,6 +66,12 @@ object SparkShimImpl extends Spark420PlusShims {
     RapidsPipelinedExchangeUtils.finalizePipelinedPlan(super.applyPostShimPlanRules(plan))
   }
 
+  override def applyShimLogicalPlanMerging(
+      plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
+    : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
+    RapidsPipelinedExchangeUtils.applySafeSubplanMerging(plan)
+  }
+
   override def skipAssertIsOnTheGpu(plan: SparkPlan): Boolean = plan match {
     case _: GpuPipelinedShuffleResultExec | _: EmptyRelationExec => true
     case _ => super.skipAssertIsOnTheGpu(plan)

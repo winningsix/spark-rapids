@@ -123,7 +123,7 @@ case class ParquetFooterStatsRule(session: SparkSession)
 }
 
 object ParquetFooterStatsRule extends Logging {
-  private val MAX_FOOTER_FILES: Int = 256
+  private val MAX_FOOTER_FILES: Int = 32
   private val MAX_SAMPLE_VALUES: Int = 16384
   private val LOW_CARDINALITY_RATIO_DIVISOR: Int = 4
   private val HIGH_CARDINALITY_RUN_RATIO: Double = 0.85
@@ -561,6 +561,315 @@ object ParquetFooterStatsRule extends Logging {
           val ratio = acc.sampleDistinct.toDouble / acc.sampleTotal.toDouble
           BigInt(math.max(acc.sampleDistinct.toLong, math.round(nonNullRows.toDouble * ratio)))
         }
+    }
+  }
+}
+
+/**
+ * Pushes selective small Parquet dimension inner joins (e.g. filtered `date_dim` / `time_dim` /
+ * `item` in comma-join SQL queries such as TPC-DS Q50, Q17, Q25, Q29) past unfiltered dimensions
+ * and directly onto the referenced fact branch of a pure equi-join, without reordering fact-fact
+ * joins or touching non-equi joins.
+ */
+object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression, IsNotNull}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, JoinHint, Project}
+
+  private val MAX_SMALL_DIM_BYTES: Long = 64L * 1024L * 1024L
+  private val MAX_SNOWFLAKE_MID_DIM_BYTES: Long = 1024L * 1024L * 1024L
+  private val MIN_LARGE_FACT_BYTES: Long = 2L * 1024L * 1024L * 1024L
+
+  private def hasSelectiveExpr(e: Expression): Boolean = e match {
+    case And(l, r) => hasSelectiveExpr(l) || hasSelectiveExpr(r)
+    case _: IsNotNull => false
+    case _ => true
+  }
+
+  private def pureParquetScanBytesWithLimit(p: LogicalPlan, maxBytes: Long): Option[Long] =
+    p match {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation
+              if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                 fs.location.sizeInBytes > 0L &&
+                 fs.location.sizeInBytes <= maxBytes =>
+            Some(fs.location.sizeInBytes)
+          case _ => None
+        }
+      case Filter(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case Project(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case SubqueryAlias(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case _ => None
+    }
+
+  private def pureParquetScanBytes(p: LogicalPlan): Option[Long] =
+    pureParquetScanBytesWithLimit(p, MAX_SMALL_DIM_BYTES)
+
+  private def smallJoinedDimSubtreeBytes(p: LogicalPlan): Option[Long] = p match {
+    case lr: LogicalRelation =>
+      pureParquetScanBytes(lr)
+    case Filter(_, child) => smallJoinedDimSubtreeBytes(child)
+    case Project(_, child) => smallJoinedDimSubtreeBytes(child)
+    case SubqueryAlias(_, child) => smallJoinedDimSubtreeBytes(child)
+    case Join(l, r, Inner, Some(c), h)
+        if h.leftHint.isEmpty && h.rightHint.isEmpty && isPureEquiAttrCond(c) =>
+      for {
+        lb <- smallJoinedDimSubtreeBytes(l)
+        rb <- smallJoinedDimSubtreeBytes(r)
+        if lb + rb <= MAX_SMALL_DIM_BYTES
+      } yield lb + rb
+    case _ => None
+  }
+
+  private def hasAnySelectiveFilter(p: LogicalPlan): Boolean = p.exists {
+    case Filter(cond, _) => hasSelectiveExpr(cond)
+    case _ => false
+  }
+
+  private def isSelectiveSmallParquetDim(p: LogicalPlan): Boolean = {
+    pureParquetScanBytes(p).isDefined && hasAnySelectiveFilter(p)
+  }
+
+  private def fitsSnowflakeMidDim(p: LogicalPlan): Boolean = {
+    pureParquetScanBytesWithLimit(p, MAX_SNOWFLAKE_MID_DIM_BYTES).isDefined &&
+      !hasAnySelectiveFilter(p) && {
+        val bcBytes = math.max(1L, conf.autoBroadcastJoinThreshold)
+        val rawWidth = p.output.map(a => math.max(1L, a.dataType.defaultSize.toLong)).sum
+        val colWidth = math.max(1L, rawWidth)
+        p.stats.rowCount.exists { rows =>
+          rows > 0 && (rows * BigInt(colWidth)) <= BigInt(bcBytes / 2L)
+        }
+      }
+  }
+
+  private def isSelectiveSmallDimSubtree(p: LogicalPlan): Boolean = {
+    smallJoinedDimSubtreeBytes(p).isDefined && hasAnySelectiveFilter(p)
+  }
+
+  private def isPureEquiAttrCond(e: Expression): Boolean = e match {
+    case And(l, r) => isPureEquiAttrCond(l) && isPureEquiAttrCond(r)
+    case EqualTo(_: Attribute, _: Attribute) => true
+    case _ => false
+  }
+
+  private def countLargeFactScans(p: LogicalPlan): Int = {
+    var cnt = 0
+    p.foreach {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation if fs.location.sizeInBytes >= MIN_LARGE_FACT_BYTES =>
+            cnt += 1
+          case _ =>
+        }
+      case _ =>
+    }
+    cnt
+  }
+
+  private def extractInnerEquiJoin(
+      p: LogicalPlan): Option[(LogicalPlan, LogicalPlan, Expression, JoinHint)] =
+    p match {
+      case Join(l, r, Inner, Some(c), h)
+          if h.leftHint.isEmpty && h.rightHint.isEmpty && isPureEquiAttrCond(c) =>
+        Some((l, r, c, h))
+      case Project(projList, Join(l, r, Inner, Some(c), h))
+          if projList.forall(_.isInstanceOf[Attribute]) &&
+             h.leftHint.isEmpty &&
+             h.rightHint.isEmpty &&
+             isPureEquiAttrCond(c) =>
+        Some((l, r, c, h))
+      case _ => None
+    }
+
+  private def optimizeTree(plan: LogicalPlan): LogicalPlan = {
+    def step(lp: LogicalPlan): LogicalPlan = lp.transformUp {
+      case Project(outerAttrs, Project(innerAttrs, child))
+          if innerAttrs.forall(_.isInstanceOf[Attribute]) =>
+        Project(outerAttrs, child)
+      case jOuter @ Join(leftSide, smallDim, Inner, Some(cOuter), hOuter)
+          if hOuter.leftHint.isEmpty &&
+             hOuter.rightHint.isEmpty &&
+             isSelectiveSmallDimSubtree(smallDim) &&
+             isPureEquiAttrCond(cOuter) =>
+        extractInnerEquiJoin(leftSide) match {
+          case Some((l1, l2, cInner, hInner))
+              if countLargeFactScans(l1) >= 1 &&
+                 fitsSnowflakeMidDim(l2) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l1.outputSet.contains) =>
+            val snowflaked = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(l1, snowflaked, Inner, Some(cInner), hInner))
+          case Some((l1, l2, cInner, hInner))
+              if isSelectiveSmallParquetDim(smallDim) &&
+                 ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||
+                  (countLargeFactScans(l1) == 1 &&
+                   countLargeFactScans(l2) == 1 &&
+                   !hasAnySelectiveFilter(l1) &&
+                   !hasAnySelectiveFilter(l2))) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l2.outputSet.contains) =>
+            val pushed = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(pushed, l2, Inner, Some(cInner), hInner))
+          case Some((l1, l2, cInner, hInner))
+              if isSelectiveSmallParquetDim(smallDim) &&
+                 countLargeFactScans(l1) == 1 &&
+                 countLargeFactScans(l2) == 1 &&
+                 !hasAnySelectiveFilter(l1) &&
+                 !hasAnySelectiveFilter(l2) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l1.outputSet.contains) =>
+            val pushed = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(l1, pushed, Inner, Some(cInner), hInner))
+          case _ =>
+            jOuter
+        }
+    }
+
+    var cur = plan
+    var iter = 0
+    while (iter < 8) {
+      val next = step(cur)
+      if (next fastEquals cur) {
+        iter = 8
+      } else {
+        cur = next
+        iter += 1
+      }
+    }
+    cur.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression if sub.plan.resolved =>
+        val np = optimizeTree(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) plan else optimizeTree(plan)
+  }
+}
+
+object SafeMergeSubplansLogicalRule extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    val withDisj = InferDisjunctiveJoinSideFiltersRule(plan)
+    com.nvidia.spark.rapids.shims.SparkShimImpl.applyShimLogicalPlanMerging(withDisj)
+  }
+}
+
+/**
+ * Infers single-relation disjunctive filters implied by multi-table `OR` inner-join conditions
+ * (such as TPC-DS Q13, Q48, Q85): whenever every disjunct `D_i` of an `OR` join condition has a
+ * local conjunct `L_i` referencing only a preserved inner-joined `LogicalRelation` `R`, pushes
+ * `OR_i(L_i)` onto `R` so `DataSourceStrategy` and `GpuFilterExec` prune non-matching fact rows
+ * before executing downstream joins.
+ */
+object InferDisjunctiveJoinSideFiltersRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{And, Expression, Or}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, Project}
+
+  private def splitConj(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => splitConj(l) ++ splitConj(r)
+    case other => Seq(other)
+  }
+
+  private def splitDisj(e: Expression): Seq[Expression] = e match {
+    case Or(l, r) => splitDisj(l) ++ splitDisj(r)
+    case other => Seq(other)
+  }
+
+  private def collectInnerLeafRelations(p: LogicalPlan): Seq[LogicalRelation] = p match {
+    case lr: LogicalRelation => Seq(lr)
+    case Filter(_, ch) => collectInnerLeafRelations(ch)
+    case Project(_, ch) => collectInnerLeafRelations(ch)
+    case SubqueryAlias(_, ch) => collectInnerLeafRelations(ch)
+    case Join(l, r, Inner, _, _) => collectInnerLeafRelations(l) ++ collectInnerLeafRelations(r)
+    case _ => Nil
+  }
+
+  private def attachFilterToRelation(
+      p: LogicalPlan,
+      target: LogicalRelation,
+      extraPreds: Seq[Expression]): LogicalPlan = p match {
+    case lr: LogicalRelation if lr eq target =>
+      Filter(extraPreds.reduceLeft(And), lr)
+    case f @ Filter(cond, lr: LogicalRelation) if lr eq target =>
+      val existing = splitConj(cond)
+      val novel = extraPreds.filterNot(ep => existing.exists(_.semanticEquals(ep)))
+      if (novel.isEmpty) f else Filter((existing ++ novel).reduceLeft(And), lr)
+    case f @ Filter(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) f else f.copy(child = nc)
+    case pr @ Project(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) pr else pr.copy(child = nc)
+    case sa @ SubqueryAlias(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) sa else sa.copy(child = nc)
+    case j @ Join(l, r, Inner, _, _) =>
+      val nl = attachFilterToRelation(l, target, extraPreds)
+      val nr = attachFilterToRelation(r, target, extraPreds)
+      if ((nl eq l) && (nr eq r)) j else j.copy(left = nl, right = nr)
+    case other =>
+      other
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      val inferredByRel =
+        new java.util.IdentityHashMap[LogicalRelation, mutable.ArrayBuffer[Expression]]()
+
+      plan.foreach {
+        case Join(l, r, Inner, Some(cond), _) =>
+          val orConjs = splitConj(cond).filter(_.isInstanceOf[Or])
+          if (orConjs.nonEmpty) {
+            val leaves = collectInnerLeafRelations(l) ++ collectInnerLeafRelations(r)
+            orConjs.foreach { orExpr =>
+              val disjs = splitDisj(orExpr)
+              if (disjs.length >= 2 && disjs.length <= 16) {
+                val disjConjs = disjs.map(splitConj)
+                leaves.foreach { lr =>
+                  val outSet = lr.outputSet
+                  val perDisjLocal = disjConjs.map { cs =>
+                    cs.filter(c =>
+                      c.deterministic &&
+                        c.references.nonEmpty &&
+                        c.references.subsetOf(outSet))
+                  }
+                  if (perDisjLocal.forall(_.nonEmpty)) {
+                    val impliedOr = perDisjLocal.map(_.reduceLeft(And)).reduceLeft(Or)
+                    var buf = inferredByRel.get(lr)
+                    if (buf == null) {
+                      buf = mutable.ArrayBuffer.empty[Expression]
+                      inferredByRel.put(lr, buf)
+                    }
+                    if (!buf.exists(_.semanticEquals(impliedOr))) {
+                      buf += impliedOr
+                    }
+                  }
+                }
+              }
+            }
+          }
+        case _ =>
+      }
+
+      if (inferredByRel.isEmpty) {
+        plan
+      } else {
+        var cur = plan
+        val it = inferredByRel.entrySet().iterator()
+        while (it.hasNext) {
+          val entry = it.next()
+          cur = attachFilterToRelation(cur, entry.getKey, entry.getValue.toSeq)
+        }
+        cur
+      }
     }
   }
 }

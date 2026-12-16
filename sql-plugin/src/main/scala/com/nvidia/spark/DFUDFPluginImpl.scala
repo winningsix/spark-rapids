@@ -16,7 +16,7 @@
 
 package com.nvidia.spark
 
-import com.nvidia.spark.rapids.{DFUDFPluginAPI, ParquetFooterStatsRule}
+import com.nvidia.spark.rapids.{DFUDFPluginAPI, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, SafeMergeSubplansLogicalRule}
 
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -26,6 +26,8 @@ class DFUDFPluginImpl extends DFUDFPluginAPI {
   override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectResolutionRule(logicalPlanRules)
     extensions.injectResolutionRule(session => ParquetFooterStatsRule(session))
+    extensions.injectOptimizerRule(_ => PushSelectiveDimJoinBelowFactJoinRule)
+    extensions.injectPreCBORule(_ => SafeMergeSubplansLogicalRule)
   }
 
   override def logicalPlanRules(sparkSession: SparkSession): Rule[LogicalPlan] = {
