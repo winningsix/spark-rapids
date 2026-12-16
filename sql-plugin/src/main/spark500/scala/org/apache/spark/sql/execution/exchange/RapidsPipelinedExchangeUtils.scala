@@ -706,8 +706,8 @@ object RapidsPipelinedExchangeUtils {
           }
         case f @ FilterExec(cond, child) =>
           val nc = walk(child, enforcedKeys)
-          if (enforcedKeys.nonEmpty && underlyingTinyFileScanBytes(nc).isDefined &&
-              cond.exists(_.isInstanceOf[BloomFilterMightContain])) {
+          val canCheckBloom = enforcedKeys.nonEmpty && underlyingTinyFileScanBytes(nc).isDefined
+          if (canCheckBloom && cond.exists(_.isInstanceOf[BloomFilterMightContain])) {
             def splitConj(e: Expression): Seq[Expression] = e match {
               case And(l, r) => splitConj(l) ++ splitConj(r)
               case other => Seq(other)
@@ -807,6 +807,425 @@ object RapidsPipelinedExchangeUtils {
     walk(plan, Set.empty)
   }
 
+  def applySharedFactCTEMaterialization(
+      plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
+    : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{OuterReference, OuterScopeReference, SubqueryExpression}
+    import org.apache.spark.sql.catalyst.plans.logical._
+    import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+    import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+    import org.apache.spark.sql.types.StringType
+
+    if (plan.isStreaming || !plan.resolved || !plan.containsPattern(CTE)) {
+      plan
+    } else {
+      val MIN_CTE_FACT_BYTES = 256L * 1024L * 1024L
+      val mainRefCounts = mutable.HashMap.empty[Long, Int]
+      val subRefCounts = mutable.HashMap.empty[Long, Int]
+      val defsById = mutable.HashMap.empty[Long, CTERelationDef]
+
+      def collectCTEInfo(lp: LogicalPlan, inSubquery: Boolean): Unit = {
+        lp match {
+          case WithCTE(inner, cteDefs) =>
+            cteDefs.foreach { d =>
+              defsById.put(d.id, d)
+              collectCTEInfo(d.child, inSubquery)
+            }
+            collectCTEInfo(inner, inSubquery)
+          case ref: CTERelationRef =>
+            val target = if (inSubquery) subRefCounts else mainRefCounts
+            target.put(ref.cteId, target.getOrElse(ref.cteId, 0) + 1)
+          case other =>
+            other.children.foreach(collectCTEInfo(_, inSubquery))
+        }
+        if (lp.containsPattern(PLAN_EXPRESSION)) {
+          lp.expressions.foreach { e =>
+            e.foreach {
+              case sub: SubqueryExpression => collectCTEInfo(sub.plan, inSubquery = true)
+              case _ =>
+            }
+          }
+        }
+      }
+
+      def decorrelateSharedCteScalarSubqueries(
+          rootPlan: LogicalPlan,
+          mainRefs: scala.collection.Map[Long, Int],
+          subRefs: scala.collection.Map[Long, Int]): LogicalPlan = {
+        import org.apache.spark.sql.catalyst.expressions.ScalarSubquery
+        import org.apache.spark.sql.catalyst.plans.Inner
+
+        def isSingleRowUngroupedCteAgg(p: LogicalPlan): Option[Long] = p match {
+          case agg: Aggregate
+              if agg.groupingExpressions.isEmpty && agg.aggregateExpressions.size == 1 =>
+            val cteIds = mutable.HashSet.empty[Long]
+            agg.child.foreach {
+              case r: CTERelationRef => cteIds += r.cteId
+              case _ =>
+            }
+            if (cteIds.size == 1 &&
+                mainRefs.getOrElse(cteIds.head, 0) == 1 &&
+                subRefs.getOrElse(cteIds.head, 0) == 1) {
+              Some(cteIds.head)
+            } else {
+              None
+            }
+          case Project(Seq(_), ch) => isSingleRowUngroupedCteAgg(ch)
+          case SubqueryAlias(_, ch) => isSingleRowUngroupedCteAgg(ch)
+          case _ => None
+        }
+
+        def splitConj(
+            e: org.apache.spark.sql.catalyst.expressions.Expression)
+          : Seq[org.apache.spark.sql.catalyst.expressions.Expression] = e match {
+          case org.apache.spark.sql.catalyst.expressions.And(l, r) => splitConj(l) ++ splitConj(r)
+          case other => Seq(other)
+        }
+
+        rootPlan.transformUp {
+          case f @ Filter(cond, child) if !child.containsPattern(CTE) || child.resolved =>
+            var extractedSub: Option[(ScalarSubquery, LogicalPlan)] = None
+            val conjs = splitConj(cond)
+            val rewrittenConjs = conjs.map(_.transformUp {
+              case sc: ScalarSubquery
+                  if extractedSub.isEmpty &&
+                     sc.outerAttrs.isEmpty &&
+                     sc.joinCond.isEmpty &&
+                     sc.plan.output.size == 1 &&
+                     isSingleRowUngroupedCteAgg(sc.plan).isDefined =>
+                extractedSub = Some((sc, sc.plan))
+                sc.plan.output.head
+            })
+            extractedSub match {
+              case Some((_, subPlan)) =>
+                val bcHint = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+                val subOutSet = subPlan.outputSet
+                val (subConjs, restConjs) =
+                  rewrittenConjs.partition(_.references.intersect(subOutSet).nonEmpty)
+                val subCond = subConjs.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
+                val pushedJoin = child match {
+                  case j @ Join(
+                        jl,
+                        jr,
+                        Inner | org.apache.spark.sql.catalyst.plans.Cross,
+                        _,
+                        jh) if jh.leftHint.isEmpty && jh.rightHint.isEmpty =>
+                    val otherRefs = subCond.references -- subOutSet
+                    if (otherRefs.nonEmpty && otherRefs.subsetOf(jr.outputSet)) {
+                      val innerJoined = Join(jr, subPlan, Inner, Some(subCond), bcHint)
+                      Some(j.copy(right = Project(jr.output, innerJoined)))
+                    } else if (otherRefs.nonEmpty && otherRefs.subsetOf(jl.outputSet)) {
+                      val innerJoined = Join(jl, subPlan, Inner, Some(subCond), bcHint)
+                      Some(j.copy(left = Project(jl.output, innerJoined)))
+                    } else {
+                      None
+                    }
+                  case _ =>
+                    None
+                }
+                pushedJoin match {
+                  case Some(nj) =>
+                    val wrapped = if (restConjs.isEmpty) {
+                      nj
+                    } else {
+                      val rCond =
+                        restConjs.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
+                      Filter(rCond, nj)
+                    }
+                    Project(f.output, wrapped)
+                  case None =>
+                    val fullCond =
+                      rewrittenConjs.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
+                    Project(f.output, Join(child, subPlan, Inner, Some(fullCond), bcHint))
+                }
+              case None =>
+                f
+            }
+        }
+      }
+
+      collectCTEInfo(plan, inSubquery = false)
+      val hasDecorrelatable = defsById.keys.exists { cid =>
+        mainRefCounts.getOrElse(cid, 0) == 1 && subRefCounts.getOrElse(cid, 0) == 1
+      }
+      val effectivePlan = if (hasDecorrelatable) {
+        val dec = plan match {
+          case w @ WithCTE(inner, cteDefs) =>
+            val newInner = decorrelateSharedCteScalarSubqueries(inner, mainRefCounts, subRefCounts)
+            if (newInner eq inner) w else w.copy(plan = newInner, cteDefs = cteDefs)
+          case other => other
+        }
+        if (dec ne plan) {
+          mainRefCounts.clear()
+          subRefCounts.clear()
+          defsById.clear()
+          collectCTEInfo(dec, inSubquery = false)
+        }
+        dec
+      } else {
+        plan
+      }
+
+      if (!mainRefCounts.values.exists(_ == 2)) {
+        effectivePlan
+      } else {
+        def hasOuterRefAnywhere(lp: LogicalPlan): Boolean = {
+          var found = false
+          def check(p: LogicalPlan): Unit = if (!found) {
+            p.expressions.foreach { e =>
+              e.foreach {
+                case _: OuterReference | _: OuterScopeReference => found = true
+                case sub: SubqueryExpression => check(sub.plan)
+                case _ =>
+              }
+            }
+            p.children.foreach(check)
+          }
+          check(lp)
+          found
+        }
+
+        def reachesLargeFact(lp: LogicalPlan, seenCtes: Set[Long]): Boolean = {
+          var found = false
+          def walkFact(p: LogicalPlan): Unit = if (!found) {
+            p match {
+              case lr: LogicalRelation =>
+                lr.relation match {
+                  case fs: HadoopFsRelation if fs.location.sizeInBytes >= MIN_CTE_FACT_BYTES =>
+                    found = true
+                  case _ =>
+                }
+              case ref: CTERelationRef if !seenCtes.contains(ref.cteId) =>
+                defsById.get(ref.cteId).foreach { d =>
+                  if (reachesLargeFact(d.child, seenCtes + ref.cteId)) found = true
+                }
+              case other =>
+                other.children.foreach(walkFact)
+            }
+            if (!found && p.containsPattern(PLAN_EXPRESSION)) {
+              p.expressions.foreach { e =>
+                e.foreach {
+                  case sub: SubqueryExpression => walkFact(sub.plan)
+                  case _ =>
+                }
+              }
+            }
+          }
+          walkFact(lp)
+          found
+        }
+
+        def isGroupedAggTop(lp: LogicalPlan): Boolean = lp match {
+          case agg: Aggregate => agg.groupingExpressions.nonEmpty
+          case Project(_, ch) => isGroupedAggTop(ch)
+          case Filter(_, ch) => isGroupedAggTop(ch)
+          case SubqueryAlias(_, ch) => isGroupedAggTop(ch)
+          case _ => false
+        }
+
+        val materializeIds = defsById.values.filter { d =>
+          val mainRc = mainRefCounts.getOrElse(d.id, 0)
+          val subRc = subRefCounts.getOrElse(d.id, 0)
+          if (mainRc != 2 || subRc != 0 || d.materialized.isDefined ||
+              d.maxDepth.isDefined || !d.deterministic) {
+            false
+          } else if (!isGroupedAggTop(d.child) || hasOuterRefAnywhere(d.child)) {
+            false
+          } else {
+            val hasUnion = d.child.exists(_.isInstanceOf[Union])
+            val strCols = d.child.output.count(_.dataType == StringType)
+            !(hasUnion && strCols >= 4) && reachesLargeFact(d.child, Set(d.id))
+          }
+        }.map(_.id).toSet
+
+        if (materializeIds.isEmpty) {
+          effectivePlan
+        } else {
+          def rewriteWithCTE(lp: LogicalPlan): LogicalPlan = {
+            val mapped = lp.transformWithPruning(_.containsPattern(CTE)) {
+              case w @ WithCTE(inner, cteDefs) =>
+                var changed = false
+                val newDefs = cteDefs.map { d =>
+                  val ndChild = rewriteWithCTE(d.child)
+                  val shouldMat = materializeIds.contains(d.id)
+                  if ((ndChild ne d.child) || shouldMat) {
+                    changed = true
+                    d.copy(
+                      child = ndChild,
+                      materialized = if (shouldMat) Some(true) else d.materialized)
+                  } else {
+                    d
+                  }
+                }
+                val newInner = rewriteWithCTE(inner)
+                if (changed || (newInner ne inner)) {
+                  w.copy(plan = newInner, cteDefs = newDefs)
+                } else {
+                  w
+                }
+            }
+            mapped.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+              case sub: SubqueryExpression if sub.plan.containsPattern(CTE) =>
+                val np = rewriteWithCTE(sub.plan)
+                if (np eq sub.plan) sub else sub.withNewPlan(np)
+            }
+          }
+          rewriteWithCTE(effectivePlan)
+        }
+      }
+    }
+  }
+
+  private def optimizeSmallDomainSemiJoins(
+      plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
+    : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, EqualTo, KnownNotNull, ScalarSubquery, SubqueryExpression}
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
+    import org.apache.spark.sql.catalyst.plans.logical._
+    import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+    import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+    import org.apache.spark.sql.types.{IntegerType, LongType}
+
+    val LARGE_SEMI_LEFT_BYTES = 2L * 1024L * 1024L * 1024L
+    val MAX_DEDUP_SEMI_NDV = BigInt(1000000L)
+    val MAX_SCALAR_FILTER_SEMI_NDV = BigInt(15000000L)
+
+    def hasLargeLeftFact(p: LogicalPlan): Boolean = p.exists {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation => fs.location.sizeInBytes >= LARGE_SEMI_LEFT_BYTES
+          case _ => false
+        }
+      case _ => false
+    }
+
+    def traceOriginNdv(p: LogicalPlan, target: Attribute): Option[BigInt] = p match {
+      case lr: LogicalRelation if lr.outputSet.contains(target) =>
+        lr.catalogTable
+          .flatMap(_.stats)
+          .flatMap(_.colStats.get(target.name))
+          .flatMap(_.distinctCount)
+      case Project(projList, ch) =>
+        projList.find(_.exprId == target.exprId) match {
+          case Some(a: Attribute) => traceOriginNdv(ch, a)
+          case Some(Alias(a: Attribute, _)) => traceOriginNdv(ch, a)
+          case Some(Alias(KnownNotNull(a: Attribute), _)) =>
+            traceOriginNdv(ch, a)
+          case _ => None
+        }
+      case Filter(_, ch) => traceOriginNdv(ch, target)
+      case SubqueryAlias(_, ch) => traceOriginNdv(ch, target)
+      case Join(l, r, _, _, _) =>
+        if (l.outputSet.contains(target)) traceOriginNdv(l, target)
+        else if (r.outputSet.contains(target)) traceOriginNdv(r, target)
+        else None
+      case agg: Aggregate =>
+        agg.aggregateExpressions.find(_.exprId == target.exprId) match {
+          case Some(a: Attribute) => traceOriginNdv(agg.child, a)
+          case Some(Alias(a: Attribute, _)) => traceOriginNdv(agg.child, a)
+          case Some(Alias(KnownNotNull(a: Attribute), _)) =>
+            traceOriginNdv(agg.child, a)
+          case _ => None
+        }
+      case _ => None
+    }
+
+    def hasMultiKeyAggTop(p: LogicalPlan): Boolean = p match {
+      case agg: Aggregate => agg.groupingExpressions.size >= 2
+      case Project(_, ch) => hasMultiKeyAggTop(ch)
+      case Filter(_, ch) => hasMultiKeyAggTop(ch)
+      case SubqueryAlias(_, ch) => hasMultiKeyAggTop(ch)
+      case _ => false
+    }
+
+    def hasScalarSubqueryFilterOnSingleKeyAgg(p: LogicalPlan): Boolean = p match {
+      case Project(_, ch) => hasScalarSubqueryFilterOnSingleKeyAgg(ch)
+      case SubqueryAlias(_, ch) => hasScalarSubqueryFilterOnSingleKeyAgg(ch)
+      case Filter(cond, agg: Aggregate) if agg.groupingExpressions.size == 1 =>
+        cond.exists(_.isInstanceOf[ScalarSubquery])
+      case _ => false
+    }
+
+    def rewrite(lp: LogicalPlan): LogicalPlan = {
+      val mapped = lp.transformUp {
+        case f @ Filter(cond, child) if hasLargeLeftFact(child) =>
+          val newCond = cond.transformUp {
+            case inSub @ org.apache.spark.sql.catalyst.expressions.InSubquery(
+                  Seq(lk: Attribute),
+                  lq: org.apache.spark.sql.catalyst.expressions.ListQuery)
+                if lq.outerAttrs.isEmpty &&
+                   lq.joinCond.isEmpty &&
+                   lq.hint.isEmpty &&
+                   lq.plan.output.size == 1 &&
+                   (lk.dataType == LongType || lk.dataType == IntegerType) &&
+                   lk.dataType == lq.plan.output.head.dataType =>
+              val rk = lq.plan.output.head
+              val bcHint = Some(HintInfo(strategy = Some(BROADCAST)))
+              traceOriginNdv(lq.plan, rk).flatMap { ndv =>
+                if (ndv > 0 && ndv <= MAX_DEDUP_SEMI_NDV) {
+                  val newRight = if (hasMultiKeyAggTop(lq.plan)) {
+                    val pr = Project(Seq(rk), lq.plan)
+                    Aggregate(pr.output, pr.output, pr)
+                  } else {
+                    lq.plan
+                  }
+                  Some(inSub.copy(query = lq.copy(plan = newRight, hint = bcHint)))
+                } else if (ndv > 0 &&
+                    ndv <= MAX_SCALAR_FILTER_SEMI_NDV &&
+                    hasScalarSubqueryFilterOnSingleKeyAgg(lq.plan)) {
+                  Some(inSub.copy(query = lq.copy(hint = bcHint)))
+                } else {
+                  None
+                }
+              }.getOrElse(inSub)
+          }
+          if (newCond eq cond) f else f.copy(condition = newCond)
+        case j @ Join(
+              left,
+              right,
+              LeftSemi | LeftAnti,
+              Some(EqualTo(a1: Attribute, a2: Attribute)),
+              hint)
+            if hint.rightHint.isEmpty &&
+               (a1.dataType == LongType || a1.dataType == IntegerType) &&
+               a1.dataType == a2.dataType &&
+               hasLargeLeftFact(left) =>
+          val rkJoinOpt =
+            if (left.outputSet.contains(a1) && right.outputSet.contains(a2)) Some(a2)
+            else if (left.outputSet.contains(a2) && right.outputSet.contains(a1)) Some(a1)
+            else None
+          val rkOpt = rkJoinOpt.flatMap(rj => right.output.find(_.exprId == rj.exprId))
+          rkOpt.flatMap { rk =>
+            traceOriginNdv(right, rk).flatMap { ndv =>
+              val bcHint = JoinHint(hint.leftHint, Some(HintInfo(strategy = Some(BROADCAST))))
+              if (ndv > 0 && ndv <= MAX_DEDUP_SEMI_NDV) {
+                val newRight = if (hasMultiKeyAggTop(right)) {
+                  val pr = Project(Seq(rk), right)
+                  Aggregate(pr.output, pr.output, pr)
+                } else {
+                  right
+                }
+                Some(j.copy(right = newRight, hint = bcHint))
+              } else if (ndv > 0 &&
+                  ndv <= MAX_SCALAR_FILTER_SEMI_NDV &&
+                  hasScalarSubqueryFilterOnSingleKeyAgg(right)) {
+                Some(j.copy(hint = bcHint))
+              } else {
+                None
+              }
+            }
+          }.getOrElse(j)
+      }
+      mapped.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        case sub: SubqueryExpression =>
+          val np = rewrite(sub.plan)
+          if (np eq sub.plan) sub else sub.withNewPlan(np)
+      }
+    }
+
+    if (plan.isStreaming || !plan.resolved) plan else rewrite(plan)
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -816,8 +1235,9 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
     import org.apache.spark.sql.internal.SQLConf
 
-    if (plan.isStreaming || !plan.resolved || plan.containsPattern(CTE)) {
-      plan
+    val basePlan = optimizeSmallDomainSemiJoins(plan)
+    if (basePlan.isStreaming || !basePlan.resolved || basePlan.containsPattern(CTE)) {
+      basePlan
     } else {
       val MIN_MERGE_SCAN_BYTES = 64L * 1024L * 1024L
       val rootCounts = mutable.HashMap.empty[String, Int]
@@ -860,9 +1280,9 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      scanPlan(plan)
+      scanPlan(basePlan)
       if (hasUnresolvedSub || !rootCounts.values.exists(_ >= 2)) {
-        plan
+        basePlan
       } else {
         val conf = SQLConf.get
         val prevSym = conf.getConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED)
@@ -870,12 +1290,47 @@ object RapidsPipelinedExchangeUtils {
         try {
           conf.setConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED, true)
           conf.setConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED, true)
-          org.apache.spark.sql.execution.planmerging.MergeSubplans(plan)
+          org.apache.spark.sql.execution.planmerging.MergeSubplans(basePlan)
         } finally {
           conf.setConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED, prevSym)
           conf.setConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED, prevJoin)
         }
       }
+    }
+  }
+
+  private def elideRedundantCteRebalance(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
+
+    def directInnerShuffle(node: SparkPlan): Option[ShuffleExchangeExec] = node match {
+      case s: ShuffleExchangeExec if s.outputPartitioning.numPartitions > 1 => Some(s)
+      case _: FileSourceScanExec | _: BroadcastExchangeLike => None
+      case other if other.children.size == 1 => directInnerShuffle(other.children.head)
+      case _ => None
+    }
+
+    plan.transformUp {
+      case ex: ShuffleExchangeExec
+          if ex.outputPartitioning.isInstanceOf[RoundRobinPartitioning] &&
+             ex.shuffleOrigin == REBALANCE_PARTITIONS_BY_NONE &&
+             !ex.output.exists(a =>
+               a.dataType == org.apache.spark.sql.types.DoubleType ||
+                 a.dataType == org.apache.spark.sql.types.FloatType) =>
+        directInnerShuffle(ex.child) match {
+          case Some(innerEx) =>
+            val tag = EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE
+            innerEx.logicalLink
+              .orElse(innerEx.child.collectFirst {
+                case p if p.logicalLink.isDefined => p.logicalLink.get
+              })
+              .foreach { lp =>
+                lp.setTagValue(tag, true)
+                if (innerEx.logicalLink.isEmpty) innerEx.setLogicalLink(lp)
+              }
+            ex.child
+          case None =>
+            ex
+        }
     }
   }
 
@@ -886,7 +1341,8 @@ object RapidsPipelinedExchangeUtils {
     }
 
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
-    val flipped = flipLargeFactBuildBroadcastJoins(plan)
+    val unwrappedCte = elideRedundantCteRebalance(plan)
+    val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
     val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
     val cleaned = elideTinyScanBloomSubqueries(elidedAgg)
     val conf = cleaned.conf
@@ -1226,7 +1682,11 @@ object RapidsPipelinedExchangeUtils {
                     } else {
                       None
                     }
-                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq)
+                    val dense = nonNull > 0 &&
+                      keepSmall &&
+                      hi >= lo &&
+                      (hi - lo + 1L) == smallSet.size.toLong
+                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, isDenseRange = dense)
                   }
                 }
                 broadcastDomainCache.putIfAbsent(cacheKey, computed)
@@ -1254,23 +1714,27 @@ object RapidsPipelinedExchangeUtils {
   private def buildScanDomainPredicates(
       scan: FileSourceScanExec,
       attr: Attribute,
-      domain: BroadcastKeyDomain): Seq[org.apache.spark.sql.catalyst.expressions.Expression] = {
+      domain: BroadcastKeyDomain)
+    : (Seq[org.apache.spark.sql.catalyst.expressions.Expression],
+       Seq[org.apache.spark.sql.catalyst.expressions.Expression]) = {
     import org.apache.spark.sql.catalyst.expressions._
+    import org.apache.spark.sql.types._
     val dt = attr.dataType
     if (!isIntegralOrDateType(dt)) {
-      Nil
+      (Nil, Nil)
     } else if (domain.nonNullCount == 0) {
-      Seq(
+      val impossible = Seq(
         EqualTo(attr, toIntegralOrDateLiteral(0L, dt)),
         EqualTo(attr, toIntegralOrDateLiteral(1L, dt)))
+      (impossible, impossible)
     } else if (domain.minLong == domain.maxLong) {
-      Seq(EqualTo(attr, toIntegralOrDateLiteral(domain.minLong, dt)))
-    } else if (domain.exactSmallValues.isDefined) {
-      val inValues = domain.exactSmallValues.get.map(toIntegralOrDateLiteral(_, dt))
-      Seq(
+      val eqPred = Seq(EqualTo(attr, toIntegralOrDateLiteral(domain.minLong, dt)))
+      (eqPred, eqPred)
+    } else if (domain.isDenseRange) {
+      val rangePreds = Seq(
         GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
-        LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)),
-        In(attr, inValues))
+        LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)))
+      (rangePreds, rangePreds)
     } else {
       val admitRange = scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
@@ -1290,12 +1754,30 @@ object RapidsPipelinedExchangeUtils {
             }
         case _ => false
       }
-      if (admitRange) {
+      val rangePreds = if (admitRange) {
         Seq(
           GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
           LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)))
       } else {
         Nil
+      }
+      domain.exactSmallValues match {
+        case Some(vals) =>
+          val typedSet: Set[Any] = vals.map { v =>
+            (dt match {
+              case ByteType => java.lang.Byte.valueOf(v.toByte)
+              case ShortType => java.lang.Short.valueOf(v.toShort)
+              case IntegerType | DateType => java.lang.Integer.valueOf(v.toInt)
+              case _ => java.lang.Long.valueOf(v)
+            }): Any
+          }.toSet
+          val inPred =
+            if (vals.size <= 32) In(attr, vals.map(toIntegralOrDateLiteral(_, dt)))
+            else InSet(attr, typedSet)
+          val scanPreds = if (vals.size <= 32) rangePreds :+ inPred else rangePreds
+          (scanPreds, rangePreds :+ inPred)
+        case None =>
+          (rangePreds, rangePreds)
       }
     }
   }
@@ -1457,29 +1939,51 @@ object RapidsPipelinedExchangeUtils {
         if ((nl eq smj.left) && (nr eq smj.right)) smj else smj.copy(left = nl, right = nr)
       case scan: FileSourceScanExec if active.nonEmpty =>
         val already = scan.getTagValue(pushedBcBoundsTag).getOrElse(Set.empty)
-        val addedPreds = mutable.ArrayBuffer.empty[Expression]
+        val addedScanPreds = mutable.ArrayBuffer.empty[Expression]
+        val addedFilterPreds = mutable.ArrayBuffer.empty[Expression]
         var nextTags = already
         active.foreach { c =>
           val tagKey = (c.bcKeyId._1 * 31 + c.bcKeyId._2, c.targetExprId)
           if (!nextTags.contains(tagKey)) {
             scan.output.find(_.exprId == c.targetExprId).foreach { attr =>
-              val preds = buildScanDomainPredicates(scan, attr, c.domain)
-              if (preds.nonEmpty) {
-                addedPreds ++= preds
+              val (sPreds, fPreds) = buildScanDomainPredicates(scan, attr, c.domain)
+              if (fPreds.nonEmpty) {
+                addedScanPreds ++= sPreds
+                addedFilterPreds ++= fPreds
                 nextTags = nextTags + tagKey
               }
             }
           }
         }
-        if (addedPreds.isEmpty) {
+        if (addedFilterPreds.isEmpty) {
           scan
         } else {
-          val updatedScan = scan.copy(dataFilters = scan.dataFilters ++ addedPreds)
+          val updatedScan =
+            if (addedScanPreds.nonEmpty) scan.copy(dataFilters = scan.dataFilters ++ addedScanPreds)
+            else scan
           updatedScan.copyTagsFrom(scan)
           updatedScan.setTagValue(pushedBcBoundsTag, nextTags)
-          val combined = addedPreds.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
+          val combined = addedFilterPreds.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
           FilterExec(combined, updatedScan)
         }
+      case u: UnionExec if active.nonEmpty =>
+        val uOut = u.output
+        var changed = false
+        val newChildren = u.children.map { ch =>
+          val chOut = ch.output
+          val mapped = if (chOut.size == uOut.size) {
+            val idxMap = uOut.zip(chOut).map { case (uo, co) => uo.exprId -> co.exprId }.toMap
+            active.flatMap { c =>
+              idxMap.get(c.targetExprId).map(cid => c.copy(targetExprId = cid))
+            }.distinct
+          } else {
+            Nil
+          }
+          val nc = rewrite(ch, mapped)
+          if (nc ne ch) changed = true
+          nc
+        }
+        if (changed) u.copy(children = newChildren) else u
       case _: Exchange |
            _: org.apache.spark.sql.execution.aggregate.BaseAggregateExec =>
         val keepOut = node.outputSet
@@ -2101,7 +2605,9 @@ object RapidsPipelinedExchangeUtils {
       chainedGroupCap: Int,
       protectedReuseKeys: Set[Int]): Set[Int] = {
     val demoted = mutable.HashSet.empty[Int]
-    val bcastThreshold = SQLConf.get.autoBroadcastJoinThreshold
+    val bcastThreshold = SQLConf.get
+      .getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
+      .getOrElse(SQLConf.get.autoBroadcastJoinThreshold)
     val aqeBcastCandidateCap: BigInt =
       if (bcastThreshold > 0) BigInt(bcastThreshold) * 3 else BigInt(0)
 

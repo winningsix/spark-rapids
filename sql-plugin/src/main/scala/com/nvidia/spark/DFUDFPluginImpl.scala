@@ -26,6 +26,9 @@ class DFUDFPluginImpl extends DFUDFPluginAPI {
   override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectResolutionRule(logicalPlanRules)
     extensions.injectResolutionRule(session => ParquetFooterStatsRule(session))
+    extensions.injectPostHocResolutionRule(_ =>
+      (plan: LogicalPlan) =>
+        com.nvidia.spark.rapids.shims.SparkShimImpl.applyShimPostHocResolutionRule(plan))
     extensions.injectOptimizerRule(_ => PushSelectiveDimJoinBelowFactJoinRule)
     extensions.injectPreCBORule(_ => SafeMergeSubplansLogicalRule)
   }

@@ -240,6 +240,10 @@ trait SparkShims {
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = plan
 
+  def applyShimPostHocResolutionRule(
+      plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
+    : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = plan
+
   /**
    * Handle regexp_replace inconsistency from https://issues.apache.org/jira/browse/SPARK-39107
    */

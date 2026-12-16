@@ -50,9 +50,12 @@ class GpuExpandExecMeta(
    */
   override def convertToGpu(): GpuExec = {
     val projections = gpuProjections.map(_.map(_.convertToGpu()))
+    val skipCoalesceForWideStringExpand =
+      expand.projections.size >= 8 &&
+        expand.output.exists(_.dataType == org.apache.spark.sql.types.StringType)
     GpuExpandExec(projections, expand.output, childPlans.head.convertIfNeeded())(
       preprojectEnabled = conf.isExpandPreprojectEnabled,
-      coalesceAfter = conf.isCoalesceAfterExpandEnabled)
+      coalesceAfter = conf.isCoalesceAfterExpandEnabled && !skipCoalesceForWideStringExpand)
   }
 }
 
