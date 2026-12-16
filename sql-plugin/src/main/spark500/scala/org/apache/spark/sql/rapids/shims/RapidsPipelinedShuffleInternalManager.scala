@@ -1400,33 +1400,6 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
     found
   }
 
-  private def stageHasUnion(root: org.apache.spark.rdd.RDD[_]): Boolean = {
-    val visited = mutable.HashSet.empty[Int]
-    val stack = mutable.ArrayStack[org.apache.spark.rdd.RDD[_]](root)
-    var found = false
-    while (stack.nonEmpty && !found) {
-      val curr = stack.pop()
-      if (curr != null && visited.add(curr.id)) {
-        if (curr.isInstanceOf[org.apache.spark.rdd.UnionRDD[_]] ||
-            curr.isInstanceOf[org.apache.spark.rdd.PartitionerAwareUnionRDD[_]]) {
-          found = true
-        } else {
-          val deps = curr.dependencies
-          var i = 0
-          while (i < deps.length && !found) {
-            deps(i) match {
-              case narrow: org.apache.spark.NarrowDependency[_] =>
-                stack.push(narrow.rdd)
-              case _ =>
-            }
-            i += 1
-          }
-        }
-      }
-    }
-    found
-  }
-
   override def registerShuffle[K, V, C](
       shuffleId: Int,
       dependency: ShuffleDependency[K, V, C]): ShuffleHandle = {
@@ -1456,8 +1429,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       case gpuDep: GpuPipelinedShuffleDependency[K, V, C] =>
         val pureProducer =
           numMaps > 64 && numParts >= 16 &&
-            !stageReadsPipelined(dependency.rdd) &&
-            !stageHasUnion(dependency.rdd)
+            !stageReadsPipelined(dependency.rdd)
         new RapidsPipelinedUcxHandle[K, V, C](shuffleId, numMaps, gpuDep, pureProducer)
       case cpuDep =>
         new RapidsPipelinedCpuFallbackHandle[K, V, C](shuffleId, numMaps, cpuDep)

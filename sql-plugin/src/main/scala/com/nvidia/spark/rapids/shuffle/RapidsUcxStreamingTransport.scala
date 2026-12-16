@@ -59,6 +59,16 @@ final class RapidsUcxPacket(
 
   def deviceDataSize: Long = if (_devBuf != null) dataSize else 0L
 
+  def needsGpuToMaterialize: Boolean = {
+    if (_devBuf != null) {
+      false
+    } else if (_hostBuf != null) {
+      true
+    } else {
+      tableMeta != null && tableMeta.packedMetaAsByteBuffer() != null
+    }
+  }
+
   /**
    * Spill a newly created packet from GPU RMM memory to pageable off-heap host memory before
    * inserting into `RapidsUcxOutputQueue`. Called only while thread-local to the writer thread.

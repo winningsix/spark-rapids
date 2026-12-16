@@ -682,6 +682,26 @@ object GpuOverrides extends Logging {
     TrampolineUtil.dataTypeExistsRecursively(dataType, dt => dt == TimestampType)
 
   /** Tries to predict whether an adaptive plan will end up with data on the GPU or not. */
+  private val aqeQueryStagePrepDepth = new ThreadLocal[Int]() {
+    override def initialValue(): Int = 0
+  }
+
+  def isInAqeQueryStagePrep: Boolean = aqeQueryStagePrepDepth.get() > 0
+
+  private[rapids] def withAqeQueryStagePrep[T](body: => T): T = {
+    val prev = aqeQueryStagePrepDepth.get()
+    aqeQueryStagePrepDepth.set(prev + 1)
+    try {
+      body
+    } finally {
+      if (prev == 0) {
+        aqeQueryStagePrepDepth.remove()
+      } else {
+        aqeQueryStagePrepDepth.set(prev)
+      }
+    }
+  }
+
   def probablyGpuPlan(adaptivePlan: AdaptiveSparkPlanExec, conf: RapidsConf): Boolean =
     adaptivePlan.synchronized {
       def findRootProcessingNode(plan: SparkPlan): SparkPlan = plan match {
@@ -1340,13 +1360,18 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     // a suppressed planning failure must not drop it.
     GpuTransitionOverrides.tagAqeQueryStageExchanges(sparkPlan)
     GpuOverrideUtil.tryOverride { plan =>
+      val prepped = SparkShimImpl.prepareAqeQueryStagePrep(plan)
+      if (prepped ne plan) {
+        GpuTransitionOverrides.tagAqeQueryStageExchanges(prepped)
+      }
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
-      val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
-      DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
-      SparkShimImpl.prepareAqeQueryStagePrep(plan)
-      // return the original plan which is now modified as a side-effect of invoking GpuOverrides
-      plan
+      val converted = GpuOverrides.withAqeQueryStagePrep {
+        GpuOverrides().applyWithContext(prepped, Some("AQE Query Stage Prep"))
+      }
+      DriverlessBroadcastStage.tagEligibleBuilds(prepped, converted)
+      // return the prepared plan which is now modified as a side-effect of invoking GpuOverrides
+      prepped
     }(sparkPlan)
   }
 }

@@ -72,7 +72,7 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
    *  stage excess blocks directly into pinned/host memory without RMM OOM synchronize storms. */
   private[this] val deviceCachedBytes = new java.util.concurrent.atomic.AtomicLong(0L)
   private[this] val deviceBackedBufferIds = ConcurrentHashMap.newKeySet[ShuffleBufferId]()
-  private[this] val MAX_DEVICE_CATALOG_BYTES: Long = 10L * 1024L * 1024L * 1024L
+  private[this] val MAX_DEVICE_CATALOG_BYTES: Long = 6L * 1024L * 1024L * 1024L
   private[this] val MIN_HOST_BACKED_BLOCK_BYTES: Long = 4L * 1024L * 1024L
 
   /**

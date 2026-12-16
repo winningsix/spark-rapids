@@ -52,7 +52,7 @@ object SparkShimImpl extends Spark420PlusShims {
     RapidsPipelinedExchangeUtils.applyPreOverridePlanRules(base)
   }
 
-  override def prepareAqeQueryStagePrep(plan: SparkPlan): Unit = {
+  override def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     RapidsPipelinedExchangeUtils.prepareAqeQueryStagePrep(plan)
   }
 

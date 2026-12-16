@@ -228,7 +228,7 @@ trait SparkShims {
 
   def applyShimPlanRules(plan: SparkPlan, conf: RapidsConf): SparkPlan = plan
 
-  def prepareAqeQueryStagePrep(plan: SparkPlan): Unit = {}
+  def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = plan
 
   def applyPostOverrideShimRules(
       originalPlan: SparkPlan,

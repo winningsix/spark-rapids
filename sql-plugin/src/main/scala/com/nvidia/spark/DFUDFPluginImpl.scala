@@ -16,7 +16,7 @@
 
 package com.nvidia.spark
 
-import com.nvidia.spark.rapids.DFUDFPluginAPI
+import com.nvidia.spark.rapids.{DFUDFPluginAPI, ParquetFooterStatsRule}
 
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 class DFUDFPluginImpl extends DFUDFPluginAPI {
   override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectResolutionRule(logicalPlanRules)
+    extensions.injectResolutionRule(session => ParquetFooterStatsRule(session))
   }
 
   override def logicalPlanRules(sparkSession: SparkSession): Rule[LogicalPlan] = {
