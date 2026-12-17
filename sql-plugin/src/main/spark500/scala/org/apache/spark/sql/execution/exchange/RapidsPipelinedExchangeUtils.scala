@@ -3146,14 +3146,13 @@ object RapidsPipelinedExchangeUtils {
     demoted.toSet
   }
 
-  private val PIPELINED_STREAMING_COALESCE_BYTES: Long = 256L * 1024L * 1024L
+  private val PIPELINED_STREAMING_COALESCE_BYTES: Long = 384L * 1024L * 1024L
 
   /**
    * Reconnect any `ReusedExchangeExec` whose target `GpuShuffleExchangeExec` was rebuilt during
    * transition insertion, compute exact same-scope route multiplicity and cross-scope replay
-   * counts, bound post-shuffle `GpuCoalesceBatches` target size (`32 MiB`) so pre-coalesced
-   * `32–64 MiB` reader batches pass through with `length == 1` (zero duplicate GPU concat!),
-   * and attach `GpuPipelinedShuffleResultExec` if tagged by `DistributedPipelinedShuffle`.
+   * counts, cap post-shuffle `GpuCoalesceBatches` targets to bound reducer memory, and
+   * attach `GpuPipelinedShuffleResultExec` if tagged by `DistributedPipelinedShuffle`.
    */
   def finalizePipelinedPlan(plan: SparkPlan): SparkPlan = {
     val resultIdsOpt = plan.getTagValue(gpuResultIdsTag).orElse {
