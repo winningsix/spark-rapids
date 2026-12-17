@@ -2960,7 +2960,9 @@ object RapidsPipelinedExchangeUtils {
             demoted += k
           }
         }
-        if ((plan.isInstanceOf[Exchange] && plan.logicalLink.isDefined) ||
+        // Converted AQE exchanges need not have a logical link. Sibling stages are
+        // planned before their shuffles register, so reserve their consumer slots now.
+        if (plan.isInstanceOf[Exchange] ||
             Thread.currentThread().getName.startsWith("subquery")) {
           val newlyReservedTasks = acceptedKeys.iterator
             .filterNot(frozenStageKeys.contains)
