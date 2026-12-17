@@ -26,9 +26,9 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualTo, Expression, GreaterThanOrEqual, InSubquery, IsNotNull, LessThanOrEqual, SortOrder, SubqueryExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualTo, Expression, GreaterThanOrEqual, InSubquery, IsNotNull, LessThanOrEqual, Literal, SortOrder, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BitOrAgg, Sum}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Intersect, LogicalPlan, Project, Union}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
@@ -826,6 +826,38 @@ object RapidsPipelinedExchangeUtils {
     walk(plan, Set.empty)
   }
 
+  private[sql] def groupSharedIntersections(plan: LogicalPlan): LogicalPlan = {
+    def inputs(p: LogicalPlan): Seq[LogicalPlan] = p match {
+      case Intersect(l, r, false) => inputs(l) ++ inputs(r)
+      case other => Seq(other)
+    }
+
+    plan.transformDown {
+      case i @ Intersect(_, _, false) if i.output.nonEmpty && i.deterministic &&
+          i.output.forall(a => isIntegralOrDateType(a.dataType)) =>
+        val branches = inputs(i)
+        val keys = i.output
+        // One bit per input. OR ignores duplicates, and grouping treats nulls
+        // like INTERSECT DISTINCT. Leave mixed nullability and ALL to Spark.
+        if (branches.size < 3 || branches.size >= Integer.SIZE ||
+            branches.flatMap(_.output.map(_.exprId)).distinct.size != branches.size * keys.size ||
+            branches.exists(b => b.isInstanceOf[Intersect] ||
+              !b.output.zip(keys).forall { case (a, k) =>
+                a.dataType == k.dataType && a.nullable == k.nullable
+              })) {
+          i
+        } else {
+          val union = Union(branches.zipWithIndex.map { case (b, n) =>
+            Project(b.output :+ Alias(Literal(1 << n), "_input_bit")(), b)
+          })
+          val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_inputs")()
+          val grouped = Aggregate(keys, keys :+ mask, union)
+          val complete = EqualTo(mask.toAttribute, Literal(((1L << branches.size) - 1).toInt))
+          Project(keys, Filter(complete, grouped))
+        }
+    }
+  }
+
   def applySharedFactCTEMaterialization(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1075,7 +1107,7 @@ object RapidsPipelinedExchangeUtils {
                   if ((ndChild ne d.child) || shouldMat) {
                     changed = true
                     d.copy(
-                      child = ndChild,
+                      child = if (shouldMat) groupSharedIntersections(ndChild) else ndChild,
                       materialized = if (shouldMat) Some(true) else d.materialized)
                   } else {
                     d

@@ -217,6 +217,54 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped intersection keeps common nulls and ignores duplicate input rows") {
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-intersection")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("keys").toString
+        def input(n: Int): DataFrame =
+          spark.read.parquet(path).where(s"src = $n").select("a", "b")
+        def common(): DataFrame = input(0).intersect(input(1)).intersect(input(2))
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        val expected = try {
+          spark.sql(
+            """SELECT * FROM VALUES
+              |(0,1,2), (1,1,2), (2,1,2), (2,1,2),
+              |(0,NULL,3), (1,NULL,3), (2,NULL,3),
+              |(0,4,5), (0,4,5), (0,4,5), (1,4,5),
+              |(0,NULL,6), (2,NULL,6), (1,7,8), (2,7,8) AS t(src,a,b)""".stripMargin)
+            .repartition(2).write.parquet(path)
+          common().collect().toList.sortBy(_.getInt(1))
+        } finally {
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+        }
+        assert(expected == List(Row(1, 2), Row(null, 3)))
+        val original = common().queryExecution.analyzed
+        val grouped = RapidsPipelinedExchangeUtils.groupSharedIntersections(original)
+        assert(grouped != original && grouped.output == original.output)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        val df = org.apache.spark.sql.classic.Dataset.ofRows(session, grouped)
+        assert(df.collect().toList.sortBy(_.getInt(1)) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+          if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[
+            org.apache.spark.sql.rapids.aggregate.GpuBitOrAgg]) => a }.nonEmpty, plan)
+        val two = input(0).intersect(input(1))
+        val mixed = input(2).selectExpr("coalesce(a, 0) AS a", "b")
+        def strings(n: Int): DataFrame = input(n).selectExpr("cast(a as string) AS a")
+        Seq(two, two.intersectAll(input(2)), two.intersect(mixed),
+          input(0).intersectAll(input(1)).intersect(input(2)).intersect(input(3)),
+          strings(0).intersect(strings(1)).intersect(strings(2))).foreach { untouched =>
+          val p = untouched.queryExecution.analyzed
+          assert(RapidsPipelinedExchangeUtils.groupSharedIntersections(p) == p)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped membership folds only matching sums and rejects null keys") {
     val dir = Files.createTempDirectory(tmpRoot, "grouped-membership")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
