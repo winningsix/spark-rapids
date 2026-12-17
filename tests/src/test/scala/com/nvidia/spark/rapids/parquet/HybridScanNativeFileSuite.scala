@@ -28,10 +28,13 @@ import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, RmmSparkRetrySuiteBas
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{LocalFileSystem, Path}
 
-/** The hybrid scan's reads of local files to host memory through KvikIO. */
+private[parquet] class CustomParquetLocalFileSystem extends LocalFileSystem
+
+/** Parquet reads of local files to host memory through KvikIO. */
 class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
   private val FILE_SIZE: Int = 10000
 
@@ -109,6 +112,49 @@ class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
         withResource(HybridScanFileByteSource.createRangeReader(path, Map.empty)) { reader =>
           assert(reader.isInstanceOf[RapidsFileIORangeReader])
         }
+      } finally {
+        Files.delete(crc)
+      }
+    }
+  }
+
+  test("standard Parquet reads local chunks directly at their requested buffer offsets") {
+    withLocalFile { path =>
+      val input = new HadoopFileIO(new Configuration()).newInputFile(path)
+      val metrics = newMetrics()
+      withResource(HostMemoryBuffer.allocate(80)) { buffer =>
+        val chunks = Seq(new CopyRange(9000L, 20L, 32L), new CopyRange(550L, 10L, 4L))
+        assert(GpuParquetScan.readColumnChunks(path, input, buffer, chunks, metrics) == 30)
+        assert(metrics(GpuMetric.HYBRID_SCAN_NATIVE_HOST_BYTES_READ).value == 30)
+        chunks.foreach { chunk =>
+          (0L until chunk.getLength).foreach { i =>
+            assert(buffer.getByte(chunk.getOutputOffset + i) == fileByte(chunk.getInputOffset + i))
+          }
+        }
+      }
+    }
+  }
+
+  test("standard Parquet respects custom file providers and checksum sidecars") {
+    withLocalFile { path =>
+      val metrics = newMetrics()
+      val custom = new Configuration(false)
+      custom.set("fs.file.impl", classOf[CustomParquetLocalFileSystem].getName)
+      custom.setBoolean("fs.file.impl.disable.cache", true)
+      def checkHadoop(conf: Configuration): Unit = {
+        val input = new HadoopFileIO(conf).newInputFile(path)
+        withResource(HostMemoryBuffer.allocate(10)) { buffer =>
+          val range = new CopyRange(100L, 10L, 0L)
+          assert(GpuParquetScan.readColumnChunks(path, input, buffer, Seq(range), metrics) == 10)
+          assert(buffer.getByte(0) == fileByte(100))
+          assert(metrics(GpuMetric.HYBRID_SCAN_NATIVE_HOST_BYTES_READ).value == 0)
+        }
+      }
+      checkHadoop(custom)
+      val crc = NativeFileRangeReader.checksumFile(path.toUri.getPath).toPath
+      Files.write(crc, Array[Byte](0))
+      try {
+        checkHadoop(new Configuration())
       } finally {
         Files.delete(crc)
       }

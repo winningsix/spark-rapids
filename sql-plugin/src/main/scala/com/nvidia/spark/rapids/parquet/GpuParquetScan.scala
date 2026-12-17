@@ -38,7 +38,7 @@ import com.nvidia.spark.rapids.RapidsConf.ParquetFooterReaderType
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.filecache.FileCache
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
+import com.nvidia.spark.rapids.fileio.hadoop.{HadoopFileIO, HadoopInputFile}
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{DateTimeRebase, ParquetFooter, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -358,6 +358,23 @@ object GpuParquetScan {
       }
       ranges.map(_.getLength).sum
     }
+  }
+
+  private[parquet] def readColumnChunks(
+      filePath: Path,
+      inputFile: RapidsInputFile,
+      output: HostMemoryBuffer,
+      ranges: Seq[CopyRange],
+      metrics: Map[String, GpuMetric]): Long = inputFile match {
+    // Read directly into the scan buffer. Leave checksum verification, custom filesystems
+    // and non-Hadoop readers on their own vectored IO path.
+    case local: HadoopInputFile if local.usesStandardLocalFileSystem() &&
+        NativeFileRangeReader.canRead(filePath) && ranges.nonEmpty =>
+      withResource(new NativeFileRangeReader(filePath, metrics)) { reader =>
+        reader.readToHost(inputFile, output, ranges)
+      }
+      ranges.map(_.getLength).sum
+    case _ => readRangesToHostMemory(inputFile, output, ranges, metrics)
   }
 
   private[parquet] def coalesceReads(ranges: Seq[CopyRange]): Seq[CopyRange] = {
@@ -2415,8 +2432,8 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
     if (scheme != null && scheme.startsWith("s3")) {
       GpuTaskMetrics.get.recordPerfioS3BackendOnce()
     }
-    val totalBytesCopied = GpuParquetScan.readRangesToHostMemory(
-      inputFile, out.buffer, coalescedRanges, metrics)
+    val totalBytesCopied = GpuParquetScan.readColumnChunks(
+      filePath, inputFile, out.buffer, coalescedRanges, metrics)
 
     // try to cache the remote ranges that were copied
     remoteCopies.foreach { range =>

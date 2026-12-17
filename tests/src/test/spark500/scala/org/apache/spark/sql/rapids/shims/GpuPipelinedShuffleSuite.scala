@@ -32,7 +32,7 @@ import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -41,6 +41,25 @@ import org.apache.spark.util.Utils
 class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper {
 
   private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
+
+  test("AQE cache probes only replace their own pending consumer demand") {
+    val pending = new RapidsPipelinedExchangeUtils.PendingReservations
+    val execution = Some("1")
+    pending.reserve(10, 32, execution, 0L)
+    pending.reserve(20, 32, execution, 1L)
+    pending.reserve(10, 16, Some("2"), 2L)
+    pending.reserve(10, 16, None, 3L)
+    val sibling = new Thread(() => pending.reserve(10, 16, execution, 4L))
+    sibling.start()
+    sibling.join()
+    assert(pending.otherDemand(Set(10), None, 5L) == 112)
+    assert(pending.otherDemand(Set(10), execution, 6L) == 80)
+    pending.reserve(10, 32, execution, 7L)
+    pending.register(40, 8L)
+    assert(pending.otherDemand(Set.empty, execution, 9L) == 72)
+    assert(pending.otherDemand(Set(10), Some("2"), 10L) == 64)
+    assert(pending.otherDemand(Set.empty, execution, 1000L) == 0)
+  }
 
   private def baseGpuConf(master: String): SparkConf = {
     new SparkConf()

@@ -85,63 +85,79 @@ case class GpuPipelinedShuffleResultExec(
 object RapidsPipelinedExchangeUtils {
   private val gpuCandidateIdTag = TreeNodeTag[Int]("rapids.gpu.batchPipelinedCandidateId")
   private val gpuResultIdsTag = TreeNodeTag[Set[Int]]("rapids.gpu.batchPipelinedResultIds")
-  private val pendingBudgetLock = new Object()
-  private val pendingReservations = new java.util.ArrayDeque[(Long, Int)]()
   private val clusterSlotAdmissionLock = new Object()
   private val PENDING_RESERVATION_TTL_MS: Long = 400L
+  private case class PendingCharge(
+      created: Long,
+      tasks: Int,
+      key: Int,
+      execution: Option[String],
+      owner: Thread)
 
-  def clearPendingReservations(): Unit = pendingBudgetLock.synchronized {
-    pendingReservations.clear()
-  }
+  private[sql] final class PendingReservations {
+    private val charges = new java.util.ArrayDeque[PendingCharge]()
 
-  private def pruneExpiredReservationsLocked(nowMs: Long): Unit = {
-    while (!pendingReservations.isEmpty &&
-        (nowMs - pendingReservations.peekFirst()._1) > PENDING_RESERVATION_TTL_MS) {
-      pendingReservations.removeFirst()
+    def clear(): Unit = synchronized {
+      charges.clear()
     }
-  }
 
-  def onDriverPipelinedShuffleRegistered(tasks: Int): Unit = pendingBudgetLock.synchronized {
-    val nowMs = System.currentTimeMillis()
-    pruneExpiredReservationsLocked(nowMs)
-    var rem = math.max(0, tasks)
-    while (rem > 0 && !pendingReservations.isEmpty) {
-      val (ts, cur) = pendingReservations.removeFirst()
-      if (cur > rem) {
-        pendingReservations.addFirst((ts, cur - rem))
-        rem = 0
-      } else {
-        rem -= cur
+    private def prune(now: Long): Unit = {
+      while (!charges.isEmpty && now - charges.peekFirst().created > PENDING_RESERVATION_TTL_MS) {
+        charges.removeFirst()
       }
     }
-  }
 
-  private def currentClusterInFlightConsumerTasks(): Int = {
-    // Query `currentActiveConsumerTaskDemand` OUTSIDE `pendingBudgetLock` so `pendingBudgetLock`
-    // remains a strict leaf lock (avoiding AB-BA lock-order inversion with `registerLocalShuffle`).
-    val live = org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
-      .currentActiveConsumerTaskDemand
-    val pending = pendingBudgetLock.synchronized {
-      val nowMs = System.currentTimeMillis()
-      pruneExpiredReservationsLocked(nowMs)
+    def register(tasks: Int, now: Long): Unit = synchronized {
+      prune(now)
+      var remaining = tasks
+      while (remaining > 0 && !charges.isEmpty) {
+        val charge = charges.removeFirst()
+        if (charge.tasks > remaining) {
+          charges.addFirst(charge.copy(tasks = charge.tasks - remaining))
+        }
+        remaining -= charge.tasks
+      }
+    }
+
+    def reserve(key: Int, tasks: Int, execution: Option[String], now: Long): Unit = synchronized {
+      prune(now)
+      charges.addLast(PendingCharge(now, tasks, key, execution, Thread.currentThread()))
+    }
+
+    def otherDemand(keys: Set[Int], execution: Option[String], now: Long): Int = synchronized {
+      prune(now)
       var total = 0
-      val it = pendingReservations.iterator()
+      val it = charges.iterator()
       while (it.hasNext) {
-        total += it.next()._2
+        val charge = it.next()
+        // AQE prepares a temporary regular exchange to probe its stage cache. The
+        // enclosing stage prepares the same child again on the same thread. Do
+        // not discount another action or a concurrent subquery sharing that key.
+        if (execution.isDefined && charge.execution == execution &&
+            (charge.owner eq Thread.currentThread()) && keys.contains(charge.key)) {
+          it.remove()
+        } else {
+          total += charge.tasks
+        }
       }
       total
     }
-    live + pending
   }
 
-  private def reservePendingConsumerTasks(tasks: Int): Unit = {
-    if (tasks > 0) {
-      pendingBudgetLock.synchronized {
-        val nowMs = System.currentTimeMillis()
-        pruneExpiredReservationsLocked(nowMs)
-        pendingReservations.addLast((nowMs, tasks))
-      }
-    }
+  private val pending = new PendingReservations
+
+  def clearPendingReservations(): Unit = pending.clear()
+
+  def onDriverPipelinedShuffleRegistered(tasks: Int): Unit =
+    pending.register(tasks, System.currentTimeMillis())
+
+  private def currentClusterInFlightConsumerTasks(
+      keys: Set[Int],
+      execution: Option[String]): Int = {
+    // Query the coordinator outside the pending lock to avoid lock inversion on registration.
+    val live = org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+      .currentActiveConsumerTaskDemand
+    live + pending.otherDemand(keys, execution, System.currentTimeMillis())
   }
 
   def reuseKey(s: ShuffleExchangeExec): Int = s.pipelinedReuseKey
@@ -2302,7 +2318,7 @@ object RapidsPipelinedExchangeUtils {
             updated.copyTagsFrom(r)
             updated
         }
-        val capped = capConnectedPipelinedGroups(rewired)
+        val capped = capConnectedPipelinedGroups(rewired, gpuByReuseKey.keySet.toSet)
         originalPlan.getTagValue(gpuResultIdsTag).foreach { ids =>
           capped.setTagValue(gpuResultIdsTag, ids)
         }
@@ -2322,7 +2338,7 @@ object RapidsPipelinedExchangeUtils {
    * total cluster slots). Keeping deepest exchanges pipelined first while cutting upper edges into
    * GPU-VRAM UCX segments preserves zero D2H/H2D and leaves ample slots for producer scans.
    */
-  private def capConnectedPipelinedGroups(plan: SparkPlan): SparkPlan = {
+  private def capConnectedPipelinedGroups(plan: SparkPlan, keys: Set[Int]): SparkPlan = {
     val scOpt = org.apache.spark.SparkContext.getActive
     val isRapidsPipelined = scOpt.isDefined &&
       Option(SparkEnv.get).exists { env =>
@@ -2341,7 +2357,10 @@ object RapidsPipelinedExchangeUtils {
         val isSubStage = plan.isInstanceOf[Exchange]
         val isPostStageCreation = isSubStage ||
           plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])
-        val inFlight = if (isPostStageCreation) currentClusterInFlightConsumerTasks() else 0
+        val execution = Option(sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY))
+        val inFlight = if (isPostStageCreation) {
+          currentClusterInFlightConsumerTasks(keys, execution)
+        } else 0
         val (singleStageCap, chainedGroupCap) = if (isSubStage || inFlight >= 32) {
           // Parallel AQE ShuffleQueryStage or concurrent ScalarSubquery waves (e.g. TPC-DS Q23b)
           // can pack tasks asymmetrically across executors; cap total concurrent wave consumer
@@ -2363,7 +2382,7 @@ object RapidsPipelinedExchangeUtils {
           }
         }
         val demotedKeys = collectDemotedKeysInTree(
-          plan, singleStageCap, chainedGroupCap, reusedKeys.toSet)
+          plan, singleStageCap, chainedGroupCap, reusedKeys.toSet, execution)
         if (demotedKeys.isEmpty) {
           plan
         } else {
@@ -2608,7 +2627,8 @@ object RapidsPipelinedExchangeUtils {
       plan: SparkPlan,
       singleStageCap: Int,
       chainedGroupCap: Int,
-      protectedReuseKeys: Set[Int]): Set[Int] = {
+      protectedReuseKeys: Set[Int],
+      execution: Option[String]): Set[Int] = {
     val demoted = mutable.HashSet.empty[Int]
     val bcastThreshold = SQLConf.get
       .getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
@@ -2908,12 +2928,29 @@ object RapidsPipelinedExchangeUtils {
           checkSubtree(0)._2
         }
 
+        // With only one wide consumer per wave, admitting the middle of a three-hop
+        // probe spine first blocks both neighbours. Prefer the disjoint outer hops
+        // and keep a durable shuffle between them. Preserve fan-out and frozen edges.
+        val incoming = edges.groupBy(_.consumerStage)
+        val outgoing = edges.groupBy(_.producerStage)
+        val cuts = edges.iterator.filter { e =>
+          val width = stageWidth.getOrElse(e.consumerStage, 1)
+          width > chainedGroupCap / 2 && width <= singleStageCap &&
+            !protectedReuseKeys.contains(e.key) &&
+            !frozenStageKeys.contains(e.key) &&
+            stageHasShuffledJoin.contains(e.consumerStage) &&
+            incoming.get(e.producerStage).exists { lower =>
+              lower.size == 1 && stageWidth.getOrElse(lower.head.consumerStage, 1) == width
+            } && outgoing.get(e.consumerStage).exists { upper =>
+              upper.size == 1 && stageWidth.getOrElse(upper.head.consumerStage, 1) == width
+            }
+        }.map(_.key).toSet
         val candidates = byKey.keysIterator
           .filterNot(frozenStageKeys.contains)
           .toSeq
           .sortBy { k =>
             val g = byKey(k)
-            val reusePri = if (protectedReuseKeys.contains(k)) 0 else 1
+            val reusePri = if (protectedReuseKeys.contains(k)) 0 else if (cuts.contains(k)) 2 else 1
             (reusePri, -g.map(_.estBytes).max, -g.map(_.depth).max, k)
           }
 
@@ -2964,16 +3001,12 @@ object RapidsPipelinedExchangeUtils {
         // planned before their shuffles register, so reserve their consumer slots now.
         if (plan.isInstanceOf[Exchange] ||
             Thread.currentThread().getName.startsWith("subquery")) {
-          val newlyReservedTasks = acceptedKeys.iterator
-            .filterNot(frozenStageKeys.contains)
-            .map { k =>
-              byKey(k).headOption
-                .map(e => stageWidth.getOrElse(e.consumerStage, 1))
-                .getOrElse(1)
+          acceptedKeys.iterator.filterNot(frozenStageKeys.contains).foreach { k =>
+            val tasks = stageWidth.getOrElse(byKey(k).head.consumerStage, 1)
+            if (tasks >= 16) {
+              pending.reserve(k, tasks, execution, System.currentTimeMillis())
             }
-            .filter(_ >= 16)
-            .sum
-          reservePendingConsumerTasks(newlyReservedTasks)
+          }
         }
       }
     }
