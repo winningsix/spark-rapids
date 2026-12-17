@@ -48,7 +48,7 @@ object ShuffledBatchRDDUtil {
         Array.empty[BlockManagerId]
       }
       if (execs.length > 1) {
-        val target = execs(math.floorMod(partition.index, execs.length))
+        val target = execs(java.lang.Math.floorMod(partition.index, execs.length))
         Seq(s"executor_${target.host}_${target.executorId}")
       } else {
         Nil
