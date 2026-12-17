@@ -43,6 +43,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
@@ -595,13 +596,25 @@ case class GpuFileSourceScanExec(
       val maxSplitBytes = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
         dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
         FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
-      logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
-        s"open cost is considered as scanning $openCostInBytes bytes.")
-
       val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
         maxSplitBytes)
 
-      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
+      // Wide projections can leave UCX consumers waiting on a few large scan tasks.
+      // Limit bin packing, not physical splits. Keep at least half the original
+      // budget so a tiny batch target does not force a task per small file.
+      val narrowRowBytes = 4 * java.lang.Long.BYTES
+      val batchBytes = rapidsConf.gpuTargetBatchSizeBytes
+      val packBytes = if (maxSplitBytes > batchBytes && historyKey.isEmpty &&
+          !queryUsesInputFile && requiredSchema.defaultSize > narrowRowBytes &&
+          gpuFormat.isInstanceOf[GpuReadParquetFileFormat] &&
+          PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)) {
+        math.max(maxSplitBytes / 2, batchBytes)
+      } else {
+        maxSplitBytes
+      }
+      logInfo(s"Planning scan with bin packing, max size: $packBytes bytes, " +
+        s"open cost is considered as scanning $openCostInBytes bytes.")
+      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, packBytes)
     }
     getFinalRDD(readFile, partitions)
   }

@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
@@ -506,6 +507,47 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       }
     } finally {
       Utils.deleteRecursively(parquetDir.toFile)
+    }
+  }
+
+  test("UCX packs narrow Parquet scans but bounds wide scan tasks") {
+    val dir = Files.createTempDirectory(tmpRoot, "parquet-packing")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.files.minPartitionNum", "1")
+      .set("spark.sql.files.openCostInBytes", "1024")
+      .set("spark.sql.files.maxPartitionBytes", "512k")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "256k")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("values").toString
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        val columns = (0 until 5).map(i => s"id + $i AS c$i")
+        // Each uncompressed file is about 160 KiB. Two fit in a Spark split
+        // budget, but not in the GPU batch budget.
+        spark.range(0, 16384, 1, 4).selectExpr(columns: _*)
+          .write.option("compression", "uncompressed").parquet(path)
+        for (width <- Seq(4, 5)) {
+          def scan = spark.read.parquet(path).selectExpr((0 until width).map(i => s"c$i"): _*)
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = scan.collect().sortBy(_.getLong(0))
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val gpu = scan
+          assert(gpu.collect().sortBy(_.getLong(0)).sameElements(expected))
+          val plan = gpu.queryExecution.executedPlan
+          val partitions = collect(plan) {
+            case s: GpuFileSourceScanExec => s.inputRDD.getNumPartitions
+          }
+          assert(partitions == Seq(if (width == 4) 2 else 4), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
     }
   }
 
