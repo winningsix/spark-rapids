@@ -30,9 +30,12 @@ import org.apache.spark.SparkConf
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{And, GreaterThan, InSubquery, IsNotNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
+import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -93,6 +96,129 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   private def collectPipelinedExchanges(plan: SparkPlan): Seq[GpuShuffleExchangeExec] = {
     collect(plan) {
       case g: GpuShuffleExchangeExec if g.pipelined => g
+    }
+  }
+
+  test("A dense broadcast filter replaces only an exact single-key semi join") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+
+        val probePath = dir.resolve("probe").toString
+        spark.range(-2, 70).write.parquet(probePath)
+        val probe = spark.read.parquet(probePath)
+        val dense = (0L until 64L).toList
+        def check(name: String, joinType: String, gap: Boolean, elided: Boolean): Unit = {
+          val path = dir.resolve(name).toString
+          val values = spark.range(65).selectExpr("id % 64 AS k")
+          val data = if (gap) values.filter($"k" =!= 7L) else values
+          data.write.parquet(path)
+          val build = spark.read.parquet(path).hint("broadcast")
+          val df = probe.join(build, $"id" === $"k", joinType).select("id")
+          val keys = (0L :: dense).filterNot(k => gap && k == 7L)
+          val expected = if (joinType == "left_semi") keys.distinct else keys
+          assert(df.collect().map(_.getLong(0)).sorted.toList == expected.sorted)
+          val plan = df.queryExecution.executedPlan
+          val joins = collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }
+          assert(joins.isEmpty == elided, s"$name:\n$plan")
+          assert(collect(plan) { case f: com.nvidia.spark.rapids.GpuFilterExec => f }.nonEmpty)
+        }
+        check("duplicate", "inner", gap = false, elided = false)
+        check("semi", "left_semi", gap = false, elided = true)
+        check("gap", "left_semi", gap = true, elided = false)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A broadcast key filter cannot remove rows before a window ranks them") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-window")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+        val path = dir.resolve("probe").toString
+        spark.range(128).write.parquet(path)
+        // Keep the scan and window in one AQE stage so a misplaced filter reaches the scan.
+        val ranked = spark.read.parquet(path).coalesce(1).selectExpr("id",
+          "row_number() over (partition by id % 2 order by id) AS rn")
+        val build = spark.range(32, 96).toDF("k").hint("broadcast")
+        val df = ranked.join(build, $"id" === $"k", "left_semi")
+        val rows = df.collect().sortBy(_.getLong(0))
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.nonEmpty, plan)
+        assert(rows.toList == (32L until 96L).map(id => Row(id, (id / 2 + 1).toInt)).toList)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A broadcast key filter must not renumber a nondeterministic projection") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-projection")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.files.minPartitionNum", "1")
+    try {
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+        val path = dir.resolve("probe").toString
+        spark.range(0, 128, 1, 1).write.parquet(path)
+        val probe = spark.read.parquet(path).sortWithinPartitions("id")
+          .selectExpr("id", "monotonically_increasing_id() AS pos")
+        val build = spark.range(32, 96).toDF("k").hint("broadcast")
+        val df = probe.join(build, $"id" === $"k", "left_semi")
+        val rows = df.collect().sortBy(_.getLong(0))
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.nonEmpty, plan)
+        assert(rows.toList == (32L until 96L).map(id => Row(id, id)).toList)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Grouped membership folds only matching sums and rejects null keys") {
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-membership")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("values").toString
+        spark.sql("SELECT * FROM VALUES (1, 4), (1, 5), (2, 1), (NULL, 10), (3, NULL) t(k,v)")
+          .repartition(2).write.parquet(path)
+        def grouped(): Aggregate = {
+          val df = spark.read.parquet(path)
+          val scan = df.queryExecution.analyzed
+          val agg = df.groupBy("k").sum("v").queryExecution.analyzed.asInstanceOf[Aggregate]
+          agg.copy(child = Project(scan.output, scan))
+        }
+        val inner = grouped()
+        val outer = grouped()
+        val proj = outer.child.asInstanceOf[Project]
+        val key = outer.output.head
+        val having = Filter(GreaterThan(inner.output.last, Literal(5L)), inner)
+        val values = ListQuery(Project(Seq(inner.output.head), having), numCols = 1)
+        val membership = InSubquery(Seq(key), values)
+        val input = Filter(And(membership, IsNotNull(key)), proj.child)
+        val original = outer.copy(child = proj.copy(child = input))
+        val folded = RapidsPipelinedExchangeUtils.foldSelfMembership(original)
+        assert(folded.isInstanceOf[Project] && folded.output == original.output)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        Seq(original, folded).foreach { plan =>
+          val df = org.apache.spark.sql.classic.Dataset.ofRows(session, plan)
+          assert(df.collect().toList == List(Row(1, 9L)))
+        }
+        val negated = outer.copy(child = proj.copy(child = input.copy(
+          condition = And(Not(membership), IsNotNull(key)))))
+        assert(RapidsPipelinedExchangeUtils.foldSelfMembership(negated) == negated)
+        val different = original.copy(aggregateExpressions = Seq(key))
+        assert(RapidsPipelinedExchangeUtils.foldSelfMembership(different) == different)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
     }
   }
 

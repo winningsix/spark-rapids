@@ -26,10 +26,13 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualTo, Expression, GreaterThanOrEqual, InSubquery, IsNotNull, LessThanOrEqual, SortOrder, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
@@ -1247,6 +1250,69 @@ object RapidsPipelinedExchangeUtils {
     if (plan.isStreaming || !plan.resolved) plan else rewrite(plan)
   }
 
+  // GROUP BY k after filtering on k IN (SELECT k ... GROUP BY k HAVING p)
+  // can evaluate p directly if both aggregates compute exactly the same groups and values.
+  private[sql] def foldSelfMembership(plan: LogicalPlan): LogicalPlan = {
+    // sameResult alone does not rule out order-sensitive aggregates (first, last, etc.).
+    def simpleSum(agg: Aggregate): Boolean = agg.aggregateExpressions match {
+      case Seq(_: Attribute, Alias(a: AggregateExpression, _)) =>
+        a.aggregateFunction.isInstanceOf[Sum] && !a.isDistinct && a.filter.isEmpty &&
+          a.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
+      case _ => false
+    }
+
+    val qualified = mutable.HashMap.empty[LogicalPlan, LogicalPlan]
+    val folded = plan.transformUp {
+      case agg: Aggregate if agg.groupingExpressions.size == 1 =>
+        agg.child match {
+          case project @ Project(_, Filter(And(InSubquery(Seq(key: Attribute), query),
+              IsNotNull(nonNull)), scan: LogicalRelation))
+              if key.semanticEquals(nonNull) && agg.groupingExpressions.head.semanticEquals(key) &&
+                 agg.output.headOption.exists(_.semanticEquals(key)) &&
+                 query.outerAttrs.isEmpty && query.joinCond.isEmpty && query.hint.isEmpty =>
+            query.plan match {
+              case Project(Seq(innerKey: Attribute), Filter(having, inner: Aggregate))
+                  if inner.output.headOption.exists(_.semanticEquals(innerKey)) &&
+                     inner.groupingExpressions.size == 1 &&
+                     inner.groupingExpressions.head.semanticEquals(innerKey) &&
+                     having.deterministic && !SubqueryExpression.hasSubquery(having) &&
+                     having.references.subsetOf(inner.outputSet) =>
+                val grouped = agg.copy(child = project.copy(child = scan))
+                if (simpleSum(inner) && grouped.deterministic && inner.deterministic &&
+                    grouped.sameResult(inner)) {
+                  // Keep the subquery's complete aggregation. The outer node can carry
+                  // pushdown tags that allow partial groups, which cannot evaluate HAVING.
+                  val output = inner.output.zip(agg.output).map { case (from, to) =>
+                    Alias(from, to.name)(exprId = to.exprId, qualifier = to.qualifier,
+                      explicitMetadata = Some(to.metadata))
+                  }
+                  val matching = Filter(And(IsNotNull(innerKey), having), inner)
+                  qualified.put(query.plan, Project(Seq(innerKey), matching))
+                  Project(output, matching)
+                } else {
+                  agg
+                }
+              case _ => agg
+            }
+          case _ => agg
+        }
+    }
+
+    // A positive IN conjunct rejects both false and unknown. Filter nulls in its
+    // other occurrences too, so their aggregate exchanges remain reusable.
+    def alignConjunct(expr: Expression): Expression = expr match {
+      case And(l, r) => And(alignConjunct(l), alignConjunct(r))
+      case in @ InSubquery(Seq(_: Attribute), query)
+          if query.outerAttrs.isEmpty && query.joinCond.isEmpty && query.hint.isEmpty =>
+        qualified.get(query.plan).map(p => in.copy(query = query.copy(plan = p))).getOrElse(in)
+      case _ => expr
+    }
+
+    if (qualified.isEmpty) folded else folded.transformUp {
+      case f: Filter => f.copy(condition = alignConjunct(f.condition))
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1256,7 +1322,12 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
     import org.apache.spark.sql.internal.SQLConf
 
-    val basePlan = optimizeSmallDomainSemiJoins(plan)
+    val basePlan = optimizeSmallDomainSemiJoins(
+      if (plan.resolved && !plan.isStreaming && plan.containsPattern(PLAN_EXPRESSION)) {
+        foldSelfMembership(plan)
+      } else {
+        plan
+      })
     if (basePlan.isStreaming || !basePlan.resolved || basePlan.containsPattern(CTE)) {
       basePlan
     } else {
@@ -1493,6 +1564,7 @@ object RapidsPipelinedExchangeUtils {
   private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(32L * 1024L * 1024L)
   private val MAX_BCAST_DOMAIN_ROWS: Int = 262144
   private val MAX_EXACT_IN_VALUES: Int = 32
+  private val MAX_DENSE_DOMAIN_VALUES: Int = 4096
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
 
   private final case class BroadcastKeyDomain(
@@ -1507,8 +1579,10 @@ object RapidsPipelinedExchangeUtils {
       targetExprId: org.apache.spark.sql.catalyst.expressions.ExprId,
       domain: BroadcastKeyDomain)
 
-  private val broadcastDomainCache =
-    new java.util.concurrent.ConcurrentHashMap[(Int, Int), BroadcastKeyDomain]()
+  // Identity hashes can collide, and a domain must never outlive its broadcast.
+  private val broadcastDomainCache = new java.util.WeakHashMap[
+    org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch,
+    Map[Int, BroadcastKeyDomain]]()
 
   private val pushedBcBoundsTag =
     TreeNodeTag[Set[(Int, org.apache.spark.sql.catalyst.expressions.ExprId)]](
@@ -1655,11 +1729,12 @@ object RapidsPipelinedExchangeUtils {
             case scala.util.control.NonFatal(_) => None
           }
           serOpt.flatMap { serBatch =>
-            val bcId = System.identityHashCode(serBatch)
-            val cacheKey = (bcId, colOrdinal)
-            val cached = broadcastDomainCache.get(cacheKey)
-            if (cached != null) {
-              Some((bcId, cached))
+            val bcId = gpuBc.id
+            val cached = broadcastDomainCache.synchronized {
+              Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
+            }
+            if (cached.isDefined) {
+              cached.map(bcId -> _)
             } else {
               try {
                 val computed = com.nvidia.spark.rapids.Arm.withResource(serBatch.hostBatch) { cb =>
@@ -1688,7 +1763,7 @@ object RapidsPipelinedExchangeUtils {
                         if (v > hi) hi = v
                         if (keepSmall) {
                           smallSet.add(v)
-                          if (smallSet.size > MAX_EXACT_IN_VALUES) {
+                          if (smallSet.size > MAX_DENSE_DOMAIN_VALUES) {
                             keepSmall = false
                             smallSet.clear()
                           }
@@ -1698,7 +1773,7 @@ object RapidsPipelinedExchangeUtils {
                     }
                     val exactSeq = if (nonNull == 0) {
                       Some(Nil)
-                    } else if (keepSmall) {
+                    } else if (keepSmall && smallSet.size <= MAX_EXACT_IN_VALUES) {
                       Some(smallSet.toSeq.sorted)
                     } else {
                       None
@@ -1710,7 +1785,10 @@ object RapidsPipelinedExchangeUtils {
                     BroadcastKeyDomain(nonNull, lo, hi, exactSeq, isDenseRange = dense)
                   }
                 }
-                broadcastDomainCache.putIfAbsent(cacheKey, computed)
+                broadcastDomainCache.synchronized {
+                  val previous = Option(broadcastDomainCache.get(serBatch)).getOrElse(Map.empty)
+                  broadcastDomainCache.put(serBatch, previous.updated(colOrdinal, computed))
+                }
                 Some((bcId, computed))
               } catch {
                 case scala.util.control.NonFatal(_) => None
@@ -1855,16 +1933,57 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    def onlyNullChecks(e: Expression): Boolean = e match {
+      case And(l, r) => onlyNullChecks(l) && onlyNullChecks(r)
+      case IsNotNull(_: Attribute) => true
+      case _ => false
+    }
+
+    // A semi join needs membership, not multiplicity. Only remove it when the exact
+    // predicate is enforced on rows, not merely offered to the Parquet reader.
+    def enforcesDomain(
+        node: SparkPlan,
+        key: Attribute,
+        domain: BroadcastKeyDomain): Boolean = node match {
+      case ProjectExec(list, child) if list.exists(_.semanticEquals(key)) =>
+        enforcesDomain(child, key, domain)
+      case FilterExec(cond, child) =>
+        val low = toIntegralOrDateLiteral(domain.minLong, key.dataType)
+        val high = toIntegralOrDateLiteral(domain.maxLong, key.dataType)
+        def contains(e: Expression, target: Expression): Boolean = e match {
+          case And(l, r) => contains(l, target) || contains(r, target)
+          case other => other.semanticEquals(target)
+        }
+        val exact = if (domain.minLong == domain.maxLong) {
+          contains(cond, EqualTo(key, low))
+        } else {
+          contains(cond, GreaterThanOrEqual(key, low)) &&
+            contains(cond, LessThanOrEqual(key, high))
+        }
+        exact || enforcesDomain(child, key, domain)
+      case _ => false
+    }
+
     def rewrite(node: SparkPlan, active: Seq[BroadcastKeyConstraint]): SparkPlan = node match {
       case _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
         node
+      case p if active.nonEmpty && p.expressions.exists(!_.deterministic) =>
+        // Filtering the input can change the value produced for a surviving row.
+        rewrite(p, Nil)
       case ProjectExec(projectList, child) =>
         val childActive = mapThroughProject(projectList, active)
         val newChild = rewrite(child, childActive)
         if (newChild eq child) node else ProjectExec(projectList, newChild)
-      case FilterExec(cond, child) =>
-        val newChild = rewrite(child, active)
-        if (newChild eq child) node else FilterExec(cond, newChild)
+      case f @ FilterExec(cond, child) =>
+        rewrite(child, active) match {
+          // Join null checks over a newly inserted domain filter otherwise require a
+          // second GPU mask, gather and batch coalesce. Keep the nullability proofs.
+          case FilterExec(domain, scan: FileSourceScanExec)
+              if child.isInstanceOf[FileSourceScanExec] && onlyNullChecks(cond) =>
+            f.copy(condition = And(domain, cond), child = scan)
+          case same if same eq child => f
+          case updated => f.copy(child = updated)
+        }
       case bhj: BroadcastHashJoinExec =>
         val (streamSideIsLeft, filtersStream) = (bhj.buildSide, bhj.joinType) match {
           case (BuildRight, Inner | LeftSemi | RightOuter) => (true, true)
@@ -1917,7 +2036,16 @@ object RapidsPipelinedExchangeUtils {
         }
         val newLeft = rewrite(bhj.left, leftActive)
         val newRight = rewrite(bhj.right, rightActive)
-        if ((newLeft eq bhj.left) && (newRight eq bhj.right)) {
+        val redundant = streamKeys match {
+          case Seq(key: Attribute) if bhj.joinType == LeftSemi && bhj.buildSide == BuildRight &&
+              bhj.condition.isEmpty =>
+            newConstraints.exists(c => c.domain.isDenseRange &&
+              enforcesDomain(newLeft, key, c.domain))
+          case _ => false
+        }
+        if (redundant) {
+          newLeft
+        } else if ((newLeft eq bhj.left) && (newRight eq bhj.right)) {
           bhj
         } else {
           bhj.copy(left = newLeft, right = newRight)
@@ -2005,27 +2133,15 @@ object RapidsPipelinedExchangeUtils {
           nc
         }
         if (changed) u.copy(children = newChildren) else u
-      case _: Exchange |
-           _: org.apache.spark.sql.execution.aggregate.BaseAggregateExec =>
-        val keepOut = node.outputSet
-        val filtered = active.filter(c => keepOut.exists(_.exprId == c.targetExprId))
-        var changed = false
-        val newChildren = node.children.map { ch =>
-          val chKeep = filtered.filter(c => ch.outputSet.exists(_.exprId == c.targetExprId))
-          val nc = rewrite(ch, chKeep)
-          if (nc ne ch) changed = true
-          nc
-        }
-        if (changed) node.withNewChildren(newChildren) else node
+      case agg: org.apache.spark.sql.execution.aggregate.BaseAggregateExec =>
+        val keys = agg.groupingExpressions.collect { case a: Attribute => a.exprId }.toSet
+        agg.mapChildren(ch => rewrite(ch, active.filter(c => keys.contains(c.targetExprId))))
+      case _: Exchange | _: SortExec | _: CoalesceExec =>
+        node.mapChildren(ch => rewrite(ch, active))
       case other =>
-        var changed = false
-        val newChildren = other.children.map { ch =>
-          val chKeep = active.filter(c => ch.outputSet.exists(_.exprId == c.targetExprId))
-          val nc = rewrite(ch, chKeep)
-          if (nc ne ch) changed = true
-          nc
-        }
-        if (changed) other.withNewChildren(newChildren) else other
+        // Preserving an attribute does not imply that filtering commutes with the operator
+        // (e.g. Window or Limit). Still discover independent joins below this boundary.
+        other.mapChildren(ch => rewrite(ch, Nil))
     }
 
     val hasBcastStage = plan.exists(
