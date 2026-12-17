@@ -8,7 +8,7 @@ parent: Developer Overview
 
 These are benchmark overrides for the experimental Spark 5 RTM branch, not
 production defaults or a standalone Spark configuration. The measurements
-used the plugin at `8cbc928e5`, the custom Spark build at `bccd51d35`, four
+used the custom Spark build at `bccd51d35`, four
 RTX PRO 4500 Blackwell Server Edition GPUs (one executor per GPU), and the
 same local SF1000 Parquet inputs for all runs.
 
@@ -25,7 +25,7 @@ spark.sql.files.maxPartitionBytes 1200m
 spark.sql.files.openCostInBytes 524288
 spark.sql.shuffle.partitions 32
 spark.task.cpus 2
-spark.rapids.sql.concurrentGpuTasks 3
+spark.rapids.sql.concurrentGpuTasks 4
 spark.rapids.sql.batchSizeBytes 805306368
 spark.cudf.sql.reader.kvikio.numThreads 8
 spark.cudf.sql.format.parquet.reader.footer.type NATIVE
@@ -33,14 +33,35 @@ spark.cudf.sql.metrics.level ESSENTIAL
 spark.sql.optimizer.runtime.bloomFilter.enabled false
 ```
 
-The first two settings differ from the previous profile. Counting local
+Counting local
 sorts breaks ties between plans with equal shuffle counts. This can keep a
 shuffled hash join while its build stage is pending. For example, a temporary
 sort-merge plan in q50 can materialize the probe shuffle even if AQE later
 returns to a hash join. The minimum file partition count is a suggestion
 for splitting input, not a fixed number of scan tasks or shuffle readers.
 
-## Validation
+## Validation on `3c2cfbef3`
+
+This build includes dense unique broadcast key filtering and a 384 MiB
+coalescing cap for pipelined GPU shuffle readers. The 768 MiB global
+batch target is unchanged. Only the initial task concurrency changed
+between these runs. Dynamic adjustment remained enabled; four is not
+a hard limit on concurrent tasks.
+
+| Initial tasks per GPU | Total seconds | Pipelined / GPU exchanges | Spill events |
+| ---: | ---: | ---: | ---: |
+| 4 | 178.262 | 103 / 527 | 1088 |
+| 3 | 181.914 | 103 / 527 | 1232 |
+| 4 | 179.324 | 103 / 526 | 1244 |
+
+All three runs matched the 103 sorted hashes and counts and the exact
+CPU q30 digest. There were no errors or OOMs. The earlier three-task
+best was 179.353 s, just 0.029 s above the four-task repeat. Spill
+counts vary; the faster time does not imply lower memory use.
+
+## Earlier results on `8cbc928e5`
+
+These earlier runs used `spark.rapids.sql.concurrentGpuTasks=3`.
 
 Run the same 103 SQL files sequentially after warmup. Compare the sum of
 the per-query elapsed times, not application startup time. In the following
