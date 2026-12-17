@@ -59,3 +59,11 @@ the CPU run (100 rows, digest `f562eb66c4ba95df`). This comparison does
 not imply identical raw result order. Both 12-partition runs beat the
 prior 184.869 s best. The comparison isolates the scan partition setting,
 not the effect of counting local sorts. Do not extrapolate it to TPC-H.
+
+A subsequent control run of this same profile completed in **181.739 s**
+with 103 of 526 GPU exchanges pipelined. Its 103 row counts and sorted
+hashes matched and it reported no errors or OOMs. The two surrounding
+runs tested projecting decimal sum buffers instead of aggregating the
+same keys twice in q4 and q11. They took 181.792 s and 184.603 s. Keep the
+original aggregation: the faster control is a repeat measurement, not
+evidence of a speedup from the experimental rewrite.
