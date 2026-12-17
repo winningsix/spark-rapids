@@ -1939,8 +1939,8 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    // A semi join needs membership, not multiplicity. Only remove it when the exact
-    // predicate is enforced on rows, not merely offered to the Parquet reader.
+    // Only remove a join when the exact predicate is enforced on rows,
+    // not merely offered to the Parquet reader.
     def enforcesDomain(
         node: SparkPlan,
         key: Attribute,
@@ -1964,15 +1964,24 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def rewrite(node: SparkPlan, active: Seq[BroadcastKeyConstraint]): SparkPlan = node match {
+    def rewrite(
+        node: SparkPlan,
+        active: Seq[BroadcastKeyConstraint],
+        projectsProbeOnly: Boolean = false): SparkPlan = node match {
       case _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
         node
       case p if active.nonEmpty && p.expressions.exists(!_.deterministic) =>
         // Filtering the input can change the value produced for a surviving row.
         rewrite(p, Nil)
-      case ProjectExec(projectList, child) =>
+      case p @ ProjectExec(projectList, child) =>
         val childActive = mapThroughProject(projectList, active)
-        val newChild = rewrite(child, childActive)
+        val probeOnly = child match {
+          case j: BroadcastHashJoinExec if j.joinType == Inner && j.buildSide == BuildRight &&
+              !j.isSkewJoin =>
+            p.references.subsetOf(j.left.outputSet) && projectList.forall(_.deterministic)
+          case _ => false
+        }
+        val newChild = rewrite(child, childActive, probeOnly)
         if (newChild eq child) node else ProjectExec(projectList, newChild)
       case f @ FilterExec(cond, child) =>
         rewrite(child, active) match {
@@ -2037,10 +2046,16 @@ object RapidsPipelinedExchangeUtils {
         val newLeft = rewrite(bhj.left, leftActive)
         val newRight = rewrite(bhj.right, rightActive)
         val redundant = streamKeys match {
-          case Seq(key: Attribute) if bhj.joinType == LeftSemi && bhj.buildSide == BuildRight &&
-              bhj.condition.isEmpty =>
-            newConstraints.exists(c => c.domain.isDenseRange &&
-              enforcesDomain(newLeft, key, c.domain))
+          case Seq(key: Attribute) if bhj.buildSide == BuildRight && bhj.condition.isEmpty &&
+              (bhj.joinType == LeftSemi || projectsProbeOnly) =>
+            newConstraints.exists { c =>
+              val d = c.domain
+              // Density proves membership. For an inner join we must also prove
+              // there is exactly one matching build row per non-null key.
+              d.isDenseRange && (bhj.joinType == LeftSemi ||
+                d.maxLong - d.minLong == d.nonNullCount.toLong - 1L) &&
+                enforcesDomain(newLeft, key, d)
+            }
           case _ => false
         }
         if (redundant) {

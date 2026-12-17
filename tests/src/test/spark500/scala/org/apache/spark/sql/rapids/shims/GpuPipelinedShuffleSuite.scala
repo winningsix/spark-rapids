@@ -100,7 +100,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("A dense broadcast filter replaces only an exact single-key semi join") {
+  test("A dense broadcast filter preserves inner join multiplicity and semi membership") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
     try {
@@ -111,14 +111,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.range(-2, 70).write.parquet(probePath)
         val probe = spark.read.parquet(probePath)
         val dense = (0L until 64L).toList
-        def check(name: String, joinType: String, gap: Boolean, elided: Boolean): Unit = {
+        def check(name: String, joinType: String, gap: Boolean, elided: Boolean,
+            duplicate: Boolean = true): Unit = {
           val path = dir.resolve(name).toString
-          val values = spark.range(65).selectExpr("id % 64 AS k")
+          val values = spark.range(if (duplicate) 65 else 64).selectExpr("id % 64 AS k")
           val data = if (gap) values.filter($"k" =!= 7L) else values
           data.write.parquet(path)
           val build = spark.read.parquet(path).hint("broadcast")
           val df = probe.join(build, $"id" === $"k", joinType).select("id")
-          val keys = (0L :: dense).filterNot(k => gap && k == 7L)
+          val keys = (if (duplicate) 0L :: dense else dense).filterNot(k => gap && k == 7L)
           val expected = if (joinType == "left_semi") keys.distinct else keys
           assert(df.collect().map(_.getLong(0)).sorted.toList == expected.sorted)
           val plan = df.queryExecution.executedPlan
@@ -129,6 +130,41 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         check("duplicate", "inner", gap = false, elided = false)
         check("semi", "left_semi", gap = false, elided = true)
         check("gap", "left_semi", gap = true, elided = false)
+        check("unique", "inner", gap = false, elided = true, duplicate = false)
+        check("missing", "inner", gap = true, elided = false, duplicate = false)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A dense broadcast filter cannot replace build columns or a residual condition") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-payload")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val probe = dir.resolve("probe").toString
+        val build = dir.resolve("build").toString
+        spark.range(130).selectExpr("id", "id % 65 AS probe_key").write.parquet(probe)
+        spark.range(64).selectExpr("id AS k", "id + 1 AS payload").write.parquet(build)
+        def check(columns: String, residual: String): Unit = {
+          def query(): DataFrame = spark.sql(
+            s"""SELECT /*+ BROADCAST(b) */ $columns
+               |FROM parquet.`$probe` p JOIN parquet.`$build` b
+               |ON p.probe_key = b.k $residual""".stripMargin)
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = try {
+            query().collect().toList.sortBy(_.getLong(0))
+          } finally {
+            spark.conf.set("spark.rapids.sql.enabled", "true")
+          }
+          val actual = query()
+          assert(actual.collect().toList.sortBy(_.getLong(0)) == expected)
+          val plan = actual.queryExecution.executedPlan
+          assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.nonEmpty, plan)
+        }
+        check("p.id, b.payload", "")
+        check("p.id", "AND p.id < b.payload")
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
