@@ -509,6 +509,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("UCX retains compressed partition buffers after the input iterator advances") {
+    val dir = Files.createTempDirectory(tmpRoot, "compressed-ucx")
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "lz4")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.files.maxPartitionBytes", "32768")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("values").toString
+        spark.range(0, 65536, 1, 4).write.parquet(path)
+        def totals = spark.read.parquet(path).selectExpr("id % 127 as k", "id")
+          .groupBy("k").sum("id")
+
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        val expected = totals.collect().sortBy(_.getLong(0))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val gpu = totals
+        assert(gpu.collect().sortBy(_.getLong(0)).sameElements(expected))
+        val plan = gpu.queryExecution.executedPlan
+        assert(collectPipelinedExchanges(plan).exists(_.usesPipelinedGPUShuffle), plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("RapidsPipelinedShuffleManager runs GPU-to-GPU UCX pipelined shuffles without D2H/H2D") {
     val parquetDir = Files.createTempDirectory(tmpRoot, "ucx-rtm")
     try {

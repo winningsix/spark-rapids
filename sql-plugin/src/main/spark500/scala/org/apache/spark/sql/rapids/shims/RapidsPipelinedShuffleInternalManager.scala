@@ -751,52 +751,50 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
         }
       }
 
-      while (records.hasNext) {
-        val pair = records.next()
-        val partId = pair._1.asInstanceOf[Int]
-        val cb = pair._2.asInstanceOf[ColumnarBatch]
-        try {
-          if (partId <= prevPid && pendingIds.nonEmpty) {
-            flushPendingBatch()
-          }
-          prevPid = partId
-          val isLive = liveMaskOpt.forall(_(partId))
+      // GpuShuffleExchangeExecBase owns the partition batches and closes them on
+      // iterator advance or task completion. Each packet retains its own buffer reference.
+      def appendPartition(partId: Int, cb: ColumnarBatch): Unit = {
+        if (partId <= prevPid && pendingIds.nonEmpty) {
+          flushPendingBatch()
+        }
+        prevPid = partId
+        if (liveMaskOpt.forall(_(partId))) {
           val rows = cb.numRows()
-          if (isLive) {
-            val pktOpt: Option[RapidsUcxPacket] = if (cb.numCols() > 0) {
-              cb.column(0) match {
-                case _: GpuCompressedColumnVector =>
-                  Some(RapidsUcxPacket.fromCompressedBatch(cb))
-                case packed: GpuPackedTableColumn =>
-                  val ct = packed.getContiguousTable
-                  if (ct.getBuffer.getLength > 0L) {
-                    Some(RapidsUcxPacket.fromContiguousTable(ct))
-                  } else if (rows > 0) {
-                    Some(RapidsUcxPacket.fromDegenerateMeta(MetaUtils.buildDegenerateTableMeta(cb)))
-                  } else {
-                    None
-                  }
-                case _ =>
-                  throw new IllegalStateException(
-                    s"Unexpected column vector in Rapids UCX writer: ${cb.column(0).getClass}")
-              }
-            } else if (rows > 0) {
-              Some(RapidsUcxPacket.fromDegenerateMeta(MetaUtils.buildDegenerateTableMeta(cb)))
-            } else {
-              None
+          val pktOpt: Option[RapidsUcxPacket] = if (cb.numCols() > 0) {
+            cb.column(0) match {
+              case _: GpuCompressedColumnVector =>
+                Some(RapidsUcxPacket.fromCompressedBatch(cb))
+              case packed: GpuPackedTableColumn =>
+                val ct = packed.getContiguousTable
+                if (ct.getBuffer.getLength > 0L) {
+                  Some(RapidsUcxPacket.fromContiguousTable(ct))
+                } else if (rows > 0) {
+                  Some(RapidsUcxPacket.fromDegenerateMeta(MetaUtils.buildDegenerateTableMeta(cb)))
+                } else {
+                  None
+                }
+              case _ =>
+                throw new IllegalStateException(
+                  s"Unexpected column vector in Rapids UCX writer: ${cb.column(0).getClass}")
             }
-            pktOpt.foreach { pkt =>
-              pendingIds += partId
-              pendingPkts += pkt
-              totalBytes += pkt.dataSize
-              totalRows += rows
-            }
+          } else if (rows > 0) {
+            Some(RapidsUcxPacket.fromDegenerateMeta(MetaUtils.buildDegenerateTableMeta(cb)))
+          } else {
+            None
           }
-        } finally {
-          cb.close()
+          pktOpt.foreach { pkt =>
+            pendingIds += partId
+            pendingPkts += pkt
+            totalBytes += pkt.dataSize
+            totalRows += rows
+          }
         }
       }
 
+      while (records.hasNext) {
+        val pair = records.next()
+        appendPartition(pair._1.asInstanceOf[Int], pair._2.asInstanceOf[ColumnarBatch])
+      }
       flushPendingBatch()
     } catch {
       case t: Throwable =>
