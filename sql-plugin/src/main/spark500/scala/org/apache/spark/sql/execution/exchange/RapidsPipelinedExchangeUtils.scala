@@ -1474,6 +1474,51 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A rollup repeats each input row once per grouping set. Compute an invariant
+  // decimal measure before expansion, leaving the aggregate and its precision intact.
+  private[sql] def projectRollupMeasure(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Coalesce, Multiply}
+    import org.apache.spark.sql.catalyst.plans.logical.Expand
+    import org.apache.spark.sql.types.DecimalType
+
+    def numeric(e: Expression): Boolean = e match {
+      case _: Attribute => true
+      case c: Cast => c.child.isInstanceOf[Attribute] && c.dataType.isInstanceOf[DecimalType]
+      case _ => false
+    }
+
+    def product(e: Expression): Boolean = e match {
+      case m: Multiply => m.dataType.isInstanceOf[DecimalType] &&
+        numeric(m.left) && numeric(m.right)
+      case Coalesce(Seq(m: Multiply, _: Literal)) => product(m)
+      case _ => false
+    }
+
+    plan.transformUp {
+      case agg: Aggregate if agg.child.isInstanceOf[Expand] =>
+        val expand = agg.child.asInstanceOf[Expand]
+        val invariant = AttributeSet(expand.output.zipWithIndex.collect {
+          case (a, i) if expand.projections.forall(_(i).semanticEquals(a)) => a
+        })
+        agg.aggregateExpressions.flatMap(_.collect { case a: AggregateExpression => a }) match {
+          case Seq(a) if a.filter.isEmpty && !a.isDistinct &&
+              a.aggregateFunction.isInstanceOf[Sum] && expand.projections.size >= 4 &&
+              product(a.aggregateFunction.children.head) && a.references.subsetOf(invariant) =>
+            val sum = a.aggregateFunction.asInstanceOf[Sum]
+            val measure = Alias(sum.child, "_rollup_measure")()
+            val attr = measure.toAttribute
+            val input = Project(expand.child.output :+ measure, expand.child)
+            val next = expand.copy(projections = expand.projections.map(_ :+ attr),
+              output = expand.output :+ attr, child = input)
+            agg.copy(child = next).transformExpressionsUp {
+              case e: AggregateExpression if e == a =>
+                e.copy(aggregateFunction = sum.copy(child = attr))
+            }
+          case _ => agg
+        }
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1493,7 +1538,7 @@ object RapidsPipelinedExchangeUtils {
       if (folded.resolved && !folded.isStreaming) filterProbeBeforeOuterJoin(folded)
       else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
-      constrainFactPairs(semiPlan)
+      constrainFactPairs(projectRollupMeasure(semiPlan))
     } else {
       semiPlan
     }
