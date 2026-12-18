@@ -1387,14 +1387,17 @@ object GpuFilter extends ShimPredicateHelper {
 
   private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
-    withResource(boundCondition.project(cb)) { filterBatch =>
-      val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
-      // If  filter is a noop then return a None for the mask
-      if (allEntriesAreTrue(filterMask)) {
-        None
-      } else {
-        Some(filterMask.getBase.incRefCount())
-      }
+    boundCondition.exprTiers match {
+      case Seq(Seq(expr)) if passesNullChecks(expr, cb) => None
+      case _ =>
+        withResource(boundCondition.project(cb)) { filterBatch =>
+          val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+          if (allEntriesAreTrue(filterMask)) {
+            None
+          } else {
+            Some(filterMask.getBase.incRefCount())
+          }
+        }
     }
   }
 

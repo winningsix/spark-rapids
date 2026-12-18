@@ -1,0 +1,117 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.nvidia.spark.rapids
+
+import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, HostMemoryBuffer}
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import org.scalatest.funsuite.AnyFunSuite
+
+class ExactReductionSuite extends AnyFunSuite {
+  private def reduce(keys: Array[String], values: Array[Double]): Option[Array[Long]] = {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    require(keys.length == values.length)
+    withRetryNoSplit[Option[Array[Long]]] {
+      withResource(ColumnVector.fromStrings(keys: _*)) { key =>
+        withResource(ColumnVector.fromDoubles(values: _*)) { x =>
+          withResource(DeviceMemoryBuffer.allocate(16384L)) { scratch =>
+            Option(ExactReduction.kernel.get.reduce(Cuda.DEFAULT_STREAM.getStream,
+              scratch.getAddress, scratch.getLength, keys.length, Array(key.getOffsets.getAddress),
+              Array(key.getData.getAddress), Array(x.getData.getAddress)))
+          }
+        }
+      }
+    }
+  }
+
+  test("signed digit sums agree with an integer oracle across blocks and partial warps") {
+    val radix = 1L << 30
+    val keys = Array.tabulate(131089)(i => (65 + i % 13).toChar.toString)
+    val values = Array.tabulate(keys.length) { i =>
+      val v = i % 5 match {
+        case 0 => 2.0
+        case 1 => -1.0
+        case 2 => -0.5
+        case 3 => 0.25 + 1.0 / radix
+        case _ => -1.0 / (radix * radix)
+      }
+      if (i % 3 == 0) -v else v
+    }
+    val result = reduce(keys, values).get.grouped(6).map { row =>
+      val scaled = (BigInt(row(2)) * radix + row(3)) * radix + row(4)
+      assert((row(0) >>> 8) == 1L)
+      (row(0) & 255).toChar.toString -> (row(1), scaled)
+    }.toMap
+    val expected = keys.indices.groupBy(keys(_)).map { case (k, indices) =>
+      val scaled = indices.map(i => BigInt((values(i) * (radix * radix)).toLong)).sum
+      k -> (indices.size.toLong, scaled)
+    }
+    assert(result == expected)
+  }
+
+  test("unsupported groups and out-of-domain values request a full batch fallback") {
+    val many = Array.tabulate(33)(i => (65 + i).toChar.toString)
+    assert(reduce(many, Array.fill(many.length)(1.0)).isEmpty)
+    assert(reduce(Array("a", "bb"), Array(1.0, 2.0)).isEmpty)
+    Seq(Double.NaN, Double.NegativeInfinity, Math.scalb(1.0, -61), Math.scalb(1.0, 30))
+      .foreach(x => assert(reduce(Array("a", "a"), Array(1.0, x)).isEmpty))
+  }
+
+  test("bounded long key runs emit complete signed buffers or reject the whole input") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    def run(keys: Array[Long], x: Double, expected: Int): Unit = {
+      withRetryNoSplit[Unit] {
+        withResource(ColumnVector.fromLongs(keys: _*)) { k =>
+          withResource(ColumnVector.fromDoubles(Array.fill(keys.length)(x): _*)) { v =>
+            withResource(DeviceMemoryBuffer.allocate(8L)) { scratch =>
+              def launch(output: Long): Int =
+                ExactReduction.kernel.get.runs(Cuda.DEFAULT_STREAM.getStream,
+                  scratch.getAddress, keys.length, k.getData.getAddress, v.getData.getAddress,
+                  output, 32L)
+
+              val count = launch(0L)
+              if (count == 0) {
+                assert(expected == 0)
+              } else {
+                val bytes = 32L * 7 * 8
+                withResource(DeviceMemoryBuffer.allocate(bytes)) { out =>
+                  assert(launch(out.getAddress) == expected)
+                  withResource(HostMemoryBuffer.allocate(bytes)) { host =>
+                    host.copyFromDeviceBuffer(out)
+                    val actual = (0 until expected).map { row =>
+                      def field(i: Int): Long = host.getLong((i * 32L + row) * 8)
+                      val n = keys.count(_ == field(0)).toLong
+                      assert(n > 0 && n == field(1) && n == field(2))
+                      assert(field(3) == -n && field(4) == -n * (1L << 29) && field(5) == 0L)
+                      assert(java.lang.Double.longBitsToDouble(field(6)) == n * x)
+                      field(0)
+                    }
+                    if (expected > 0) assert(actual.toSet == keys.toSet)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    run(Array.fill(128)(-5L) ++ Array(0L, 1L, 1L), -1.5, 3)
+    run(Array(2L, 1L), -1.5, 0)
+    run(Array.fill(129)(4L), -1.5, 0)
+    run(Array(1L, 1L), Double.NaN, 0)
+  }
+}

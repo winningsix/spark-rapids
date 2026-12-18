@@ -1388,6 +1388,67 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Join the narrow key mapping to grouped measures before carrying string payloads
+  // through another exchange. Both joins remain inner, including duplicate matches.
+  private[sql] def deferWideLookup(plan: LogicalPlan): LogicalPlan = {
+    def connects(eq: EqualTo, left: LogicalPlan, right: LogicalPlan): Boolean =
+      eq.children.forall(_.isInstanceOf[Attribute]) &&
+        eq.references.intersect(left.outputSet).size == 1 &&
+        eq.references.intersect(right.outputSet).size == 1
+
+    def nullChecks(e: Expression): Boolean = e match {
+      case And(l, r) => nullChecks(l) && nullChecks(r)
+      case IsNotNull(_: Attribute) => true
+      case _ => false
+    }
+
+    def grouped(node: LogicalPlan, eq: EqualTo): Boolean = node match {
+      case a: Aggregate => a.groupingExpressions match {
+        case Seq(k: Attribute) => eq.references.contains(k)
+        case _ => false
+      }
+      case Project(Seq(Alias(k: Attribute, _), Alias(_: Attribute, _)),
+          Filter(_, a: Aggregate)) =>
+        a.groupingExpressions == Seq(k) && eq.references.contains(node.output.head)
+      case _ => false
+    }
+
+    // foldSelfMembership can leave a second copy of the same positive membership
+    // test on the mapping. The inner equality already enforces that test, including
+    // rejection of null keys. Only drop the exact same filtered aggregate.
+    def removeMembership(mapping: Project, measures: LogicalPlan, eq: EqualTo): Project =
+      (mapping.child, measures) match {
+        case (f @ Filter(And(InSubquery(Seq(k: Attribute), q), rest), _),
+            Project(Seq(Alias(key: Attribute, _), Alias(_: Attribute, _)),
+              having @ Filter(_, a: Aggregate)))
+            if eq.references.contains(k) && q.outerAttrs.isEmpty && q.joinCond.isEmpty &&
+              q.hint.isEmpty && q.plan == Project(Seq(key), having) && simpleSum(a) &&
+              nullChecks(rest) =>
+          mapping.copy(child = f.copy(condition = rest))
+        case _ => mapping
+      }
+
+    plan.transformUp {
+      case outer @ Join(Project(cols, inner @ Join(
+          dim @ Project(payload, Filter(checks, _: LogicalRelation)),
+          mapping @ Project(keys, Filter(_, _: LogicalRelation)), Inner,
+          Some(lookup: EqualTo), JoinHint.NONE)), measures, Inner,
+          Some(eq: EqualTo), JoinHint.NONE)
+          if cols.forall(_.isInstanceOf[Attribute]) && keys.forall(_.isInstanceOf[Attribute]) &&
+            payload.forall(_.isInstanceOf[Attribute]) && nullChecks(checks) &&
+            payload.exists(_.dataType.isInstanceOf[org.apache.spark.sql.types.StringType]) &&
+            !keys.exists(_.dataType.isInstanceOf[org.apache.spark.sql.types.StringType]) &&
+            inner.outputSet.intersect(measures.outputSet).isEmpty &&
+            connects(lookup, dim, mapping) && connects(eq, mapping, measures) &&
+            grouped(measures, eq) && outer.deterministic =>
+        val probe = removeMembership(mapping, measures, eq)
+        val joined = outer.copy(left = probe)
+        val needed = AttributeSet(outer.output) ++ lookup.references
+        val narrow = Project(joined.output.filter(needed.contains), joined)
+        Project(outer.output, inner.copy(right = narrow))
+    }
+  }
+
   private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.IsNull
     import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
@@ -1614,7 +1675,7 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val merged = FuseScalarAggregates(constrained)
+        val merged = FuseScalarAggregates(deferWideLookup(constrained))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
@@ -1732,6 +1793,49 @@ object RapidsPipelinedExchangeUtils {
           eldest: java.util.Map.Entry[String, Set[SparkPlan]]): Boolean = size() > 8
     }
 
+  // A large scan without a selective predicate can fill the streaming queue
+  // before its consumers are scheduled. Use regular shuffle blocks for these scans.
+  private[sql] def largeScanSource(node: SparkPlan, budget: Long): Boolean = node match {
+    case a: org.apache.spark.sql.execution.aggregate.HashAggregateExec
+        if a.groupingExpressions.nonEmpty && a.aggregateExpressions.exists(_.mode ==
+          org.apache.spark.sql.catalyst.expressions.aggregate.Complete) =>
+      largeScanSource(a.child, budget)
+    case ProjectExec(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+      largeScanSource(child, budget)
+    case FilterExec(cond, child) if countSelectiveConjuncts(cond) == 0 =>
+      largeScanSource(child, budget)
+    case scan: FileSourceScanExec =>
+      estimatedPlanBytes(scan) > budget
+    case _ => false
+  }
+
+  // Semi and anti joins only need existence. Repeated build keys in one
+  // scan task can be discarded before exchange, including repeated nulls.
+  private[sql] def compactMembershipBuilds(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.SortMergeJoinExec
+
+    plan.transformUp {
+      case j: SortMergeJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+          j.condition.isEmpty && j.right.output.size == 1 && j.rightKeys.size == 1 &&
+          j.rightKeys.head.semanticEquals(j.right.output.head) &&
+          isIntegralOrDateType(j.right.output.head.dataType) =>
+        j.right match {
+          case sort: SortExec => sort.child match {
+            case s @ ShuffleExchangeExec(_,
+                p @ ProjectExec(Seq(_: Attribute), FilterExec(_, _: FileSourceScanExec)),
+                ENSURE_REQUIREMENTS, _, _) =>
+              val keys = p.output
+              val local = HashAggregateExec(None, false, None, keys, Nil, Nil, 0, keys, p)
+              j.copy(right = sort.copy(child = s.copy(child = local)))
+            case _ => j
+          }
+          case _ => j
+        }
+    }
+  }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
@@ -1755,7 +1859,8 @@ object RapidsPipelinedExchangeUtils {
     val conf = cleaned.conf
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
-      val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(cleaned)
+      val local = compactMembershipBuilds(DisjointParquetAggregation(cleaned))
+      val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(local)
       val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
       val execIdOpt = org.apache.spark.SparkContext.getActive.flatMap(sc =>
         Option(sc.getLocalProperty(org.apache.spark.sql.execution.SQLExecution.EXECUTION_ID_KEY)))
@@ -1772,7 +1877,13 @@ object RapidsPipelinedExchangeUtils {
       val directByKey = mutable.HashMap.empty[Int, ShuffleExchangeExec]
       dedupScopes.foreach { scope =>
         scope.foreach {
-          case s: ShuffleExchangeExec => directByKey.put(s.pipelinedReuseKey, s)
+          case s: ShuffleExchangeExec =>
+            directByKey.put(s.pipelinedReuseKey, s)
+            val budget = com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager
+              .DEFAULT_MAX_OUTPUT_BUFFER_BYTES
+            if (s.outputPartitioning.numPartitions > 1 && largeScanSource(s.child, budget)) {
+              mustMaterializeCanon += s.canonicalized
+            }
           case _ =>
         }
       }
@@ -1797,10 +1908,12 @@ object RapidsPipelinedExchangeUtils {
             execReuseCanonCache.put(eid, snap)
           }
         }
-        tagExchangesForMaterialization(cleaned, snap)
+        tagExchangesForMaterialization(local, snap)
       }
+      local
+    } else {
+      cleaned
     }
-    cleaned
   }
 
   private val parquetColBoundsCache =

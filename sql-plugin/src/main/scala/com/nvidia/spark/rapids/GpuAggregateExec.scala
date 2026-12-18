@@ -449,6 +449,12 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
+  private[rapids] def exactPlan: Option[ExactPlan] = {
+    if (forceMerge || doSortAgg) None
+    else ExactReduction.plan(inputAttributes, groupingExpressions, aggregateExpressions,
+      conf, metrics)
+  }
+
   // a bound expression that is applied after the cuDF aggregate
   private val postStepBound =
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
@@ -770,11 +776,39 @@ object GpuAggFirstPassIterator {
       aggHelper: AggHelper,
       metrics: GpuHashAggregateMetrics
   ): Iterator[SpillableColumnarBatch] = {
-    val preprocessProjectIter = cbIter.map { cb =>
-      val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+    def regular(input: Iterator[ColumnarBatch]): Iterator[SpillableColumnarBatch] = {
+      val projected = input.map { cb =>
+        val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+      }
+      computeAggregateWithoutPreprocessAndClose(metrics, projected, aggHelper)
     }
-    computeAggregateWithoutPreprocessAndClose(metrics, preprocessProjectIter, aggHelper)
+
+    aggHelper.exactPlan match {
+      case None => regular(cbIter)
+      case Some(candidate) => cbIter.flatMap { cb =>
+        // For small inputs the fixed cost of returning the partial buffers dominates.
+        if (cb.numRows() < 64 * 1024) {
+          regular(Iterator.single(cb))
+        } else {
+          val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+          withResource(sb) { batch =>
+            val fused = NvtxIdWithMetrics(NvtxRegistry.COMPUTE_AGGREGATE,
+                metrics.computeAggTime, metrics.opTime) {
+              withRetryNoSplit(batch.incRefCount()) { attempt =>
+                withResource(attempt.getColumnarBatch())(candidate.compute)
+              }
+            }
+            fused match {
+              case Some(result) =>
+                metrics.numAggOps += 1
+                Iterator.single(result)
+              case None => regular(Iterator.single(batch.getColumnarBatch()))
+            }
+          }
+        }
+      }
+    }
   }
 }
 

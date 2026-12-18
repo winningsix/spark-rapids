@@ -54,6 +54,30 @@ import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
   val rapidsConf = new RapidsConf(Map.empty[String, String])
 
+  test("coalesce after a filter drops unused attributes before concatenation") {
+    withGpuSparkSession { spark =>
+      val child = spark.range(10).selectExpr("id", "id + 1 as k").queryExecution.executedPlan
+      val key = child.output.last
+      val filter = GpuFilterExec(GpuIsNotNull(key), child)()
+      val goal = TargetSize(1024)
+      val batch = GpuCoalesceBatches(filter, goal)
+      val rules = new GpuTransitionOverrides(spark)
+      val project = GpuProjectExec(List(child.output.head), batch)()
+      val optimized = rules.optimizeCoalesce(project)
+      assert(optimized.output == project.output)
+      optimized match {
+        case GpuCoalesceBatches(GpuProjectExec(_, _: GpuFilterExec, _), target) =>
+          assert(target == goal)
+        case other => fail(s"Unexpected plan: $other")
+      }
+      val computed = GpuProjectExec(List(GpuAlias(GpuIsNotNull(key), "valid")()), batch)()
+      assert(rules.optimizeCoalesce(computed).isInstanceOf[GpuProjectExec])
+      val single = GpuCoalesceBatches(filter, RequireSingleBatch)
+      assert(rules.optimizeCoalesce(project.withNewChildren(Seq(single)))
+        .isInstanceOf[GpuProjectExec])
+    }
+  }
+
   test("coalesce preserves child output ordering") {
     withGpuSparkSession { spark =>
       val child = spark.range(1000).sort("id").queryExecution.executedPlan

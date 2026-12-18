@@ -99,6 +99,36 @@ For memory comparisons record host spill volume from the executor logs
 alongside peak device memory. Pooled device allocations can obscure changes
 in the memory used by an individual shuffle.
 
+## Checking grouped joins on Spark 5
+
+For an inner equijoin between a key mapping and grouped measures, inspect
+whether the mapping joins to the measures before picking up string columns
+from a lookup table. The rule keeps duplicate matches. It can remove a
+positive membership check when the inner join enforces membership in the
+same filtered groups.
+
+With adaptive UCX pipelining, a grouped Parquet scan can apply HAVING before
+the shuffle. The driver checks all row groups of the local, unpartitioned
+input. Each group must have a known non-null integer key range disjoint
+from every other range. Missing statistics, null keys and overlapping
+ranges retain the original exchange. Inspect the final plan for a filter
+below the hash exchange and compare the exchange bytes. Include footer
+inspection in wall time.
+
+For semi and anti joins on a single integral or date key, the build
+side can discard duplicate keys within each scan partition before
+shuffling. Look for a key-only aggregate below the exchange. This
+requires a filtered scan projecting only the join key and a join
+without residual predicates. The probe side retains duplicate rows.
+
+Adaptive planning also compares estimated scan bytes with the default UCX
+output queue budget. It looks through attribute projections, null checks
+and complete local grouped aggregates. When the estimate exceeds that budget,
+a multi-partition exchange uses regular shuffle blocks. This heuristic avoids
+stalls when producers fill the streaming queue before readers can drain it.
+Check the final exchange mode and GPU idle intervals on both sides of
+the join. Scan size estimates can differ from actual shuffle bytes.
+
 ## Checking reduction order on Spark 5
 
 Set `spark.cudf.sql.optimizer.integralAccumulation.enabled=true` to test
@@ -112,8 +142,12 @@ Use the same settings for every query in a comparison.
   inputs, each has magnitude below 2^30, and each is an exact multiple of
   2^-60. The rule checks every input. GPU reductions read 32-bit digits
   and accumulate into 64-bit buffers. The rule recombines the three sums in
-  decimal arithmetic before conversion to double. Averages divide that
-  rounded sum by the count. A single CASE branch can use equality or
+  decimal arithmetic before conversion to double. For averages with absolute
+  value at least 1/64, the rule divides in decimal arithmetic first. At this
+  scale every rounding midpoint is an even integer in units of 2^-60. The
+  rule preserves exact even integers and maps values between them to the
+  intervening odd integer before rounding to double. Smaller averages still
+  divide the rounded sum by the count. A single CASE branch can use equality or
   a prefix test on columns and literals with supported double results.
 * For variance and standard deviation over byte, short, and integer columns,
   the rule subtracts the squared sum from the count times the sum of squares
@@ -122,11 +156,85 @@ Use the same settings for every query in a comparison.
 
 The rewrite skips filtered and distinct aggregates. It also preserves a
 single grouping key paired with a direct sum over a single input scan.
-This lets a membership subquery share the aggregation. It retains the original
-aggregate for groups that fail the checks, which costs extra work. Inspect
+This lets a membership subquery share the aggregation. For groups that fail
+the checks, the fallback average shares the double sum and non-null count
+with other aggregates on the same input. A zero count produces null. Inspect
 the final plan for the additional sums and counts. Compare the raw results
 across partition counts. A different floating-point reduction order can
 produce different low bits even when both runs print the same values.
+
+### Optional CUDA reduction for integer partials
+
+The experimental CUDA build fuses digit extraction, validation and partial
+summation for up to eight measures and up to four single-byte ASCII string
+keys. It also accepts ungrouped reductions. It uses a bounded 32-slot
+dictionary per input batch. A null, an unsupported key, a full dictionary
+with a new key or a value that fails the round-trip check sends the entire
+batch back to the regular aggregate. The partials retain the floating-point
+fallback sum in case another batch disqualifies the group. The host receives
+only the small set of partial buffers. The final merge and rounding are
+unchanged.
+
+For a complete exact sum grouped by a single long key, a validation
+pass counts runs of ascending keys on the device. Runs of up to 128 rows
+can emit aggregate buffers directly into aligned device columns. Unsorted
+keys, long runs, nulls, invalid digits or more than 512 MiB of output
+select the usual cuDF path. Both paths keep the existing final projection.
+
+For a local Linux CUDA 13 benchmark build, set `PLUGIN_JAR` to a private
+copy of the built plugin JAR and `JAVA_HOME` to the build JDK. From the
+repository root with the CUDA toolkit on the path, run
+
+```bash
+nvcc -std=c++17 -O3 -shared -Xcompiler -fPIC \
+  -gencode arch=compute_80,code=compute_80 -gencode arch=compute_120,code=sm_120 \
+  -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+  sql-plugin/src/main/cpp/ExactReduction.cu -o "$TMPDIR/libcudf_spark_exact.so"
+jar uf "$PLUGIN_JAR" -C "$TMPDIR" libcudf_spark_exact.so
+```
+
+Use an executable temporary directory. Builds without the embedded library
+use the normal GPU implementation. Run `ExactReductionSuite` with the
+augmented JAR on the test classpath on a GPU with compute capability 8.0
+or later. Check for canceled tests when the library is missing.
+
+### Optional packed Parquet pages for trusted benchmark data
+
+Use a separate, local benchmark JAR only with known-good Snappy input.
+The nvCOMP CUDA backend requires valid compressed streams. The decoder
+checks the declared expansion size, but a corrupt stream can cause
+undefined behavior before a decompressor status is available. Keep this
+library out of deployments that accept untrusted or unverified files.
+
+The hybrid reader can decode flat optional numeric and date columns in
+Snappy V1 data pages with a single all-defined run. Plain values and
+dictionary indexes with full 63-group literal runs and a possibly
+shorter tail are supported. The GPU checks every run header and
+dictionary index. Small UTF-8 dictionaries use host index expansion on
+x86-64 with BMI2. For one-byte entries the GPU replaces each index in
+place and writes the offsets directly. Other entries use a gather.
+A pair of string columns can share up to 64 MiB of index storage when
+at least one column has dictionaries averaging one byte per value.
+Unsupported layouts use the existing cuDF materializer. The original
+scan still selects row groups, applies output predicates and checks dates.
+
+For the Linux CUDA 13 build, set `NVCOMP_HOME` to the nvCOMP 5.3 installation
+with `include` and `lib64` directories. Use the same JDK, private JAR and
+temporary directory as in the reduction build above.
+
+```bash
+nvcc -std=c++17 -O3 -shared -Xcompiler -fPIC \
+  -gencode arch=compute_80,code=compute_80 -gencode arch=compute_120,code=sm_120 \
+  -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -I"$NVCOMP_HOME/include" \
+  sql-plugin/src/main/cpp/PackedPages.cu -L"$NVCOMP_HOME/lib64" -l:libnvcomp.so.5 \
+  -o "$TMPDIR/libpacked_pages_trusted.so"
+jar uf "$PLUGIN_JAR" -C "$TMPDIR" libpacked_pages_trusted.so
+```
+
+Include `$NVCOMP_HOME/lib64` in the executor and test process library
+paths. Run `PackedPagesSuite` with this JAR on a GPU with compute
+capability 8.0 or later. A standard JAR omits the optional library and
+keeps the regular hybrid reader.
 
 ## Validation on `4d8b67141`
 

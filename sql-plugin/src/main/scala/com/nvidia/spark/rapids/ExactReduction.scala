@@ -1,0 +1,218 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.nvidia.spark.rapids
+
+import java.io.IOException
+import java.nio.file.{Files, StandardCopyOption}
+
+import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, DType}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids._
+import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuBasicSum, GpuCount}
+import org.apache.spark.sql.types._
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
+
+private[rapids] class ExactReduction {
+  @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
+      output: Long, stride: Long): Int
+  @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
+      offsets: Array[Long], chars: Array[Long], terms: Array[Long]): Array[Long]
+}
+
+private[rapids] object ExactReduction {
+  // The experimental build embeds the kernel. Other builds keep the cuDF path.
+  private[rapids] lazy val kernel: Option[ExactReduction] = try {
+    Option(getClass.getResourceAsStream("/libcudf_spark_exact.so")).map { in =>
+      withResource(in) { source =>
+        val lib = Files.createTempFile("cudf-spark-exact", ".so")
+        try {
+          Files.copy(source, lib, StandardCopyOption.REPLACE_EXISTING)
+          System.load(lib.toString)
+          new ExactReduction
+        } finally {
+          Files.deleteIfExists(lib)
+        }
+      }
+    }
+  } catch {
+    case _: IOException | _: UnsatisfiedLinkError => None
+  }
+
+  // Match the complete IntegralAccumulation partial state, including the round-trip
+  // guard, the fallback sum and the overflow mode of each integer digit.
+  private[rapids] val FieldsPerTerm = 6
+  private val MaxTerms = 8
+  private val MaxKeys = 4
+  private lazy val factor = GpuLiteral((1L << 30).toDouble)
+  private def casts(expr: Expression, e: Expression, t: DataType): Boolean = expr match {
+    case c: GpuCast => c.child == e && c.dataType == t && (t == DoubleType || !c.ansiMode)
+    case _ => false
+  }
+
+  private def remainder(e: Expression, x: Expression, d: Expression): Boolean = e match {
+    case GpuMultiply(sub: GpuSubtractBase, scale, _) =>
+      scale == factor && sub.left == x && casts(sub.right, d, DoubleType)
+    case _ => false
+  }
+
+  private def valid(e: Expression, x: Expression, low: GpuCast): Boolean = e match {
+    case GpuIf(GpuAnd(GpuLessThan(GpuAbs(v, _), scale), GpuEqualTo(r, c)),
+        GpuLiteral(1, IntegerType), GpuLiteral(null, IntegerType)) =>
+      v == x && scale == factor && r == low.child && casts(c, low, DoubleType)
+    case _ => false
+  }
+
+  private def measure(group: Seq[GpuAggregateExpression]): Option[Expression] =
+    group.map(_.aggregateFunction) match {
+      case Seq(GpuCount(Seq(x), _), GpuCount(Seq(test), _),
+          GpuBasicSum(h: GpuCast, LongType, false), GpuBasicSum(m: GpuCast, LongType, false),
+          GpuBasicSum(l: GpuCast, LongType, false), GpuBasicSum(s, DoubleType, _))
+          if x == s && x.deterministic && x.dataType == DoubleType &&
+            casts(h, x, IntegerType) && casts(m, m.child, IntegerType) &&
+            casts(l, l.child, IntegerType) && remainder(m.child, x, h) &&
+            remainder(l.child, m.child, m) && valid(test, x, l) => Some(x)
+      case _ => None
+    }
+
+  def plan(input: Seq[Attribute], keys: Seq[NamedExpression],
+      aggs: Seq[GpuAggregateExpression], conf: SQLConf,
+      metrics: Map[String, GpuMetric]): Option[ExactPlan] = {
+    // Complete mode still needs one buffer per group before its final projection.
+    val ordered = keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
+      keys.head.dataType == LongType && aggs.size == FieldsPerTerm &&
+      aggs.forall(a => a.mode == Complete && !a.isDistinct && a.filter.isEmpty)
+    if (ordered) {
+      measure(aggs).flatMap { e =>
+        kernel.filter(_ => Cuda.getComputeCapabilityMajor >= 8).map { k =>
+          val terms = GpuBindReferences.bindGpuReferencesTiered(keys :+ e, input, conf, metrics)
+          new ExactPlan(k, keys.size, terms, aggs.size)
+        }
+      }
+    } else if (keys.size > MaxKeys || !keys.forall(k =>
+        k.isInstanceOf[Attribute] && k.dataType == StringType) ||
+        aggs.size < FieldsPerTerm || aggs.size > MaxTerms * FieldsPerTerm + 1 ||
+        !aggs.forall(a => a.mode == Partial && !a.isDistinct && a.filter.isEmpty)) {
+      None
+    } else {
+      val count = aggs.last.aggregateFunction match {
+        case GpuCount(Seq(l: GpuLiteral), _) => l.value != null
+        case _ => false
+      }
+      val groups = if (count) aggs.dropRight(1) else aggs
+      val xs = groups.grouped(FieldsPerTerm).map(measure).toList
+      if (xs.forall(_.isDefined) && kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8) {
+        kernel.map { k =>
+          val terms = GpuBindReferences.bindGpuReferencesTiered(
+            keys ++ xs.flatten, input, conf, metrics)
+          new ExactPlan(k, keys.size, terms, aggs.size)
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+// The fast path returns post-update buffers. Any null, unsupported dictionary key,
+// excessive cardinality or inexact digit takes the original cuDF path for this batch.
+private[rapids] class ExactPlan(kernel: ExactReduction, keys: Int,
+    terms: GpuTieredProject, nAgg: Int) {
+  private val ScratchBytes = 16 * 1024L // bounded by the native result size assertion
+
+  // Each output column starts on a 256-byte boundary. Bound the speculative allocation
+  // for high-cardinality input, where the existing retryable cuDF path is preferable.
+  private val RunColumns = 1 + ExactReduction.FieldsPerTerm
+  private val MaxRunBytes = 512L * 1024 * 1024
+  private val Alignment = 32L
+
+  private def sorted(cols: Array[ColumnVector], n: Int): Option[SpillableColumnarBatch] = {
+    withResource(DeviceMemoryBuffer.allocate(8L)) { scratch =>
+      def run(out: Long, stride: Long): Int = kernel.runs(Cuda.DEFAULT_STREAM.getStream,
+        scratch.getAddress, n, cols(0).getData.getAddress,
+        cols(1).getData.getAddress, out, stride)
+      val rows = run(0L, 0L)
+      val stride = (rows + Alignment - 1) / Alignment * Alignment
+      val bytes = stride * RunColumns * java.lang.Long.BYTES
+      if (rows <= 0 || bytes > MaxRunBytes) {
+        None
+      } else {
+        withResource(DeviceMemoryBuffer.allocate(bytes)) { buffer =>
+          if (run(buffer.getAddress, stride) != rows) {
+            None
+          } else {
+            val result = (0 until RunColumns).toArray.safeMap[SparkColumnVector] { i =>
+              val dtype = if (i == 6) DType.FLOAT64 else DType.INT64
+              val col = closeOnExcept(buffer.slice(i * stride * 8, rows.toLong * 8)) { data =>
+                new ColumnVector(dtype, rows, java.util.Optional.of(Long.box(0L)),
+                  data, null, null)
+              }
+              GpuColumnVector.from(col, if (i == 6) DoubleType else LongType)
+            }
+            Some(SpillableColumnarBatch(new ColumnarBatch(result, rows),
+              SpillPriorities.ACTIVE_BATCHING_PRIORITY))
+          }
+        }
+      }
+    }
+  }
+
+  def compute(cb: ColumnarBatch): Option[SpillableColumnarBatch] = {
+    withResource(terms.project(cb)) { batch =>
+      val cols = GpuColumnVector.extractColumns(batch).map(_.getBase)
+      if (cols.exists(_.getNullCount != 0) || cols.take(keys).exists(_.getData == null)) {
+        None
+      } else if (keys == 1 && cols.head.getType == DType.INT64) {
+        sorted(cols, batch.numRows())
+      } else {
+        val data = withResource(DeviceMemoryBuffer.allocate(ScratchBytes)) { scratch =>
+          kernel.reduce(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, scratch.getLength,
+            batch.numRows(), cols.take(keys).map(_.getOffsets.getAddress),
+            cols.take(keys).map(_.getData.getAddress), cols.drop(keys).map(_.getData.getAddress))
+        }
+        Option(data).map { packed =>
+          // One key and count per group, then three digit sums and a binary64 sum per term.
+          val rows = packed.grouped(2 + 4 * (cols.length - keys)).toArray
+          val result = (0 until keys + nAgg).toArray.safeMap[SparkColumnVector] { i =>
+            if (i < keys) {
+              val shift = 8 * (keys - i - 1)
+              val names = rows.map(r => ((r(0) >>> shift) & 255).toChar.toString)
+              GpuColumnVector.from(ColumnVector.fromStrings(names: _*), StringType)
+            } else {
+              val index = i - keys
+              val pos = 2 + index / ExactReduction.FieldsPerTerm * 4
+              index % ExactReduction.FieldsPerTerm match {
+                case 0 | 1 => GpuColumnVector.from(ColumnVector.fromLongs(
+                  rows.map(_(1)): _*), LongType)
+                case 5 => GpuColumnVector.from(ColumnVector.fromDoubles(
+                  rows.map(r => java.lang.Double.longBitsToDouble(r(pos + 3))): _*), DoubleType)
+                case d => GpuColumnVector.from(ColumnVector.fromLongs(
+                  rows.map(_(pos + d - 2)): _*), LongType)
+              }
+            }
+          }
+          SpillableColumnarBatch(new ColumnarBatch(result, rows.length),
+            SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+      }
+    }
+  }
+}

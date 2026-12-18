@@ -63,6 +63,18 @@ class HybridScanEligibilitySuite extends AnyFunSuite {
       useFieldId, ignoreCorruptFiles, decryptionConfigured, dateRebaseMode, int96RebaseMode).isEmpty
   }
 
+  test("only conjunctive non-null checks can skip a null-free output mask") {
+    def canSkip(filters: Filter*): Boolean =
+      new HybridScanFilters(flatSchema, true, filters.toArray).onlyNullChecks
+
+    val valid = IsNotNull("int_col")
+    assert(canSkip(valid, IsNotNull("string_col")))
+    assert(!canSkip())
+    assert(!canSkip(IsNull("int_col")))
+    assert(!canSkip(valid, GreaterThan("int_col", 0)))
+    assert(!canSkip(Or(IsNull("int_col"), EqualTo("int_col", 0))))
+  }
+
   test("a filtered read of a flat schema is eligible") {
     assert(isEligible())
   }
