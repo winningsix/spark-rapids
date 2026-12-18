@@ -30,8 +30,9 @@ import org.apache.spark.SparkConf
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{And, GreaterThan, InSubquery, IsNotNull, ListQuery, Literal, Not}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
+import org.apache.spark.sql.catalyst.expressions.{And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -211,6 +212,66 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val plan = df.queryExecution.executedPlan
         assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.nonEmpty, plan)
         assert(rows.toList == (32L until 96L).map(id => Row(id, id)).toList)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Filter unmatched probe rows before shuffling on the outer join keys") {
+    val dir = Files.createTempDirectory(tmpRoot, "unmatched")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "1m")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, rows: String): DataFrame = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(2).write.parquet(path)
+          spark.read.parquet(path)
+        }
+        val probe = input("probe",
+          "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7) AS t(id,i,d)")
+        val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
+        val dim = input("dim", "(7), (7), (8), (NULL) AS t(day)")
+        val expected = probe.join(build, probe("id") === build("k") &&
+          probe("i") === build("j"), "left_outer").where("k IS NULL")
+          .select("id", "d").join(dim, probe("d") === dim("day"), "left_semi")
+          .collect().toList.sortBy(_.toString)
+        assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val left = probe.queryExecution.analyzed
+        val right = build.queryExecution.analyzed
+        val dates = dim.queryExecution.analyzed
+        val Seq(id, item, date) = left.output
+        val Seq(key, other) = right.output
+        val outer = Join(left, right, LeftOuter,
+          Some(And(EqualTo(id, key), EqualTo(item, other))), JoinHint.NONE)
+        val project = Project(Seq(id, date), Filter(IsNull(key), outer))
+        val semi = Join(project, dates, LeftSemi,
+          Some(EqualTo(date, dates.output.head)), JoinHint.NONE)
+        val rewritten = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(semi)
+        assert(rewritten.output == semi.output)
+        assert(rewritten.collect { case j: Join => j.joinType } == Seq(LeftOuter, LeftSemi))
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(rewritten) == rewritten)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        val df = org.apache.spark.sql.classic.Dataset.ofRows(session, rewritten)
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftOuter => j
+        }.nonEmpty, plan)
+        Seq(outer.copy(condition = Some(EqualNullSafe(id, key))),
+          outer.copy(condition = Some(EqualTo(item, other)))).foreach { unsafe =>
+          val keep = semi.copy(left = project.copy(child = Filter(IsNull(key), unsafe)))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
+        }
+        val withBuild = project.copy(projectList = Seq(id, date, other))
+        val buildKey = semi.copy(left = withBuild,
+          condition = Some(EqualTo(other, dates.output.head)))
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(buildKey) == buildKey)
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(semi) == semi)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
