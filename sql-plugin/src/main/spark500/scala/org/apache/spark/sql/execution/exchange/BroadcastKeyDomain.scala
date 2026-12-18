@@ -134,6 +134,16 @@ private[sql] object BroadcastKeyDomain {
       if (split == 0) left.ranges else left.ranges ++ right.ranges
   }
 
+  // Different partitions may extend the same run from either end. Check
+  // ordering before adding or subtracting one at signed key boundaries.
+  private final class Run(var low: Long, var high: Long) {
+    def include(v: Long): Boolean = {
+      if (v < low && v + 1 == low) low = v
+      if (v > high && v - 1 == high) high = v
+      low <= v && v <= high
+    }
+  }
+
   def apply(col: ColumnVector, rows: Int): BroadcastKeyDomain = {
     def value(i: Int): Long = col.dataType() match {
       case ByteType => col.getByte(i).toLong
@@ -152,9 +162,7 @@ private[sql] object BroadcastKeyDomain {
     // Clustered input can have many distinct keys but very few contiguous
     // runs. Save those runs during the first pass, even if partitions arrive
     // out of order. Stop tracking as soon as the scan budget is exhausted.
-    val runs = mutable.ArrayBuffer.empty[(Long, Long)]
-    var start = 0L
-    var end = 0L
+    val runs = mutable.ArrayBuffer.empty[Run]
     def visit(f: Long => Unit): Unit = {
       var i = 0
       while (i < rows) {
@@ -163,23 +171,12 @@ private[sql] object BroadcastKeyDomain {
       }
     }
     visit { v =>
-      if (runs.size < MaxScanRanges) {
-        if (count == 0) {
-          start = v
-          end = v
-        } else if (v < start && v + 1 == start) {
-          start = v
-        } else if (v > end && v - 1 == end) {
-          end = v
-        } else if (v < start || v > end) {
-          // A partition can revisit a completed run. Count the match below
-          // without spending another scan range on keys already covered.
-          if (!runs.exists { case (low, high) => v >= low && v <= high }) {
-            runs += ((start, end))
-            start = v
-            end = v
-          }
-        }
+      if (runs.size <= MaxScanRanges) {
+        // Try the most recent run first for sorted input. A ninth disjoint
+        // run tells the second pass to use Bloom prefixes instead.
+        var i = runs.size - 1
+        while (i >= 0 && !runs(i).include(v)) i -= 1
+        if (i < 0) runs += new Run(v, v)
       }
       count += 1
       if (v < lo) {
@@ -205,12 +202,12 @@ private[sql] object BroadcastKeyDomain {
       val keys = distinct.toArray
       java.util.Arrays.sort(keys)
       compactRanges(keys.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
-    } else if (runs.size < MaxScanRanges) {
+    } else if (runs.size <= MaxScanRanges) {
       // Partitions may repeat or overlap a previous run. Merge their union
       // before ranking gaps, retaining the outer endpoint for nested runs.
       // These intervals only prune scans and never imply join uniqueness.
-      runs += ((start, end))
-      val merged = runs.sortBy(_._1).foldLeft(Vector.empty[(Long, Long)]) {
+      val sorted = runs.map(r => (r.low, r.high)).sortBy(_._1)
+      val merged = sorted.foldLeft(Vector.empty[(Long, Long)]) {
         case (acc, (low, high)) if acc.nonEmpty && low <= acc.last._2 =>
           acc.init :+ (acc.last._1, math.max(acc.last._2, high))
         case (acc, run) => acc :+ run
