@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, If, In, InSet, IsNotNull, IsNull, Literal, Multiply, Not, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -51,7 +51,11 @@ private[sql] object PreJoinPartialAggregate {
   // throw or depend on row order when evaluated on an unmatched probe row.
   private def safeFilter(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
-    case _: BinaryComparison | _: IsNull | _: IsNotNull | _: And | _: Or =>
+    // Catalyst converts longer literal lists to InSet. Leave membership
+    // evaluation (including nulls and negation) to the original predicate.
+    case In(value, list) => safeFilter(value) && list.forall(_.isInstanceOf[Literal])
+    case in: InSet => safeFilter(in.child)
+    case _: Not | _: BinaryComparison | _: IsNull | _: IsNotNull | _: And | _: Or =>
       e.children.forall(safeFilter)
     case _ => false
   }

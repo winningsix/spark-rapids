@@ -290,6 +290,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount),
             |sum(v * (v - 1)), max(v + 1), sum(units * v), sum(coalesce(units, 1)),
             |sum(CASE WHEN v > 18000 THEN v ELSE 0 END), count(if(v < 50, v, null)),
+            |sum(v) FILTER (WHERE units IN (1, 3, 5, NULL)),
+            |count(*) FILTER (WHERE units NOT IN (1,2,3,4,5,6,7,8,9,10,11)),
             |sum(v) FILTER (WHERE v > 19000), count(*) FILTER (WHERE v <= 100)
             |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)
         val expected = query.collect().toSet

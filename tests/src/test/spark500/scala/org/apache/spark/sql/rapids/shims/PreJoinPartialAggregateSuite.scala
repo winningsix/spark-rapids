@@ -74,6 +74,11 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val moved = PreJoinPartialAggregate(filtered)
       assert(!moved.fastEquals(filtered), filtered.treeString)
       assert(moved.executeCollect().toSet == filtered.executeCollect().toSet)
+      val lists = query("sum(v) FILTER (WHERE v IN (1, 3, NULL)), " +
+        "count(*) FILTER (WHERE v NOT IN (1,2,3,4,5,6,7,8,9,10,11))")
+      val selected = PreJoinPartialAggregate(lists)
+      assert(!selected.fastEquals(lists), lists.treeString)
+      assert(selected.executeCollect().toSet == lists.executeCollect().toSet)
       val defaults = query("sum(coalesce(if(v > 3, v, null), fk, 0))")
       val filled = PreJoinPartialAggregate(defaults)
       assert(!filled.fastEquals(defaults), defaults.treeString)
@@ -89,6 +94,8 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
         query("sum(CASE WHEN pk > 1 THEN v ELSE 0 END)"),
         query("count(if(v > 5, 10 DIV v, null))"),
+        query("sum(v) FILTER (WHERE v IN (1, pk))"),
+        query("sum(v) FILTER (WHERE (10 DIV v) NOT IN (1, 2))"),
         query("sum(v) FILTER (WHERE pk > 2)"),
         query("sum(v) FILTER (WHERE 10 DIV v > 2)"),
         query("sum(CAST(v AS DOUBLE))")).foreach {
