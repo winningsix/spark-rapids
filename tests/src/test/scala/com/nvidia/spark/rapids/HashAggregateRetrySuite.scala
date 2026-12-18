@@ -107,6 +107,73 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("grouped decimal merges recheck bounds and overflow markers for every batch") {
+    import java.math.BigInteger
+
+    import ai.rapids.cudf.ColumnVector
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.ExprId
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Final
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.{BooleanType, DecimalType}
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", DecimalType(28, 2))()
+    val dt = DecimalType(38, 2)
+    val sum = GpuDecimal128Sum(value, dt, failOnErrorOverride = false,
+      forceWindowSumToNotBeReplaced = false)
+    val agg = GpuAggregateExpression(sum, Final, isDistinct = false, None, ExprId(42))
+    val attrs = key +: sum.aggBufferAttributes
+    val helper = new AggHelper(attrs, Seq(key), Seq(agg),
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    val metrics = mock[GpuHashAggregateMetrics]
+    when(metrics.computeAggTime).thenReturn(NoopMetric)
+    when(metrics.opTime).thenReturn(NoopMetric)
+    when(metrics.numAggOps).thenReturn(NoopMetric)
+
+    val n = 65536
+    val limit = BigInteger.TEN.pow(28)
+    val max = limit.subtract(BigInteger.ONE)
+    withResource(ColumnVector.fromInts(Array.tabulate(n)(_ % 2): _*)) { keys =>
+      withResource(ColumnVector.fromBooleans(Array.tabulate(n)(_ % 4 != 0): _*)) { empty =>
+        Seq(max, limit, null, limit.negate(), max.negate()).foreach { x =>
+          val amounts = Array.tabulate(n)(i => if (i % 4 == 0) x else BigInteger.ZERO)
+          withResource(ColumnVector.decimalFromBigInt(-2, amounts: _*)) { values =>
+            withResource(new Table(keys, values, empty)) { table =>
+              def batch = GpuColumnVector.from(table, Array[DataType](IntegerType, dt, BooleanType))
+              val (selected, input) = helper.prepareMerge(batch)
+              withResource(input) { _ =>
+                val direct = x != null && x.abs() == max
+                assert(selected.cudfAggregates.size == (if (direct) 2 else 6))
+              }
+              val merged = GpuAggFirstPassIterator(Iterator.single(batch), helper, metrics)
+              withResource(merged.next()) { result =>
+                withResource(result.getColumnarBatch()) { cb =>
+                  assert(cb.numRows() == 2)
+                  withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                    for (i <- 0 until cb.numRows()) {
+                      val allEmpty = cols(0).getInt(i) == 1
+                      assert(cols(2).getBoolean(i) == allEmpty)
+                      if (!allEmpty && x == null) {
+                        assert(cols(1).isNull(i))
+                      } else {
+                        val expected = if (allEmpty) BigInteger.ZERO
+                          else x.multiply(BigInteger.valueOf(n / 4))
+                        assert(cols(1).getBigDecimal(i).unscaledValue == expected)
+                      }
+                    }
+                  }
+                }
+              }
+              assert(!merged.hasNext)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("identity aggregate post-processing transfers the spillable without materializing it") {
     val key = AttributeReference("key", LongType)()
     val helper = new AggHelper(Seq(key), Seq(key), Seq.empty,

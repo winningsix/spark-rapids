@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuDecimal128Sum}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuBasicDecimalSum, GpuDecimal128Sum}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -449,6 +449,58 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
+  // Merge inputs are partial sums, so their original input precision no longer
+  // bounds them. Only inspect a single grouped sum in Spark buffer order.
+  private val maxPartialPrecision = DecimalType.MAX_PRECISION - 10
+  private[rapids] lazy val decimalMerge: Option[GpuDecimal128Sum] = aggregateExpressions match {
+    case Seq(a) if groupingAttributes.nonEmpty && (forceMerge ||
+        ((a.mode == Final || a.mode == PartialMerge) &&
+          groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          inputAttributes == aggBufferAttributes)) =>
+      a.aggregateFunction match {
+        case sum: GpuDecimal128Sum if sum.dt.precision == DecimalType.MAX_PRECISION &&
+            sum.dt.scale <= maxPartialPrecision => Some(sum)
+        case _ => None
+      }
+    case _ => None
+  }
+
+  private lazy val boundedMergeHelper = {
+    val original = decimalMerge.get
+    val direct = new GpuBasicDecimalSum(original.child, original.dt,
+        original.failOnErrorOverride) {
+      override lazy val preMerge: Seq[Expression] = this.aggBufferAttributes
+      override lazy val mergeAggregates: Seq[CudfAggregate] = Seq(mergeSum, mergeIsEmpty)
+      override lazy val postMerge: Seq[Expression] = postMergeAttr
+    }
+    val agg = aggregateExpressions.head.copy(origAggregateFunction = direct)
+    new AggHelper(inputAttributes, groupingExpressions, Seq(agg),
+      forceMerge = true, conf, doSortAgg, metrics)
+  }
+
+  // Int.MaxValue rows need at most ten extra digits, even if every value has
+  // the same sign. The proof covers retry splits and their recombination, but
+  // must be repeated on each subsequent merge. Null sums signal prior overflow.
+  private[rapids] def prepareMerge(cb: ColumnarBatch): (AggHelper, ColumnarBatch) = {
+    // Avoid a device synchronization for small batches.
+    if (cb.numRows() < 64 * 1024 || decimalMerge.isEmpty) {
+      (this, cb)
+    } else {
+      val input = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      withRetryNoSplit(input) { attempt =>
+        closeOnExcept(attempt.getColumnarBatch()) { batch =>
+          val values = batch.column(groupingOrdinals.length).asInstanceOf[GpuColumnVector]
+          val limit = DecimalType(maxPartialPrecision, decimalMerge.get.dt.scale)
+          val bounded = !values.hasNull &&
+            withResource(DecimalUtil.outOfBounds(values.getBase, limit)) { bad =>
+              withResource(bad.any())(flag => flag.isValid && !flag.getBoolean)
+            }
+          (if (bounded) boundedMergeHelper else this, batch)
+        }
+      }
+    }
+  }
+
   private[rapids] def exactPlan: Option[ExactPlan] = {
     if (forceMerge || doSortAgg) None
     else ExactReduction.plan(inputAttributes, groupingExpressions, aggregateExpressions,
@@ -682,15 +734,16 @@ object GpuAggregateIterator extends Logging {
       // in some cases casting and in others creating a struct (MERGE_M2 for instance,
       // requires a struct)
       // OOM retry happens within the projection in preProcess
-      val preProcessed = helper.preProcess(inputBatch, metrics)
+      val (selected, batch) = helper.prepareMerge(inputBatch)
+      val preProcessed = selected.preProcess(batch, metrics)
 
       // 2) perform the aggregation
       // OOM retry means we could get a list of batches
-      val aggregatedSpillable = aggregate(helper, preProcessed, metrics)
+      val aggregatedSpillable = aggregate(selected, preProcessed, metrics)
 
       // 3) a post-processing step required in some scenarios, casting or picking
       // apart a struct
-      helper.postProcess(aggregatedSpillable, metrics)
+      selected.postProcess(aggregatedSpillable, metrics)
     }
   }
 
@@ -776,15 +829,21 @@ object GpuAggFirstPassIterator {
       aggHelper: AggHelper,
       metrics: GpuHashAggregateMetrics
   ): Iterator[SpillableColumnarBatch] = {
-    def regular(input: Iterator[ColumnarBatch]): Iterator[SpillableColumnarBatch] = {
+    def regular(input: Iterator[ColumnarBatch],
+        helper: AggHelper = aggHelper): Iterator[SpillableColumnarBatch] = {
       val projected = input.map { cb =>
         val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-        aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+        helper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
       }
-      computeAggregateWithoutPreprocessAndClose(metrics, projected, aggHelper)
+      computeAggregateWithoutPreprocessAndClose(metrics, projected, helper)
     }
 
     aggHelper.exactPlan match {
+      case None if aggHelper.decimalMerge.isDefined =>
+        cbIter.flatMap { cb =>
+          val (selected, batch) = aggHelper.prepareMerge(cb)
+          regular(Iterator.single(batch), selected)
+        }
       case None => regular(cbIter)
       case Some(candidate) => cbIter.flatMap { cb =>
         // For small inputs the fixed cost of returning the partial buffers dominates.
