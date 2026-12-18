@@ -1891,12 +1891,40 @@ object RapidsPipelinedExchangeUtils {
   private val MAX_DENSE_DOMAIN_VALUES: Int = 4096
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
 
+  private final case class LabelSplit(lastLowKey: Long, low: Int, high: Int)
+
+  // Called only after proving that the keys form a dense, duplicate-free range.
+  // Broadcast rows need not be sorted. Check every label in key order.
+  private def labelSplit(
+      cb: org.apache.spark.sql.vectorized.ColumnarBatch,
+      minKey: Long): Option[LabelSplit] = {
+    val keys = cb.column(0)
+    val labels = cb.column(1)
+    if (labels.hasNull) {
+      None
+    } else {
+      val values = new Array[Int](cb.numRows())
+      var i = 0
+      while (i < values.length) {
+        values((keys.getLong(i) - minKey).toInt) = labels.getInt(i)
+        i += 1
+      }
+      val boundary = values.indexWhere(_ != values.head)
+      if (boundary > 0 && values.indexWhere(_ != values.last, boundary) == -1) {
+        Some(LabelSplit(minKey + (boundary - 1), values.head, values.last))
+      } else {
+        None
+      }
+    }
+  }
+
   private final case class BroadcastKeyDomain(
       nonNullCount: Int,
       minLong: Long,
       maxLong: Long,
       exactSmallValues: Option[Seq[Long]],
-      isDenseRange: Boolean = false)
+      isDenseRange: Boolean = false,
+      labels: Option[LabelSplit] = None)
 
   private final case class BroadcastKeyConstraint(
       bcKeyId: (Int, Int),
@@ -2106,7 +2134,14 @@ object RapidsPipelinedExchangeUtils {
                       keepSmall &&
                       hi >= lo &&
                       (hi - lo + 1L) == smallSet.size.toLong
-                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, isDenseRange = dense)
+                    val labels = if (dense && colOrdinal == 0 && dt == LongType &&
+                        rows == nonNull && rows == smallSet.size && cb.numCols() == 2 &&
+                        cb.column(1).dataType() == IntegerType) {
+                      labelSplit(cb, lo)
+                    } else {
+                      None
+                    }
+                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, dense, labels)
                   }
                 }
                 broadcastDomainCache.synchronized {
@@ -2382,12 +2417,31 @@ object RapidsPipelinedExchangeUtils {
             }
           case _ => false
         }
-        if (redundant) {
-          newLeft
-        } else if ((newLeft eq bhj.left) && (newRight eq bhj.right)) {
-          bhj
-        } else {
-          bhj.copy(left = newLeft, right = newRight)
+        def unchangedJoin: SparkPlan = {
+          if ((newLeft eq bhj.left) && (newRight eq bhj.right)) bhj
+          else bhj.copy(left = newLeft, right = newRight)
+        }
+        if (redundant) newLeft else (streamKeys, buildKeys, buildPlan.output) match {
+          case (Seq(key: Attribute), Seq(bk: Attribute), Seq(id, label))
+              if bhj.joinType == Inner && bhj.buildSide == BuildRight &&
+                !bhj.isSkewJoin && bhj.condition.isEmpty && bk.semanticEquals(id) &&
+                key.dataType == LongType && label.dataType == IntegerType =>
+            val projected = for {
+              c <- newConstraints.headOption
+              split <- c.domain.labels
+              if enforcesDomain(newLeft, key, c.domain)
+            } yield {
+              // A range check and one comparison now produce the entire build row.
+              val value = org.apache.spark.sql.catalyst.expressions.If(
+                LessThanOrEqual(key, Literal(split.lastLowKey)),
+                Literal(split.low), Literal(split.high))
+              ProjectExec(newLeft.output ++ Seq(
+                Alias(key, id.name)(id.exprId, id.qualifier, Some(id.metadata)),
+                Alias(value, label.name)(label.exprId, label.qualifier, Some(label.metadata))),
+                newLeft)
+            }
+            projected.getOrElse(unchangedJoin)
+          case _ => unchangedJoin
         }
       case shj: ShuffledHashJoinExec =>
         val propagated = shj.joinType match {

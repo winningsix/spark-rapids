@@ -382,6 +382,46 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("A two-range broadcast label requires every assignment and unique dense keys") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-labels")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("probe").toString
+        spark.range(-40, 40).selectExpr("if(id = 36, null, id) AS probe").write.parquet(path)
+        val labels = "if(k <= -7, 27, -4)"
+        def check(name: String, value: String, elide: Boolean, size: Int = 64,
+            condition: String = "true", residual: String = ""): Unit = {
+          val build = dir.resolve(name).toString
+          spark.range(size).selectExpr("31 - (id % 64) AS k").filter(condition)
+            .selectExpr("k", s"$value AS label").repartition(2).write.parquet(build)
+          def query(): DataFrame = spark.sql(
+            s"""SELECT /*+ BROADCAST(b) */ p.probe, b.k, b.label
+               |FROM parquet.`$path` p JOIN parquet.`$build` b
+               |ON p.probe = b.k $residual""".stripMargin)
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = query().collect().toList.sortBy(_.getLong(0))
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val df = query()
+          assert(df.collect().toList.sortBy(_.getLong(0)) == expected, name)
+          val plan = df.queryExecution.executedPlan
+          val joins = collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }
+          assert(joins.isEmpty == elide, s"$name:\n$plan")
+          assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        }
+        check("split", labels, elide = true)
+        check("duplicate", labels, elide = false, size = 65)
+        check("gap", labels, elide = false, condition = "k <> 3")
+        check("outlier", s"if(k = 4, 27, $labels)", elide = false)
+        check("missing", s"if(k = 4, null, $labels)", elide = false)
+        check("residual", labels, elide = false, residual = "AND p.probe < b.label")
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A dense broadcast filter cannot replace build columns or a residual condition") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-payload")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
