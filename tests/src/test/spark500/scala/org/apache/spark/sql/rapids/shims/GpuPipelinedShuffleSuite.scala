@@ -590,6 +590,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(Seq(far, far - 1, -far, -far + 1, 262144L), split = true, size = 6000)
   }
 
+  test("Hybrid scan prunes between long runs with multiple interior outliers") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    checkHybridPruning(edges, split = true, size = 6000)
+  }
+
   private def checkHybridPruning(
       edges: Seq[Long],
       split: Boolean = false,

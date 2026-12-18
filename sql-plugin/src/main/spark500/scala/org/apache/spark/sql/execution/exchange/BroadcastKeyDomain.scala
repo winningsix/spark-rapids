@@ -149,6 +149,12 @@ private[sql] object BroadcastKeyDomain {
     var secondHi = Long.MinValue
     var count = 0
     val distinct = mutable.HashSet.empty[Long]
+    // Clustered input can have many distinct keys but very few contiguous
+    // runs. Save those runs during the first pass, even if partitions arrive
+    // out of order. Stop tracking as soon as the scan budget is exhausted.
+    val runs = mutable.ArrayBuffer.empty[(Long, Long)]
+    var start = 0L
+    var end = 0L
     def visit(f: Long => Unit): Unit = {
       var i = 0
       while (i < rows) {
@@ -157,6 +163,20 @@ private[sql] object BroadcastKeyDomain {
       }
     }
     visit { v =>
+      if (runs.size < MaxScanRanges) {
+        if (count == 0) {
+          start = v
+          end = v
+        } else if (v < start && v + 1 == start) {
+          start = v
+        } else if (v > end && v - 1 == end) {
+          end = v
+        } else if (v < start || v > end) {
+          runs += ((start, end))
+          start = v
+          end = v
+        }
+      }
       count += 1
       if (v < lo) {
         secondLo = lo
@@ -175,12 +195,20 @@ private[sql] object BroadcastKeyDomain {
     val complete = distinct.size <= MaxDistinctValues
     val exact = if (distinct.size <= MaxExactValues) Some(distinct.toSeq.sorted) else None
     val dense = count > 0 && complete && BigInt(hi) - lo + 1 == distinct.size
+    val ordered = if (!complete && runs.size < MaxScanRanges) {
+      (runs.toVector :+ (start, end)).sortBy(_._1)
+    } else Vector.empty
     val ranges = if (dense || exact.isDefined) {
       Nil
     } else if (complete) {
       val keys = distinct.toArray
       java.util.Arrays.sort(keys)
       compactRanges(keys.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
+    } else if (ordered.nonEmpty && ordered.indices.drop(1).forall(i =>
+        ordered(i - 1)._2 < ordered(i)._1)) {
+      // Overlapping runs still use the general Bloom path. Never infer
+      // uniqueness or remove a join from this scan-only summary.
+      compactRanges(ordered, MaxScanRanges)
     } else {
       // An isolated extreme can force multiple clusters into a single prefix.
       // Reserve a singleton for each gap exceeding a quarter of the total span

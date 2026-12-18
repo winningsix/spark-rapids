@@ -141,6 +141,21 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
       expected.reverse.map { case (l, h) => (-h - 1, -l - 1) })
   }
 
+  test("clustered keys preserve gaps beyond two levels of prefix splits") {
+    val left = Seq(Long.MinValue, Long.MinValue + 1)
+    val right = Seq(Long.MaxValue - 1, Long.MaxValue)
+    val keys = (97000L until 100000L) ++ left ++ (0L until 3000L) ++ right ++
+      Seq(262144L, 1048576L)
+    val expected = Seq((left.head, left.last), (0L, 2999L), (97000L, 99999L),
+      (262144L, 262144L), (1048576L, 1048576L), (right.head, right.last))
+    assert(domain(keys).scanRanges == expected)
+    assert(domain(keys.reverse).scanRanges == expected)
+    // An overlapping run cannot obscure keys earlier in the enclosing run.
+    val overlap = keys ++ Seq(1L, 2L, 3L)
+    val ranges = domain(overlap).scanRanges
+    assert(overlap.forall(k => ranges.exists { case (l, h) => l <= k && k <= h }))
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),
