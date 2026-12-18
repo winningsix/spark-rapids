@@ -1551,7 +1551,12 @@ object RapidsPipelinedExchangeUtils {
       if (folded.resolved && !folded.isStreaming) filterProbeBeforeOuterJoin(folded)
       else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
-      constrainFactPairs(projectRollupMeasure(semiPlan))
+      val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
+      if (SQLConf.get.adaptiveExecutionEnabled && new RapidsConf(SQLConf.get).isSqlEnabled) {
+        FuseScalarAggregates(constrained)
+      } else {
+        constrained
+      }
     } else {
       semiPlan
     }
@@ -2414,6 +2419,52 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private[sql] def smallStageWidth(bytes: BigInt, current: Int): Int = {
+    val taskBytes = 8L * 1024 * 1024
+    if (bytes <= 0 || bytes >= 4 * taskBytes) current
+    else math.min(current, ((bytes + taskBytes - 1) / taskBytes).toInt)
+  }
+
+  // Only change an intermediate aggregate consumer bounded above by another
+  // exchange. Its partitioning cannot reach a sibling join or a result stage.
+  private[sql] def coalesceSmallAggregateStages(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    val shared = mutable.HashSet.empty[Int]
+    val seen = mutable.HashSet.empty[Int]
+    plan.foreachWithSubqueries {
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) => shared += s.pipelinedReuseKey
+      case s: ShuffleExchangeExec if !seen.add(s.pipelinedReuseKey) =>
+        shared += s.pipelinedReuseKey
+      case _ =>
+    }
+    def resize(child: SparkPlan): SparkPlan = child match {
+      case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
+        p.mapChildren(resize)
+      case a: HashAggregateExec if !a.isStreaming &&
+          a.requiredChildDistributionExpressions.exists(_.nonEmpty) =>
+        a.child match {
+          case s: ShuffleExchangeExec if s.pipelined && s.shuffleOrigin == ENSURE_REQUIREMENTS &&
+              !shared.contains(s.pipelinedReuseKey) &&
+              s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+            val hp = s.outputPartitioning.asInstanceOf[HashPartitioning]
+            val width = smallStageWidth(estimatedPlanBytes(s.child), hp.numPartitions)
+            if (width < hp.numPartitions) {
+              val updated = s.copy(outputPartitioning = hp.copy(numPartitions = width))
+              updated.copyTagsFrom(s)
+              updated.copyPipelinedTransportStateFrom(s)
+              a.withNewChildren(Seq(updated))
+            } else a
+          case _ => a
+        }
+      case _ => child
+    }
+    plan.transformUp {
+      case outer: ShuffleExchangeExec if outer.shuffleOrigin == ENSURE_REQUIREMENTS =>
+        outer.mapChildren(resize)
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       plan
@@ -2440,7 +2491,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        sanitizeAqePreOverridePlan(reenabled, conf)
+        coalesceSmallAggregateStages(sanitizeAqePreOverridePlan(reenabled, conf))
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {

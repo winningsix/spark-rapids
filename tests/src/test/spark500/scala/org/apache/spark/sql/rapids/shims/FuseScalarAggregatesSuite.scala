@@ -1,0 +1,77 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import java.nio.file.Files
+
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
+import org.apache.spark.util.Utils
+
+class FuseScalarAggregatesSuite extends AnyFunSuite {
+  test("filtered scalar and cross-joined aggregates preserve empty input and distinct semantics") {
+    val dir = Files.createTempDirectory("aggregate-fusion")
+    var enabled = false
+    val spark = SparkSession.builder().master("local[2]").config("spark.ui.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "2")
+      .withExtensions(_.injectPreCBORule(_ => (p: LogicalPlan) =>
+        if (enabled) FuseScalarAggregates(p) else p))
+      .getOrCreate()
+    try {
+      val path = dir.resolve("fact").toString
+      spark.range(100).selectExpr("id k", "if(id % 3 = 0, null, id % 7) v",
+        "cast(id as decimal(7,2)) price").write.parquet(path)
+      spark.read.parquet(path).createOrReplaceTempView("fact")
+      def check(sql: String): Unit = {
+        enabled = false
+        val original = spark.sql(sql)
+        val expected = original.collect().toList
+        enabled = true
+        val df = spark.sql(sql)
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan.resolved && plan.output.map(_.dataType) == original.schema.map(_.dataType))
+        assert(plan.collectWithSubqueries { case r: LogicalRelation => r }.size == 1, plan)
+        assert(FuseScalarAggregates(plan).fastEquals(plan))
+        assert(df.collect().toList == expected)
+      }
+      check("""SELECT (SELECT count(*) FROM fact WHERE k < 10) n,
+        |(SELECT sum(v) FROM fact WHERE k > 100) s,
+        |(SELECT avg(price) FROM fact WHERE k > 20) a""".stripMargin)
+      check("""SELECT * FROM (SELECT count(DISTINCT v) n, avg(v) a FROM fact WHERE k < 4)
+        |CROSS JOIN (SELECT count(DISTINCT v) m, sum(v) s FROM fact WHERE k >= 4)""".stripMargin)
+      check("""SELECT * FROM (SELECT count(*) n FROM fact WHERE k < 0)
+        |CROSS JOIN (SELECT count(*) m FROM fact WHERE k > 200)""".stripMargin)
+      val other = dir.resolve("other").toString
+      spark.range(10).selectExpr("id k").write.parquet(other)
+      spark.read.parquet(other).createOrReplaceTempView("other")
+      val mixed = spark.sql("SELECT (SELECT count(*) FROM fact WHERE k < 5), " +
+        "(SELECT count(*) FROM other WHERE k > 1)").queryExecution.optimizedPlan
+      assert(mixed.collectWithSubqueries { case r: LogicalRelation => r }.size == 2)
+    } finally {
+      spark.stop()
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+}

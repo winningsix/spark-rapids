@@ -50,6 +50,47 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
 
+  test("tiny pipelined aggregate stages respect size and original partition limits") {
+    val mib = BigInt(1024 * 1024)
+    def width(size: BigInt, current: Int = 16): Int =
+      RapidsPipelinedExchangeUtils.smallStageWidth(size, current)
+    assert(width(0) == 16)
+    assert(width(1) == 1)
+    assert(width(8 * mib) == 1)
+    assert(width(8 * mib + 1) == 2)
+    assert(width(24 * mib) == 3)
+    assert(width(32 * mib - 1) == 4)
+    assert(width(32 * mib) == 16)
+    assert(width(31 * mib, 2) == 2)
+  }
+
+  test("only resize a pipelined aggregate consumer below a second exchange") {
+    import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+    import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+
+    val conf = new SparkConf().setMaster("local[2]").setAppName("intermediate-stage")
+      .set("spark.sql.adaptive.enabled", "false").set("spark.sql.shuffle.partitions", "16")
+      .set("spark.sql.codegen.wholeStage", "false")
+    withCustomSession(conf) { spark =>
+      val grouped = spark.range(1000).selectExpr("id % 3 k").groupBy("k").count()
+        .queryExecution.executedPlan
+      def wrap(p: SparkPlan) = ShuffleExchangeExec(HashPartitioning(Seq(p.output.last), 16), p)
+      val pipe = grouped.transformUp {
+        case s: ShuffleExchangeExec => s.withPipelinedShuffle
+      }
+      val resize = RapidsPipelinedExchangeUtils.coalesceSmallAggregateStages _
+      assert(resize(pipe).fastEquals(pipe))
+      val regular = wrap(grouped)
+      assert(resize(regular).fastEquals(regular))
+      val result = resize(wrap(pipe))
+      assert(result.outputPartitioning.numPartitions == 16)
+      assert(result.collect {
+        case s: ShuffleExchangeExec if s.pipelined => s.outputPartitioning.numPartitions
+      } == Seq(1), result)
+      assert(resize(result).fastEquals(result))
+    }
+  }
+
   test("AQE cache probes only replace their own pending consumer demand") {
     val pending = new RapidsPipelinedExchangeUtils.PendingReservations
     val execution = Some("1")
@@ -101,6 +142,34 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   private def collectPipelinedExchanges(plan: SparkPlan): Seq[GpuShuffleExchangeExec] = {
     collect(plan) {
       case g: GpuShuffleExchangeExec if g.pipelined => g
+    }
+  }
+
+  test("GPU scalar branches use one fact scan and preserve empty aggregates") {
+    val dir = Files.createTempDirectory(tmpRoot, "scalar-fusion")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.range(1000).selectExpr("id k", "id % 7 v").write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        def query = spark.sql(
+          """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
+            |(SELECT sum(v) FROM facts WHERE k > 1000) s,
+            |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)
+        val expected = query.collect().toList
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case f: GpuFileSourceScanExec => f }.size == 1, plan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+        }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
     }
   }
 
