@@ -623,6 +623,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(edges ++ (100L until 300L), split = true, size = 6000)
   }
 
+  test("Hybrid scan prunes gaps when duplicate keys alternate between previous runs") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    val repeats = Seq.fill(10)(Seq(100L, 98000L)).flatten
+    checkHybridPruning(edges ++ repeats, split = true, size = 6000)
+  }
+
   private def checkHybridPruning(
       edges: Seq[Long],
       split: Boolean = false,

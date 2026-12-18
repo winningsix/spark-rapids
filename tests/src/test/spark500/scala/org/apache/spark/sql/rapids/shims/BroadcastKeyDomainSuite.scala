@@ -156,6 +156,11 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     val extended = domain(keys ++ (2990L until 3100L))
     assert(extended.scanRanges == expected.updated(1, (0L, 3099L)))
     assert(extended.nonNullCount == keys.size + 110 && !extended.isDenseRange)
+    // Repeated visits to earlier runs must not exhaust the eight-range budget.
+    val repeated = keys ++ Seq.fill(10)(Seq(0L, 99999L, 2999L, 97000L)).flatten
+    val revisited = domain(repeated)
+    assert(revisited.scanRanges == expected)
+    assert(revisited.nonNullCount == repeated.size)
   }
 
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {

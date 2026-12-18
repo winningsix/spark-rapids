@@ -172,9 +172,13 @@ private[sql] object BroadcastKeyDomain {
         } else if (v > end && v - 1 == end) {
           end = v
         } else if (v < start || v > end) {
-          runs += ((start, end))
-          start = v
-          end = v
+          // A partition can revisit a completed run. Count the match below
+          // without spending another scan range on keys already covered.
+          if (!runs.exists { case (low, high) => v >= low && v <= high }) {
+            runs += ((start, end))
+            start = v
+            end = v
+          }
         }
       }
       count += 1
