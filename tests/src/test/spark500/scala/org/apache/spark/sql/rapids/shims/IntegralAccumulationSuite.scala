@@ -71,7 +71,39 @@ class IntegralAccumulationSuite extends AnyFunSuite {
         assert(stats.getDouble(0) == 0.5 && stats.getDouble(1) == 0.25)
         assert(stats.getDouble(2) == math.sqrt(0.5) && stats.getDouble(3) == 0.5)
       }
+      // The rounded sum loses the third term. Check both sides of a rounding midpoint,
+      // the exact tie, and the same cases with negative input.
+      for (sign <- Seq(1.0, -1.0); tail <- Seq(3L, 4L, 5L)) {
+        Seq(0.0625, 0.0625, tail * residual).map(_ * sign).toDF("v")
+          .createOrReplaceTempView("means")
+        val expected = java.math.BigDecimal.valueOf((1L << 57) + tail)
+          .divide(java.math.BigDecimal.valueOf(3L), java.math.MathContext.DECIMAL128)
+        assert(result("SELECT avg(v) FROM means").getDouble(0) ==
+          sign * expected.doubleValue() * residual)
+      }
+      // Sharing the fallback sum with AVG must not turn all-null or empty groups
+      // into a division by zero under ANSI evaluation.
+      Seq[java.lang.Double](null, null).toDF("v").repartition(2)
+        .createOrReplaceTempView("no_values")
+      for (suffix <- Seq("", " WHERE v IS NOT NULL")) {
+        val empty = result("SELECT sum(v), avg(v) FROM no_values" + suffix)
+        assert(empty.isNullAt(0) && empty.isNullAt(1))
+      }
+      Seq[java.lang.Double](null, 1.0e12, 0.5).toDF("v").repartition(2)
+        .createOrReplaceTempView("rejected")
+      val rejected = result("SELECT avg(v), sum(v) FROM rejected")
+      assert(rejected.getDouble(0) == 5.0e11 + 0.25)
+      assert(rejected.getDouble(1) == 1.0e12 + 0.5)
       val high = (1L << 30).toDouble - 0.5
+      val precisionKey = "spark.sql.decimalOperations.allowPrecisionLoss"
+      val previous = spark.conf.get(precisionKey)
+      try {
+        spark.conf.set(precisionKey, false)
+        Seq.fill(3)(high).toDF("v").createOrReplaceTempView("large_means")
+        assert(result("SELECT avg(v) FROM large_means").getDouble(0) == high)
+      } finally {
+        spark.conf.set(precisionKey, previous)
+      }
       for (x <- Seq(high, -high, 1.0 - Math.scalb(1.0, -30), Math.scalb(1.0, -30) - residual)) {
         Seq.fill(4)(x).toDF("v").coalesce(1).createOrReplaceTempView("xs")
         assert(result("SELECT sum(v) FROM xs").getDouble(0) == 4 * x)

@@ -207,9 +207,7 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       fetched: FetchedColumnChunks): Option[Table] = {
     require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
     val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
-    withResource(outputAst) { o =>
-      materialize(reader, fetched, ast, o)
-    }
+    materialize(reader, fetched, ast, outputAst)
   }
 
   /**
@@ -429,23 +427,39 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       reader: HybridScanReader,
       fetched: FetchedColumnChunks,
       ast: Option[CompiledExpression],
-      outputAst: Option[CompiledExpression]): Option[Table] = {
+      outputAst: Option[AstExpression]): Option[Table] = {
     val table = withResource(fetched) { f =>
       setDecodeFilter(reader, ast)
       f.deviceFetch match {
         case Some(deviceFetch) => materializeFromDevice(reader, f.rowGroups, deviceFetch)
-        case None => materializeFromHostBuffers(reader, f)
+        case None =>
+          val plan = reader match {
+            case packed: PackedPages.Reader if ast.isEmpty || outputAst.isDefined =>
+              PackedPages.plan(packed.metadata, readDataSchema, f,
+                reader.allColumnChunksByteRanges(f.rowGroups))
+            case _ => None
+          }
+          withResource(plan)(_ => materializeFromHostBuffers(reader, f, plan))
       }
     }
     val filtered = closeOnExcept(table) { t =>
       // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
-      outputAst.flatMap { compiled =>
-        // The decoded table outlives each attempt, so a retry filters it again.
-        withRetryNoSplit[Option[Table]] {
-          NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_OUTPUT_FILTER,
-              metric(HYBRID_SCAN_OUTPUT_FILTER_TIME)) {
-            applyOutputFilter(t, compiled)
+      outputAst.flatMap { expr =>
+        // Delay compilation until the null counts are available. A null-free
+        // join input needs neither a device expression nor a mask reduction.
+        if (scanFilters.onlyNullChecks &&
+            (0 until t.getNumberOfColumns).forall(i => t.getColumn(i).getNullCount == 0)) {
+          None
+        } else {
+          withResource(HybridScanPipeline.compileFilter(expr)) { compiled =>
+            // The decoded table outlives each attempt, so a retry filters it again.
+            withRetryNoSplit[Option[Table]] {
+              NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_OUTPUT_FILTER,
+                  metric(HYBRID_SCAN_OUTPUT_FILTER_TIME)) {
+                applyOutputFilter(t, compiled)
+              }
+            }
           }
         }
       }
@@ -477,12 +491,15 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
   /** Copy the fetched host buffers to the device under the semaphore and decode them. */
   private def materializeFromHostBuffers(
       reader: HybridScanReader,
-      fetched: FetchedColumnChunks): Table = {
+      fetched: FetchedColumnChunks,
+      plan: Option[PackedPages.Plan]): Table = {
     GpuSemaphore.acquireIfNecessary(TaskContext.get())
     // Timed inside the staging, so the decode time leaves out the copies and retry waits.
     withStagedOnDevice(fetched.hostChunks) { chunks =>
       NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
-        reader.materializeAllColumns(fetched.rowGroups, chunks)
+        plan.flatMap(_.materialize(chunks)).getOrElse {
+          reader.materializeAllColumns(fetched.rowGroups, chunks)
+        }
       }
     }
   }
@@ -574,9 +591,9 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
    * Both forms push the same conjuncts: which ones convert does not depend on how a column is
    * referenced.
    */
-  private def outputFilter(hasFilter: Boolean): Option[CompiledExpression] = {
+  private def outputFilter(hasFilter: Boolean): Option[AstExpression] = {
     if (filtersOnOutput(hasFilter)) {
-      scanFilters.outputAst.map(HybridScanPipeline.compileFilter)
+      scanFilters.outputAst
     } else {
       None
     }
@@ -647,7 +664,7 @@ object HybridScanPipeline extends Logging {
       parquetOptions: ParquetOptions,
       parseTime: GpuMetric): HybridScanReader = {
     NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_PARSE_FOOTER, parseTime) {
-      new HybridScanReader(footer, parquetOptions)
+      PackedPages.open(footer, parquetOptions)
     }
   }
 
@@ -1192,6 +1209,9 @@ class HybridScanFilters(
   def pushed: Array[Filter] = split._1
 
   def residual: Array[Filter] = split._2
+
+  private[parquet] lazy val onlyNullChecks: Boolean =
+    pushed.nonEmpty && pushed.forall(_.isInstanceOf[org.apache.spark.sql.sources.IsNotNull])
 
   /** `pushed`'s AST, referencing columns by name, for the reader to prune and filter with. */
   @transient lazy val ast: Option[AstExpression] = byName.pushedAst(pushed)

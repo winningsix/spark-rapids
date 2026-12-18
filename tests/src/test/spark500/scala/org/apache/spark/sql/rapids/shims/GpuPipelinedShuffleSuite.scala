@@ -1356,6 +1356,159 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Compact integral build keys only for pure membership joins") {
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
+      .compactMembershipBuilds
+
+    val dir = Files.createTempDirectory(tmpRoot, "membership-build")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false").set("spark.sql.codegen.wholeStage", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1").set("spark.sql.shuffle.partitions", "2")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("data").toString
+        spark.sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 0), (3, 2), (NULL, 4) t(k,v)")
+          .coalesce(1).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("membership_data")
+        for (kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER")) {
+          val original = spark.sql(s"SELECT a.v FROM membership_data a $kind JOIN " +
+            "(SELECT k FROM membership_data WHERE v > 0) b ON a.k = b.k")
+            .queryExecution.executedPlan
+          val result = compactMembershipBuilds(original)
+          assert((result != original) == (kind != "INNER"), original.treeString)
+          assert(result.output == original.output)
+          assert(compactMembershipBuilds(result) == result)
+          assert(result.executeCollect().map(_.getInt(0)).sorted.toList ==
+            original.executeCollect().map(_.getInt(0)).sorted.toList)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Use regular shuffle for large scans without selective predicates") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.largeScanSource
+
+    val dir = Files.createTempDirectory(tmpRoot, "scan-shuffle")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("labels").toString
+        spark.sql("SELECT * FROM VALUES (1, 'abc'), (2, 'xyz') t(k, label)").write.parquet(path)
+        val input = spark.read.parquet(path)
+        val scan = input.queryExecution.sparkPlan
+        assert(largeScanSource(scan, 1L))
+        assert(!largeScanSource(scan, Long.MaxValue))
+        val agg = input.groupBy("k").count().queryExecution.sparkPlan.collectFirst {
+          case a: HashAggregateExec => a
+        }.get
+        val local = agg.copy(child = scan, requiredChildDistributionExpressions = None,
+          aggregateExpressions = agg.aggregateExpressions.map(_.copy(mode = Complete)))
+        assert(largeScanSource(local, 1L))
+        assert(!largeScanSource(agg, 1L))
+        assert(largeScanSource(input.filter("k IS NOT NULL").queryExecution.sparkPlan, 1L))
+        assert(!largeScanSource(input.filter("k > 1").queryExecution.sparkPlan, 1L))
+        assert(!largeScanSource(input.selectExpr("upper(label)").queryExecution.sparkPlan, 1L))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Shuffle only filtered groups for disjoint non-null Parquet keys") {
+    import org.apache.spark.sql.execution.exchange.DisjointParquetAggregation
+
+    val dir = Files.createTempDirectory(tmpRoot, "disjoint-groups")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false").set("spark.sql.codegen.wholeStage", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("data").toString
+        def append(values: String): Unit = {
+          spark.sql("SELECT * FROM VALUES " + values + " t(k,v)")
+            .coalesce(1).write.mode("append").parquet(path)
+        }
+        def check(rewrite: Boolean, select: String = "k, max(v) AS m"): Unit = {
+          spark.read.parquet(path).createOrReplaceTempView("groups_input")
+          val original = spark.sql(s"SELECT $select FROM groups_input GROUP BY k " +
+            "HAVING max(v) > 2").queryExecution.executedPlan
+          val result = DisjointParquetAggregation(original)
+          assert((result != original) == rewrite, result.treeString)
+          assert(result.output == original.output)
+          assert(DisjointParquetAggregation(result) == result)
+          assert(result.executeCollect().toList.sortBy(_.getInt(0)) ==
+            original.executeCollect().toList.sortBy(_.getInt(0)))
+        }
+        append("(1, 1), (1, 5), (2, 2)")
+        append("(3, 3), (4, 4)")
+        check(rewrite = true)
+        check(rewrite = true, select = "k")
+        append("(4, 8), (5, 9)")
+        check(rewrite = false)
+        spark.sql("SELECT * FROM VALUES (1, 3), (NULL, 4) t(k,v)")
+          .coalesce(1).write.mode("overwrite").parquet(path)
+        append("(2, 3), (3, 4)")
+        check(rewrite = false)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Defer string lookup across a grouped join without losing duplicate matches") {
+    val dir = Files.createTempDirectory(tmpRoot, "deferred-lookup")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def relation(name: String, values: String): LogicalPlan = {
+          val path = dir.resolve(name).toString
+          spark.sql("SELECT * FROM VALUES " + values).write.parquet(path)
+          spark.read.parquet(path).queryExecution.analyzed
+        }
+        val dim = relation("labels", "(1, 'a'), (1, 'a'), (2, 'b'), (NULL, 'c') t(id, label)")
+        val map = relation("mapping", "(1, 4), (2, 5), (3, 4), (1, NULL) t(fk, k)")
+        val facts = relation("facts", "(4, 6), (4, 2), (5, 1), (NULL, 8) t(k, v)")
+        val key = facts.output.head
+        val value = Alias(Sum(facts.output.last).toAggregateExpression(), "total")()
+        val grouped = Aggregate(Seq(key), Seq(key, value), facts)
+        val having = Filter(GreaterThan(value.toAttribute, Literal(5L)), grouped)
+        val measures = Project(Seq(Alias(key, "id")(), Alias(value.toAttribute, "v")()), having)
+        val sub = ListQuery(Project(Seq(key), having), numCols = 1)
+        val k = map.output.last
+        val left = Project(dim.output, Filter(IsNotNull(dim.output.head), dim))
+        def mapping(query: ListQuery): Project = Project(map.output,
+          Filter(And(InSubquery(Seq(k), query), IsNotNull(k)), map))
+        val lookup = Join(left, mapping(sub), Inner,
+          Some(EqualTo(dim.output.head, map.output.head)), JoinHint.NONE)
+        val input = Project(Seq(dim.output.last, k), lookup)
+        val original = Join(input, measures, Inner,
+          Some(EqualTo(k, measures.output.head)), JoinHint.NONE)
+        val result = RapidsPipelinedExchangeUtils.deferWideLookup(original)
+        assert(result.output == original.output && result != original)
+        assert(result.subqueriesAll.isEmpty)
+        assert(RapidsPipelinedExchangeUtils.deferWideLookup(result) == result)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        Seq(original, result).foreach { plan =>
+          val df = org.apache.spark.sql.classic.Dataset.ofRows(session, plan)
+          assert(df.collect().toList == List.fill(2)(Row("a", 4, 4, 8L)))
+        }
+        val other = sub.copy(plan = Project(Seq(key), grouped))
+        val different = original.copy(
+          left = input.copy(child = lookup.copy(right = mapping(other))))
+        assert(RapidsPipelinedExchangeUtils.deferWideLookup(different).subqueriesAll.nonEmpty)
+        val outer = original.copy(joinType = LeftOuter)
+        assert(RapidsPipelinedExchangeUtils.deferWideLookup(outer) == outer)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped membership folds only matching sums and rejects null keys") {
     val dir = Files.createTempDirectory(tmpRoot, "grouped-membership")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")

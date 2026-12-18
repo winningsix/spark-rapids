@@ -305,6 +305,11 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         // Don't build a batch if we are just going to go back to ROWS
         // and there isn't a GPU shuffle involved
         c2r.withNewChildren(gpuCoalesce.children.map(optimizeCoalesce))
+    case p @ GpuProjectExec(cols, GpuCoalesceBatches(f: GpuFilterExec, goal: TargetSize), _)
+        if cols.nonEmpty && cols.size < f.output.size && cols.forall(_.isInstanceOf[Attribute]) =>
+      // Drop filter-only columns before concatenating batches. Restrict this to pass-through
+      // attributes so changing batch boundaries cannot affect expression evaluation.
+      GpuCoalesceBatches(p.withNewChildren(Seq(optimizeCoalesce(f))), goal)
     case GpuCoalesceBatches(r2c: GpuRowToColumnarExec, goal: TargetSize) =>
       // TODO in the future we should support this for all goals, but
       // GpuRowToColumnarExec preallocates all of the memory, and the builder does not

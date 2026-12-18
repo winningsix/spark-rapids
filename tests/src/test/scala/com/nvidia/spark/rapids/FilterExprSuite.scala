@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,6 +25,18 @@ import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.Decimal
 
 class FilterExprSuite extends SparkQueryCompareTestSuite {
+  // The two partitions include both a null-free batch and a batch with a null key.
+  testSparkResultsAreEqual("filter nullable keys before pruning columns", mixedDf(_),
+      repart = 0, existClasses = "GpuFilterExec") { df =>
+    df.filter(col("strings").isNotNull && col("ints").isNotNull).select("longs")
+  }
+
+  testSparkResultsAreEqual("filter nullable keys with a residual condition", mixedDf(_),
+      repart = 0, existClasses = "GpuFilterExec") { df =>
+    df.filter(col("strings").isNotNull && col("ints").isNotNull && col("ints") > 97)
+      .select("longs")
+  }
+
   testSparkResultsAreEqual("filter with decimal literals", mixedDf(_), repart = 0) { df =>
     df.select(col("doubles"), col("decimals"),
       lit(BigDecimal(0L)).as("BigDec0"),

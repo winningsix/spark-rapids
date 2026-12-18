@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitio
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1291,16 +1291,28 @@ object GpuFilter {
     }
   }
 
+  // Join keys read from nullable schemas often contain no nulls. Use the batch's actual
+  // null counts to avoid building and reducing a Boolean mask for these filters. Only the
+  // first tier binds directly to the input, and arbitrary expressions must still be evaluated.
+  private def allKeysValid(expr: Expression, cb: ColumnarBatch): Boolean = expr match {
+    case GpuIsNotNull(ref: GpuBoundReference) => !cb.column(ref.ordinal).hasNull
+    case GpuAnd(left, right) => allKeysValid(left, cb) && allKeysValid(right, cb)
+    case _ => false
+  }
+
   private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
-    withResource(boundCondition.project(cb)) { filterBatch =>
-      val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
-      // If  filter is a noop then return a None for the mask
-      if (allEntriesAreTrue(filterMask)) {
-        None
-      } else {
-        Some(filterMask.getBase.incRefCount())
-      }
+    boundCondition.exprTiers match {
+      case Seq(Seq(expr)) if allKeysValid(expr, cb) => None
+      case _ =>
+        withResource(boundCondition.project(cb)) { filterBatch =>
+          val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+          if (allEntriesAreTrue(filterMask)) {
+            None
+          } else {
+            Some(filterMask.getBase.incRefCount())
+          }
+        }
     }
   }
 

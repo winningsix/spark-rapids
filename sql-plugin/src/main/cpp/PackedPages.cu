@@ -1,0 +1,316 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <cuda_runtime.h>
+#include <jni.h>
+#include <nvcomp/snappy.h>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+#include <cstring>
+#include <immintrin.h>
+
+namespace {
+// A one-byte literal header can describe at most 63 groups of eight values.
+constexpr int tile = 63 * 8;
+struct page {
+  uint8_t const* src;
+  uint8_t* dst;
+  uint8_t const* dict;
+  int entries;
+  int width;
+  int rows;
+  int bytes;
+  int first;
+};
+
+__device__ uint32_t load32(uint8_t const* p)
+{
+  return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24);
+}
+
+// Accept only a single RLE definition run covering the entire optional page.
+__device__ int prefix(page p)
+{
+  if (p.bytes < 6) return 0;
+  auto len = load32(p.src);
+  if (len < 2 || len > 6 || len + 4 > p.bytes || p.src[3 + len] != 1) return 0;
+  unsigned run = unsigned(p.rows) * 2;
+  for (int i = 0; i < len - 1; ++i) {
+    if (p.src[4 + i] != ((run & 127) | (i + 2 < len ? 128 : 0))) return 0;
+    run >>= 7;
+  }
+  return run == 0 ? 4 + len : 0;
+}
+
+__global__ void unpack(page const* pages, int count, int* bad)
+{
+  int lo = 0, hi = count;
+  while (hi - lo > 1) {
+    int mid = (hi + lo) / 2;
+    if (pages[mid].first <= blockIdx.x) lo = mid;
+    else hi = mid;
+  }
+  auto p = pages[lo];
+  int start = (blockIdx.x - p.first) * tile;
+  int n = min(tile, p.rows - start);
+  int off = prefix(p);
+  if (!off || off >= p.bytes) {
+    if (!threadIdx.x) atomicExch(bad, 1);
+    return;
+  }
+  int bits = 0;
+  if (p.dict) {
+    bits = p.src[off++];
+    int groups = (n + 7) / 8;
+    off += (start / tile) * (1 + 63 * bits);
+    int end = off + 1 + groups * bits;
+    if (bits < 1 || bits > 24 || end > p.bytes ||
+        (start + n == p.rows && end != p.bytes) || p.src[off++] != 2 * groups + 1) {
+      if (!threadIdx.x) atomicExch(bad, 1);
+      return;
+    }
+  } else if (int64_t(p.rows) * p.width != p.bytes - off) {
+    if (!threadIdx.x) atomicExch(bad, 1);
+    return;
+  }
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    auto src = p.src + off;
+    if (p.dict) {
+      // Each decompressed page has at least four bytes of addressable tail padding.
+      auto idx = (load32(src + (i * bits / 8)) >> (i * bits % 8)) & ((1u << bits) - 1);
+      if (idx >= p.entries) {
+        atomicExch(bad, 1);
+        continue;
+      }
+      src = p.dict + idx * p.width;
+    } else {
+      src += (start + i) * p.width;
+    }
+    // Dictionary values start on the scratch allocation boundary. Plain
+    // pages can also be aligned, depending on the definition run length.
+    auto dst = p.dst + (start + i) * p.width;
+    if (p.width == 8 && (reinterpret_cast<uintptr_t>(src) & 7) == 0) {
+      *reinterpret_cast<uint64_t*>(dst) = *reinterpret_cast<uint64_t const*>(src);
+    } else if (p.width == 4 && (reinterpret_cast<uintptr_t>(src) & 3) == 0) {
+      *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<uint32_t const*>(src);
+    } else {
+      auto words = reinterpret_cast<uint32_t*>(dst);
+      words[0] = load32(src);
+      if (p.width == 8) words[1] = load32(src + 4);
+    }
+  }
+}
+
+__global__ void validate(size_t const* lengths, size_t const* actual,
+                         nvcompStatus_t const* status, int n, int* bad)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && (status[i] != nvcompSuccess || lengths[i] != actual[i])) atomicExch(bad, 1);
+}
+}  // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jlongArray input)
+{
+  // One descriptor per page: compressed address, compressed and raw byte counts,
+  // destination, element width, value count and dictionary page index (-1 for plain).
+  constexpr int fields = 7;
+  int n = env->GetArrayLength(input) / fields;
+  if (n < 1 || n > 8192) return false;
+  std::vector<jlong> args(n * fields);
+  env->GetLongArrayRegion(input, 0, args.size(), args.data());
+  if (env->ExceptionCheck()) return false;
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  auto base = reinterpret_cast<uint8_t*>(scratch);
+  size_t offset = 0;
+  auto reserve = [&](size_t size) {
+    auto old = offset;
+    offset += (size + 255) & ~size_t(255);
+    return base + old;
+  };
+  auto arrays = reinterpret_cast<size_t*>(reserve(n * 4 * sizeof(size_t)));
+  auto actual = reinterpret_cast<size_t*>(reserve(n * sizeof(size_t)));
+  auto status = reinterpret_cast<nvcompStatus_t*>(reserve(n * sizeof(nvcompStatus_t)));
+  auto bad = reinterpret_cast<int*>(reserve(sizeof(int)));
+  auto device_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
+  std::vector<size_t> buffers(4 * n);
+  std::vector<page> pages;
+  size_t largest = 0, total = 0;
+  int blocks = 0;
+  for (int i = 0; i < n; ++i) {
+    auto a = args.data() + i * fields;
+    if (a[1] <= 0 || a[2] <= 0 || a[2] > (1 << 24) || a[5] <= 0 || a[5] > (1 << 24) ||
+        (a[4] != 4 && a[4] != 8) || a[6] >= i || a[6] < -1) return false;
+    auto ptr = reserve(a[2] + 4);
+    if (offset > capacity) return false;
+    buffers[i] = a[0];
+    buffers[n + i] = a[1];
+    buffers[2 * n + i] = a[2];
+    buffers[3 * n + i] = reinterpret_cast<size_t>(ptr);
+    total += a[2];
+    largest = std::max(largest, size_t(a[2]));
+    if (!a[3]) {
+      if (a[2] != a[4] * a[5]) return false;
+      continue;
+    }
+    auto dict = a[6] < 0 ? nullptr : args.data() + a[6] * fields;
+    if (dict && (dict[3] || dict[4] != a[4])) return false;
+    pages.push_back({ptr, reinterpret_cast<uint8_t*>(a[3]),
+      dict ? reinterpret_cast<uint8_t*>(buffers[3 * n + a[6]]) : nullptr,
+      dict ? int(dict[5]) : 0, int(a[4]), int(a[5]), int(a[2]), blocks});
+    blocks += (a[5] + tile - 1) / tile;
+  }
+  auto opts = nvcompBatchedSnappyDecompressDefaultOpts;
+  opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
+  size_t temp = 0;
+  if (!blocks || nvcompBatchedSnappyDecompressGetTempSizeAsync(n, largest, opts, &temp, total)
+      != nvcompSuccess || temp > capacity - offset) return false;
+  auto check = [&](cudaError_t error) {
+    if (error == cudaSuccess) return true;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(error));
+    return false;
+  };
+  if (!check(cudaMemcpyAsync(arrays, buffers.data(), buffers.size() * sizeof(size_t),
+                             cudaMemcpyHostToDevice, stream)) ||
+      !check(cudaMemcpyAsync(device_pages, pages.data(), pages.size() * sizeof(page),
+                             cudaMemcpyHostToDevice, stream)) ||
+      !check(cudaMemsetAsync(bad, 0, sizeof(int), stream))) return false;
+  if (nvcompBatchedSnappyDecompressAsync(reinterpret_cast<void const**>(arrays), arrays + n,
+      arrays + 2 * n, actual, n, base + offset, temp, reinterpret_cast<void**>(arrays + 3 * n),
+      opts, status, stream) != nvcompSuccess) {
+    check(cudaStreamSynchronize(stream));
+    return false;
+  }
+  validate<<<(n + 127) / 128, 128, 0, stream>>>(arrays + 2 * n, actual, status, n, bad);
+  unpack<<<blocks, 256, 0, stream>>>(device_pages, pages.size(), bad);
+  int failed = 1;
+  return check(cudaGetLastError()) &&
+    check(cudaMemcpyAsync(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost, stream)) &&
+    check(cudaStreamSynchronize(stream)) && !failed;
+}
+
+namespace {
+// Unlike the uniform numeric tiles, small string dictionaries often alternate
+// short repeats and literals. Walk the headers once on the host before taking
+// the GPU semaphore, emitting one gather index per row.
+__attribute__((target("bmi2")))
+bool expand_ids(uint8_t const* data, int size, uint8_t* out, int n, int base, int entries)
+{
+  if (size < 7) return false;
+  auto len = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+             (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+  if (len < 2 || len > 6 || len + 5 > size || data[len + 3] != 1) return false;
+  unsigned defs = n * 2;
+  for (int i = 0; i < len - 1; ++i) {
+    if (data[4 + i] != ((defs & 127) | (i + 2 < len ? 128 : 0))) return false;
+    defs >>= 7;
+  }
+  int pos = 4 + len;
+  int bits = data[pos++];
+  if (defs || bits < 1 || bits > 8) return false;
+  unsigned mask = (1u << bits) - 1;
+  while (pos < size && n > 0) {
+    unsigned header = 0;
+    int shift = 0;
+    do {
+      if (pos >= size || shift >= 28) return false;
+      header |= unsigned(data[pos] & 127) << shift;
+      shift += 7;
+    } while (data[pos++] & 128);
+    int run = header >> 1;
+    if (!run) return false;
+    if (header & 1) {
+      if (run > (n + 7) / 8 || run * bits > size - pos) return false;
+      int take = std::min(n, run * 8);
+      int i = 0;
+      if (bits <= 4 && entries <= 16) {
+        constexpr uint64_t ones = 0x0101010101010101ULL;
+        for (; i + 8 <= take && pos + (i / 8) * bits + 4 <= size; i += 8) {
+          unsigned packed;
+          std::memcpy(&packed, data + pos + (i / 8) * bits, 4);
+          auto ids = _pdep_u64(packed, ones * mask);
+          if ((ids + ones * (128 - entries)) & (ones * 128)) return false;
+          ids += ones * base;
+          std::memcpy(out, &ids, 8);
+          out += 8;
+        }
+      }
+      for (; i < take; ++i) {
+        int off = i * bits;
+        auto id = unsigned(data[pos + off / 8]);
+        if (off % 8 + bits > 8) id |= unsigned(data[pos + off / 8 + 1]) << 8;
+        id = (id >> (off % 8)) & mask;
+        if (id >= entries) return false;
+        *out++ = base + id;
+      }
+      n -= take;
+      pos += run * bits;
+    } else {
+      if (run > n || pos >= size || data[pos] >= entries || data[pos] > mask) return false;
+      std::fill_n(out, run, base + data[pos++]);
+      out += run;
+      n -= run;
+    }
+  }
+  return pos == size && n == 0;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nvidia_spark_rapids_parquet_PackedPages_expand(
+  JNIEnv*, jobject, jlong input, jint size, jlong output, jint n, jint base, jint entries)
+{
+  if (n <= 0 || n > (1 << 24) || base < 0 || entries <= 0 || entries > 256 - base ||
+      !__builtin_cpu_supports("bmi2")) return false;
+  return expand_ids(reinterpret_cast<uint8_t const*>(input), size,
+                    reinterpret_cast<uint8_t*>(output), n, base, entries);
+}
+
+namespace {
+struct byte_dictionary {
+  uint8_t values[256];
+};
+
+__global__ void unpack_bytes(uint8_t* chars, int* offsets, int rows, byte_dictionary dict)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i <= rows) offsets[i] = i;
+  if (i < rows) chars[i] = dict.values[chars[i]];
+}
+}  // namespace
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nvidia_spark_rapids_parquet_PackedPages_unpackBytes(
+  JNIEnv* env, jobject, jlong stream, jlong chars, jlong offsets, jint rows, jbyteArray values)
+{
+  byte_dictionary dict{};
+  auto size = env->GetArrayLength(values);
+  if (size < 1 || size > 256) {
+    env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid byte dictionary");
+    return;
+  }
+  env->GetByteArrayRegion(values, 0, size, reinterpret_cast<jbyte*>(dict.values));
+  if (env->ExceptionCheck()) return;
+  // expand_ids already validated the indices. Include the terminal string offset.
+  unpack_bytes<<<rows / 256 + 1, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    reinterpret_cast<uint8_t*>(chars), reinterpret_cast<int*>(offsets), rows, dict);
+  auto error = cudaGetLastError();
+  if (error != cudaSuccess) {
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(error));
+  }
+}

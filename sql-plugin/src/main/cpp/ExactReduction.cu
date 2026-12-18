@@ -1,0 +1,262 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <jni.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+constexpr int slots = 32;
+constexpr int max_terms = 8;
+constexpr int max_keys = 4;
+using word = unsigned long long;
+
+struct inputs {
+  int const* offsets[max_keys];
+  unsigned char const* chars[max_keys];
+  double const* terms[max_terms];
+  int keys;
+  int values;
+};
+struct result {
+  word tag[slots];
+  word count[slots];
+  word digits[max_terms][3][slots];
+  double sums[max_terms][slots];
+  word retry;
+};
+
+__global__ void reduce_terms(inputs in, int rows, result* out)
+{
+  __shared__ result local;
+  int const slot_in_block = threadIdx.x % slots;
+  int const term = threadIdx.x / slots;
+  if (term == 0) local.count[slot_in_block] = 0;
+  if (term < in.values) {
+    for (int k = 0; k < 3; ++k) local.digits[term][k][slot_in_block] = 0;
+    local.sums[term][slot_in_block] = 0;
+  }
+  __syncthreads();
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rows;
+       i += blockDim.x * gridDim.x) {
+    // Pack one ASCII byte per key, with a nonzero prefix for the empty grouping set.
+    word key = 1;
+    for (int j = 0; j < in.keys; ++j) {
+      auto const start = in.offsets[j][i];
+      if (in.offsets[j][i + 1] != start + 1 || in.chars[j][start] >= 128 ||
+          in.chars[j][start] == 0) {
+        atomicExch(&out->retry, 1ULL);
+        key = 0;
+        break;
+      }
+      key = (key << 8) | in.chars[j][start];
+    }
+    if (key == 0) break;
+    // The global dictionary gives all blocks the same slots. Probe once per warp
+    // peer group, then accumulate locally to reduce contention on common keys.
+    auto const peers = __match_any_sync(__activemask(), key);
+    auto const leader = __ffs(peers) - 1;
+    unsigned slot = (key * 2654435769U >> 27) & (slots - 1);
+    if (threadIdx.x % 32 == leader) {
+      for (int tries = 0; tries < slots; ++tries) {
+        auto const tag = atomicCAS(&out->tag[slot], 0ULL, key);
+        if (tag == 0 || tag == key) break;
+        if (tries == slots - 1) atomicExch(&out->retry, 1ULL);
+        slot = (slot + 1) & (slots - 1);
+      }
+      atomicAdd(&local.count[slot], static_cast<word>(__popc(peers)));
+    }
+    slot = __shfl_sync(peers, slot, leader);
+    for (int j = 0; j < in.values; ++j) {
+      constexpr double radix = 1073741824.0;
+      auto const x = in.terms[j][i];
+      if (!(fabs(x) < radix)) {
+        atomicExch(&out->retry, 1ULL);
+        break;
+      }
+      int const high = static_cast<int>(x);
+      double const frac = (x - high) * radix;
+      int const mid = static_cast<int>(frac);
+      double const rem = (frac - mid) * radix;
+      int const low = static_cast<int>(rem);
+      if (low != rem) {
+        atomicExch(&out->retry, 1ULL);
+        break;
+      }
+      // Signed base-2^30 digits fit in a signed 64-bit sum for an INT32 row count.
+      // Unsigned atomic addition preserves the two's complement bit pattern.
+      atomicAdd(&local.digits[j][0][slot], static_cast<word>(high));
+      atomicAdd(&local.digits[j][1][slot], static_cast<word>(mid));
+      atomicAdd(&local.digits[j][2][slot], static_cast<word>(low));
+      atomicAdd(&local.sums[j][slot], x);
+    }
+  }
+  __syncthreads();
+  int const slot = threadIdx.x % slots;
+  int const j = threadIdx.x / slots;
+  if (local.count[slot] > 0) {
+    if (j == 0) atomicAdd(&out->count[slot], local.count[slot]);
+    if (j < in.values) {
+      for (int k = 0; k < 3; ++k)
+        atomicAdd(&out->digits[j][k][slot], local.digits[j][k][slot]);
+      atomicAdd(&out->sums[j][slot], local.sums[j][slot]);
+    }
+  }
+}
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduce(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
+  jlongArray offsets, jlongArray chars, jlongArray terms)
+{
+  static_assert(sizeof(void*) == sizeof(jlong));
+  static_assert(sizeof(result) <= 16384);
+  inputs in{};
+  in.keys = env->GetArrayLength(offsets);
+  in.values = env->GetArrayLength(terms);
+  if (n <= 0 || capacity < static_cast<jlong>(sizeof(result)) || in.keys > max_keys ||
+      in.values > max_terms || env->GetArrayLength(chars) != in.keys) return nullptr;
+  auto fill = [&](jlongArray src, auto& dst, int cnt) {
+    if (cnt == 0 || env->ExceptionCheck()) return;
+    jlong addresses[max_terms]{};
+    env->GetLongArrayRegion(src, 0, cnt, addresses);
+    std::memcpy(dst, addresses, cnt * sizeof(jlong));
+  };
+  fill(offsets, in.offsets, in.keys);
+  fill(chars, in.chars, in.keys);
+  fill(terms, in.terms, in.values);
+  if (env->ExceptionCheck()) return nullptr;
+  auto* out = reinterpret_cast<result*>(scratch);
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  auto check = [&](cudaError_t status) {
+    if (status == cudaSuccess) return true;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));
+    return false;
+  };
+  if (!check(cudaMemsetAsync(out, 0, sizeof(result), stream))) return nullptr;
+  reduce_terms<<<std::min(2048, 1 + (n - 1) / 256), 256, 0, stream>>>(in, n, out);
+  // Only compact aggregate buffers cross to the host. An unsupported value or key
+  // discards the whole attempt, so the caller can run the original plan on the input.
+  result host;
+  if (!check(cudaGetLastError()) ||
+      !check(cudaMemcpyAsync(&host, out, sizeof(result), cudaMemcpyDeviceToHost, stream)) ||
+      !check(cudaStreamSynchronize(stream)) || host.retry) return nullptr;
+  jlong data[slots * (2 + 4 * max_terms)];
+  int used = 0;
+  for (int i = 0; i < slots; ++i) {
+    if (host.count[i] == 0) continue;
+    data[used++] = host.tag[i];
+    data[used++] = host.count[i];
+    for (int j = 0; j < in.values; ++j) {
+      for (int k = 0; k < 3; ++k) data[used++] = host.digits[j][k][i];
+      std::memcpy(&data[used++], &host.sums[j][i], sizeof(double));
+    }
+  }
+  auto ret = env->NewLongArray(used);
+  if (ret != nullptr) env->SetLongArrayRegion(ret, 0, used, data);
+  return ret;
+}
+
+namespace {
+struct segments {
+  int count;
+  int invalid;
+};
+
+// Reject unsorted input and long runs before allocating the output columns.
+__global__ void check_runs(int64_t const* keys, int n, segments* state)
+{
+  int const i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  if ((i > 0 && keys[i] < keys[i - 1]) || (i >= 128 && keys[i] == keys[i - 128]))
+    atomicExch(&state->invalid, 1);
+  if (i == 0 || keys[i] != keys[i - 1]) atomicAdd(&state->count, 1);
+}
+
+__global__ void sum_runs(int64_t const* keys, double const* values, int n, segments* state,
+                         int64_t* output, int64_t stride)
+{
+  int const i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || (i > 0 && keys[i] == keys[i - 1])) return;
+  int64_t high = 0, mid = 0, low = 0;
+  double sum = 0.0;
+  int end = i;
+  do {
+    constexpr double radix = 1073741824.0;
+    double const x = values[end];
+    if (!(fabs(x) < radix)) {
+      atomicExch(&state->invalid, 1);
+      return;
+    }
+    int const h = static_cast<int>(x);
+    double const frac = (x - h) * radix;
+    int const m = static_cast<int>(frac);
+    double const rem = (frac - m) * radix;
+    int const l = static_cast<int>(rem);
+    if (rem != l) {
+      atomicExch(&state->invalid, 1);
+      return;
+    }
+    sum += x;
+    high += h;
+    mid += m;
+    low += l;
+    ++end;
+  } while (end < n && keys[i] == keys[end]);
+  auto const pos = atomicAdd(&state->count, 1);
+  if (pos >= stride) {
+    atomicExch(&state->invalid, 1);
+    return;
+  }
+  output[pos] = keys[i];
+  output[pos + stride] = end - i;
+  output[pos + 2 * stride] = end - i;
+  output[pos + 3 * stride] = high;
+  output[pos + 4 * stride] = mid;
+  output[pos + 5 * stride] = low;
+  output[pos + 6 * stride] = __double_as_longlong(sum);
+}
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_runs(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jint n, jlong keys_ptr,
+  jlong values_ptr, jlong output, jlong stride)
+{
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  static_assert(sizeof(segments) <= 8);
+  if (n <= 0 || (output != 0 && stride <= 0)) return 0;
+  auto* state = reinterpret_cast<segments*>(scratch);
+  auto const* keys = reinterpret_cast<int64_t const*>(keys_ptr);
+  auto const blocks = 1 + (n - 1) / 256;
+  auto check = [&](cudaError_t status) {
+    if (status == cudaSuccess) return true;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));
+    return false;
+  };
+  if (!check(cudaMemsetAsync(state, 0, sizeof(segments), stream))) return 0;
+  if (output == 0) check_runs<<<blocks, 256, 0, stream>>>(keys, n, state);
+  else sum_runs<<<blocks, 256, 0, stream>>>(keys, reinterpret_cast<double const*>(values_ptr),
+    n, state, reinterpret_cast<int64_t*>(output), stride);
+  segments host;
+  if (!check(cudaGetLastError()) ||
+      !check(cudaMemcpyAsync(&host, state, sizeof(host), cudaMemcpyDeviceToHost, stream)) ||
+      !check(cudaStreamSynchronize(stream)) || host.invalid) return 0;
+  return host.count;
+}
