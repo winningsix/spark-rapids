@@ -48,6 +48,36 @@ sort-merge plan in q50 can materialize the probe shuffle even if AQE later
 returns to a hash join. The minimum file partition count is a suggestion
 for splitting input, not a fixed number of scan tasks or shuffle readers.
 
+## Optional scan and shuffle experiments
+
+All three switches below default to false. Record the input files, cache
+state, Spark configuration and native library version with each comparison.
+Compare the collected rows as well as the physical plans.
+
+* `spark.cudf.sql.broadcast.coalesceSmallScan.enabled` runs a Parquet
+  broadcast build in one task when the full relation is smaller than
+  32 MiB. The scan can have deterministic filters and projections.
+  Look for `GpuCoalesce 1` under the broadcast exchange. A single task can
+  reduce scheduling overhead but also limits scan parallelism.
+* `spark.cudf.sql.parquet.compactScanRanges.enabled` combines at least
+  three adjacent or overlapping closed ranges on one integral or date
+  column. If branches have additional comparisons, the plan retains the
+  original predicate above the range filter. Check both filters in the
+  executed plan. Measure the cost of the extra pass when most rows qualify.
+* `spark.cudf.shuffle.partitioning.nativeHashRoute.enabled` requires a
+  positive `spark.cudf.shuffle.partitioning.gatherTargetSize` and a JNI
+  build with `NativePipelineOps.hashPartition`. The bounded gather path
+  uses the native permutation for uncompressed GPU shuffle with up to 16
+  integer or long column keys, Spark's default Murmur3 seed and at most
+  4096 partitions. Other key expressions and older JNI builds use cuDF
+  partitioning. Whole partitions can exceed the gather target. Row order
+  within each hash partition can vary, which can change floating-point
+  reductions.
+
+For memory comparisons record host spill volume from the executor logs
+alongside peak device memory. Pooled device allocations can obscure changes
+in the memory used by an individual shuffle.
+
 ## Validation on `4d8b67141`
 
 Run the 103 SQL files sequentially after warmup, with the driver set to
