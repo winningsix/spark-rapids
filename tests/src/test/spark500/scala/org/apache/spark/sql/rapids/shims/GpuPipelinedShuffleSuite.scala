@@ -34,7 +34,7 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
@@ -201,11 +201,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expected = cpu.collect().toList.sortBy(_.toString)
         def hiddenMask(): DataFrame = spark.sql(
           s"SELECT a, b, c, $value total FROM items GROUP BY ROLLUP(a,b,c)")
-        val withoutMask = hiddenMask().collect().toList.sortBy(_.toString)
+        val hidden = hiddenMask()
+        val withoutMask = hidden.collect().toList.sortBy(_.toString)
+        val hiddenPlan = hidden.queryExecution.optimizedPlan
         assert(expected.exists(r => r.getLong(3) == 7L && r.getDecimal(4).toString == "10.50"))
         val original = cpu.queryExecution.optimizedPlan
         val varying = original.transformUp {
-          case e: org.apache.spark.sql.catalyst.plans.logical.Expand =>
+          case e: Expand =>
             val idx = e.output.indexWhere(_.name == "price")
             assert(idx >= 0)
             val last = e.projections.last.updated(idx, Literal.create(null, e.output(idx).dataType))
@@ -213,7 +215,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(varying.resolved && varying != original)
         val duplicate = original.transformUp {
-          case e: org.apache.spark.sql.catalyst.plans.logical.Expand =>
+          case e: Expand =>
             e.copy(projections = e.projections.map(p => p :+ p.head),
               output = e.output :+ e.output.head)
         }
@@ -230,6 +232,31 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(actual != original && actual.resolved && actual.output == original.output)
         assert(rewrite(actual) == actual)
         (untouched ++ Seq(varying, duplicate)).foreach(p => assert(rewrite(p) == p, p))
+
+        // Masks with identical low bytes must not merge. Repeated masks must
+        // still merge even when they occur in non-adjacent projections.
+        def expanded(p: LogicalPlan): Expand = p.collectFirst { case e: Expand => e }.get
+        val base = expanded(hiddenPlan)
+        val mask = base.output.indexWhere(_.name == "spark_grouping_id")
+        assert(mask >= 0)
+        def withMasks(values: Seq[Literal]): Expand = {
+          val input = hiddenPlan.transformUp {
+            case e: Expand =>
+              e.copy(projections = values.map(v => e.projections.head.updated(mask, v)))
+          }
+          val result = rewrite(input)
+          assert(result.resolved && result.output == input.output)
+          expanded(result)
+        }
+        val masks = Seq.tabulate(127)(i => Literal(i.toLong * 256))
+        val atLimit = withMasks(masks :+ masks.head)
+        assert(atLimit.output(mask).name == "_set_ordinal")
+        val labels = atLimit.projections.map(_(mask))
+        assert(labels.head == labels.last && labels.distinct.size == masks.size)
+        val overLimit = withMasks(masks ++ Seq(Literal(-1L), Literal(-2L)))
+        assert(overLimit.output(mask) == base.output(mask))
+        val nullable = withMasks(masks.take(3) :+ Literal.create(null, LongType))
+        assert(nullable.output(mask) == base.output(mask))
         spark.conf.set("spark.sql.adaptive.enabled", "false")
         assert(rewrite(original) == original)
         spark.conf.set("spark.sql.adaptive.enabled", "true")
