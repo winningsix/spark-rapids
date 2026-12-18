@@ -22,20 +22,26 @@ package org.apache.spark.sql.execution.exchange
 
 import scala.collection.mutable
 
+import com.nvidia.spark.rapids.RapidsConf
+
 import org.apache.spark.SparkEnv
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualTo, Expression, GreaterThanOrEqual, InSubquery, IsNotNull, LessThanOrEqual, Literal, SortOrder, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, InSubquery, IsNotNull, LessThan, LessThanOrEqual, Literal, SortOrder, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BitOrAgg, Sum}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Intersect, LogicalPlan, Project, Union}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Intersect, Join, JoinHint, LogicalPlan, Project, Union}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+import org.apache.spark.sql.types.{IntegerType, LongType}
 
 /**
  * Row-outputting result wrapper mirroring Spark's `PipelinedShuffleResultExec` for the
@@ -1373,6 +1379,99 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  /**
+   * Two facts joined on a coarse key can generate many pairs only to discard
+   * them in later lookups (e.g. both dates must map to the same week). Attach
+   * each lookup to its fact and include the shared key in the fact join.
+   */
+  private def constrainFactPairs(plan: LogicalPlan): LogicalPlan = {
+    lazy val enabled = {
+      val conf = new RapidsConf(SQLConf.get)
+      SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf)
+    }
+    def simple(e: Expression): Boolean = e match {
+      case And(l, r) => simple(l) && simple(r)
+      case IsNotNull(_: Attribute) | EqualTo(_: Attribute, _: Literal) => true
+      case _ => false
+    }
+    // The filtered lookup is read twice. Do not clone a sample, limit, or
+    // arbitrary computation whose second evaluation might omit matching keys.
+    def smallLookup(p: LogicalPlan, filtered: Boolean): Boolean = p match {
+      case Project(cols, Filter(cond, scan: LogicalRelation)) if simple(cond) &&
+          cols.forall(_.isInstanceOf[Attribute]) &&
+          (!filtered || cond.exists(_.isInstanceOf[EqualTo])) &&
+          p.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold =>
+        scan.relation match {
+          case fs: HadoopFsRelation => fs.fileFormat.isInstanceOf[ParquetFileFormat]
+          case _ => false
+        }
+      case _ => false
+    }
+    // The extra equality can skip evaluation of the original residual predicate.
+    def safePair(e: Expression): Boolean = e match {
+      case And(l, r) => safePair(l) && safePair(r)
+      case _: EqualTo | _: LessThan | _: GreaterThan => e.children.forall {
+        case _: Attribute => true
+        case c: Cast => c.child.isInstanceOf[Attribute] && c.child.dataType == IntegerType &&
+          c.dataType == LongType
+        case _ => false
+      }
+      case _ => false
+    }
+
+    plan.transformUp {
+      case outer @ Project(cols, Join(input, dim, Inner,
+          Some(And(first: EqualTo, second: EqualTo)), JoinHint.NONE))
+          if cols.forall(_.isInstanceOf[Attribute]) && outer.references.subsetOf(input.outputSet) &&
+            enabled && smallLookup(dim, filtered = false) && outer.deterministic =>
+        val pairs = Seq(first, second).flatMap {
+          case EqualTo(a: Attribute, b: Attribute) if input.outputSet.contains(a) &&
+              dim.outputSet.contains(b) => Some((a, b))
+          case EqualTo(a: Attribute, b: Attribute) if input.outputSet.contains(b) &&
+              dim.outputSet.contains(a) => Some((b, a))
+          case _ => None
+        }
+        val keys = AttributeSet(pairs.map(_._1))
+        def push(node: LogicalPlan): Option[LogicalPlan] = node match {
+          case p @ Project(attrs, child) if attrs.forall(_.isInstanceOf[Attribute]) =>
+            push(child).map(next => p.copy(child = next))
+          case j @ Join(left, _, Inner, Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+              if keys.subsetOf(left.outputSet) =>
+            push(left).map(next => j.copy(left = next))
+          case lookup @ Join(Project(attrs, facts @ Join(left, right, Inner, Some(pair),
+              JoinHint.NONE)), domain, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)),
+              JoinHint.NONE) if attrs.forall(_.isInstanceOf[Attribute]) &&
+              eq.references.intersect(left.outputSet).size == 1 &&
+              eq.references.intersect(domain.outputSet).size == 1 &&
+              left.outputSet.intersect(domain.outputSet).isEmpty &&
+              domain.outputSet.intersect(dim.outputSet).isEmpty &&
+              facts.outputSet.intersect(dim.outputSet).isEmpty &&
+              safePair(pair) && pair.exists(_.isInstanceOf[EqualTo]) &&
+              smallLookup(domain, filtered = true) =>
+            for {
+              (lk, shared) <- pairs.find(p => domain.outputSet.contains(p._1))
+              (rk, local) <- pairs.find(p => right.outputSet.contains(p._1))
+            } yield {
+              val same = EqualTo(lk, shared)
+              // Prune impossible keys without multiplying by domain duplicates.
+              // Both original lookups remain inner to preserve multiplicities.
+              val eligible = Join(dim, domain, LeftSemi, Some(same), JoinHint.NONE)
+              val mapped = Join(right, eligible, Inner, Some(EqualTo(rk, local)), JoinHint.NONE)
+              val joined = facts.copy(left = lookup.copy(left = left),
+                right = Project(right.output :+ shared, mapped), condition = Some(And(pair, same)))
+              Project(lookup.output, joined)
+            }
+          case _ => None
+        }
+        if (keys.size == 2) {
+          push(input).map(next => outer.copy(child = next)).getOrElse(outer)
+        } else {
+          outer
+        }
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1388,9 +1487,14 @@ object RapidsPipelinedExchangeUtils {
       } else {
         plan
       }
-    val basePlan = optimizeSmallDomainSemiJoins(
+    val semiPlan = optimizeSmallDomainSemiJoins(
       if (folded.resolved && !folded.isStreaming) filterProbeBeforeOuterJoin(folded)
       else folded)
+    val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
+      constrainFactPairs(semiPlan)
+    } else {
+      semiPlan
+    }
     if (basePlan.isStreaming || !basePlan.resolved || basePlan.containsPattern(CTE)) {
       basePlan
     } else {

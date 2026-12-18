@@ -34,7 +34,7 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
@@ -101,6 +101,99 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   private def collectPipelinedExchanges(plan: SparkPlan): Seq[GpuShuffleExchangeExec] = {
     collect(plan) {
       case g: GpuShuffleExchangeExec if g.pipelined => g
+    }
+  }
+
+  test("Composite bridge key constrains fact pairs without dropping duplicate matches") {
+    val dir = Files.createTempDirectory(tmpRoot, "bridge")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "1m")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, rows: String) = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(2).write.parquet(path)
+          spark.read.parquet(path).queryExecution.analyzed
+        }
+        val sales = input("sales", "(1,2,5), (1,3,1), (2,4,4), (3,2,8) AS s(i,d,q)")
+        val days = input("days",
+          "(2,7,1), (2,7,1), (3,8,1), (4,7,0), (5,NULL,1) AS t(day,w,flag)")
+        val stock = input("stock",
+          "(1,6,2), (1,8,3), (1,9,1), (1,NULL,1), (2,6,2), (3,7,1) AS r(k,x,n)")
+        val dates = input("dates",
+          "(6,7), (6,7), (7,7), (8,8), (9,9), (NULL,7) AS b(when_id,week)")
+        val Seq(i, d, q) = sales.output
+        val Seq(day, w, flag) = days.output
+        val Seq(k, x, n) = stock.output
+        val Seq(id, week) = dates.output
+        val domain = Project(Seq(day, w), Filter(EqualTo(flag, Literal(1)), days))
+        val dim = Project(Seq(id, week), Filter(IsNotNull(id), dates))
+        val pair = And(EqualTo(i, k), GreaterThan(q, n))
+        val facts = Join(sales, stock, Inner, Some(pair), JoinHint.NONE)
+        val lookup = Join(Project(Seq(i, d, x), facts), domain, Inner,
+          Some(EqualTo(d, day)), JoinHint.NONE)
+        val probe = Project(Seq(i, x, w), lookup)
+        val same = EqualTo(w, week)
+        val bridge = Join(probe, dim, Inner, Some(And(EqualTo(id, x), same)), JoinHint.NONE)
+        val original = Project(Seq(i, x), bridge)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan): DataFrame =
+          org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+        val expected = frame(original).collect().toList.sortBy(_.toString)
+        assert(expected == List.fill(4)(Row(1, 6)) ++ List.fill(2)(Row(3, 7)))
+        def optimize(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p)
+        assert(optimize(original) == original)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val eligible = Join(dim, domain, LeftSemi, Some(same), JoinHint.NONE)
+        val translated = Join(stock, eligible, Inner, Some(EqualTo(x, id)), JoinHint.NONE)
+        val joined = facts.copy(left = lookup.copy(left = sales),
+          right = Project(stock.output :+ week, translated),
+          condition = Some(And(pair, same)))
+        val rewritten = original.copy(child = probe.copy(child = Project(lookup.output, joined)))
+        val actual = optimize(original)
+        assert(actual == rewritten)
+        assert(optimize(actual) == actual)
+        val df = frame(actual)
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: org.apache.spark.sql.rapids.execution.GpuHashJoin
+              if j.leftKeys.size == 2 => j
+        }.nonEmpty, plan)
+        def replaceLookup(j: Join) =
+          original.copy(child = bridge.copy(left = probe.copy(child = j)))
+        def replaceFacts(j: Join) = replaceLookup(lookup.copy(left = Project(Seq(i, d, x), j)))
+        def unchanged(p: LogicalPlan): Unit = {
+          assert(p.resolved)
+          assert(optimize(p) == p)
+        }
+        unchanged(replaceFacts(facts.copy(joinType = LeftOuter)))
+        unchanged(replaceLookup(lookup.copy(joinType = LeftOuter)))
+        unchanged(replaceLookup(lookup.copy(right = LocalLimit(Literal(1), domain))))
+        unchanged(replaceFacts(facts.copy(condition = Some(And(EqualTo(i, k),
+          GreaterThan(org.apache.spark.sql.catalyst.expressions.Add(q, Literal(1)), n))))))
+        unchanged(replaceLookup(lookup.copy(right = Project(Seq(day, w),
+          Filter(IsNotNull(day), days)))))
+        unchanged(original.copy(child = bridge.copy(joinType = LeftOuter)))
+        unchanged(original.copy(projectList = Seq(i, week)))
+        unchanged(original.copy(child = bridge.copy(condition =
+          Some(And(EqualNullSafe(id, x), same)))))
+        spark.conf.set("spark.sql.adaptive.enabled", "false")
+        unchanged(original)
+        spark.conf.set("spark.sql.adaptive.enabled", "true")
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+        unchanged(original)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
     }
   }
 
