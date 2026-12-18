@@ -453,6 +453,10 @@ class AggHelper(
   private val postStepBound =
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
 
+  // Aggregate output is already spillable at ACTIVE_BATCHING_PRIORITY. An identity
+  // projection can transfer ownership without unspilling and registering it again.
+  private val identityPostStep = postStepBound.isIdentity(postStepDataTypes.size)
+
   /**
    * Apply the "pre" step: preMerge for merge, or pass-through in the update case
    *
@@ -463,11 +467,14 @@ class AggHelper(
   def preProcess(
       toAggregateBatch: ColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val inputBatch = SpillableColumnarBatch(toAggregateBatch,
-      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-
     val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
-      preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      if (preStepBound.referencesOnly) {
+        withResource(toAggregateBatch)(preStepBound.project)
+      } else {
+        val inputBatch = SpillableColumnarBatch(toAggregateBatch,
+          SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      }
     }
     SpillableColumnarBatch(
       projectedCb,
@@ -596,19 +603,23 @@ class AggHelper(
   def postProcess(
       aggregatedSpillable: SpillableColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
-      postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+    if (identityPostStep) {
+      aggregatedSpillable
+    } else {
+      val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
+        postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+      }
+      SpillableColumnarBatch(
+        postProcessed,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
-    SpillableColumnarBatch(
-      postProcessed,
-      SpillPriorities.ACTIVE_BATCHING_PRIORITY)
   }
 
   def postProcess(input: Iterator[SpillableColumnarBatch],
       metrics: GpuHashAggregateMetrics): Iterator[SpillableColumnarBatch] = {
     val computeAggTime = metrics.computeAggTime
     val opTime = metrics.opTime
-    input.map { aggregated =>
+    if (identityPostStep) input else input.map { aggregated =>
       NvtxIdWithMetrics(NvtxRegistry.POST_PROCESS_AGG, computeAggTime, opTime) {
         val postProcessed = postStepBound.projectAndCloseWithRetrySingleBatch(aggregated)
         SpillableColumnarBatch(

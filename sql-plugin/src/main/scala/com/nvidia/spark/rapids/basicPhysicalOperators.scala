@@ -910,6 +910,10 @@ case class GpuProjectExec(
       enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
       enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
     val localEnablePreSplit = enablePreSplit
+    // A single tier of references only retains columns. Keep pre-splitting and the
+    // usual bound evaluation (which handles reordered contiguous buffers), but avoid
+    // registering a spillable and setting up device allocation retries for every batch.
+    val referencesOnly = boundProjectList.referencesOnly
 
     val rdd = child.executeColumnar()
     // Use mapPartitionsWithIndex (not mapPartitions) so that when a downstream
@@ -930,9 +934,13 @@ case class GpuProjectExec(
       // Wrap next() so lazy projection work is counted in the project metric.
       maybeSplitIter.flatMap { split =>
         val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-          boundProjectList.projectAndCloseStreamingWithSplitRetry(
-            sb, allowMultipleOutputBatches = localEnablePreSplit)
+          if (referencesOnly) {
+            Iterator.single(withResource(split)(boundProjectList.project))
+          } else {
+            val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+            boundProjectList.projectAndCloseStreamingWithSplitRetry(
+              sb, allowMultipleOutputBatches = localEnablePreSplit)
+          }
         }
         new Iterator[ColumnarBatch] {
           override def hasNext: Boolean = pieces.hasNext
@@ -966,6 +974,21 @@ case class GpuProjectExec(
  *   Tier 3: (ref2 * e), (ref3 * f), (a + e), (c + f)
  */
  case class GpuTieredProject(exprTiers: Seq[Seq[GpuExpression]]) {
+
+  // Inspect the whole projection, since an earlier tier can compute values even
+  // when the final tier consists entirely of references.
+  private[rapids] lazy val referencesOnly: Boolean = exprTiers match {
+    case Seq(tier) => GpuProjectExec.extractSingleBoundIndex(tier).forall(_.isDefined)
+    case _ => false
+  }
+
+  private[rapids] def isIdentity(inputWidth: Int): Boolean = exprTiers match {
+    case Seq(tier) if tier.size == inputWidth =>
+      tier.iterator.zipWithIndex.forall { case (expr, i) =>
+        getPassThroughIndex(expr).contains(i)
+      }
+    case _ => false
+  }
 
   /**
    * Inject metrics into all expressions across all tiers.

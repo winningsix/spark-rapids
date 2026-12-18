@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 import org.mockito.Mockito._
 import org.scalatestplus.mockito.MockitoSugar
 
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfSum}
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
@@ -49,6 +50,25 @@ class HashAggregateRetrySuite
     withResource(groupByTable) { tbl =>
       val cb = GpuColumnVector.from(tbl, Seq(IntegerType, LongType).toArray[DataType])
       spy(SpillableColumnarBatch(cb, -1))
+    }
+  }
+
+  test("identity aggregate post-processing transfers the spillable without materializing it") {
+    val key = AttributeReference("key", LongType)()
+    val helper = new AggHelper(Seq(key), Seq(key), Seq.empty,
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    val metrics = mock[GpuHashAggregateMetrics]
+    Seq(false, true).foreach { streaming =>
+      val input = buildReductionBatch()
+      val result = if (streaming) {
+        helper.postProcess(Iterator.single(input), metrics).next()
+      } else {
+        helper.postProcess(input, metrics)
+      }
+      withResource(result) { output =>
+        assert(output eq input)
+        verify(input, never()).getColumnarBatch()
+      }
     }
   }
 

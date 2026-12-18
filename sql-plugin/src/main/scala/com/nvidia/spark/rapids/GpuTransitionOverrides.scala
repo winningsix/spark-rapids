@@ -300,6 +300,14 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
    *       not unusual.
    */
   def optimizeCoalesce(plan: SparkPlan): SparkPlan = plan match {
+    // Drop predicate-only columns before concatenating filtered batches. Restrict this
+    // to distinct input attributes so the projection cannot expand the batch, evaluate
+    // expressions on different rows, or touch compressed shuffle input.
+    case p @ GpuProjectExec(cols, co @ GpuCoalesceBatches(f: GpuFilterExec, _: TargetSize), _)
+        if cols.nonEmpty && cols.size < f.output.size &&
+          cols.forall(_.isInstanceOf[AttributeReference]) &&
+          cols.map(_.exprId).distinct.size == cols.size =>
+      co.withNewChildren(Seq(p.withNewChildren(Seq(optimizeCoalesce(f)))))
     case c2r @ GpuColumnarToRowExec(gpuCoalesce: GpuCoalesceBatches, _)
       if !isGpuShuffleLike(gpuCoalesce.child) =>
         // Don't build a batch if we are just going to go back to ROWS

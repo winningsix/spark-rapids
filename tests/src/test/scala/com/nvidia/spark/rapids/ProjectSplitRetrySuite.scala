@@ -52,6 +52,25 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     override protected def doExecuteColumnar(): RDD[ColumnarBatch] = rdd
   }
 
+  test("prune filter inputs before size-based coalescing only for narrow references") {
+    val key = AttributeReference("key", IntegerType)()
+    val value = AttributeReference("value", IntegerType)()
+    val leaf = TestColumnarLeafExec(Seq(key, intAttr, value), null)
+    val filter = GpuFilterExec(GpuIsNotNull(intAttr), leaf)()
+    val goal = TargetSize(1024)
+    val rule = new GpuTransitionOverrides()
+    def optimize(cols: List[NamedExpression], target: CoalesceGoal = goal) =
+      rule.optimizeCoalesce(GpuProjectExec(cols, GpuCoalesceBatches(filter, target))())
+
+    val columns = List(value, key)
+    val expected = GpuCoalesceBatches(GpuProjectExec(columns, filter)(), goal)
+    assert(optimize(columns) == expected)
+    assert(optimize(columns, RequireSingleBatch).isInstanceOf[GpuProjectExec])
+    assert(optimize(List(key, key)).isInstanceOf[GpuProjectExec])
+    assert(optimize(List(GpuAlias(GpuIsNull(key), "missing")())).isInstanceOf[GpuProjectExec])
+    assert(optimize(Nil).isInstanceOf[GpuProjectExec])
+  }
+
   // Reset retry counters so a leaked count from one test cannot mask a
   // missed injection in the next.
   override def afterEach(): Unit = {
@@ -69,6 +88,19 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
 
   private def newSpillable(): SpillableColumnarBatch =
     SpillableColumnarBatch(buildBatch(), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+
+  test("only a complete ordered reference tier is an identity projection") {
+    val a = GpuBoundReference(0, IntegerType, true)(ExprId(0), "a")
+    val b = GpuBoundReference(1, IntegerType, true)(ExprId(1), "b")
+    val aliased = GpuTieredProject(Seq(Seq(GpuAlias(a, "renamed")(), b)))
+    assert(aliased.isIdentity(2))
+    assert(!aliased.isIdentity(3))
+    val reversed = GpuTieredProject(Seq(Seq(b, a)))
+    assert(reversed.referencesOnly && !reversed.isIdentity(2))
+    assert(!GpuTieredProject(Seq(Seq(a, a))).isIdentity(2))
+    assert(!GpuTieredProject(Seq(addOneExprs())).referencesOnly)
+    assert(!GpuTieredProject(Seq(addOneExprs(), Seq(a))).isIdentity(1))
+  }
 
   private def assertClosed(sb: SpillableColumnarBatch): Unit = {
     val wasClosed = try {
