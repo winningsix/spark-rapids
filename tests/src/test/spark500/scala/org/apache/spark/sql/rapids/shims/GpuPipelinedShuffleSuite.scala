@@ -603,6 +603,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(edges, split = true, size = 6000)
   }
 
+  test("Hybrid scan prunes gaps without dropping overlapping broadcast matches") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    checkHybridPruning(edges ++ (100L until 300L), split = true, size = 6000)
+  }
+
   private def checkHybridPruning(
       edges: Seq[Long],
       split: Boolean = false,
@@ -630,7 +636,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"""SELECT /*+ BROADCAST(b) */ id FROM parquet.`$probe` p
              |JOIN parquet.`$build` b ON p.id = b.k""".stripMargin)
         val keys = buildKeys.filter(k => k >= 0 && k <= 100000L)
-        assert(df.collect().map(_.getLong(0)).sorted.toSeq == keys)
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq == keys.sorted)
         val plan = df.queryExecution.executedPlan
         val pruned = collect(plan) {
           case f: GpuFileSourceScanExec =>

@@ -152,8 +152,10 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(domain(keys.reverse).scanRanges == expected)
     // An overlapping run cannot obscure keys earlier in the enclosing run.
     val overlap = keys ++ Seq(1L, 2L, 3L)
-    val ranges = domain(overlap).scanRanges
-    assert(overlap.forall(k => ranges.exists { case (l, h) => l <= k && k <= h }))
+    assert(domain(overlap).scanRanges == expected)
+    val extended = domain(keys ++ (2990L until 3100L))
+    assert(extended.scanRanges == expected.updated(1, (0L, 3099L)))
+    assert(extended.nonNullCount == keys.size + 110 && !extended.isDenseRange)
   }
 
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {

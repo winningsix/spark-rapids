@@ -195,20 +195,23 @@ private[sql] object BroadcastKeyDomain {
     val complete = distinct.size <= MaxDistinctValues
     val exact = if (distinct.size <= MaxExactValues) Some(distinct.toSeq.sorted) else None
     val dense = count > 0 && complete && BigInt(hi) - lo + 1 == distinct.size
-    val ordered = if (!complete && runs.size < MaxScanRanges) {
-      (runs.toVector :+ (start, end)).sortBy(_._1)
-    } else Vector.empty
     val ranges = if (dense || exact.isDefined) {
       Nil
     } else if (complete) {
       val keys = distinct.toArray
       java.util.Arrays.sort(keys)
       compactRanges(keys.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
-    } else if (ordered.nonEmpty && ordered.indices.drop(1).forall(i =>
-        ordered(i - 1)._2 < ordered(i)._1)) {
-      // Overlapping runs still use the general Bloom path. Never infer
-      // uniqueness or remove a join from this scan-only summary.
-      compactRanges(ordered, MaxScanRanges)
+    } else if (runs.size < MaxScanRanges) {
+      // Partitions may repeat or overlap a previous run. Merge their union
+      // before ranking gaps, retaining the outer endpoint for nested runs.
+      // These intervals only prune scans and never imply join uniqueness.
+      runs += ((start, end))
+      val merged = runs.sortBy(_._1).foldLeft(Vector.empty[(Long, Long)]) {
+        case (acc, (low, high)) if acc.nonEmpty && low <= acc.last._2 =>
+          acc.init :+ (acc.last._1, math.max(acc.last._2, high))
+        case (acc, run) => acc :+ run
+      }
+      compactRanges(merged, MaxScanRanges)
     } else {
       // An isolated extreme can force multiple clusters into a single prefix.
       // Reserve a singleton for each gap exceeding a quarter of the total span
