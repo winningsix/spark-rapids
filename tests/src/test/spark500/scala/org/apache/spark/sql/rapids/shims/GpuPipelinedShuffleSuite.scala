@@ -394,8 +394,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.sql(s"SELECT grp, $fn(bit) FROM ($branches) GROUP BY grp ORDER BY grp")
         val expected = query("bit_or").collect().toList
         val counts = query("count").collect().toList
+        // COUNT of a non-null column can become COUNT(1). SUM still consumes
+        // the union attribute, but cannot discard duplicate probe rows.
+        val sums = query("sum").collect().toList
         assert(expected == List(Row(11, 7), Row(12, 7), Row(13, 1)))
         assert(counts == List(Row(11, 5L), Row(12, 5L), Row(13, 1L)))
+        assert(sums == List(Row(11, 12L), Row(12, 12L), Row(13, 1L)))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         def check(fn: String, rows: List[Row], locals: Int): Unit = {
           val df = query(fn)
@@ -407,6 +411,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         check("bit_or", expected, 3)
         check("count", counts, 0)
+        check("sum", sums, 0)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
