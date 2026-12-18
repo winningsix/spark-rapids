@@ -54,6 +54,23 @@ class GpuRollupPrefixSuite extends AnyFunSuite {
     }
   }
 
+  test("rollup widens exact sums and retains wide signed values outside the safe bound") {
+    val bound = BigInteger.TEN.pow(17)
+    val large = BigInteger.TEN.pow(19)
+    Seq(bound.subtract(BigInteger.ONE), bound, large, large.negate()).foreach { value =>
+      withResource(batch(value, value, null, null)) { cb =>
+        withResource(GpuRollupPrefix.reduce(cb, 1).get) { result =>
+          assert(result.numRows() == 1)
+          val sum = result.column(2).asInstanceOf[GpuColumnVector].getBase
+          assert(sum.getType == cb.column(2).asInstanceOf[GpuColumnVector].getBase.getType)
+          withResource(sum.getScalarElement(0)) { total =>
+            assert(total.getBigDecimal == new java.math.BigDecimal(value.add(value), 2))
+          }
+        }
+      }
+    }
+  }
+
   test("a subtotal wider than the input decimal keeps the original rows") {
     val max = BigInteger.TEN.pow(20).subtract(BigInteger.ONE)
     withResource(batch(max, BigInteger.ONE, null, null)) { cb =>
