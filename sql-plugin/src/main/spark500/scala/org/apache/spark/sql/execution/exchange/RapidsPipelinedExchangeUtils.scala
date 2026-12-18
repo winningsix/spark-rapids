@@ -608,6 +608,26 @@ object RapidsPipelinedExchangeUtils {
     case _ => None
   }
 
+  // The exchange consumes every partition and supplies its own distribution. Keep
+  // coalesce above the entire scan pipeline so filters stay eligible for pushdown.
+  // Use the full relation size, never a selectivity estimate or a compressed
+  // intermediate shuffle size. Do not cross joins, aggregates or other exchanges.
+  private[sql] def coalesceSmallBroadcastScan(plan: SparkPlan): SparkPlan = {
+    def eligible(node: SparkPlan): Boolean = node match {
+      case scan: FileSourceScanExec if scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
+        val bytes = scan.relation.location.sizeInBytes
+        bytes > 0 && bytes < 32L * 1024L * 1024L
+      case FilterExec(condition, child) => condition.deterministic && eligible(child)
+      case ProjectExec(columns, child) => columns.forall(_.deterministic) && eligible(child)
+      case _ => false
+    }
+    if (RapidsConf.COALESCE_SMALL_BROADCAST_SCAN.get(plan.conf) && eligible(plan)) {
+      CoalesceExec(1, plan)
+    } else {
+      plan
+    }
+  }
+
   private def elideTinyScanBloomSubqueries(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions._
     import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
@@ -786,8 +806,8 @@ object RapidsPipelinedExchangeUtils {
         case bcEx: BroadcastExchangeExec =>
           val chKeys = enforcedKeys.filter(id => bcEx.outputSet.exists(_.exprId == id))
           val walkedChild = walk(bcEx.child, chKeys)
-          val collapsedChild = collapseSmallDistinctAggToCoalesce1(
-            walkedChild, SMALL_BCAST_AGG_SCAN_MAX_BYTES)
+          val collapsedChild = coalesceSmallBroadcastScan(
+            collapseSmallDistinctAggToCoalesce1(walkedChild, SMALL_BCAST_AGG_SCAN_MAX_BYTES))
           if (collapsedChild eq bcEx.child) bcEx else {
             val u = bcEx.withNewChildren(Seq(collapsedChild))
             u.copyTagsFrom(bcEx)

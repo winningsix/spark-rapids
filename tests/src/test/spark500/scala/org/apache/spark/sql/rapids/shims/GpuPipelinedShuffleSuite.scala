@@ -332,6 +332,47 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Small broadcast scans coalesce once below the size bound and preserve duplicates") {
+    import org.apache.spark.sql.execution.{CoalesceExec, FileSourceScanExec}
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
+      .coalesceSmallBroadcastScan
+
+    val dir = Files.createTempDirectory(tmpRoot, "small-build")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("build").toString
+        spark.range(0, 64, 1, 4).selectExpr("id % 16 AS k", "id AS v").write.parquet(path)
+        val build = spark.read.parquet(path).filter("k < 4").selectExpr("k", "v + 1 AS x")
+        val plan = build.queryExecution.sparkPlan
+        assert(coalesceSmallBroadcastScan(plan) eq plan)
+        spark.conf.set(RapidsConf.COALESCE_SMALL_BROADCAST_SCAN.key, "true")
+        val collapsed = coalesceSmallBroadcastScan(plan)
+        assert(collapsed == CoalesceExec(1, plan))
+        assert(coalesceSmallBroadcastScan(collapsed) eq collapsed)
+        val scan = plan.collectFirst { case f: FileSourceScanExec => f }.get
+        val fs = scan.relation
+        for (bytes <- Seq(0L, 32L * 1024 * 1024)) {
+          val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+            override def sizeInBytes: Long = bytes
+          }
+          val other = scan.copy(relation = fs.copy(location = index)(fs.sparkSession))
+          assert(coalesceSmallBroadcastScan(other) eq other)
+        }
+        val probe = spark.range(16).selectExpr("id AS k")
+        val joined = probe.join(build.hint("broadcast"), Seq("k"))
+        val expected = (0L until 64).filter(_ % 16 < 4).map(i => Row(i % 16, i + 1))
+        assert(joined.collect().sortBy(_.getLong(1)).toList == expected.toList)
+        val executed = joined.queryExecution.executedPlan
+        assert(collect(executed) {
+          case c: com.nvidia.spark.rapids.GpuCoalesceExec => c
+        }.nonEmpty, executed)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A dense broadcast filter preserves inner join multiplicity and semi membership") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")

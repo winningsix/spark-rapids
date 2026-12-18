@@ -206,6 +206,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val COALESCE_SMALL_BROADCAST_SCAN =
+    conf("spark.cudf.sql.broadcast.coalesceSmallScan.enabled")
+      .doc("Use one task for broadcast builds over a single Parquet relation smaller " +
+        "than 32 MiB on the Spark 500 adaptive shuffle path.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val ENABLE_BROADCAST_PARQUET_IN = conf("spark.cudf.sql.parquet.broadcastIn.enabled")
       .doc("Pass small dense broadcast keys to Parquet as an IN predicate so stored " +
         "Bloom filters can discard row groups even when min/max statistics overlap.")
