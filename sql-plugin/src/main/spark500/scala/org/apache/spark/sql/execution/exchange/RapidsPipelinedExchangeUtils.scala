@@ -1532,6 +1532,30 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // MergeSubplans can replace several global aggregates with fields of one scalar
+  // subquery. Each projection still produces exactly one row even for a null scalar.
+  // Carry the original aliases into one projection to avoid broadcasting each field set.
+  private[sql] def collapseScalarProducts(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{GetStructField, NamedExpression,
+      ScalarSubquery}
+    import org.apache.spark.sql.catalyst.plans.Cross
+    import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
+
+    def scalarField(expr: NamedExpression): Boolean = expr match {
+      case Alias(GetStructField(s: ScalarSubquery, _, _), _) =>
+        !s.isCorrelated && s.deterministic
+      case _ => false
+    }
+
+    plan.transformUp {
+      case j @ Join(Project(left, one: OneRowRelation), Project(right, _: OneRowRelation),
+          Inner | Cross, None, JoinHint.NONE)
+          if j.resolved && !j.isStreaming && left.nonEmpty && right.nonEmpty &&
+            left.forall(scalarField) && right.forall(scalarField) =>
+        Project(left ++ right, one)
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1609,7 +1633,8 @@ object RapidsPipelinedExchangeUtils {
         try {
           conf.setConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED, true)
           conf.setConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED, true)
-          org.apache.spark.sql.execution.planmerging.MergeSubplans(basePlan)
+          collapseScalarProducts(
+            org.apache.spark.sql.execution.planmerging.MergeSubplans(basePlan))
         } finally {
           conf.setConf(SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED, prevSym)
           conf.setConf(SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED, prevJoin)

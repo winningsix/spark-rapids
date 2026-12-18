@@ -50,6 +50,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
 
+  test("Scalar aggregate products retain output IDs and leave conditional joins intact") {
+    import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, GetStructField,
+      ScalarSubquery}
+    import org.apache.spark.sql.catalyst.plans.Cross
+    import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
+
+    val struct = CreateNamedStruct(Seq(Literal("v"), Literal(7)))
+    val scalar = ScalarSubquery(Project(Seq(Alias(struct, "s")()), OneRowRelation()))
+    def field(name: String): Project =
+      Project(Seq(Alias(GetStructField(scalar, 0), name)()), OneRowRelation())
+    val pair = Join(field("a"), field("b"), Inner, None, JoinHint.NONE)
+    val triple = Join(pair, field("c"), Cross, None, JoinHint.NONE)
+    val collapsed = RapidsPipelinedExchangeUtils.collapseScalarProducts(triple)
+    assert(collapsed.isInstanceOf[Project])
+    assertResult(triple.output)(collapsed.output)
+    Seq(pair.copy(condition = Some(Literal(false))), pair.copy(joinType = LeftOuter),
+      pair.copy(right = pair.left),
+      pair.copy(right = Project(Seq(Alias(Literal(4), "d")()), OneRowRelation()))).foreach { j =>
+      assertResult(j)(RapidsPipelinedExchangeUtils.collapseScalarProducts(j))
+    }
+  }
+
   test("AQE cache probes only replace their own pending consumer demand") {
     val pending = new RapidsPipelinedExchangeUtils.PendingReservations
     val execution = Some("1")
