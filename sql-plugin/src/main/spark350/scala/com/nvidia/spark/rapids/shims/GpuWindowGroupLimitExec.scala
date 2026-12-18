@@ -457,7 +457,8 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   // a different row. A score strictly below the minimum of K maxima cannot rank in
   // the top K. Ties must survive, and the proof does not apply to dense_rank.
   private def hashRankMask(cols: Array[cudf.ColumnVector]): Option[cudf.ColumnVector] = {
-    val sampleRows = math.min(65536, cols.head.getRowCount.toInt)
+    // More witnesses tighten the cutoff on large partitions without sorting the batch.
+    val sampleRows = math.min(1024 * 1024, cols.head.getRowCount.toInt)
     val opts = GroupByOptions.builder().withIgnoreNullKeys(false).build()
     val width = (sampleRows + limit - 1) / limit
     val stripes = withResource(cudf.Scalar.fromInt(0)) { zero =>
