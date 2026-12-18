@@ -75,6 +75,14 @@ Compare the collected rows as well as the physical plans.
   can exceed the gather target. Row order within each hash partition can
   vary, which can change floating-point reductions.
 
+When using a GPU shuffle codec, set
+`spark.cudf.shuffle.compression.minSplitSize` to skip compression for
+small partition splits. The threshold applies to each packed split before
+compression, including splits produced by bounded gathers. For example,
+`8m` leaves splits below 8 MiB packed and compresses larger splits and
+those exactly at the threshold. The default of zero preserves compression
+for every nonempty split. This setting has no effect without a codec.
+
 For memory comparisons record host spill volume from the executor logs
 alongside peak device memory. Pooled device allocations can obscure changes
 in the memory used by an individual shuffle.
