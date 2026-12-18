@@ -161,6 +161,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               if a.output.exists(_.name == "_seen_sets") => a
         }.nonEmpty, plan)
         assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        // Same decimal precision and references, but a different measure.
+        assert(!query("-v").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         assert(!query("v + 1").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         spark.conf.set("spark.sql.ansi.enabled", "true")
         assert(!query().queryExecution.optimizedPlan.toString.contains("_set_mask"))
