@@ -248,34 +248,6 @@ case class GpuExpandExec(
 }
 
 private[rapids] object GpuRollupPrefix {
-  private def exceeds(values: cudf.ColumnVector, dt: DecimalType): Boolean = {
-    withResource(DecimalUtil.outOfBounds(values, dt)) { bad =>
-      withResource(bad.any())(flag => flag.isValid && flag.getBoolean)
-    }
-  }
-
-  // Reserve enough digits to add every row to the same group in any order.
-  // Use the same scale throughout so a successful bound check makes both
-  // casts exact. Recheck each prefix because its inputs may be subtotals.
-  private def narrowSum(table: cudf.Table, keys: Range, opts: cudf.GroupByOptions,
-      dt: DecimalType): Option[cudf.Table] = {
-    val precision = cudf.DType.DECIMAL64_MAX_PRECISION - table.getRowCount.toString.length
-    val input = table.getColumn(table.getNumberOfColumns - 1)
-    if (dt.scale < 0 || dt.scale > precision ||
-        exceeds(input, DecimalType(precision, dt.scale))) {
-      None
-    } else {
-      val target = cudf.DType.create(cudf.DType.DTypeEnum.DECIMAL64, -dt.scale)
-      withResource(input.castTo(target)) { amount =>
-        val columns = keys.map(i => table.getColumn(i)) :+ amount
-        withResource(new cudf.Table(columns: _*)) { narrow =>
-          Some(narrow.groupBy(opts, keys: _*).aggregate(
-            cudf.GroupByAggregation.sum().onColumn(keys.size)))
-        }
-      }
-    }
-  }
-
   // One batch has fewer than 10^10 rows. Summing at most 28 digits per input
   // therefore fits DECIMAL128, including after regrouping the same rows. Fall
   // back when a subtotal would exceed the original measure's declared precision.
@@ -284,29 +256,22 @@ private[rapids] object GpuRollupPrefix {
     val types = GpuColumnVector.extractTypes(cb)
     val opts = cudf.GroupByOptions.builder().withIgnoreNullKeys(false).build()
     withResource(GpuColumnVector.from(cb)) { table =>
-      val dt = types.last.asInstanceOf[DecimalType]
-      val keys = 0 until keyCount
-      val narrow = narrowSum(table, keys, opts, dt)
-      val sums = narrow.getOrElse {
-        table.groupBy(opts, keys: _*).aggregate(cudf.GroupByAggregation.sum().onColumn(measure))
-      }
+      val sums = table.groupBy(opts, (0 until keyCount): _*).aggregate(
+        cudf.GroupByAggregation.sum().onColumn(measure))
       withResource(sums) { result =>
         val values = result.getColumn(keyCount)
-        val overflow = narrow.isEmpty && exceeds(values, dt)
+        val overflow = withResource(
+            DecimalUtil.outOfBounds(values, types.last.asInstanceOf[DecimalType])) { bad =>
+          withResource(bad.any())(flag => flag.isValid && flag.getBoolean)
+        }
         if (overflow || result.getRowCount == cb.numRows()) {
           None
         } else {
           val rows = result.getRowCount.toInt
           val cols = types.indices.toArray.safeMap { i =>
-            if (i == measure) {
-              val totals = if (narrow.isDefined) {
-                values.castTo(table.getColumn(measure).getType)
-              } else {
-                values.incRefCount()
-              }
-              GpuColumnVector.from(totals, dt)
-            } else if (i < keyCount) {
-              GpuColumnVector.from(result.getColumn(i).incRefCount(), types(i))
+            if (i < keyCount || i == measure) {
+              val index = if (i == measure) keyCount else i
+              GpuColumnVector.from(result.getColumn(index).incRefCount(), types(i))
             } else {
               GpuColumnVector.fromNull(rows, types(i))
             }
