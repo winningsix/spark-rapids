@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryComparison, EvalMode, Expression, IsNotNull, IsNull, Literal, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryComparison, CaseWhen, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -56,15 +56,23 @@ private[sql] object PreJoinPartialAggregate {
     case _ => false
   }
 
+  // Conditional measures can move with the aggregate when both the condition
+  // and every possible result are safe on unmatched probe rows.
+  private def safeMeasure(e: Expression): Boolean = e match {
+    case _: Attribute | _: Literal => true
+    case If(cond, yes, no) => safeFilter(cond) && safeMeasure(yes) && safeMeasure(no)
+    case CaseWhen(branches, otherwise) =>
+      branches.forall { case (cond, value) => safeFilter(cond) && safeMeasure(value) } &&
+        otherwise.forall(safeMeasure)
+    case UnscaledValue(child) => safeDecimal(child)
+    case _ => false
+  }
+
   private def supported(a: AggregateExpression): Boolean = {
     // Never evaluate throwing expressions on rows that would fail the join, or
     // reassociate floating point, checked or order-dependent aggregates.
     a.mode == Partial && !a.isDistinct && a.filter.forall(safeFilter) &&
-      a.aggregateFunction.children.forall {
-        case _: Attribute | _: Literal => true
-        case UnscaledValue(child) => safeDecimal(child)
-        case _ => false
-      } && (a.aggregateFunction match {
+      a.aggregateFunction.children.forall(safeMeasure) && (a.aggregateFunction match {
         case _: Count => true
         case m @ (_: Min | _: Max) => m.dataType == IntegerType || m.dataType == LongType
         case s: Sum => s.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
