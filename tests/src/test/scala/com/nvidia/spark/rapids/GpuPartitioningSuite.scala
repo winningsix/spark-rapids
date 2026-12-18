@@ -368,6 +368,26 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
   private def cpuHashPartition(keys: Seq[Literal], numPartitions: Int): Int =
     Pmod(new Murmur3Hash(keys), Literal(numPartitions)).eval(InternalRow.empty).asInstanceOf[Int]
 
+  test("chunked hash gather preserves packed rows, nulls and empty partition IDs") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = new SparkConf().set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val key = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")
+      for (n <- Seq(2, 17); target <- Seq(1, 4, 10)) {
+        val gp = GpuHashPartitioning(Seq(key), n)
+        val (offsets, columns) = gp.partitionInternalAndClose(buildBatch())
+        withResource(gp.sliceInternalOnGpuAndClose(10, offsets, columns)) { expected =>
+          val actual = gp.gatherAndClose(buildBatch(), target)
+          withResource(actual.map(_._1)) { batches =>
+            assertResult((0 until n).toList)(actual.map(_._2).toList)
+            expected.zip(batches).foreach { case (a, b) => compareBatches(a, b) }
+          }
+        }
+      }
+    }
+  }
+
   test("hash partitioning invokes fused Murmur3 partition IDs") {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = new SparkConf()

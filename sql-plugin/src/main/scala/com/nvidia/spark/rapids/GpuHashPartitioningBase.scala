@@ -16,14 +16,18 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{ColumnVector, DType, PartitionedTable, Table}
-import com.nvidia.spark.rapids.Arm.withResource
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, PartitionedTable, Scalar, Table}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.ShimExpression
 
+import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{Expression, HiveHash, Murmur3Hash}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
-import org.apache.spark.sql.rapids.{GpuHashExpression, GpuHiveHash, GpuMurmur3Hash, GpuPmod}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuHashExpression, GpuHiveHash, GpuMurmur3Hash, GpuPmod, GpuShuffleEnv}
 import org.apache.spark.sql.types.{DataType, IntegerType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -127,16 +131,75 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
     (offsets.dropRight(1), Array.empty)
   }
 
+  private val gatherTarget = RapidsConf.SHUFFLE_GATHER_TARGET_SIZE.get(SQLConf.get)
+
+  // Keep only the permutation and one group of gathered rows live alongside the input
+  // and packed outputs. Never split a partition across batches or renumber empty partitions.
+  private[rapids] def gatherAndClose(
+      batch: ColumnarBatch,
+      targetRows: Int): Array[(ColumnarBatch, Int)] = {
+    closeOnExcept(new ArrayBuffer[ColumnarBatch](numPartitions)) { packed =>
+      withResource(batch) { cb =>
+        val permutation = withResource(partitionIds(cb, numPartitions,
+            NvtxRegistry.CALCULATE_PART)) { ids =>
+          withResource(Scalar.fromInt(0)) { zero =>
+            withResource(ColumnVector.sequence(zero, cb.numRows())) { rows =>
+              withResource(new Table(rows))(_.partition(ids, numPartitions))
+            }
+          }
+        }
+        withResource(permutation) { part =>
+          val offsets = part.getPartitions
+          val indices = part.getTable.getColumn(0)
+          withResource(GpuColumnVector.from(cb)) { input =>
+            var first = 0
+            while (first < numPartitions) {
+              val start = offsets(first)
+              var end = first + 1
+              while (end < numPartitions && offsets(end + 1) - start <= targetRows) {
+                end += 1
+              }
+              val splits = offsets.slice(first + 1, end).map(_ - start)
+              val tables = withResource(indices.subVector(start, offsets(end))) { map =>
+                withResource(input.gather(map))(_.contiguousSplit(splits: _*))
+              }
+              closeOnExcept(tables) { group =>
+                val batches = group.map(GpuPackedTableColumn.from)
+                packed ++= batches
+              }
+              first = end
+            }
+          }
+        }
+        Cuda.DEFAULT_STREAM.sync()
+      }
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
+      packed.toArray.zipWithIndex
+    }
+  }
+
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
     //  We are doing this here because the cudf partition command is at this level
     NvtxRegistry.HASH_PARTITION {
       val numRows = batch.numRows
-      val (partitionIndexes, partitionColumns) = {
+      val bytes = if (gatherTarget > 0 && numRows > 0 && batch.numCols() > 0 &&
+          numPartitions > 1 && usesGPUShuffle && !usesKudoGPUSlicing &&
+          GpuShuffleEnv.rapidsShuffleCodec.isEmpty) {
+        GpuColumnVector.getTotalDeviceMemoryUsed(batch)
+      } else {
+        0L
+      }
+      if (bytes > gatherTarget) {
+        val targetRows = math.max(1, (numRows.toDouble * gatherTarget / bytes).toInt)
         NvtxRegistry.HASH_PARTITION_SLICE {
+          gatherAndClose(batch, targetRows)
+        }
+      } else {
+        val (partitionIndexes, partitionColumns) = NvtxRegistry.HASH_PARTITION_SLICE {
           partitionInternalAndClose(batch)
         }
+        sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns)
       }
-      sliceInternalGpuOrCpuAndClose(numRows, partitionIndexes, partitionColumns)
     }
   }
 

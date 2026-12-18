@@ -427,6 +427,16 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
       .integerConf
       .createWithDefault(20)
 
+  val SHUFFLE_GATHER_TARGET_SIZE =
+    conf("spark.cudf.shuffle.partitioning.gatherTargetSize")
+      .doc("Target bytes per gather for uncompressed GPU hash shuffle. Partition row " +
+        "indices first and gather whole partitions in groups. Skewed partitions may " +
+        "exceed this estimate. Set to zero to disable.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Gather target must be nonnegative.")
+      .createWithDefault(0L)
+
   val SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE =
     conf("spark.cudf.shuffle.partitioning.maxCpuBatchSize")
       .doc("The maximum size of a sliced batch output to the CPU side " +
