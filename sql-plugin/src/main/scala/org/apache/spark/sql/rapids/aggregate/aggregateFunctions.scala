@@ -1166,9 +1166,11 @@ abstract class GpuDecimalSum(
 
   // we need to cast to `resultType` here, since Spark is not widening types
   // as done before Spark 3.2.0. See CudfSum for more info.
-  override lazy val inputProjection: Seq[Expression] = {
-    // Spark tracks null columns through a second column isEmpty for decimal. So null values
-    // are replaced with 0, and a separate boolean column for isNull is added
+  override lazy val inputProjection: Seq[Expression] = singleRowBuffer
+
+  // A one-row decimal SUM buffer has the unchunked sum and an empty flag.
+  // A null sum with isEmpty=false would instead signal overflow during merge.
+  final def singleRowBuffer: Seq[Expression] = {
     Seq(GpuIf(GpuIsNull(child), zeroDec, GpuCast(child, dt)()), GpuIsNull(child))
   }
 

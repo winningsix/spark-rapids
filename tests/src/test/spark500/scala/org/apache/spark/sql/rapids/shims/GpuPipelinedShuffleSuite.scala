@@ -154,6 +154,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val cpu = query(value)
         val expected = cpu.collect().toList.sortBy(_.toString)
         assert(expected.exists(r => r.getLong(3) == 7L && r.getDecimal(4).toString == "10.50"))
+        val nullable = "sum(price * qty)"
+        val expectedNullable = query(nullable).collect().toList.sortBy(_.toString)
+        assert(expectedNullable.exists(_.isNullAt(4)))
         val original = cpu.queryExecution.optimizedPlan
         val varying = original.transformUp {
           case e: org.apache.spark.sql.catalyst.plans.logical.Expand =>
@@ -194,6 +197,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collect(plan) {
           case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
         }.nonEmpty, plan)
+        spark.conf.set("spark.cudf.sql.expand.prefixSum.enabled", "true")
+        Seq(value -> expected, nullable -> expectedNullable).foreach { case (expr, rows) =>
+          val reduced = query(expr)
+          assert(reduced.collect().toList.sortBy(_.toString) == rows)
+          val executed = reduced.queryExecution.executedPlan
+          assert(collect(executed) {
+            case e: com.nvidia.spark.rapids.GpuExpandExec if e.reducePrefixes => e
+          }.size == 1, executed)
+          assert(collect(executed) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+          }.size == 1, executed)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

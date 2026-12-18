@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression, GpuDecimal128Sum}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1400,6 +1400,26 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
       aggregateExpressions.map(_.convertToGpu().asInstanceOf[GpuAggregateExpression])
     val gpuGroupingExpressions =
       groupingExpressions.map(_.convertToGpu().asInstanceOf[NamedExpression])
+
+    // Prefix reduction already groups each large batch. The final aggregate merges
+    // duplicate keys across batches, including rows from small or overflow fallbacks.
+    // Preserve Spark's positional Partial buffer schema and its result expression IDs.
+    (gpuChild, gpuAggregateExpressions) match {
+      case (expand: GpuExpandExec,
+          Seq(GpuAggregateExpression(sum: GpuDecimal128Sum, Partial, false, None, _)))
+          if expand.reducePrefixes && allowNonFullyAggregatedOutput &&
+            gpuGroupingExpressions == expand.output.init && sum.child == expand.output.last &&
+            agg.resultExpressions.forall(_.isInstanceOf[Attribute]) &&
+            agg.resultExpressions.dropRight(2) == gpuGroupingExpressions &&
+            agg.resultExpressions.takeRight(2).map(_.dataType) == Seq(sum.dt, BooleanType) =>
+        val buffers = sum.singleRowBuffer.zip(agg.resultExpressions.takeRight(2)).map {
+          case (expr, attr) => GpuAlias(expr, attr.name)(attr.exprId, attr.qualifier)
+        }
+        val project = GpuProjectExec((gpuGroupingExpressions ++ buffers).toList, expand)()
+        // Keep the small subtotal levels together for shuffle partitioning.
+        return GpuCoalesceBatches(project, TargetSize(conf.gpuTargetBatchSizeBytes))
+      case _ =>
+    }
 
     // Sorting before we do an aggregation helps if the size of the input data is
     // smaller than the size of the output data. But it is an aggregation how can
