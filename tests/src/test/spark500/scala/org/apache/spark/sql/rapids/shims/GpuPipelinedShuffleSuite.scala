@@ -123,6 +123,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       lateral = "LATERAL VIEW stack(2, n % 5, n % 7) vals AS m")
   }
 
+  test("local pipelined nested aggregation coalesces below conditional arrays") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(if(n % 2 = 0, array(n % 5, n % 7), array(n % 3))) v AS m")
+  }
+
+  test("local pipelined nested aggregation preserves positions in conditional arrays") {
+    checkNestedShuffle("", "pos, m",
+      lateral = "LATERAL VIEW posexplode(CASE WHEN n % 2 = 0 THEN array(1, 2) " +
+        "WHEN n > 0 THEN array(3) END) v AS pos, m")
+  }
+
   test("local pipelined nested aggregation coalesces below a fixed array explosion") {
     checkNestedShuffle("HAVING count(*) > 172", "m",
       lateral = "LATERAL VIEW explode(array(n % 5, n % 7)) vals AS m")
@@ -255,6 +266,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def query = spark.sql(
           """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
             |(SELECT sum(k) FILTER (WHERE v > 2) FROM facts WHERE k < 250) filtered,
+            |(SELECT count(*) FROM facts WHERE greatest(v, 1) < 2) floored,
+            |(SELECT sum(k) FROM facts WHERE least(v, 5) > 4) capped,
             |(SELECT count(*) FROM facts WHERE coalesce(v, 0) < 2) filled,
             |(SELECT count(*) FROM facts WHERE v IN (1, 4)) hits,
             |(SELECT max(k) FROM facts WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12)) listed,

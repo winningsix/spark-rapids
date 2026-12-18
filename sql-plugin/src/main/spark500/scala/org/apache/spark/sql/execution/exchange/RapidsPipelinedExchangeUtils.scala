@@ -2428,7 +2428,7 @@ object RapidsPipelinedExchangeUtils {
   // Only change an intermediate aggregate consumer bounded above by another
   // exchange. Its partitioning cannot reach a sibling join or a result stage.
   private[sql] def coalesceSmallAggregateStages(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{CreateArray, CreateMap, Explode, PosExplode, Stack}
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, CreateArray, CreateMap, Explode, If, PosExplode, Stack}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 
     val shared = mutable.HashSet.empty[Int]
@@ -2439,6 +2439,15 @@ object RapidsPipelinedExchangeUtils {
         shared += s.pipelinedReuseKey
       case _ =>
     }
+    // A conditional can change the number of generated rows per input,
+    // but each branch must still have a statically bounded collection.
+    def boundedCollection(e: Expression): Boolean = e match {
+      case _: CreateArray | _: CreateMap | _: Literal => true
+      case If(_, yes, no) => boundedCollection(yes) && boundedCollection(no)
+      case CaseWhen(branches, otherwise) =>
+        branches.forall(b => boundedCollection(b._2)) && otherwise.forall(boundedCollection)
+      case _ => false
+    }
     def resize(child: SparkPlan): SparkPlan = child match {
       // HAVING and computed grouping keys can separate the two aggregates.
       // Partition-dependent expressions must keep their original task layout.
@@ -2447,13 +2456,13 @@ object RapidsPipelinedExchangeUtils {
       // Grouping sets expand each input row independently of its partition.
       case e: ExpandExec if e.projections.forall(_.forall(_.deterministic)) =>
         e.mapChildren(resize)
-      // STACK and fixed collection explosions emit rows per input row,
+      // STACK and bounded collection explosions emit rows per input row,
       // including when Catalyst folds the collection to a literal. Other
       // generators may emit rows when the partition ends.
       case g: GenerateExec if g.generator.deterministic => g.generator match {
         case _: Stack => g.mapChildren(resize)
-        case Explode(_: CreateArray | _: CreateMap | _: Literal) |
-             PosExplode(_: CreateArray | _: CreateMap | _: Literal) => g.mapChildren(resize)
+        case Explode(values) if boundedCollection(values) => g.mapChildren(resize)
+        case PosExplode(values) if boundedCollection(values) => g.mapChildren(resize)
         case _ => g
       }
       // A second grouped aggregation usually inserts its partial step between

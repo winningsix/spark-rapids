@@ -96,6 +96,11 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(SELECT max(v) FROM fact WHERE coalesce(v, 7) > 6)""".stripMargin)
       check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND coalesce(v, 10 DIV k) > 1),
         |(SELECT sum(k) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE greatest(v, 1) < 2),
+        |(SELECT sum(k) FILTER (WHERE least(v, 5) > 4) FROM fact),
+        |(SELECT max(k) FROM fact WHERE greatest(least(v, 5), 2) = 2)""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND least(v, 10 DIV k) > 1),
+        |(SELECT sum(k) FROM fact WHERE greatest(v, 1) < 2)""".stripMargin, scans = 2)
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")

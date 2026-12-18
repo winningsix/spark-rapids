@@ -56,6 +56,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // COALESCE may select a null key through its default. Keep it in the
     // branch mask and out of simplifyScan's null-rejecting comparisons.
     case Coalesce(values) => values.forall(safe)
+    // Integral LEAST and GREATEST also skip null operands. Their other
+    // arguments can select a row even when the input column is null.
+    case _: Least | _: Greatest if e.dataType.isInstanceOf[IntegralType] =>
+      e.children.forall(safe)
     // SQL <> is represented as NOT over equality. Do not unwrap a
     // negated conjunction, which may select null keys.
     case Not(eq: EqualTo) => safe(eq)
