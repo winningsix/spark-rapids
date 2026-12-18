@@ -65,6 +65,10 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val products = PreJoinPartialAggregate(weighted)
       assert(!products.fastEquals(weighted), weighted.treeString)
       assert(products.executeCollect().toSet == weighted.executeCollect().toSet)
+      val capped = query("sum(least(greatest(v, 2), 5)), max(greatest(v, 4L))")
+      val bounded = PreJoinPartialAggregate(capped)
+      assert(!bounded.fastEquals(capped), capped.treeString)
+      assert(bounded.executeCollect().toSet == capped.executeCollect().toSet)
       val widened = query("sum(cast(v AS BIGINT) * v), max(v + 2147483648L)")
       val wideProducts = PreJoinPartialAggregate(widened)
       assert(!wideProducts.fastEquals(widened), widened.treeString)
@@ -96,6 +100,7 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
         query("sum(coalesce(if(v > 3, v, null), pk))"),
         query("sum(coalesce(if(v > 3, v, null), 10 DIV v))"),
+        query("sum(least(v, pk))"), query("sum(greatest(v, 10 DIV v))"),
         query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
         query("sum(CASE WHEN pk > 1 THEN v ELSE 0 END)"),
         query("count(if(v > 5, 10 DIV v, null))"),
@@ -109,7 +114,7 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")
-      Seq("count(*) FILTER (WHERE v * 2147483647 > 1)",
+      Seq("max(least(v + 2147483647, 5))", "count(*) FILTER (WHERE v * 2147483647 > 1)",
         "max(cast(cast(v AS SMALLINT) AS BIGINT))", "max(cast(10 DIV v AS INT))",
         "max(cast(v * 2147483647 AS BIGINT))").foreach { expr =>
         val plan = query(expr)

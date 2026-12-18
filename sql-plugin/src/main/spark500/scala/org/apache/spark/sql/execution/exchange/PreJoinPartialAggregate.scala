@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, If, In, InSet, IsNotNull, IsNull, Literal, Multiply, Not, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, Greatest, If, In, InSet, IsNotNull, IsNull, Least, Literal, Multiply, Not, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -81,6 +81,10 @@ private[sql] object PreJoinPartialAggregate {
     case op: Add => safeIntegral(op)
     case op: Subtract => safeIntegral(op)
     case op: Multiply => safeIntegral(op)
+    // Integral bounds skip null operands and cannot overflow. Check every
+    // operand since even an unmatched probe row will evaluate them all.
+    case _: Least | _: Greatest =>
+      (e.dataType == IntegerType || e.dataType == LongType) && e.children.forall(safeMeasure)
     case Coalesce(values) => values.forall(safeMeasure)
     case If(cond, yes, no) => safeFilter(cond) && safeMeasure(yes) && safeMeasure(no)
     case CaseWhen(branches, otherwise) =>
