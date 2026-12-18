@@ -2428,7 +2428,7 @@ object RapidsPipelinedExchangeUtils {
   // Only change an intermediate aggregate consumer bounded above by another
   // exchange. Its partitioning cannot reach a sibling join or a result stage.
   private[sql] def coalesceSmallAggregateStages(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{CreateArray, Explode}
+    import org.apache.spark.sql.catalyst.expressions.{CreateArray, Explode, PosExplode}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 
     val shared = mutable.HashSet.empty[Int]
@@ -2449,8 +2449,10 @@ object RapidsPipelinedExchangeUtils {
         e.mapChildren(resize)
       // Exploding a fixed array is also row-local. Other generators may
       // emit additional rows when the partition ends.
-      case g @ GenerateExec(e @ Explode(_: CreateArray), _, _, _, _) if e.deterministic =>
-        g.mapChildren(resize)
+      case g: GenerateExec if g.generator.deterministic => g.generator match {
+        case Explode(_: CreateArray) | PosExplode(_: CreateArray) => g.mapChildren(resize)
+        case _ => g
+      }
       // A second grouped aggregation usually inserts its partial step between
       // the outer shuffle and the final aggregate that consumes the small stage.
       case a: HashAggregateExec if !a.isStreaming &&

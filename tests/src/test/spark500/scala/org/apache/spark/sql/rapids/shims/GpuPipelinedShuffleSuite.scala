@@ -123,6 +123,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       lateral = "LATERAL VIEW explode(array(n % 5, n % 7)) vals AS m")
   }
 
+  test("local pipelined nested aggregation preserves positions below posexplode") {
+    checkNestedShuffle("HAVING count(*) > 172", "pos, m",
+      lateral = "LATERAL VIEW posexplode(array(n % 5, n % 7)) vals AS pos, m")
+  }
+
   private def checkNestedShuffle(
       having: String,
       key: String = "n",
@@ -237,6 +242,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             |(SELECT sum(k) FILTER (WHERE v > 2) FROM facts WHERE k < 250) filtered,
             |(SELECT count(*) FROM facts WHERE v IN (1, 4)) hits,
             |(SELECT max(k) FROM facts WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12)) listed,
+            |(SELECT sum(v) FROM facts WHERE k NOT IN (1,2,3,4,5,6,7,8,9,10,11,12)) excluded,
             |(SELECT max(id) FROM other) unrelated,
             |(SELECT sum(v) FROM facts WHERE k > 1000) s,
             |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)
@@ -309,6 +315,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"""SELECT (SELECT count(*) FROM facts WHERE k < 50 $extra) n,
              |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
              |(SELECT count(*) FROM facts WHERE k IN (5, 12, 60) $extra) hits,
+             |(SELECT sum(k) FROM facts WHERE k NOT IN (5, 12, 60) $extra) excluded,
              |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
         Seq("", "AND (k < 10 OR k > 120)").foreach { extra =>
           spark.conf.set("spark.rapids.sql.enabled", "false")

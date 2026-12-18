@@ -39,9 +39,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Catalyst can replace a literal IN list with InSet before the fusion rule.
   // Only share direct integral lookups, never evaluate list expressions on extra rows.
   private def membership(e: Expression): Option[Attribute] = e match {
+    // NOT IN preserves unknown for null keys only with a nonempty list.
+    // Keep the predicate intact, including null elements, in the branch mask.
+    case Not(child) => membership(child)
     case In(a: Attribute, list) if a.dataType.isInstanceOf[IntegralType] &&
-        list.forall(_.isInstanceOf[Literal]) => Some(a)
-    case InSet(a: Attribute, _) if a.dataType.isInstanceOf[IntegralType] => Some(a)
+        list.nonEmpty && list.forall(_.isInstanceOf[Literal]) => Some(a)
+    case InSet(a: Attribute, set) if a.dataType.isInstanceOf[IntegralType] && set.nonEmpty =>
+      Some(a)
     case _ => None
   }
 
@@ -196,9 +200,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             // Catalyst may factor IS NOT NULL across some branches but not
             // others. Compare on non-null keys only. The supported comparisons
             // and literal membership tests cannot select a null key.
-            def onNonNull(e: Expression): Expression = e.transformUp {
-              case And(IsNotNull(k), value) if k.semanticEquals(key) => value
-              case And(value, IsNotNull(k)) if k.semanticEquals(key) => value
+            // Never strip a check inside NOT. Negating a guarded membership
+            // test can select null keys even when plain NOT IN cannot.
+            def onNonNull(e: Expression): Expression = e match {
+              case And(IsNotNull(k), value) if k.semanticEquals(key) => onNonNull(value)
+              case And(value, IsNotNull(k)) if k.semanticEquals(key) => onNonNull(value)
+              case And(l, r) => And(onNonNull(l), onNonNull(r))
+              case Or(l, r) => Or(onNonNull(l), onNonNull(r))
+              case _ => e
             }
             val masks = cols.collect {
               case m: Alias => m.exprId -> onNonNull(m.child)

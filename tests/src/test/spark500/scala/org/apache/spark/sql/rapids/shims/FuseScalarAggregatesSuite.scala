@@ -76,6 +76,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(SELECT max(v) FROM fact WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12))""".stripMargin)
       check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND v IN (1, 10 DIV k)),
         |(SELECT sum(k) FROM fact WHERE k IN (0, 2))""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE v NOT IN (1, 2, NULL)),
+        |(SELECT sum(k) FILTER (WHERE v NOT IN (1, 4)) FROM fact),
+        |(SELECT max(v) FROM fact WHERE k NOT IN (1,2,3,4,5,6,7,8,9,10,11,12))""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND v NOT IN (1, 10 DIV k)),
+        |(SELECT sum(k) FROM fact WHERE k NOT IN (0, 2))""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE NOT (v IS NOT NULL AND v IN (1, 2))),
+        |(SELECT count(*) FROM fact WHERE v NOT IN (3, 4))""".stripMargin)
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
