@@ -1908,19 +1908,18 @@ object PruneFunctionallyDependentGroupingKeysRule extends Rule[LogicalPlan] {
         } else {
           val aggOutRefs: AttributeSet = agg.aggregateExpressions.foldLeft(AttributeSet.empty)(
             (acc, ne) => acc ++ ne.references)
-          val verifiedPkOutputSets: Seq[(Attribute, AttributeSet)] =
-            agg.groupingExpressions.flatMap { ge =>
-              unwrapSimpleAttr(ge, agg.child).flatMap { rawAttr =>
-                leaves.find(_._1.outputSet.contains(rawAttr)).flatMap { case (lr, fs) =>
-                  if (ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, rawAttr.name)) {
-                    Some((rawAttr, lr.outputSet))
-                  } else {
-                    None
-                  }
-                }
+          // Verifying uniqueness reads the entire key column. Defer it until there is
+          // an unused grouping expression from the same relation that we could drop.
+          val candidateKeys = agg.groupingExpressions.flatMap { ge =>
+            unwrapSimpleAttr(ge, agg.child).flatMap { rawAttr =>
+              leaves.find(_._1.outputSet.contains(rawAttr)).map { case (lr, fs) =>
+                lazy val unique =
+                  ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, rawAttr.name)
+                (rawAttr, lr.outputSet, () => unique)
               }
             }
-          if (verifiedPkOutputSets.isEmpty && constMap.isEmpty) {
+          }
+          if (candidateKeys.isEmpty && constMap.isEmpty) {
             agg
           } else {
             val fdFiltered = agg.groupingExpressions.filterNot { ge =>
@@ -1932,9 +1931,9 @@ object PruneFunctionallyDependentGroupingKeysRule extends Rule[LogicalPlan] {
                 val expanded = expandExprThroughProject(ge, agg.child)
                 expanded.deterministic &&
                   expanded.references.nonEmpty &&
-                  verifiedPkOutputSets.exists { case (pkAttr, dimOutSet) =>
+                  candidateKeys.exists { case (pkAttr, dimOutSet, isUnique) =>
                     !unwrapSimpleAttr(ge, agg.child).exists(_.exprId == pkAttr.exprId) &&
-                      expanded.references.subsetOf(dimOutSet)
+                      expanded.references.subsetOf(dimOutSet) && isUnique()
                   }
               }
             }

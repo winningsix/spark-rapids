@@ -1136,6 +1136,46 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouping key pruning verifies Parquet keys only for unused dependent expressions") {
+    import com.nvidia.spark.rapids.PruneFunctionallyDependentGroupingKeysRule
+
+    val dir = Files.createTempDirectory(tmpRoot, "dependent-keys")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("keys").toString
+        spark.range(64).selectExpr("id", "id % 4 AS bucket").write.parquet(path)
+        val lr = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case rel: LogicalRelation => rel
+        }.get
+        val fs = lr.relation.asInstanceOf[HadoopFsRelation]
+        var listings = 0
+        val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+          override def inputFiles: Array[String] = {
+            listings += 1
+            super.inputFiles
+          }
+        }
+        val child = lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
+        val keys = child.output
+        val both = Aggregate(keys, keys, child)
+        listings = 0
+        assert(PruneFunctionallyDependentGroupingKeysRule(both) == both)
+        assert(listings == 0)
+
+        // A unique id determines the bucket, but the bucket cannot determine the id.
+        val byId = both.copy(aggregateExpressions = Seq(keys.head))
+        assert(PruneFunctionallyDependentGroupingKeysRule(byId) ==
+          byId.copy(groupingExpressions = Seq(keys.head)))
+        assert(listings > 0)
+        val byBucket = both.copy(aggregateExpressions = Seq(keys.last))
+        assert(PruneFunctionallyDependentGroupingKeysRule(byBucket) == byBucket)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Parallel Parquet key verification checks both halves across file boundaries") {
     val dir = Files.createTempDirectory(tmpRoot, "unique-keys")
     val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
