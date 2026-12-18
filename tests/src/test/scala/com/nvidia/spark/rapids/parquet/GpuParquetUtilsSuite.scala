@@ -23,8 +23,11 @@ import java.util.Collections
 import scala.collection.JavaConverters._
 import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
 
+import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{DataBlockBase, GpuMetric}
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
+import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.bytes.BytesUtils
@@ -141,6 +144,20 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     // cache copies must still start at the dictionary page, not at the first data page.
     assert(reread(0).getStartingPos == 64L)
     assert(reread(1).getStartingPos == 144L)
+
+    // The scan adjusts block metadata after each native read. Reusing options must
+    // leave the next read independent, even when it reads the same footer bytes.
+    withResource(HostMemoryBuffer.allocate(framed.size())) { buffer =>
+      buffer.setBytes(0, framed.toByteArray, 0, framed.size())
+      val file = new HMBInputFile(buffer)
+      val firstRead = GpuParquetUtilsShims.readFilteredFooter(file)
+      firstRead.getBlocks.get(0).setRowCount(0L)
+      val nextRead = GpuParquetUtilsShims.readFilteredFooter(file)
+      assert(nextRead.getFileMetaData.getSchema == schema)
+      assert(nextRead.getBlocks.size() == 1)
+      assert(nextRead.getBlocks.get(0).getRowCount == relocated.head.getRowCount)
+      assert(nextRead.getBlocks.get(0).getColumns.get(1).getStartingPos == 144L)
+    }
   }
 
   @scala.annotation.nowarn("msg=method getPath in class ColumnChunkMetaData is deprecated")

@@ -106,10 +106,10 @@ object GpuDeviceManager extends Logging {
 
   @volatile private var poolSizeLimit = 0L
 
-  // Never split below 100 MiB (but this is really just for testing)
+  // Projection iterators read this per partition. Avoid copying the entire SQLConf.
+  // The default is at least 100 MiB unless overridden for testing.
   def getSplitUntilSize: Long = {
-    val conf = new RapidsConf(SQLConf.get)
-    conf.splitUntilSizeOverride
+    RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.get(SQLConf.get)
         .getOrElse(Math.max(poolSizeLimit / 8, 100 * 1024 * 1024))
   }
 

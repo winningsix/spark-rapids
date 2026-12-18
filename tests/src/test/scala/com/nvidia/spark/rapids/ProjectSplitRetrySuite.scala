@@ -52,6 +52,22 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     override protected def doExecuteColumnar(): RDD[ColumnarBatch] = rdd
   }
 
+  test("projection split size follows the current SQLConf and prefers the canonical key") {
+    val entry = RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE
+    val conf = new SQLConf()
+    SQLConf.withExistingConf(conf) {
+      val defaultSize = PreProjectSplitIterator.getSplitUntilSize
+      conf.setConfString(entry.legacyKey, "1024")
+      assert(PreProjectSplitIterator.getSplitUntilSize == 1024L)
+      conf.setConfString(entry.key, "2048")
+      assert(PreProjectSplitIterator.getSplitUntilSize == 2048L)
+      conf.unsetConf(entry.key)
+      assert(PreProjectSplitIterator.getSplitUntilSize == 1024L)
+      conf.unsetConf(entry.legacyKey)
+      assert(PreProjectSplitIterator.getSplitUntilSize == defaultSize)
+    }
+  }
+
   test("prune filter inputs before size-based coalescing only for narrow references") {
     val key = AttributeReference("key", IntegerType)()
     val value = AttributeReference("value", IntegerType)()

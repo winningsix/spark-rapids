@@ -22,9 +22,24 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims.parquet
 
-import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData}
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.parquet.HMBInputFile
+import org.apache.parquet.ParquetReadOptions
+import org.apache.parquet.format.converter.ParquetMetadataConverter
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ParquetMetadata}
 
 object GpuParquetUtilsShims {
+  // Native filtering has already selected the row groups. Rebuilding these default
+  // options for every in-memory footer reloads Hadoop XML resources on newer Parquet.
+  private lazy val filteredFooterOptions = ParquetReadOptions.builder()
+    .withMetadataFilter(ParquetMetadataConverter.NO_FILTER).build()
+
+  @scala.annotation.nowarn
+  def readFilteredFooter(file: HMBInputFile): ParquetMetadata =
+    withResource(file.newStream()) { stream =>
+      ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
+    }
 
   /**
    * Sets the given row index offset on the BlockMetaData.

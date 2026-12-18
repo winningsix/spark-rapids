@@ -848,10 +848,7 @@ protected case class GpuParquetFileFilterHandler(
             }
             val footer = withResource(serialized) { serialized =>
               NvtxRegistry.PARQUET_READ_FILTERED_FOOTER {
-                val inputFile = new HMBInputFile(serialized)
-
-                // We already filtered the ranges so no need to do more here...
-                ParquetFileReader.readFooter(inputFile, ParquetMetadataConverter.NO_FILTER)
+                GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(serialized))
               }
             }
             // Fix up row index offsets. ParquetFileReader.readFooter computes row
