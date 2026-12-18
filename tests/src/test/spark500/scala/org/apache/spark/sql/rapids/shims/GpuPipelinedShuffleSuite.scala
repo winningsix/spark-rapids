@@ -91,6 +91,30 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("local pipelined nested aggregation coalesces its intermediate GPU shuffle") {
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager.incremental",
+        "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
+      .set("spark.sql.shuffle.localPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.shuffle.partitions", "3")
+      .set("spark.rapids.sql.enabled", "false")
+    withCustomSession(conf) { spark =>
+      def query = spark.sql(
+        """SELECT n, count(*) FROM
+          |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29)
+          |GROUP BY n""".stripMargin)
+      val expected = query.collect().sortBy(_.getLong(0))
+      spark.conf.set("spark.rapids.sql.enabled", "true")
+      val df = query
+      assert(df.collect().sortBy(_.getLong(0)).sameElements(expected))
+      val plan = df.queryExecution.executedPlan
+      val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
+      assert(widths.contains(1), plan)
+      assert(plan.outputPartitioning.numPartitions == 3, plan)
+    }
+  }
+
   test("AQE cache probes only replace their own pending consumer demand") {
     val pending = new RapidsPipelinedExchangeUtils.PendingReservations
     val execution = Some("1")

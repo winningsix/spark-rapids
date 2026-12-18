@@ -115,7 +115,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
         val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
         val measures = AttributeSet(aligned.flatMap(_._2).flatMap(_.references))
-        val projected = Project(base.output.filter(measures.contains) ++ masks, filtered)
+        // Compute dimension-only masks before the join replicates each matching row.
+        val maskInputs = AttributeSet(masks.flatMap(_.references))
+        val values = base.output.filter(measures.contains)
+        val projected = filtered match {
+          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.right.outputSet) &&
+              j.right.stats.sizeInBytes < j.left.stats.sizeInBytes =>
+            val build = Project(j.right.output ++ masks, j.right)
+            Project(values ++ masks.map(_.toAttribute), j.copy(right = build))
+          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.left.outputSet) &&
+              j.left.stats.sizeInBytes < j.right.stats.sizeInBytes =>
+            val build = Project(j.left.output ++ masks, j.left)
+            Project(values ++ masks.map(_.toAttribute), j.copy(left = build))
+          case _ => Project(values ++ masks, filtered)
+        }
         val outputs = aligned.zip(predicates).flatMap { case ((_, cols), pred) =>
           cols.map { col =>
             col.transformUp {

@@ -25,7 +25,7 @@ import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 import org.apache.spark.util.Utils
@@ -64,7 +64,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT * FROM (SELECT count(*) n FROM fact WHERE k < 0)
         |CROSS JOIN (SELECT count(*) m FROM fact WHERE k > 200)""".stripMargin)
       val other = dir.resolve("other").toString
-      spark.range(10).selectExpr("id k").write.parquet(other)
+      spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
       // The first branch has no residual predicate after factoring out a shared filter.
       check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
@@ -74,6 +74,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         | WHERE f.v > 0 AND d.k < 4) CROSS JOIN
         |(SELECT count(*) m FROM fact f JOIN other d ON f.k = d.k
         | WHERE f.v > 0 AND d.k >= 4)""".stripMargin, scans = 2)
+      val dimensionMasks =
+        """SELECT * FROM
+          |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
+          |CROSS JOIN
+          |(SELECT count(*) m FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 1)
+          |""".stripMargin
+      check(dimensionMasks, scans = 2)
+      val optimized = spark.sql(dimensionMasks).queryExecution.optimizedPlan
+      assert(optimized.exists {
+        case j: Join => j.right.output.count(_.name.startsWith("_branch_filter_")) == 2
+        case _ => false
+      }, optimized)
       val mixed = spark.sql("SELECT (SELECT count(*) FROM fact WHERE k < 5), " +
         "(SELECT count(*) FROM other WHERE k > 1)").queryExecution.optimizedPlan
       assert(mixed.collectWithSubqueries { case r: LogicalRelation => r }.size == 2)

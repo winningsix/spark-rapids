@@ -2441,6 +2441,12 @@ object RapidsPipelinedExchangeUtils {
     def resize(child: SparkPlan): SparkPlan = child match {
       case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
         p.mapChildren(resize)
+      // A second grouped aggregation usually inserts its partial step between
+      // the outer shuffle and the final aggregate that consumes the small stage.
+      case a: HashAggregateExec if !a.isStreaming &&
+          a.requiredChildDistributionExpressions.isEmpty &&
+          a.expressions.forall(_.deterministic) =>
+        a.mapChildren(resize)
       case a: HashAggregateExec if !a.isStreaming &&
           a.requiredChildDistributionExpressions.exists(_.nonEmpty) =>
         a.child match {
@@ -2460,7 +2466,8 @@ object RapidsPipelinedExchangeUtils {
       case _ => child
     }
     plan.transformUp {
-      case outer: ShuffleExchangeExec if outer.shuffleOrigin == ENSURE_REQUIREMENTS =>
+      case outer: ShuffleExchangeExec if outer.shuffleOrigin == ENSURE_REQUIREMENTS &&
+          !shared.contains(outer.pipelinedReuseKey) =>
         outer.mapChildren(resize)
     }
   }
@@ -2499,7 +2506,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           plan
         }
-        val rewritten = EnablePipelinedShuffle.apply(withReuse)
+        val rewritten = coalesceSmallAggregateStages(EnablePipelinedShuffle.apply(withReuse))
         if (conf.exchangeReuseEnabled) {
           unwrapRegularReusedExchanges(rewritten, conf)
         } else {
