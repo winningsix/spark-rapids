@@ -141,18 +141,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             e.copy(projections = e.projections.init :+ last)
         }
         assert(varying.resolved && varying != original)
+        val duplicate = original.transformUp {
+          case e: org.apache.spark.sql.catalyst.plans.logical.Expand =>
+            e.copy(projections = e.projections.map(p => p :+ p.head),
+              output = e.output :+ e.output.head)
+        }
+        assert(duplicate.resolved && duplicate != original)
         def rewrite(p: LogicalPlan): LogicalPlan =
           RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p)
         assert(rewrite(original) == original)
         val untouched = Seq(query("sum(distinct price * qty)"), query("sum(price * wide)"),
-          query("sum(price * qty) FILTER (WHERE a = 1)"), query(value, "a,b"),
+          query("sum(price * qty) FILTER (WHERE qty > 0)"), query(value, "a,b"),
           query("sum(price * cast(qty as decimal(3,0)))"),
           query("sum(price * qty), count(*)")).map(_.queryExecution.optimizedPlan)
         spark.conf.set("spark.rapids.sql.enabled", "true")
         val actual = rewrite(original)
         assert(actual != original && actual.resolved && actual.output == original.output)
         assert(rewrite(actual) == actual)
-        (untouched :+ varying).foreach(p => assert(rewrite(p) == p, p))
+        (untouched ++ Seq(varying, duplicate)).foreach(p => assert(rewrite(p) == p, p))
         spark.conf.set("spark.sql.adaptive.enabled", "false")
         assert(rewrite(original) == original)
         spark.conf.set("spark.sql.adaptive.enabled", "true")
