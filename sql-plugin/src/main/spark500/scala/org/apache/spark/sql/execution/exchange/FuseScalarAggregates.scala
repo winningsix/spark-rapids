@@ -21,12 +21,16 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, Max, Min, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.types.IntegralType
 
 /** Share one scan and one global aggregation across differently filtered scalar branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -63,21 +67,24 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case c: Cast => supported(c.child)
     case d: Divide if d.right.isInstanceOf[Literal] => supported(d.left)
     case a: AggregateExpression =>
-      a.mode == Complete && a.filter.isEmpty && a.aggregateFunction.children.forall {
-        case _: Literal | _: Attribute | UnscaledValue(_: Attribute) => true
-        case _ => false
-      } && (a.aggregateFunction match {
-        case _: Count | _: Sum | _: Min | _: Max | _: Average => true
-        case _ => false
-      })
+      a.mode == Complete && a.filter.isEmpty && supportedFunction(a)
     case _ => false
   }
 
+  private def supportedFunction(a: AggregateExpression): Boolean =
+    a.aggregateFunction.children.forall {
+      case _: Literal | _: Attribute | UnscaledValue(_: Attribute) => true
+      case _ => false
+    } && (a.aggregateFunction match {
+      case _: Count | _: Sum | _: Min | _: Max | _: Average => true
+      case _ => false
+    })
+
+  private def eligible(a: Aggregate): Boolean =
+    a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.forall(supported)
+
   private def merge(branches: Seq[LogicalPlan]): Option[Aggregate] = {
-    val aggs = branches.collect {
-      case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
-          a.aggregateExpressions.forall(supported) => a
-    }
+    val aggs = branches.collect { case a: Aggregate if eligible(a) => a }
     if (aggs.length < 2 || aggs.length != branches.length) {
       None
     } else {
@@ -146,24 +153,86 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => Seq(plan)
   }
 
+  // A filtered global aggregate already ignores every row outside the union of
+  // its masks. For a single numeric column, keep the union in Parquet dataFilters
+  // but avoid a redundant GPU filter and gather before computing the masks.
+  def simplifyScan(plan: SparkPlan): SparkPlan = {
+    def comparison(e: Expression, key: Attribute): Boolean = e match {
+      case And(l, r) => comparison(l, key) && comparison(r, key)
+      case c: BinaryComparison if c.nullIntolerant =>
+        c.left.semanticEquals(key) && c.right.isInstanceOf[Literal]
+      case _ => false
+    }
+
+    plan.transformUp {
+      case a: HashAggregateExec if !a.isStreaming && a.groupingExpressions.isEmpty &&
+          a.aggregateExpressions.size > 1 && a.aggregateExpressions.forall { ae =>
+            ae.mode == Partial && !ae.isDistinct && ae.filter.isDefined &&
+              supportedFunction(ae)
+          } =>
+        a.child match {
+          case p @ ProjectExec(cols, FilterExec(cond, scan: FileSourceScanExec))
+              if scan.output.size == 1 && scan.output.head.dataType.isInstanceOf[IntegralType] &&
+                scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
+            val key = scan.output.head
+            val masks = cols.collect {
+              case m: Alias if comparison(m.child, key) => m.exprId -> m.child
+            }.toMap
+            val filters = a.aggregateExpressions.flatMap(_.filter.collect {
+              case attr: Attribute if masks.contains(attr.exprId) => masks(attr.exprId)
+            })
+            val union = filters.distinct.reduceLeftOption(Or)
+            if (filters.size == a.aggregateExpressions.size &&
+                cols.forall(c => c.semanticEquals(key) || masks.contains(c.exprId)) &&
+                union.exists(u => cond.semanticEquals(u) ||
+                  cond.semanticEquals(And(IsNotNull(key), u)))) {
+              // The filter may have marked the input non-nullable.
+              val project = p.withNewChildren(Seq(scan)).transformExpressionsUp {
+                case attr: Attribute if attr.semanticEquals(key) => key
+              }
+              val rebound = AttributeMap(p.output.zip(project.output))
+              a.withNewChildren(Seq(project)).transformExpressionsUp {
+                case attr: Attribute if rebound.contains(attr) => rebound(attr)
+              }
+            } else a
+          case _ => a
+        }
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       merge(branches(j)).getOrElse(j)
-    case p @ Project(cols, child) if cols.forall(_.deterministic) =>
+    case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
+        cols.forall(_.deterministic) =>
       val subs = cols.flatMap(_.collect {
         case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
             s.plan.output.size == 1 => s
       }).distinctBy(_.exprId)
-      merge(subs.map(_.plan)).filter(_.outputSet.intersect(child.outputSet).isEmpty)
-        .map { agg =>
-          val replacements = subs.map(_.exprId).zip(agg.output).toMap
-          val source = child match {
-            case _: OneRowRelation => agg
-            case _ => Join(child, agg, Cross, None, JoinHint.NONE)
+      // An unrelated scalar (or an unsupported aggregate) must not prevent
+      // sharing other scans. Group by the same canonical input used by sameResult.
+      val groups = subs.flatMap { sub =>
+        sub.plan match {
+          case a: Aggregate if eligible(a) => input(a.child).map(_.base.canonicalized -> sub)
+          case _ => None
+        }
+      }.groupMap(_._1)(_._2).values.filter(_.size > 1).toSeq.sortBy(_.head.exprId.id)
+      val (source, replacements) = groups.foldLeft((child, Map.empty[ExprId, Attribute])) {
+        case ((current, attrs), group) =>
+          merge(group.map(_.plan)) match {
+            case Some(agg) if agg.outputSet.intersect(current.outputSet).isEmpty =>
+              val joined = current match {
+                case _: OneRowRelation => agg
+                case _ => Join(current, agg, Cross, None, JoinHint.NONE)
+              }
+              (joined, attrs ++ group.map(_.exprId).zip(agg.output))
+            case _ => (current, attrs)
           }
-          p.copy(child = source).transformExpressionsUp {
-            case s: ScalarSubquery if replacements.contains(s.exprId) => replacements(s.exprId)
-          }
-        }.getOrElse(p)
+      }
+      if (replacements.isEmpty) p else {
+        p.copy(child = source).transformExpressionsUp {
+          case s: ScalarSubquery if replacements.contains(s.exprId) => replacements(s.exprId)
+        }
+      }
   }
 }

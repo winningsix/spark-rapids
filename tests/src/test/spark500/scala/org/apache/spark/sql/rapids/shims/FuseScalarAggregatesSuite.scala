@@ -86,6 +86,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         case j: Join => j.right.output.count(_.name.startsWith("_branch_filter_")) == 2
         case _ => false
       }, optimized)
+      // Interleaved scalar groups retain their original column order. Leave
+      // the unsupported expression on its own scan even with the same input.
+      check("""SELECT (SELECT count(*) FROM fact WHERE k < 5),
+        |(SELECT sum(flag) FROM other WHERE k < 3),
+        |(SELECT sum(v + 2) FROM fact WHERE k > 30),
+        |(SELECT max(v) FROM fact WHERE k > 10),
+        |(SELECT count(*) FROM other WHERE k > 12)""".stripMargin, scans = 3)
       val mixed = spark.sql("SELECT (SELECT count(*) FROM fact WHERE k < 5), " +
         "(SELECT count(*) FROM other WHERE k > 1)").queryExecution.optimizedPlan
       assert(mixed.collectWithSubqueries { case r: LogicalRelation => r }.size == 2)

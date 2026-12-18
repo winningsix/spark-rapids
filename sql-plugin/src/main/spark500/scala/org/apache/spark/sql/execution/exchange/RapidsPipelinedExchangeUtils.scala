@@ -2439,10 +2439,9 @@ object RapidsPipelinedExchangeUtils {
       case _ =>
     }
     def resize(child: SparkPlan): SparkPlan = child match {
-      case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
-        p.mapChildren(resize)
-      // HAVING can sit between the inner final and outer partial aggregates.
+      // HAVING and computed grouping keys can separate the two aggregates.
       // Partition-dependent expressions must keep their original task layout.
+      case p: ProjectExec if p.projectList.forall(_.deterministic) => p.mapChildren(resize)
       case f: FilterExec if f.condition.deterministic => f.mapChildren(resize)
       // A second grouped aggregation usually inserts its partial step between
       // the outer shuffle and the final aggregate that consumes the small stage.
@@ -2481,7 +2480,7 @@ object RapidsPipelinedExchangeUtils {
     } else {
       // Moving partial buffers only requires the physical join keys. Apply before
       // shuffle reuse and pipelining so both planning paths see the same probe.
-      val plan = PreJoinPartialAggregate(input)
+      val plan = PreJoinPartialAggregate(FuseScalarAggregates.simplifyScan(input))
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
         val withCollapsedSort = collapseSmallGlobalSortExchange(plan)

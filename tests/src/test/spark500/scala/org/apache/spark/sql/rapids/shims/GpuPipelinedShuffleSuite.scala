@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, Equ
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
-import org.apache.spark.sql.execution.{FilterExec, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -91,6 +91,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val partitionFilter = FilterExec(IsNotNull(SparkPartitionID()), pipe)
       val guarded = wrap(partitionFilter)
       assert(resize(guarded).fastEquals(guarded))
+      val projected = wrap(ProjectExec(Seq(Alias(SparkPartitionID(), "pid")()), pipe))
+      assert(resize(projected).fastEquals(projected))
     }
   }
 
@@ -100,7 +102,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  private def checkNestedShuffle(having: String): Unit = {
+  test("local pipelined nested aggregation coalesces across computed grouping keys") {
+    checkNestedShuffle("HAVING count(*) > 172", "n % 5")
+  }
+
+  private def checkNestedShuffle(having: String, key: String = "n"): Unit = {
     val conf = baseGpuConf("local[8]")
       .set("spark.shuffle.manager.incremental",
         "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
@@ -110,9 +116,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       .set("spark.rapids.sql.enabled", "false")
     withCustomSession(conf) { spark =>
       def query = spark.sql(
-        s"""SELECT n, count(*) FROM
+        s"""SELECT $key, count(*) FROM
           |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29 $having)
-          |GROUP BY n""".stripMargin)
+          |GROUP BY $key""".stripMargin)
       val expected = query.collect().sortBy(_.getLong(0))
       spark.conf.set("spark.rapids.sql.enabled", "true")
       val df = query
@@ -193,8 +199,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val path = dir.resolve("input").toString
         spark.range(1000).selectExpr("id k", "id % 7 v").write.parquet(path)
         spark.read.parquet(path).createOrReplaceTempView("facts")
+        spark.range(7).createOrReplaceTempView("other")
         def query = spark.sql(
           """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
+            |(SELECT max(id) FROM other) unrelated,
             |(SELECT sum(v) FROM facts WHERE k > 1000) s,
             |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)
         val expected = query.collect().toList
@@ -244,6 +252,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           case j: GpuBroadcastHashJoinExecBase if j.left.exists(
               _.isInstanceOf[com.nvidia.spark.rapids.GpuHashAggregateExec]) => j
         }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("single-column scalar masks keep Parquet pruning and skip redundant row filtering") {
+    val dir = Files.createTempDirectory(tmpRoot, "scalar-masks")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.range(1000).selectExpr("if(id % 3 = 0, null, id) k").write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        def query(extra: String) = spark.sql(
+          s"""SELECT (SELECT count(*) FROM facts WHERE k < 50 $extra) n,
+             |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
+             |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
+        Seq("", "AND (k < 10 OR k > 120)").foreach { extra =>
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = query(extra).collect().toList
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val df = query(extra)
+          assert(df.collect().toList == expected)
+          val plan = df.queryExecution.executedPlan
+          val scans = collect(plan) { case f: GpuFileSourceScanExec => f }
+          assert(scans.size == 1 && scans.head.dataFilters.nonEmpty, plan)
+          val filters = collect(plan) { case f: com.nvidia.spark.rapids.GpuFilterExec => f }
+          assert(filters.nonEmpty == extra.nonEmpty, plan)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
