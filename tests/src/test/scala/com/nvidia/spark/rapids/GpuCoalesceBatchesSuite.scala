@@ -66,7 +66,7 @@ class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
       val optimized = rules.optimizeCoalesce(project)
       assert(optimized.output == project.output)
       optimized match {
-        case GpuCoalesceBatches(GpuProjectExec(_, _: GpuFilterExec, _), target) =>
+        case GpuCoalesceBatches(GpuProjectExec(_, _: GpuFilterProjectExec, _), target) =>
           assert(target == goal)
         case other => fail(s"Unexpected plan: $other")
       }

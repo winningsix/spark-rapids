@@ -1874,6 +1874,9 @@ object RapidsPipelinedExchangeUtils {
       }
 
       val dedupScopes = deduped +: deduped.subqueriesAll
+      // Fast hybrid scans can saturate the streaming queue. Keep other scans
+      // pipelined so AQE can still drop a probe shuffle when it switches to broadcast.
+      val hybridScan = RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.get(conf)
       val directByKey = mutable.HashMap.empty[Int, ShuffleExchangeExec]
       dedupScopes.foreach { scope =>
         scope.foreach {
@@ -1881,7 +1884,8 @@ object RapidsPipelinedExchangeUtils {
             directByKey.put(s.pipelinedReuseKey, s)
             val budget = com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager
               .DEFAULT_MAX_OUTPUT_BUFFER_BYTES
-            if (s.outputPartitioning.numPartitions > 1 && largeScanSource(s.child, budget)) {
+            if (hybridScan && s.outputPartitioning.numPartitions > 1 &&
+                largeScanSource(s.child, budget)) {
               mustMaterializeCanon += s.canonicalized
             }
           case _ =>
@@ -2436,10 +2440,14 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def canFuseWithDomain(e: Expression): Boolean = e match {
     case And(l, r) => canFuseWithDomain(l) && canFuseWithDomain(r)
     case IsNotNull(_: Attribute) => true
-    case GreaterThanOrEqual(a: Attribute, l: Literal) =>
-      isIntegralOrDateType(a.dataType) && a.dataType == l.dataType
-    case LessThanOrEqual(a: Attribute, l: Literal) =>
-      isIntegralOrDateType(a.dataType) && a.dataType == l.dataType
+    case c @ (_: GreaterThanOrEqual | _: LessThanOrEqual | _: GreaterThan | _: LessThan) =>
+      c.children match {
+        case Seq(a: Attribute, l: Literal) if a.dataType == l.dataType =>
+          // Matching scales avoid a cast. Only fuse direct comparisons, never arithmetic.
+          isIntegralOrDateType(a.dataType) ||
+            a.dataType.isInstanceOf[org.apache.spark.sql.types.DecimalType]
+        case _ => false
+      }
     case _ => false
   }
 

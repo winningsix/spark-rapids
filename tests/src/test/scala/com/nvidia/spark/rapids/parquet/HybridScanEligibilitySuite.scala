@@ -75,6 +75,21 @@ class HybridScanEligibilitySuite extends AnyFunSuite {
     assert(!canSkip(Or(IsNull("int_col"), EqualTo("int_col", 0))))
   }
 
+  test("skip the output mask only when the lower bound exceeds the keep threshold") {
+    val keys = new HybridScanFilters(flatSchema, false,
+      Array(IsNotNull("INT_COL"), IsNotNull("int_col")))
+    assert(keys.canSkipOutputMask(100, 0.9)(i => if (i == 0) 9L else 100L))
+    assert(!keys.canSkipOutputMask(100, 0.9)(_ => 10L))
+    assert(!keys.canSkipOutputMask(0, 0.9)(_ => 0L))
+    val both = new HybridScanFilters(flatSchema, true,
+      Array(IsNotNull("string_col"), IsNotNull("int_col")))
+    assert(!both.canSkipOutputMask(100, 0.9)(_ => 6L))
+    assert(both.canSkipOutputMask(100, 0.9)(_ => 4L))
+    val mixed = new HybridScanFilters(flatSchema, true,
+      Array(IsNotNull("string_col"), GreaterThan("int_col", 5)))
+    assert(!mixed.canSkipOutputMask(100, 0.9)(_ => fail("unexpected null count")))
+  }
+
   test("a filtered read of a flat schema is eligible") {
     assert(isEligible())
   }

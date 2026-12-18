@@ -55,6 +55,20 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(!canFuseWithDomain(IsNotNull(cast)))
   }
 
+  test("fuse strict and decimal scan bounds only on matching input types") {
+    import org.apache.spark.sql.catalyst.expressions._
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.canFuseWithDomain
+    import org.apache.spark.sql.types.{Decimal, DecimalType}
+
+    val key = AttributeReference("key", LongType)()
+    val price = AttributeReference("price", DecimalType(7, 2))()
+    val bound = Literal.create(Decimal("10.00"), price.dataType)
+    assert(canFuseWithDomain(And(LessThan(key, Literal(5L)), GreaterThan(price, bound))))
+    assert(canFuseWithDomain(LessThanOrEqual(price, bound)))
+    assert(!canFuseWithDomain(GreaterThan(price, Literal(Decimal("1.0")))))
+    assert(!canFuseWithDomain(GreaterThan(Add(price, bound), bound)))
+  }
+
   test("compact independent overlapping decimal and floating point scan ranges") {
     import org.apache.spark.sql.catalyst.expressions._
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.compactNumericRanges

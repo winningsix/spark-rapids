@@ -271,6 +271,9 @@ case class FilterToAstConverter(
     if (converted.forall(_.isDefined)) Some(converted.map(_.get)) else None
   }
 
+  private[parquet] def columnIndex(attribute: String): Option[Int] =
+    columnsByName.get(normalize(attribute)).map(_._1)
+
   /** The type of the column a filter calls `attribute`, or None if it is not being read. */
   def columnType(attribute: String): Option[DataType] =
     columnsByName.get(normalize(attribute)).map(_._2.dataType)

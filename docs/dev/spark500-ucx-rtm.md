@@ -142,12 +142,9 @@ Use the same settings for every query in a comparison.
   inputs, each has magnitude below 2^30, and each is an exact multiple of
   2^-60. The rule checks every input. GPU reductions read 32-bit digits
   and accumulate into 64-bit buffers. The rule recombines the three sums in
-  decimal arithmetic before conversion to double. For averages with absolute
-  value at least 1/64, the rule divides in decimal arithmetic first. At this
-  scale every rounding midpoint is an even integer in units of 2^-60. The
-  rule preserves exact even integers and maps values between them to the
-  intervening odd integer before rounding to double. Smaller averages still
-  divide the rounded sum by the count. A single CASE branch can use equality or
+  decimal arithmetic before conversion to double. For averages, the rule divides
+  the rounded double sum by the non-null count, matching the order of
+  operations in `SUM(x) / COUNT(x)`. A single CASE branch can use equality or
   a prefix test on columns and literals with supported double results.
 * For variance and standard deviation over byte, short, and integer columns,
   the rule subtracts the squared sum from the count times the sum of squares
@@ -235,6 +232,84 @@ Include `$NVCOMP_HOME/lib64` in the executor and test process library
 paths. Run `PackedPagesSuite` with this JAR on a GPU with compute
 capability 8.0 or later. A standard JAR omits the optional library and
 keeps the regular hybrid reader.
+
+## TPC-H hybrid scan profile
+
+Use the following overrides with the Spark 5 UCX managers for a separate
+TPC-H session. The profile assumes one executor per GPU and enough host
+memory for four pinned pools. Keep aggregate pushdown disabled for TPC-DS
+as described above. The optional packed decoder requires trusted inputs
+and nvCOMP on the executor library path.
+
+```properties
+spark.cudf.memory.gpu.allocFraction 0.73
+spark.cudf.memory.gpu.maxAllocFraction 0.82
+spark.cudf.memory.host.spillStorageSize 48g
+spark.cudf.memory.pinnedPool.parallelInit.threads 1
+spark.cudf.memory.pinnedPool.size 19g
+spark.cudf.shuffle.partitioning.gatherTargetSize 768m
+spark.cudf.shuffle.partitioning.nativeHashRoute.enabled true
+spark.cudf.sql.batchSizeBytes 671088640
+spark.cudf.sql.broadcast.coalesceSmallScan.enabled true
+spark.cudf.sql.concurrentGpuTasks 6
+spark.cudf.sql.driverlessBroadcast.enabled true
+spark.cudf.sql.expression.native.enabled true
+spark.cudf.sql.format.parquet.hybridScan.enabled true
+spark.cudf.sql.format.parquet.hybridScan.maxH2DPackSize 192m
+spark.cudf.sql.format.parquet.reader.footer.type NATIVE
+spark.cudf.sql.format.parquet.reader.type MULTITHREADED
+spark.cudf.sql.join.hashTable.reuse false
+spark.cudf.sql.metrics.level ESSENTIAL
+spark.cudf.sql.multiThreadedRead.numThreads 16
+spark.cudf.sql.optimizer.aggPushdownEnabled true
+spark.cudf.sql.optimizer.integralAccumulation.enabled true
+spark.cudf.sql.parquet.broadcastIn.enabled true
+spark.cudf.sql.parquet.compactScanRanges.enabled true
+spark.cudf.sql.reader.chunked false
+spark.cudf.sql.reader.kvikio.numThreads 8
+spark.cudf.sql.window.groupLimit.hashRank.enabled true
+spark.executorEnv.CUDA_DEVICE_MAX_CONNECTIONS 32
+spark.executorEnv.CUDA_DEVICE_MAX_COPY_CONNECTIONS 32
+spark.executorEnv.KVIKIO_NTHREADS 12
+spark.executorEnv.UCX_CUDA_IPC_CACHE_MAX_REGIONS 512
+spark.executorEnv.UCX_CUDA_IPC_CACHE_MAX_SIZE 32G
+spark.executorEnv.UCX_LOG_LEVEL warn
+spark.executorEnv.UCX_MEMTYPE_REG_WHOLE_ALLOC_TYPES rocm
+spark.executorEnv.UCX_NET_DEVICES lo
+spark.executorEnv.UCX_RCACHE_ENABLE try
+spark.executorEnv.UCX_RNDV_THRESH 8192
+spark.executorEnv.UCX_SOCKADDR_TLS_PRIORITY tcp
+spark.executorEnv._JAVA_OPTIONS -XX:ActiveProcessorCount=16
+spark.rapids.shuffle.ucx.bounceBuffers.device.count 16
+spark.rapids.shuffle.ucx.bounceBuffers.host.count 16
+spark.rapids.shuffle.ucx.bounceBuffers.size 32MB
+spark.shuffle.checksum.enabled true
+spark.sql.adaptive.autoBroadcastJoinThreshold 168m
+spark.sql.adaptive.costEvaluator.countLocalSort.enabled true
+spark.sql.autoBroadcastJoinThreshold 288m
+spark.sql.codegen.factoryMode NO_CODEGEN
+spark.sql.codegen.wholeStage false
+spark.sql.files.maxPartitionBytes 1232m
+spark.sql.files.minPartitionNum 8
+spark.sql.optimizer.runtime.bloomFilter.applicationSideScanSizeThreshold 60g
+spark.sql.optimizer.runtime.bloomFilter.enabled true
+spark.sql.optimizer.runtime.bloomFilter.maxNumBits 33554432
+spark.sql.parquet.datetimeRebaseModeInRead EXCEPTION
+spark.sql.parquet.int96RebaseModeInRead EXCEPTION
+spark.sql.requireAllClusterKeysForDistribution false
+spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch false
+spark.sql.shuffle.orderIndependentChecksum.enabled false
+spark.sql.shuffle.partitions 32
+spark.task.cpus 4
+```
+
+For AppCDS, put the plugin JAR and Spark assembly JARs first on both
+extra class paths. Record separate driver and executor class lists with
+`-XX:DumpLoadedClassList` on an untimed launch. Use a unique filename per
+JVM. Generate each archive with `java -Xshare:dump`, the corresponding
+heap size, class path and `-XX:SharedClassListFile`. Set
+`-XX:SharedArchiveFile` separately for the driver and executors. Regenerate
+both archives after replacing the JAR or changing the JDK.
 
 ## Validation on `4d8b67141`
 

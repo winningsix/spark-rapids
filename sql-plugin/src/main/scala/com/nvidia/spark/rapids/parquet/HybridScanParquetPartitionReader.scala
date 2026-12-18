@@ -446,10 +446,8 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
       outputAst.flatMap { expr =>
-        // Delay compilation until the null counts are available. A null-free
-        // join input needs neither a device expression nor a mask reduction.
-        if (scanFilters.onlyNullChecks &&
-            (0 until t.getNumberOfColumns).forall(i => t.getColumn(i).getNullCount == 0)) {
+        if (scanFilters.canSkipOutputMask(t.getRowCount, filterKeepThreshold)(
+            i => t.getColumn(i).getNullCount)) {
           None
         } else {
           withResource(HybridScanPipeline.compileFilter(expr)) { compiled =>
@@ -1212,6 +1210,18 @@ class HybridScanFilters(
 
   private[parquet] lazy val onlyNullChecks: Boolean =
     pushed.nonEmpty && pushed.forall(_.isInstanceOf[org.apache.spark.sql.sources.IsNotNull])
+
+  private lazy val nullCheckColumns = pushed.collect {
+    case org.apache.spark.sql.sources.IsNotNull(name) => byName.columnIndex(name).get
+  }.distinct
+
+  // Each rejected row contains at least one null in a checked column. Overlapping
+  // nulls only make this bound more conservative. Spark rechecks the entire filter.
+  private[parquet] def canSkipOutputMask(rows: Long, threshold: Double)(
+      nullCount: Int => Long): Boolean = {
+    onlyNullChecks && rows > 0 &&
+      (rows - nullCheckColumns.iterator.map(nullCount).sum).toDouble / rows > threshold
+  }
 
   /** `pushed`'s AST, referencing columns by name, for the reader to prune and filter with. */
   @transient lazy val ast: Option[AstExpression] = byName.pushedAst(pushed)

@@ -75,28 +75,9 @@ private[sql] object IntegralAccumulation {
 
     val safe = And(allValid, LessThanOrEqual(n, Literal(1L << 33)))
     val fixed = append(append(limb(whole), middle), low)
-    val scale = Literal((radix * radix).toDouble)
-    val value = Divide(Cast(fixed, DoubleType), scale)
-    val result = if (mean) {
-      // Rounding the sum before dividing can move the mean by one ULP. When the scaled
-      // mean has magnitude >= 2^54, every binary64 rounding midpoint is an even integer.
-      // Preserve those integers and map each open interval between them to its odd center.
-      // The decimal division then has an exact integral quotient, even for negative sums.
-      val size = Cast(n, wide)
-      val twoN = Add(size, size)
-      val rem = Cast(Remainder(fixed, twoN), wide)
-      val zero = Cast(Literal(0L), wide)
-      val offset = If(EqualTo(rem, zero), zero, If(LessThan(rem, zero), UnaryMinus(size), size))
-      val adjusted = Add(Subtract(fixed, rem), offset)
-      // The count is bounded by 2^33. Use its ten-digit bound so the decimal division
-      // retains enough integer digits even with decimalOperations.allowPrecisionLoss=false.
-      val quotient = Cast(Divide(adjusted, Cast(n, DecimalType(10, 0))), wide)
-      val limit = Multiply(size, Cast(Literal(1L << 54), wide))
-      If(GreaterThanOrEqual(Abs(fixed), limit),
-        Divide(Cast(quotient, DoubleType), scale), Divide(value, Cast(n, DoubleType)))
-    } else {
-      value
-    }
+    val value = Divide(Cast(fixed, DoubleType), Literal((radix * radix).toDouble))
+    // Match SUM(x) / COUNT(x). Dividing the exact decimal first can shift AVG by one ULP.
+    val result = if (mean) Divide(value, Cast(n, DoubleType)) else value
     // Share the fallback SUM and the existing count across SUM and AVG of the same
     // double expression. Avoid a separate pair of per-row average inputs and buffers.
     val nonEmpty = GreaterThan(n, Literal(0L))

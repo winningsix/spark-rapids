@@ -27,12 +27,12 @@ import org.apache.spark.sql.types.Decimal
 class FilterExprSuite extends SparkQueryCompareTestSuite {
   // The two partitions include both a null-free batch and a batch with a null key.
   testSparkResultsAreEqual("filter nullable keys before pruning columns", mixedDf(_),
-      repart = 0, existClasses = "GpuFilterExec") { df =>
+      repart = 0, existClasses = "GpuFilterProjectExec") { df =>
     df.filter(col("strings").isNotNull && col("ints").isNotNull).select("longs")
   }
 
   testSparkResultsAreEqual("filter nullable keys with a residual condition", mixedDf(_),
-      repart = 0, existClasses = "GpuFilterExec") { df =>
+      repart = 0, existClasses = "GpuFilterProjectExec") { df =>
     df.filter(col("strings").isNotNull && col("ints").isNotNull && col("ints") > 97)
       .select("longs")
   }

@@ -76,10 +76,11 @@ class IntegralAccumulationSuite extends AnyFunSuite {
       for (sign <- Seq(1.0, -1.0); tail <- Seq(3L, 4L, 5L)) {
         Seq(0.0625, 0.0625, tail * residual).map(_ * sign).toDF("v")
           .createOrReplaceTempView("means")
-        val expected = java.math.BigDecimal.valueOf((1L << 57) + tail)
-          .divide(java.math.BigDecimal.valueOf(3L), java.math.MathContext.DECIMAL128)
-        assert(result("SELECT avg(v) FROM means").getDouble(0) ==
-          sign * expected.doubleValue() * residual)
+        val roundedSum = sign * ((1L << 57) + tail).toDouble * residual
+        val row = result("SELECT sum(v), avg(v), count(v) FROM means")
+        assert(row.getDouble(0) == roundedSum)
+        assert(row.getDouble(1) == roundedSum / 3)
+        assert(row.getDouble(1) == row.getDouble(0) / row.getLong(2))
       }
       // Sharing the fallback sum with AVG must not turn all-null or empty groups
       // into a division by zero under ANSI evaluation.
