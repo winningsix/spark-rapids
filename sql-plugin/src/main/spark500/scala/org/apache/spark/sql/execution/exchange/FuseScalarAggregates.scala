@@ -36,13 +36,22 @@ import org.apache.spark.sql.types.IntegralType
 private[sql] object FuseScalarAggregates extends PredicateHelper {
   private case class Input(base: LogicalPlan, predicate: Expression)
 
+  // Catalyst can replace a literal IN list with InSet before the fusion rule.
+  // Only share direct integral lookups, never evaluate list expressions on extra rows.
+  private def membership(e: Expression): Option[Attribute] = e match {
+    case In(a: Attribute, list) if a.dataType.isInstanceOf[IntegralType] &&
+        list.forall(_.isInstanceOf[Literal]) => Some(a)
+    case InSet(a: Attribute, _) if a.dataType.isInstanceOf[IntegralType] => Some(a)
+    case _ => None
+  }
+
   // Moving a predicate out of a scan can expose it to additional rows. In particular
   // casts, UDFs and arithmetic can throw, or depend on evaluation order.
   private def safe(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
     case _: And | _: Or | _: IsNotNull | _: IsNull | _: BinaryComparison =>
       e.children.forall(safe)
-    case _ => false
+    case _ => membership(e).isDefined
   }
 
   private def input(plan: LogicalPlan): Option[Input] = plan match {
@@ -170,7 +179,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case And(l, r) => comparison(l, key) && comparison(r, key)
       case c: BinaryComparison if c.nullIntolerant =>
         c.left.semanticEquals(key) && c.right.isInstanceOf[Literal]
-      case _ => false
+      case _ => membership(e).exists(_.semanticEquals(key))
     }
 
     plan.transformUp {
@@ -184,17 +193,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               if scan.output.size == 1 && scan.output.head.dataType.isInstanceOf[IntegralType] &&
                 scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
             val key = scan.output.head
+            // Catalyst may factor IS NOT NULL across some branches but not
+            // others. Compare on non-null keys only. The supported comparisons
+            // and literal membership tests cannot select a null key.
+            def onNonNull(e: Expression): Expression = e.transformUp {
+              case And(IsNotNull(k), value) if k.semanticEquals(key) => value
+              case And(value, IsNotNull(k)) if k.semanticEquals(key) => value
+            }
             val masks = cols.collect {
-              case m: Alias if comparison(m.child, key) => m.exprId -> m.child
-            }.toMap
+              case m: Alias => m.exprId -> onNonNull(m.child)
+            }.filter { case (_, mask) => comparison(mask, key) }.toMap
             val filters = a.aggregateExpressions.flatMap(_.filter.collect {
               case attr: Attribute if masks.contains(attr.exprId) => masks(attr.exprId)
             })
             val union = filters.distinct.reduceLeftOption(Or)
             if (filters.size == a.aggregateExpressions.size &&
                 cols.forall(c => c.semanticEquals(key) || masks.contains(c.exprId)) &&
-                union.exists(u => cond.semanticEquals(u) ||
-                  cond.semanticEquals(And(IsNotNull(key), u)))) {
+                union.exists(onNonNull(cond).semanticEquals)) {
               // The filter may have marked the input non-nullable.
               val project = p.withNewChildren(Seq(scan)).transformExpressionsUp {
                 case attr: Attribute if attr.semanticEquals(key) => key

@@ -65,7 +65,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("only resize a pipelined aggregate consumer below a second exchange") {
+    import org.apache.spark.sql.catalyst.expressions.{CreateArray, Explode}
     import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+    import org.apache.spark.sql.execution.GenerateExec
     import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 
     val conf = new SparkConf().setMaster("local[2]").setAppName("intermediate-stage")
@@ -96,6 +98,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       assert(resize(projected).fastEquals(projected))
       val expanded = wrap(ExpandExec(Seq(Seq(pid.child)), Seq(pid.toAttribute), pipe))
       assert(resize(expanded).fastEquals(expanded))
+      val generated = wrap(GenerateExec(Explode(CreateArray(Seq(pid.child))), Nil,
+        outer = false, Seq(pid.toAttribute), pipe))
+      assert(resize(generated).fastEquals(generated))
     }
   }
 
@@ -113,10 +118,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkNestedShuffle("HAVING count(*) > 172", "n % 5", rollup = true)
   }
 
+  test("local pipelined nested aggregation coalesces below a fixed array explosion") {
+    checkNestedShuffle("HAVING count(*) > 172", "m",
+      lateral = "LATERAL VIEW explode(array(n % 5, n % 7)) vals AS m")
+  }
+
   private def checkNestedShuffle(
       having: String,
       key: String = "n",
-      rollup: Boolean = false): Unit = {
+      rollup: Boolean = false,
+      lateral: String = ""): Unit = {
     val conf = baseGpuConf("local[8]")
       .set("spark.sql.adaptive.enabled", "false")
       .set("spark.sql.shuffle.partitions", "3")
@@ -139,7 +150,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       def query = spark.sql(
         s"""SELECT $key, count(*) FROM
           |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29 $having)
-          |GROUP BY $grouping""".stripMargin)
+          |$lateral GROUP BY $grouping""".stripMargin)
       val expected = query.collect().sortBy(_.toString)
       spark.conf.set("spark.rapids.sql.enabled", "true")
       val df = query
@@ -224,6 +235,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def query = spark.sql(
           """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
             |(SELECT sum(k) FILTER (WHERE v > 2) FROM facts WHERE k < 250) filtered,
+            |(SELECT count(*) FROM facts WHERE v IN (1, 4)) hits,
+            |(SELECT max(k) FROM facts WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12)) listed,
             |(SELECT max(id) FROM other) unrelated,
             |(SELECT sum(v) FROM facts WHERE k > 1000) s,
             |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)
@@ -294,6 +307,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def query(extra: String) = spark.sql(
           s"""SELECT (SELECT count(*) FROM facts WHERE k < 50 $extra) n,
              |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
+             |(SELECT count(*) FROM facts WHERE k IN (5, 12, 60) $extra) hits,
              |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
         Seq("", "AND (k < 10 OR k > 120)").foreach { extra =>
           spark.conf.set("spark.rapids.sql.enabled", "false")
