@@ -2615,12 +2615,9 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // For a rollup below a partial rank, carry small dimension values through
-  // the private aggregate shuffle at their proven width. Never use sampled
-  // scan statistics here: the exact broadcast supplying the key is required.
-  private def narrowRollupKeys(plan: SparkPlan): SparkPlan = {
+  private def compactAggregateShuffles(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.NamedExpression
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Final, Partial}
     import org.apache.spark.sql.catalyst.optimizer.BuildRight
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
@@ -2630,6 +2627,47 @@ object RapidsPipelinedExchangeUtils {
       case ReusedExchangeExec(_, s: ShuffleExchangeExec) => s.pipelinedReuseKey
     }.toSet
 
+    // A frequency test over a probe key and a dimension value often sees
+    // nearly unique pairs locally. Send just the keys, not a Long count for
+    // every pair. The reducer still sees every occurrence, including nulls.
+    def frequencyCount(f: HashAggregateExec, tested: Attribute): SparkPlan = {
+      def countsRows(a: HashAggregateExec): Boolean = a.aggregateExpressions match {
+        case Seq(AggregateExpression(Count(Seq(Literal(1, IntegerType))), _, false, None, _)) =>
+          !a.isStreaming
+        case _ => false
+      }
+      def projectedPair(p: HashAggregateExec): Boolean = p.child match {
+        case ProjectExec(cols, j: BroadcastHashJoinExec)
+            if j.joinType == Inner && j.buildSide == BuildRight && !j.isSkewJoin &&
+              j.condition.isEmpty && cols.size == 2 && cols.forall(_.isInstanceOf[Attribute]) =>
+          val keys = AttributeSet(p.groupingExpressions)
+          keys.size == 2 && keys == p.child.outputSet &&
+            keys.intersect(j.left.outputSet).size == 1 &&
+            keys.intersect(j.right.outputSet).size == 1
+        case _ => false
+      }
+      f.child match {
+        case s @ ShuffleExchangeExec(hp: HashPartitioning, p: HashAggregateExec, _, _, true)
+            if f.groupingExpressions.size == 2 && f.groupingExpressions == p.groupingExpressions &&
+              hp.expressions == p.groupingExpressions &&
+              f.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+              countsRows(f) && countsRows(p) && f.aggregateExpressions.head.mode == Final &&
+              p.aggregateExpressions.head.mode == Partial &&
+              f.resultExpressions.exists {
+                case a @ Alias(v: Attribute, _) => a.toAttribute.semanticEquals(tested) &&
+                  f.aggregateAttributes.exists(_.semanticEquals(v))
+                case _ => false
+              } && projectedPair(p) && !shared.contains(s.pipelinedReuseKey) =>
+          val count = f.aggregateExpressions.head.copy(mode = Complete)
+          f.copy(aggregateExpressions = Seq(count), initialInputBufferOffset = 0,
+            child = s.withNewChildren(Seq(p.child)))
+        case _ => f
+      }
+    }
+
+    // For a rollup below a partial rank, carry small dimension values through
+    // the private aggregate shuffle at their proven width. Never use sampled
+    // scan statistics here: the exact broadcast supplying the key is required.
     def domain(node: SparkPlan, key: Attribute): Option[BroadcastKeyDomain] = node match {
       case p: ProjectExec if p.outputSet.size == p.output.size && p.projectList.exists {
           case a: Attribute => a.semanticEquals(key)
@@ -2732,6 +2770,9 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
+      case filter @ FilterExec(GreaterThan(tested: Attribute, Literal(_: Long, LongType)),
+          f: HashAggregateExec) =>
+        filter.withNewChildren(Seq(frequencyCount(f, tested)))
       case s: ShuffleExchangeExec if s.child.isInstanceOf[WindowGroupLimitExec] &&
           s.child.asInstanceOf[WindowGroupLimitExec].mode == PartialRank =>
         val limit = s.child.asInstanceOf[WindowGroupLimitExec]
@@ -2768,7 +2809,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        sanitizeAqePreOverridePlan(narrowRollupKeys(reenabled), conf)
+        sanitizeAqePreOverridePlan(compactAggregateShuffles(reenabled), conf)
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {

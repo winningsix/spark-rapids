@@ -344,6 +344,54 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Frequency shuffle counts all pairs without transporting a partial row count") {
+    val dir = Files.createTempDirectory(tmpRoot, "frequency")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, rows: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(3).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("events", """(1,7L),(1,7L),(2,7L),(1,NULL),(1,NULL),(2,8L),
+          |(NULL,7L),(3,7L) AS e(k,id)""".stripMargin)
+        table("labels", "(1,10),(1,10),(2,NULL),(2,NULL),(NULL,10) AS d(dk,label)")
+        def query(expr: String): DataFrame = spark.sql(
+          s"""SELECT /*+ BROADCAST(labels) */ id, $expr n FROM events
+             |JOIN labels ON k = dk GROUP BY id,label HAVING $expr > 1""".stripMargin)
+        val cases = Seq("count(*)", "count(id)", "count(*) filter (where label is null)")
+        val expected = cases.map(e => query(e).collect().toList.sortBy(_.toString))
+        assert(expected.head.size == 4 && expected.head.contains(Row(null, 4L)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        cases.zip(expected).foreach { case (expr, rows) =>
+          val df = query(expr)
+          assert(df.collect().toList.sortBy(_.toString) == rows)
+          val plan = df.queryExecution.executedPlan
+          val counts = collect(plan) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+          }
+          assert(counts.size == (if (expr == "count(*)") 1 else 2), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+          if (expr == "count(*)") {
+            val shuffles = collectPipelinedExchanges(plan)
+            assert(shuffles.size == 1 && shuffles.head.output.size == 2, plan)
+          }
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Rollup keys narrow only for verified broadcast values and restore long outputs") {
     val dir = Files.createTempDirectory(tmpRoot, "rollup-keys")
     val conf = baseGpuConf("local[2]")
