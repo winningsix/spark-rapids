@@ -61,6 +61,10 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val pushed = PreJoinPartialAggregate(decimal)
       assert(!pushed.fastEquals(decimal), decimal.treeString)
       assert(pushed.executeCollect().toSet == decimal.executeCollect().toSet)
+      val weighted = query("sum(v * (v - 1)), max(v + 2147483647)")
+      val products = PreJoinPartialAggregate(weighted)
+      assert(!products.fastEquals(weighted), weighted.treeString)
+      assert(products.executeCollect().toSet == weighted.executeCollect().toSet)
       val filtered = query("sum(v) FILTER (WHERE v > 2 AND v < 7), " +
         "count(*) FILTER (WHERE v > 7)")
       val moved = PreJoinPartialAggregate(filtered)
@@ -72,6 +76,7 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       assert(!preJoined.fastEquals(conditional), conditional.treeString)
       assert(preJoined.executeCollect().toSet == conditional.executeCollect().toSet)
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
+        query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
         query("sum(CASE WHEN pk > 1 THEN v ELSE 0 END)"),
         query("count(if(v > 5, 10 DIV v, null))"),
         query("sum(v) FILTER (WHERE pk > 2)"),
@@ -80,6 +85,8 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")
+      val checkedProduct = query("max(v * 2147483647)")
+      assert(PreJoinPartialAggregate(checkedProduct).fastEquals(checkedProduct))
       val checked = query("sum(v), sum(price - discount)")
       assert(PreJoinPartialAggregate(checked).fastEquals(checked))
     } finally {

@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryComparison, CaseWhen, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -56,10 +56,19 @@ private[sql] object PreJoinPartialAggregate {
     case _ => false
   }
 
+  private def safeIntegral(op: BinaryArithmetic): Boolean =
+    (op.dataType == IntegerType || op.dataType == LongType) &&
+      op.evalMode == EvalMode.LEGACY && op.children.forall(safeMeasure)
+
   // Conditional measures can move with the aggregate when both the condition
   // and every possible result are safe on unmatched probe rows.
   private def safeMeasure(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    // Legacy integral arithmetic wraps on overflow, so evaluating it on a
+    // probe row without a dimension match cannot introduce an overflow error.
+    case op: Add => safeIntegral(op)
+    case op: Subtract => safeIntegral(op)
+    case op: Multiply => safeIntegral(op)
     case If(cond, yes, no) => safeFilter(cond) && safeMeasure(yes) && safeMeasure(no)
     case CaseWhen(branches, otherwise) =>
       branches.forall { case (cond, value) => safeFilter(cond) && safeMeasure(value) } &&
