@@ -117,6 +117,18 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     }
   }
 
+  test("adjacent occupied prefixes can hide a large gap between build clusters") {
+    val far = 1L << 22
+    val edges = Seq(-far, -far + 1, far - 1, far)
+    // The interior clusters fall in consecutive 16-bit buckets.
+    val keys = edges ++ (0L until 3000L) ++ (97000L until 100000L)
+    val expected = Seq((-far, -far + 1), (0L, 2999L), (97000L, 99999L), (far - 1, far))
+    assert(domain(keys).scanRanges == expected)
+    assert(domain(keys.map(k => -k - 1)).scanRanges ==
+      expected.reverse.map { case (l, h) => (-h - 1, -l - 1) })
+    assert(domain(0L until 10000L by 2).scanRanges.isEmpty)
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

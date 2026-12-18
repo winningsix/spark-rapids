@@ -40,23 +40,24 @@ private[sql] object BroadcastKeyDomain {
   private val MaxScanRanges = 8
   private val PrefixBits = 8
 
-  // When all distinct keys fit in memory, split on actual gaps. A cluster of
-  // distant outliers can otherwise put all useful keys in one Bloom prefix.
-  private def compactRanges(keys: Array[Long]): Seq[(Long, Long)] = {
-    java.util.Arrays.sort(keys)
+  // Rank gaps by missing keys, including gaps between adjacent Bloom prefixes.
+  // The input is sorted and disjoint, with one interval per exact key or cluster.
+  private def compactRanges(
+      ranges: IndexedSeq[(Long, Long)],
+      budget: Int): Seq[(Long, Long)] = {
     // Signed endpoints can be more than Long.MaxValue apart.
-    val gaps = (1 until keys.length).flatMap { i =>
-      val missing = BigInt(keys(i)) - keys(i - 1) - 1
+    val gaps = (1 until ranges.length).flatMap { i =>
+      val missing = BigInt(ranges(i)._1) - ranges(i - 1)._2 - 1
       Option.when(missing > 0)((missing, i))
     }
-    val kept = gaps.sortBy(-_._1).take(MaxScanRanges - 1)
-    // Apply the same quarter-span threshold as for prefix pruning.
-    if (kept.map(_._1).sum * 4 < BigInt(keys.last) - keys.head + 1) {
+    val kept = gaps.sortBy(-_._1).take(budget - 1)
+    // Only push when at least a quarter of the span can be skipped.
+    if (kept.map(_._1).sum * 4 < BigInt(ranges.last._2) - ranges.head._1 + 1) {
       Nil
     } else {
       val cuts = kept.map(_._2).sorted
-      (0 +: cuts).zip(cuts :+ keys.length).map { case (start, end) =>
-        (keys(start), keys(end - 1))
+      (0 +: cuts).zip(cuts :+ ranges.length).map { case (start, end) =>
+        (ranges(start)._1, ranges(end - 1)._2)
       }
     }
   }
@@ -143,7 +144,9 @@ private[sql] object BroadcastKeyDomain {
     val ranges = if (dense || exact.isDefined) {
       Nil
     } else if (complete) {
-      compactRanges(distinct.toArray)
+      val keys = distinct.toArray
+      java.util.Arrays.sort(keys)
+      compactRanges(keys.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
     } else {
       // An isolated extreme can force multiple clusters into a single prefix.
       // Reserve a singleton for each gap exceeding a quarter of the total span
@@ -171,48 +174,25 @@ private[sql] object BroadcastKeyDomain {
         bounds((prefix - first).toInt).add(v)
       }
       visit(insert)
-      // Retain the largest gaps even when a few isolated prefixes fragment a
-      // cluster. Work in offsets so neither the gap size nor a signed endpoint
-      // can overflow. Both endpoints are present in the Bloom filter.
-      val gaps = mutable.ArrayBuffer.empty[(Int, Int)]
-      var previous = 0
-      for (offset <- 1 until span if bloom.mightContainLong(first + offset)) {
-        if (offset > previous + 1) gaps += ((previous + 1, offset))
-        previous = offset
+      val occupied = (0 until span).flatMap { offset =>
+        val prefix = first + offset
+        val bucket = bounds(offset)
+        if (!bloom.mightContainLong(prefix)) {
+          Nil
+        } else if (bucket.min <= bucket.max) {
+          bucket.ranges
+        } else {
+          // Keep a false positive at full width. The first and last prefixes
+          // contain real keys, so the next boundary cannot overflow here.
+          Seq((prefix << shift, ((prefix + 1) << shift) - 1))
+        }
       }
-      val kept = gaps.sortBy { case (start, end) => start - end }
-        .take(MaxScanRanges - leftEdge.size - rightEdge.size - 1)
-      // Only push when at least a quarter of the span can still be skipped.
-      val interior = if (kept.map { case (start, end) => end - start }.sum * 4 >= span) {
-        val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
-        var start = lower
-        kept.sortBy(_._1).foreach { case (from, until) =>
-          // Leave a Bloom false positive at its full prefix width.
-          val left = bounds(from - 1)
-          val right = bounds(until)
-          val end = if (left.min <= left.max) left.max
-            else ((first + from) << shift) - 1
-          intervals += ((start, end))
-          start = if (right.min <= right.max) right.min
-            else (first + until) << shift
-        }
-        intervals += ((start, upper))
-        // Spend only unused range slots on gaps within a single prefix.
-        var spare = MaxScanRanges - leftEdge.size - rightEdge.size - intervals.size
-        intervals.toSeq.flatMap { case range @ (l, h) =>
-          if (spare > 0 && (l >> shift) == (h >> shift)) {
-            val bucket = bounds(((l >> shift) - first).toInt)
-            if (bucket.min <= bucket.max) {
-              val parts = bucket.ranges
-              spare -= parts.size - 1
-              parts
-            } else Seq(range)
-          } else Seq(range)
-        }
-      } else if (leftEdge.isDefined || rightEdge.isDefined) {
+      val budget = MaxScanRanges - leftEdge.size - rightEdge.size
+      val compact = compactRanges(occupied, budget)
+      val interior = if (compact.isEmpty && budget < MaxScanRanges) {
         Seq((lower, upper))
       } else {
-        Nil
+        compact
       }
       leftEdge.toSeq ++ interior ++ rightEdge
     }
