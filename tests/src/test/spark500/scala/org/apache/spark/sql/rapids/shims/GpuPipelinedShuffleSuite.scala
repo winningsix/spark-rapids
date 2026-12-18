@@ -128,6 +128,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       lateral = "LATERAL VIEW posexplode(array(n % 5, n % 7)) vals AS pos, m")
   }
 
+  test("local pipelined nested aggregation coalesces below a map explosion") {
+    checkNestedShuffle("HAVING count(*) > 172", "tag, m",
+      lateral = "LATERAL VIEW explode(map(1, n % 5, 2, n % 7)) vals AS tag, m")
+  }
+
   private def checkNestedShuffle(
       having: String,
       key: String = "n",
@@ -316,8 +321,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
              |(SELECT count(*) FROM facts WHERE k IN (5, 12, 60) $extra) hits,
              |(SELECT sum(k) FROM facts WHERE k NOT IN (5, 12, 60) $extra) excluded,
+             |(SELECT count(*) FROM facts WHERE (k < 5 OR k > 990) $extra) tails,
              |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
-        Seq("", "AND (k < 10 OR k > 120)").foreach { extra =>
+        // Catalyst can drop the disjunction from the k > 1000 branch, so it
+        // stays in the other masks. A shared exclusion must still filter the scan.
+        val shared = "AND k NOT IN (1, 90, 1200)"
+        Seq("", "AND (k < 10 OR k > 120)", shared).foreach { extra =>
           spark.conf.set("spark.rapids.sql.enabled", "false")
           val expected = query(extra).collect().toList
           spark.conf.set("spark.rapids.sql.enabled", "true")
@@ -327,7 +336,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val scans = collect(plan) { case f: GpuFileSourceScanExec => f }
           assert(scans.size == 1 && scans.head.dataFilters.nonEmpty, plan)
           val filters = collect(plan) { case f: com.nvidia.spark.rapids.GpuFilterExec => f }
-          assert(filters.nonEmpty == extra.nonEmpty, plan)
+          assert(filters.nonEmpty == (extra == shared), plan)
         }
       }
     } finally {

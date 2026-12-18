@@ -180,7 +180,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // but avoid a redundant GPU filter and gather before computing the masks.
   def simplifyScan(plan: SparkPlan): SparkPlan = {
     def comparison(e: Expression, key: Attribute): Boolean = e match {
+      // Both sides must reject null keys even after removing IS NOT NULL guards.
       case And(l, r) => comparison(l, key) && comparison(r, key)
+      case Or(l, r) => comparison(l, key) && comparison(r, key)
       case c: BinaryComparison if c.nullIntolerant =>
         c.left.semanticEquals(key) && c.right.isInstanceOf[Literal]
       case _ => membership(e).exists(_.semanticEquals(key))
