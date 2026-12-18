@@ -435,6 +435,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Hybrid scan prunes the gap between fragmented broadcast key clusters") {
+    checkHybridPruning(100000L)
+  }
+
+  test("Hybrid scan prunes despite a broadcast outlier outside the probe range") {
+    checkHybridPruning(1L << 40)
+  }
+
+  private def checkHybridPruning(lastKey: Long): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "hybrid-broadcast")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
       .set("spark.cudf.sql.metrics.level", "DEBUG")
@@ -448,11 +456,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val build = dir.resolve("build").toString
         spark.range(0, 100001, 1, 8).write.parquet(probe)
         spark.range(161).selectExpr(
-          "if(id = 160, 100000, (id div 10) * 1000 + id % 10) k").write.parquet(build)
+          s"if(id = 160, ${lastKey}L, (id div 10) * 1000 + id % 10) k").write.parquet(build)
         val df = spark.sql(
           s"""SELECT /*+ BROADCAST(b) */ id FROM parquet.`$probe` p
              |JOIN parquet.`$build` b ON p.id = b.k""".stripMargin)
-        val keys = (0L until 160).map(i => i / 10 * 1000 + i % 10) :+ 100000L
+        val buildKeys = (0L until 160).map(i => i / 10 * 1000 + i % 10) :+ lastKey
+        val keys = buildKeys.filter(_ <= 100000L)
         assert(df.collect().map(_.getLong(0)).sorted.toSeq == keys)
         val plan = df.queryExecution.executedPlan
         val pruned = collect(plan) {

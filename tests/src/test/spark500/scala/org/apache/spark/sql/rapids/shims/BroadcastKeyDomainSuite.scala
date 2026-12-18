@@ -57,6 +57,16 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(domain(0L until 1000L by 2).scanRanges.isEmpty)
   }
 
+  test("outliers do not widen the edge clusters to a whole prefix") {
+    val keys = (0L until 10000L) :+ (1L << 40)
+    val positive = domain(keys).scanRanges
+    assert(positive.head == (0L, 9999L))
+    assert(positive.last == (keys.last, keys.last))
+    val negative = domain(keys.map(v => -v - 1)).scanRanges
+    assert(negative.head == (-keys.last - 1, -keys.last - 1))
+    assert(negative.last == (-10000L, -1L))
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

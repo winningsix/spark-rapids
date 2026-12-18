@@ -79,7 +79,16 @@ private[sql] object BroadcastKeyDomain {
       val first = lo >> shift
       val last = hi >> shift
       val bloom = BloomFilter.create(last - first + 1, 0.001)
-      def insert(v: Long): Unit = { bloom.putLong(v >> shift) }
+      // A single outlier can make a prefix wider than the entire probe table.
+      // Keep exact inner edges of the first and last buckets during insertion.
+      var firstMax = lo
+      var lastMin = hi
+      def insert(v: Long): Unit = {
+        val prefix = v >> shift
+        bloom.putLong(prefix)
+        if (prefix == first) firstMax = math.max(firstMax, v)
+        if (prefix == last) lastMin = math.min(lastMin, v)
+      }
       if (complete) distinct.foreach(insert) else visit(insert)
       // Retain the largest gaps even when a few isolated prefixes fragment a
       // cluster. Work in offsets so neither the gap size nor a signed endpoint
@@ -98,8 +107,9 @@ private[sql] object BroadcastKeyDomain {
         val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
         var start = lo
         kept.sortBy(_._1).foreach { case (from, until) =>
-          intervals += ((start, ((first + from) << shift) - 1))
-          start = (first + until) << shift
+          val end = if (from == 1) firstMax else ((first + from) << shift) - 1
+          intervals += ((start, end))
+          start = if (until == span - 1) lastMin else (first + until) << shift
         }
         intervals += ((start, hi))
         intervals.toSeq
