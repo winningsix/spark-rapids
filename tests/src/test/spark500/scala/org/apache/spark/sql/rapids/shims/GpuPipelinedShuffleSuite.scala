@@ -176,6 +176,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(optimize(p) == p)
         }
         unchanged(replaceFacts(facts.copy(joinType = LeftOuter)))
+        // The lookup sees only i, d, x. Moving it below that projection must
+        // not expose two attributes with the same expression ID at the join.
+        val shadow = Alias(n, "shadow")(exprId = w.exprId)
+        val hidden = replaceFacts(facts.copy(right = Project(stock.output :+ shadow, stock)))
+        assert(hidden.resolved)
+        assert(optimize(hidden).resolved)
+        unchanged(hidden)
         unchanged(replaceLookup(lookup.copy(joinType = LeftOuter)))
         unchanged(replaceLookup(lookup.copy(right = LocalLimit(Literal(1), domain))))
         unchanged(replaceFacts(facts.copy(condition = Some(And(EqualTo(i, k),

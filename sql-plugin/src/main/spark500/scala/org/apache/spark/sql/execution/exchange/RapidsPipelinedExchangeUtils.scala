@@ -1444,7 +1444,9 @@ object RapidsPipelinedExchangeUtils {
               JoinHint.NONE) if attrs.forall(_.isInstanceOf[Attribute]) &&
               eq.references.intersect(left.outputSet).size == 1 &&
               eq.references.intersect(domain.outputSet).size == 1 &&
-              left.outputSet.intersect(domain.outputSet).isEmpty &&
+              // The projection can hide a colliding ID on either fact. Both
+              // outputs are visible when the lookup moves below that projection.
+              facts.outputSet.intersect(domain.outputSet).isEmpty &&
               domain.outputSet.intersect(dim.outputSet).isEmpty &&
               facts.outputSet.intersect(dim.outputSet).isEmpty &&
               safePair(pair) && pair.exists(_.isInstanceOf[EqualTo]) &&
