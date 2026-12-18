@@ -1,0 +1,76 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.execution.exchange.IntegralAccumulation
+
+class IntegralAccumulationSuite extends AnyFunSuite {
+  test("exact partials preserve small residuals, integer variance and fallback semantics") {
+    val spark = SparkSession.builder().master("local[2]")
+      .config("spark.sql.adaptive.enabled", "false")
+      .config("spark.sql.ansi.enabled", "true")
+      .config("spark.sql.shuffle.partitions", "2")
+      .getOrCreate()
+    try {
+      import spark.implicits._
+      def query(sql: String) = spark.sql(sql).queryExecution.optimizedPlan
+      def result(sql: String) = {
+        val before = query(sql)
+        val after = IntegralAccumulation(before)
+        assert(!before.fastEquals(after))
+        assert(after.resolved && after.output == before.output, after.treeString)
+        assert(IntegralAccumulation(after).fastEquals(after))
+        spark.sessionState.executePlan(after).executedPlan.executeCollect().head
+      }
+      val residual = Math.scalb(1.0, -60)
+      for (parts <- Seq(1, 3)) {
+        Seq(1.0, residual, -1.0).toDF("v").repartition(parts).createOrReplaceTempView("xs")
+        val row = result("SELECT sum(v), avg(v), sum(v * 2D) FROM xs")
+        assert(row.getDouble(0) == residual && row.getDouble(1) == residual / 3)
+        assert(row.getDouble(2) == 2 * residual)
+        Seq(Int.MaxValue, Int.MaxValue - 1).toDF("v").repartition(parts)
+          .createOrReplaceTempView("ints")
+        val stats = result("SELECT var_samp(v), var_pop(v), stddev_samp(v), " +
+          "stddev_pop(v) FROM ints")
+        assert(stats.getDouble(0) == 0.5 && stats.getDouble(1) == 0.25)
+        assert(stats.getDouble(2) == math.sqrt(0.5) && stats.getDouble(3) == 0.5)
+      }
+      for (x <- Seq(residual / 2, Double.PositiveInfinity, Double.MaxValue, Double.NaN)) {
+        Seq(x).toDF("v").repartition(2).createOrReplaceTempView("xs")
+        val row = result("SELECT sum(v), avg(v) FROM xs")
+        assert((0 to 1).forall(i => java.lang.Double.compare(row.getDouble(i), x) == 0))
+      }
+      Seq[java.lang.Integer](null, Int.MinValue).toDF("v").repartition(2)
+        .createOrReplaceTempView("ints")
+      assert(result("SELECT stddev_samp(v) FROM ints").isNullAt(0))
+      assert(result("SELECT var_pop(v) FROM ints").getDouble(0) == 0)
+      assert(result("SELECT var_pop(v) FROM ints WHERE v IS NULL").isNullAt(0))
+      val excluded = spark.sql("SELECT sum(DISTINCT v), avg(v) FILTER (WHERE v > 0), " +
+        "stddev_samp(v) FROM xs").queryExecution.analyzed
+      assert(IntegralAccumulation(excluded).fastEquals(excluded))
+    } finally {
+      spark.stop()
+    }
+  }
+}

@@ -1597,7 +1597,13 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        FuseScalarAggregates(constrained)
+        val merged = FuseScalarAggregates(constrained)
+        if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
+            "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
+          IntegralAccumulation(merged)
+        } else {
+          merged
+        }
       } else {
         constrained
       }

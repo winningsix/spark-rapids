@@ -1,0 +1,113 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.execution.exchange
+
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, StddevPop, StddevSamp, Sum, VariancePop, VarianceSamp}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.types.{ByteType, DecimalType, DoubleType, IntegerType, LongType, ShortType}
+
+/** Optional pre-CBO rewrite for reductions that can accumulate without rounding partials. */
+private[sql] object IntegralAccumulation {
+  private val fallback = TreeNodeTag[Boolean]("integralAccumulationFallback")
+  private val wide = DecimalType(28, 0)
+
+  private def sum(e: Expression): Expression =
+    Sum(Cast(e, wide)).toAggregateExpression()
+
+  private def count(e: Expression): Expression = Count(Seq(e)).toAggregateExpression()
+
+  private def original(a: AggregateExpression): Expression = {
+    val copy = a.copy()
+    copy.setTagValue(fallback, true)
+    copy
+  }
+
+  // Each Long limb summed over at most Long.MaxValue rows fits in 38 digits.
+  // Scaling a binary fraction by 2^60 introduces no rounding. Reject the whole
+  // group if even one non-null input fails to round-trip through both limbs.
+  private def total(a: AggregateExpression, x: Expression, mean: Boolean): Expression = {
+    val scale = 1L << 60
+    val factor = Literal(scale.toDouble)
+    val whole = Cast(x, LongType, evalMode = EvalMode.LEGACY)
+    val fraction = Multiply(Subtract(x, Cast(whole, DoubleType)), factor)
+    val low = Cast(fraction, LongType, evalMode = EvalMode.LEGACY)
+    val valid = And(LessThan(Abs(x), Literal((1L << 30).toDouble)),
+      EqualTo(fraction, Cast(low, DoubleType)))
+    val n = count(x)
+    val allValid = EqualTo(n, count(If(valid, Literal(1), Literal.create(null, IntegerType))))
+    // The recombined sum has magnitude below 2^(30+35+60) < 10^38.
+    val safe = And(allValid, LessThanOrEqual(n, Literal(1L << 35)))
+    val fixed = Add(Multiply(sum(whole), Cast(Literal(scale), wide)), sum(low))
+    val value = Divide(Cast(fixed, DoubleType), factor)
+    val result = if (mean) Divide(value, Cast(n, DoubleType)) else value
+    If(And(GreaterThan(n, Literal(0L)), safe), result, original(a))
+  }
+
+  // With n <= 2^32 and |x| <= 2^31 both products fit in 126 bits and
+  // 38 decimal digits. Subtract before conversion to avoid cancellation.
+  private def moment(a: AggregateExpression, x: Expression): Expression = x match {
+    case c: Cast if c.dataType == DoubleType && c.child.isInstanceOf[Attribute] &&
+        Seq(ByteType, ShortType, IntegerType).contains(c.child.dataType) =>
+      val v = Cast(c.child, LongType)
+      val n = count(c.child)
+      val s = sum(v)
+      val ss = sum(Multiply(v, v))
+      val numerator = Subtract(Multiply(Cast(n, wide), ss), Multiply(s, s))
+      val sample = a.aggregateFunction match {
+        case _: StddevSamp | _: VarianceSamp => true
+        case _ => false
+      }
+      val d = Cast(n, DoubleType)
+      val denominator = Multiply(d, if (sample) Subtract(d, Literal(1.0)) else d)
+      val variance = Divide(Cast(numerator, DoubleType), denominator)
+      val result = a.aggregateFunction match {
+        case _: StddevSamp | _: StddevPop => Sqrt(variance)
+        case _ => variance
+      }
+      // Preserve legacy single-row NaN and empty-input behavior.
+      If(And(GreaterThan(n, Literal(if (sample) 1L else 0L)),
+        LessThanOrEqual(n, Literal(1L << 32))), result, original(a))
+    case _ => a
+  }
+
+  private def simple(e: Expression): Boolean = e.dataType == DoubleType && (e match {
+    case _: Attribute | _: Literal => true
+    case _: Multiply | _: Add | _: Subtract => e.children.forall(simple)
+    case _ => false
+  })
+
+  def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case agg: Aggregate if agg.resolved && !agg.isStreaming =>
+      agg.transformExpressionsUp {
+        case a: AggregateExpression if a.mode == Complete && !a.isDistinct &&
+            a.filter.isEmpty && a.getTagValue(fallback).isEmpty =>
+          a.aggregateFunction match {
+            case s: Sum if simple(s.child) => total(a, s.child, mean = false)
+            case avg: Average if simple(avg.child) => total(a, avg.child, mean = true)
+            case _: StddevSamp | _: StddevPop | _: VarianceSamp | _: VariancePop =>
+              moment(a, a.aggregateFunction.children.head)
+            case _ => a
+          }
+      }
+  }
+}
