@@ -104,6 +104,62 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Rollup decimal measures are computed once without changing grouping nulls") {
+    val dir = Files.createTempDirectory(tmpRoot, "rollup")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("items").toString
+        spark.sql(
+          """SELECT a, b, c, CAST(p AS DECIMAL(7,2)) price, CAST(q AS BIGINT) qty
+            |FROM VALUES (1,2,3,2.25,3), (1,2,3,2.25,3), (1,2,NULL,-1.50,2),
+            |(1,NULL,5,NULL,4), (NULL,3,2,6.00,NULL) AS t(a,b,c,p,q)""".stripMargin)
+          .repartition(2).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("items")
+        def query(value: String, keys: String = "a,b,c"): DataFrame =
+          spark.sql(s"SELECT $keys, grouping_id() gid, $value total " +
+            s"FROM items GROUP BY ROLLUP($keys)")
+        val value = "sum(coalesce(price * qty, 0.00))"
+        val cpu = query(value)
+        val expected = cpu.collect().toList.sortBy(_.toString)
+        assert(expected.exists(r => r.getLong(3) == 7L && r.getDecimal(4).toString == "10.50"))
+        val original = cpu.queryExecution.optimizedPlan
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p)
+        assert(rewrite(original) == original)
+        val untouched = Seq(query("sum(distinct price * qty)"),
+          query("sum(price * qty) FILTER (WHERE a = 1)"), query(value, "a,b"),
+          query("sum(price * cast(qty as decimal(3,0)))"),
+          query("sum(price * qty), count(*)")).map(_.queryExecution.optimizedPlan)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val actual = rewrite(original)
+        assert(actual != original && actual.resolved && actual.output == original.output)
+        assert(rewrite(actual) == actual)
+        untouched.foreach(p => assert(rewrite(p) == p, p))
+        val df = query(value)
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case e: com.nvidia.spark.rapids.GpuExpandExec
+              if e.child.output.exists(_.name == "_rollup_measure") => e
+        }.size == 1, plan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+        }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Composite bridge key constrains fact pairs without dropping duplicate matches") {
     val dir = Files.createTempDirectory(tmpRoot, "bridge")
     val conf = baseGpuConf("local[2]")

@@ -1481,28 +1481,41 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.plans.logical.Expand
     import org.apache.spark.sql.types.DecimalType
 
-    def numeric(e: Expression): Boolean = e match {
-      case _: Attribute => true
-      case c: Cast => c.child.isInstanceOf[Attribute] && c.dataType.isInstanceOf[DecimalType]
+    lazy val enabled = {
+      val conf = new RapidsConf(SQLConf.get)
+      SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf)
+    }
+
+    // Only move exact products. A narrowing cast or an overflowing product
+    // could otherwise change which exception an ANSI query reports first.
+    def decimal(e: Expression): Boolean = e match {
+      case a: Attribute => a.dataType.isInstanceOf[DecimalType]
+      case c: Cast if c.child.isInstanceOf[Attribute] =>
+        (c.child.dataType == LongType || c.child.dataType == IntegerType) &&
+          c.dataType == DecimalType(20, 0)
       case _ => false
     }
 
     def product(e: Expression): Boolean = e match {
-      case m: Multiply => m.dataType.isInstanceOf[DecimalType] &&
-        numeric(m.left) && numeric(m.right)
+      case m: Multiply if decimal(m.left) && decimal(m.right) =>
+        val left = m.left.dataType.asInstanceOf[DecimalType]
+        val right = m.right.dataType.asInstanceOf[DecimalType]
+        left.precision + right.precision + 1 <= DecimalType.MAX_PRECISION
       case Coalesce(Seq(m: Multiply, _: Literal)) => product(m)
       case _ => false
     }
 
     plan.transformUp {
-      case agg: Aggregate if agg.child.isInstanceOf[Expand] =>
+      case agg: Aggregate if agg.child.isInstanceOf[Expand] && enabled =>
         val expand = agg.child.asInstanceOf[Expand]
         val invariant = AttributeSet(expand.output.zipWithIndex.collect {
-          case (a, i) if expand.projections.forall(_(i).semanticEquals(a)) => a
+          case (a, i) if expand.projections.forall(_(i) == a) => a
         })
         agg.aggregateExpressions.flatMap(_.collect { case a: AggregateExpression => a }) match {
           case Seq(a) if a.filter.isEmpty && !a.isDistinct &&
               a.aggregateFunction.isInstanceOf[Sum] && expand.projections.size >= 4 &&
+              expand.outputSet.size == expand.output.size &&
               product(a.aggregateFunction.children.head) && a.references.subsetOf(invariant) =>
             val sum = a.aggregateFunction.asInstanceOf[Sum]
             val measure = Alias(sum.child, "_rollup_measure")()
