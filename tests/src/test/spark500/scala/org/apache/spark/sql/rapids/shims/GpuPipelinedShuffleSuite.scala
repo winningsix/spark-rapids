@@ -285,6 +285,56 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Rollup keys narrow only for verified broadcast values and restore long outputs") {
+    val dir = Files.createTempDirectory(tmpRoot, "rollup-keys")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("dims", """SELECT * FROM VALUES (1L, -128L, -32768L, 32768L),
+          |(2L, 127L, 32767L, -32769L), (3L, NULL, 128L, 1L),
+          |(3L, 0L, -129L, 1L) AS d(k, small, medium, wide)""".stripMargin)
+        table("facts", """SELECT id % 4 AS fk, 'x' AS cat, CAST(id AS DECIMAL(7,2)) p,
+          |id AS qty FROM range(32)""".stripMargin)
+        def query(): DataFrame = spark.sql(
+          """SELECT * FROM (SELECT *, rank() OVER (PARTITION BY cat ORDER BY total DESC) r
+            |FROM (SELECT /*+ BROADCAST(d) */ cat, small, medium, wide,
+            |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN dims d ON fk = k
+            |GROUP BY ROLLUP(cat,small,medium,wide))) WHERE r <= 100""".stripMargin)
+        val cpu = query()
+        val expected = cpu.collect().toList.sortBy(_.toString)
+        assert(expected.exists(r => !r.isNullAt(3) && r.getLong(3) == -32769L))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val gpu = query()
+        assert(gpu.schema == cpu.schema)
+        assert(gpu.collect().toList.sortBy(_.toString) == expected)
+        val plan = gpu.queryExecution.executedPlan
+        val expanded = collect(plan) { case e: com.nvidia.spark.rapids.GpuExpandExec => e }
+        assert(expanded.size == 1, plan)
+        val keys = expanded.head.output.map(a => a.name -> a.dataType).toMap
+        assert(keys.get("_compact_small").contains(org.apache.spark.sql.types.ByteType), plan)
+        assert(keys.get("_compact_medium").contains(org.apache.spark.sql.types.ShortType), plan)
+        assert(keys.get("wide").contains(LongType), plan)
+        assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Composite bridge key constrains fact pairs without dropping duplicate matches") {
     val dir = Files.createTempDirectory(tmpRoot, "bridge")
     val conf = baseGpuConf("local[2]")

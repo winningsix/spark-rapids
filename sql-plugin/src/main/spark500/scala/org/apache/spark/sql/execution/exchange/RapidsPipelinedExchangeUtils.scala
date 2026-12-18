@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
 import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType}
+import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
 
 /**
  * Row-outputting result wrapper mirroring Spark's `PipelinedShuffleResultExec` for the
@@ -2615,6 +2615,133 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // For a rollup below a partial rank, carry small dimension values through
+  // the private aggregate shuffle at their proven width. Never use sampled
+  // scan statistics here: the exact broadcast supplying the key is required.
+  private def narrowRollupKeys(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.NamedExpression
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
+    import org.apache.spark.sql.catalyst.optimizer.BuildRight
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+    import org.apache.spark.sql.execution.window.{Partial => PartialRank, WindowGroupLimitExec}
+
+    lazy val shared = plan.collect {
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) => s.pipelinedReuseKey
+    }.toSet
+
+    def domain(node: SparkPlan, key: Attribute): Option[BroadcastKeyDomain] = node match {
+      case p: ProjectExec if p.outputSet.size == p.output.size && p.projectList.exists {
+          case a: Attribute => a.semanticEquals(key)
+          case _ => false
+        } => domain(p.child, key)
+      case j: BroadcastHashJoinExec if j.joinType == Inner && j.buildSide == BuildRight &&
+          !j.isSkewJoin && j.left.outputSet.intersect(j.right.outputSet).isEmpty =>
+        if (j.left.outputSet.contains(key)) {
+          domain(j.left, key)
+        } else {
+          val index = j.right.output.indexWhere(_.semanticEquals(key))
+          unwrapMaterializedBroadcastStage(j.right).flatMap { stage =>
+            extractBroadcastKeyDomain(stage, index, LongType).map(_._2)
+          }
+        }
+      case _ => None
+    }
+
+    def compact(fin: HashAggregateExec, s: ShuffleExchangeExec, hp: HashPartitioning,
+        partial: HashAggregateExec, expand: ExpandExec): SparkPlan = {
+      val keys = partial.groupingExpressions
+      val replacements = expand.output.zipWithIndex.flatMap { case (out, i) =>
+        val values = expand.projections.map(_(i)).filterNot {
+          case Literal(null, LongType) => true
+          case _ => false
+        }
+        values.headOption.collect {
+          case a: Attribute if a.dataType == LongType && out.dataType == LongType &&
+              values.forall {
+                case v: Attribute => v.semanticEquals(a)
+                case _ => false
+              } && keys.exists(_.semanticEquals(out)) => a
+        }.flatMap { a =>
+          domain(expand.child, a).filter(d => d.nonNullCount > 0 &&
+            d.minLong >= Short.MinValue && d.maxLong <= Short.MaxValue).map { d =>
+            val dt = if (d.minLong >= Byte.MinValue && d.maxLong <= Byte.MaxValue) {
+              ByteType
+            } else {
+              ShortType
+            }
+            out.exprId -> AttributeReference("_compact_" + out.name, dt, out.nullable)()
+          }
+        }
+      }.toMap
+      def replace(a: NamedExpression): NamedExpression = replacements.getOrElse(a.exprId, a)
+      if (replacements.isEmpty) {
+        fin
+      } else {
+        val projections = expand.projections.map(_.zip(expand.output).map { case (e, attr) =>
+          replacements.get(attr.exprId).map { key =>
+            if (e.isInstanceOf[Literal]) Literal.create(null, key.dataType)
+            else Cast(e, key.dataType)
+          }.getOrElse(e)
+        })
+        val input = expand.copy(projections = projections, output = expand.output.map(a =>
+          replacements.getOrElse(a.exprId, a)))
+        val grouped = keys.map(replace)
+        val next = partial.copy(groupingExpressions = grouped,
+          resultExpressions = partial.resultExpressions.map(replace), child = input)
+        val shuffle = s.copy(outputPartitioning = hp.copy(expressions = grouped), child = next)
+        shuffle.copyTagsFrom(s)
+        shuffle.copyPipelinedTransportStateFrom(s)
+        val output = fin.resultExpressions.map { e =>
+          replacements.get(e.exprId).map { key =>
+            Alias(Cast(key, LongType), e.name)(e.exprId, e.qualifier, Some(e.metadata))
+          }.getOrElse(e)
+        }
+        fin.copy(groupingExpressions = grouped,
+          requiredChildDistributionExpressions = Some(grouped),
+          resultExpressions = output, child = shuffle)
+      }
+    }
+
+    def rewrite(node: SparkPlan): SparkPlan = node match {
+      case f: HashAggregateExec if !f.isStreaming &&
+          f.aggregateExpressions.map(_.mode) == Seq(Final) && f.resultExpressions.forall {
+            case _: Attribute => true
+            case Alias(a: Attribute, _) => f.aggregateAttributes.exists(_.semanticEquals(a))
+            case _ => false
+          } =>
+        f.child match {
+          case s @ ShuffleExchangeExec(hp: HashPartitioning, p: HashAggregateExec, _, _, true)
+              if !p.isStreaming && p.aggregateExpressions.map(_.mode) == Seq(Partial) &&
+                p.groupingExpressions == f.groupingExpressions &&
+                hp.expressions == p.groupingExpressions &&
+                p.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+                p.groupingExpressions.lastOption.exists(_.name == "_set_ordinal") &&
+                p.resultExpressions.forall(_.isInstanceOf[Attribute]) &&
+                !shared.contains(s.pipelinedReuseKey) =>
+            p.child match {
+              case e: ExpandExec if e.outputSet.size == e.output.size &&
+                  p.aggregateExpressions.head.references.intersect(
+                    AttributeSet(p.groupingExpressions)).isEmpty =>
+                compact(f, s, hp, p, e)
+              case _ => f
+            }
+          case _ => f
+        }
+      case other => other
+    }
+
+    plan.transformUp {
+      case s: ShuffleExchangeExec if s.child.isInstanceOf[WindowGroupLimitExec] &&
+          s.child.asInstanceOf[WindowGroupLimitExec].mode == PartialRank =>
+        val limit = s.child.asInstanceOf[WindowGroupLimitExec]
+        s.withNewChildren(Seq(limit.mapChildren {
+          case sort: SortExec => sort.mapChildren(rewrite)
+          case child => rewrite(child)
+        }))
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       plan
@@ -2641,7 +2768,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        sanitizeAqePreOverridePlan(reenabled, conf)
+        sanitizeAqePreOverridePlan(narrowRollupKeys(reenabled), conf)
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {
