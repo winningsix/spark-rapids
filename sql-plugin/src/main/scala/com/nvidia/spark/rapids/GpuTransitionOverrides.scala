@@ -307,7 +307,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         if cols.nonEmpty && cols.size < f.output.size &&
           cols.forall(_.isInstanceOf[AttributeReference]) &&
           cols.map(_.exprId).distinct.size == cols.size =>
-      co.withNewChildren(Seq(p.withNewChildren(Seq(optimizeCoalesce(f)))))
+      // Keep the project for its pre-split policy. It now sees an identity mapping.
+      val filtered = GpuFilterProjectExec(f.condition, cols, optimizeCoalesce(f.child))
+      co.withNewChildren(Seq(p.withNewChildren(Seq(filtered))))
     case c2r @ GpuColumnarToRowExec(gpuCoalesce: GpuCoalesceBatches, _)
       if !isGpuShuffleLike(gpuCoalesce.child) =>
         // Don't build a batch if we are just going to go back to ROWS

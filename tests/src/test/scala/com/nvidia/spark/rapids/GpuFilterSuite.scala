@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.jni.RmmSpark
 
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.rapids.GpuAnd
@@ -34,7 +35,8 @@ class GpuFilterSuite extends RmmSparkRetrySuiteBase {
       lastValue: Integer,
       expected: Seq[Int],
       passThrough: Boolean,
-      swapInputs: Boolean = false): Unit = {
+      swapInputs: Boolean = false,
+      narrow: Boolean = false): Unit = {
     val tiers = if (swapInputs) Seq(Seq(right, left), Seq(condition)) else Seq(Seq(condition))
     var projected = false
     val project = new GpuTieredProject(tiers) {
@@ -50,9 +52,12 @@ class GpuFilterSuite extends RmmSparkRetrySuiteBase {
           new ColumnarBatch(Array(first, second), 2)
         }
     }
-    val batches = GpuFilter.filterAndClose(input, project, NoopMetric, NoopMetric, NoopMetric)
+    val selection = if (narrow) Some(GpuTieredProject(Seq(Seq(left)))) else None
+    val batches = GpuFilter.filterAndClose(input, project, NoopMetric, NoopMetric, NoopMetric,
+      selection)
     withResource(batches.next()) { output =>
       assert(projected != passThrough)
+      assert(output.numCols() == (if (narrow) 1 else 2))
       assert(output.numRows() == expected.size)
       withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
         assert(expected.indices.map(host.getInt) == expected)
@@ -73,6 +78,38 @@ class GpuFilterSuite extends RmmSparkRetrySuiteBase {
 
   test("a final tier reference can point to a different input column") {
     checkFilter(GpuIsNotNull(left), null, Seq(1), passThrough = false, swapInputs = true)
+  }
+
+  test("filter reads a discarded column even when only the left column is gathered") {
+    checkFilter(both, 4, Seq(1, 2), passThrough = true, narrow = true)
+    checkFilter(both, null, Seq(1), passThrough = false, narrow = true)
+    checkFilter(GpuIsNull(right), 4, Seq.empty, passThrough = false, narrow = true)
+    checkFilter(GpuIsNotNull(left), null, Seq(1), passThrough = false,
+      swapInputs = true, narrow = true)
+  }
+
+  test("filter reorders selected columns on each retry split") {
+    val input = closeOnExcept(GpuColumnVector.from(ColumnVector.fromInts(1, 2, 3, 4),
+      IntegerType)) { first =>
+      closeOnExcept(GpuColumnVector.from(ColumnVector.fromBoxedInts(5, null, null, 8),
+        IntegerType)) { second =>
+        new ColumnarBatch(Array(first, second), 4)
+      }
+    }
+    val project = GpuTieredProject(Seq(Seq(right, left)))
+    RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    val batches = GpuFilter.filterAndClose(input, GpuTieredProject(Seq(Seq(both))),
+      NoopMetric, NoopMetric, NoopMetric, Some(project))
+    val rows = batches.map { batch =>
+      withResource(batch) { output =>
+        assert(output.numRows() == 1)
+        (0 until 2).map { i =>
+          withResource(output.column(i).asInstanceOf[GpuColumnVector].copyToHost())(_.getInt(0))
+        }
+      }
+    }.toList
+    assert(rows == List(Seq(5, 1), Seq(8, 4)))
   }
 
   test("a true non-null guard preserves the other operand including nulls") {

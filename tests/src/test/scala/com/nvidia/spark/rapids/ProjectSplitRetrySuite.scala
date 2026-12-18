@@ -63,7 +63,8 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       rule.optimizeCoalesce(GpuProjectExec(cols, GpuCoalesceBatches(filter, target))())
 
     val columns = List(value, key)
-    val expected = GpuCoalesceBatches(GpuProjectExec(columns, filter)(), goal)
+    val selected = GpuFilterProjectExec(filter.condition, columns, leaf)
+    val expected = GpuCoalesceBatches(GpuProjectExec(columns, selected)(), goal)
     assert(optimize(columns) == expected)
     assert(optimize(columns, RequireSingleBatch).isInstanceOf[GpuProjectExec])
     assert(optimize(List(key, key)).isInstanceOf[GpuProjectExec])
