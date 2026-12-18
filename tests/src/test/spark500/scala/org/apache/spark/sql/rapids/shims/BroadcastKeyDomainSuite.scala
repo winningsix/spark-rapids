@@ -48,6 +48,15 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(domain(0L until 33L).exactSmallValues.isEmpty)
   }
 
+  test("fragmented domains keep large gaps within the scan predicate budget") {
+    val keys = (0L until 16).flatMap(i => (0L until 10).map(i * 1000 + _)) :+ 100000L
+    val ranges = domain(keys).scanRanges
+    assert(ranges.nonEmpty && ranges.size <= 8)
+    assert(keys.forall(k => ranges.exists { case (l, h) => l <= k && k <= h }))
+    assert(!ranges.exists { case (l, h) => l <= 50000 && h >= 50000 })
+    assert(domain(0L until 1000L by 2).scanRanges.isEmpty)
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

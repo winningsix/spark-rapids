@@ -81,25 +81,27 @@ private[sql] object BroadcastKeyDomain {
       val bloom = BloomFilter.create(last - first + 1, 0.001)
       def insert(v: Long): Unit = { bloom.putLong(v >> shift) }
       if (complete) distinct.foreach(insert) else visit(insert)
-      val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
-      var start = lo
-      var open = false
-      var skipped = 0
-      // Index by offset so an interval ending at Long.MaxValue cannot wrap around.
-      for (offset <- 0 to (last - first).toInt) {
-        val prefix = first + offset
-        if (bloom.mightContainLong(prefix)) {
-          if (!open) start = math.max(lo, prefix << shift)
-          open = true
-        } else {
-          if (open) intervals += ((start, (prefix << shift) - 1))
-          open = false
-          skipped += 1
-        }
+      // Retain the largest gaps even when a few isolated prefixes fragment a
+      // cluster. Work in offsets so neither the gap size nor a signed endpoint
+      // can overflow. Both endpoints are present in the Bloom filter.
+      val span = (last - first).toInt + 1
+      val gaps = mutable.ArrayBuffer.empty[(Int, Int)]
+      var previous = 0
+      for (offset <- 1 until span if bloom.mightContainLong(first + offset)) {
+        if (offset > previous + 1) gaps += ((previous + 1, offset))
+        previous = offset
       }
-      if (open) intervals += ((start, hi))
-      // Bound predicate size and require at least a quarter of the span to be empty.
-      if (intervals.size <= MaxScanRanges && skipped * 4 >= last - first + 1) {
+      val kept = gaps.sortBy { case (start, end) => start - end }
+        .take(MaxScanRanges - 1)
+      // Only push when at least a quarter of the span can still be skipped.
+      if (kept.map { case (start, end) => end - start }.sum * 4 >= span) {
+        val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
+        var start = lo
+        kept.sortBy(_._1).foreach { case (from, until) =>
+          intervals += ((start, ((first + from) << shift) - 1))
+          start = (first + until) << shift
+        }
+        intervals += ((start, hi))
         intervals.toSeq
       } else {
         Nil
