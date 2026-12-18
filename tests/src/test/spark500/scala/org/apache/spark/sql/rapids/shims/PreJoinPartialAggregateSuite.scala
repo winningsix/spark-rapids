@@ -61,8 +61,15 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val pushed = PreJoinPartialAggregate(decimal)
       assert(!pushed.fastEquals(decimal), decimal.treeString)
       assert(pushed.executeCollect().toSet == decimal.executeCollect().toSet)
+      val filtered = query("sum(v) FILTER (WHERE v > 2 AND v < 7), " +
+        "count(*) FILTER (WHERE v > 7)")
+      val moved = PreJoinPartialAggregate(filtered)
+      assert(!moved.fastEquals(filtered), filtered.treeString)
+      assert(moved.executeCollect().toSet == filtered.executeCollect().toSet)
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
-        query("sum(v) FILTER (WHERE v > 2)"), query("sum(CAST(v AS DOUBLE))")).foreach {
+        query("sum(v) FILTER (WHERE pk > 2)"),
+        query("sum(v) FILTER (WHERE 10 DIV v > 2)"),
+        query("sum(CAST(v AS DOUBLE))")).foreach {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")

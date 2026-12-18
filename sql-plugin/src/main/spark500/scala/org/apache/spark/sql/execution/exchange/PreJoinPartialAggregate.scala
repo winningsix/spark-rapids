@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeSet, EvalMode, Expression, Literal, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryComparison, EvalMode, Expression, IsNotNull, IsNull, Literal, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -47,10 +47,19 @@ private[sql] object PreJoinPartialAggregate {
       case _ => false
     })
 
+  // Filters are evaluated before the join too. Only move predicates that cannot
+  // throw or depend on row order when evaluated on an unmatched probe row.
+  private def safeFilter(e: Expression): Boolean = e match {
+    case _: Attribute | _: Literal => true
+    case _: BinaryComparison | _: IsNull | _: IsNotNull | _: And | _: Or =>
+      e.children.forall(safeFilter)
+    case _ => false
+  }
+
   private def supported(a: AggregateExpression): Boolean = {
     // Never evaluate throwing expressions on rows that would fail the join, or
     // reassociate floating point, checked or order-dependent aggregates.
-    a.mode == Partial && !a.isDistinct && a.filter.isEmpty &&
+    a.mode == Partial && !a.isDistinct && a.filter.forall(safeFilter) &&
       a.aggregateFunction.children.forall {
         case _: Attribute | _: Literal => true
         case UnscaledValue(child) => safeDecimal(child)

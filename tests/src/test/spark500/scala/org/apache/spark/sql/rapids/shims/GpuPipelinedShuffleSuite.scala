@@ -232,7 +232,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.range(16).selectExpr("id % 8 pk", "cast(id % 3 as string) name")
           .createOrReplaceTempView("labels")
         def query = spark.sql(
-          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount)
+          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount),
+            |sum(v) FILTER (WHERE v > 19000), count(*) FILTER (WHERE v <= 100)
             |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)
         val expected = query.collect().toSet
         spark.conf.set("spark.rapids.sql.enabled", "true")
