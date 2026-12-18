@@ -197,9 +197,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("GPU partial aggregation precedes a wide dimension broadcast") {
+  Seq(true, false).foreach { adaptive =>
+    test(s"GPU partial aggregation precedes a wide dimension broadcast (AQE=$adaptive)") {
+      checkPartialAggregation(adaptive)
+    }
+  }
+
+  private def checkPartialAggregation(adaptive: Boolean): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "prejoin")
-    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", adaptive.toString)
       .set("spark.sql.ansi.enabled", "false").set("spark.rapids.sql.enabled", "false")
     try {
       withCustomSession(conf) { spark =>

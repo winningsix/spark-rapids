@@ -2472,13 +2472,16 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
+  def applyPreOverridePlanRules(input: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
-      plan
+      input
     } else {
+      // Moving partial buffers only requires the physical join keys. Apply before
+      // shuffle reuse and pipelining so both planning paths see the same probe.
+      val plan = PreJoinPartialAggregate(input)
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
-        val withCollapsedSort = collapseSmallGlobalSortExchange(PreJoinPartialAggregate(plan))
+        val withCollapsedSort = collapseSmallGlobalSortExchange(plan)
         val withPushedBounds = compactMembershipProbes(
           pushBroadcastKeyBoundsToScans(withCollapsedSort))
         // When AQE materializes a ShuffleQueryStageExec (e.g. CTE stageCache reuse or < 128 MiB
