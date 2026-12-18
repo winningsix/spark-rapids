@@ -199,6 +199,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val value = "sum(coalesce(price * qty, 0.00))"
         val cpu = query(value)
         val expected = cpu.collect().toList.sortBy(_.toString)
+        def hiddenMask(): DataFrame = spark.sql(
+          s"SELECT a, b, c, $value total FROM items GROUP BY ROLLUP(a,b,c)")
+        val withoutMask = hiddenMask().collect().toList.sortBy(_.toString)
         assert(expected.exists(r => r.getLong(3) == 7L && r.getDecimal(4).toString == "10.50"))
         val original = cpu.queryExecution.optimizedPlan
         val varying = original.transformUp {
@@ -233,6 +236,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val df = query(value)
         assert(df.collect().toList.sortBy(_.toString) == expected)
         val plan = df.queryExecution.executedPlan
+        assert(!plan.toString.contains("_set_ordinal"))
+        val compact = hiddenMask()
+        assert(compact.collect().toList.sortBy(_.toString) == withoutMask)
+        val compactPlan = compact.queryExecution.executedPlan
+        assert(collect(compactPlan) {
+          case e: com.nvidia.spark.rapids.GpuExpandExec if e.output.exists(a =>
+              a.name == "_set_ordinal" && a.dataType == org.apache.spark.sql.types.ByteType) => e
+        }.size == 1, compactPlan)
+        assert(!compactPlan.toString.contains("GpuCpuBridgeExpression"))
         assert(collect(plan) {
           case e: com.nvidia.spark.rapids.GpuExpandExec
               if e.child.output.exists(_.name == "_rollup_measure") => e

@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
 import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
-import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.types.{ByteType, IntegerType, LongType}
 
 /**
  * Row-outputting result wrapper mirroring Spark's `PipelinedShuffleResultExec` for the
@@ -1506,6 +1506,35 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // An unobserved grouping mask only distinguishes grouping sets. Preserve
+    // its equality classes, including repeated masks, with a narrower key.
+    def compactKey(agg: Aggregate, expand: Expand): Aggregate = {
+      val keys = agg.groupingExpressions
+      val index = expand.output.indexWhere(a => keys.lastOption.exists(_.semanticEquals(a)))
+      if (index < 0 || expand.output(index).dataType != LongType ||
+          expand.projections.size > Byte.MaxValue + 1 ||
+          keys.init.exists(_.references.contains(expand.output(index))) ||
+          agg.aggregateExpressions.exists(_.references.contains(expand.output(index)))) {
+        agg.copy(child = expand)
+      } else {
+        val masks = expand.projections.map(_(index))
+        if (!masks.forall {
+            case Literal(_: Long, LongType) => true
+            case _ => false
+          }) {
+          agg.copy(child = expand)
+        } else {
+          val codes = masks.distinct.zipWithIndex.toMap
+          val key = AttributeReference("_set_ordinal", ByteType, nullable = false)()
+          val projections = expand.projections.map { row =>
+            row.updated(index, Literal(codes(row(index)).toByte))
+          }
+          agg.copy(groupingExpressions = keys.init :+ key, child = expand.copy(
+            projections = projections, output = expand.output.updated(index, key)))
+        }
+      }
+    }
+
     plan.transformUp {
       case agg: Aggregate if agg.child.isInstanceOf[Expand] && enabled =>
         val expand = agg.child.asInstanceOf[Expand]
@@ -1523,7 +1552,7 @@ object RapidsPipelinedExchangeUtils {
             val input = Project(expand.child.output :+ measure, expand.child)
             val next = expand.copy(projections = expand.projections.map(_ :+ attr),
               output = expand.output :+ attr, child = input)
-            agg.copy(child = next).transformExpressionsUp {
+            compactKey(agg, next).transformExpressionsUp {
               case e: AggregateExpression if e == a =>
                 e.copy(aggregateFunction = sum.copy(child = attr))
             }
