@@ -100,16 +100,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Keep shared constraints (especially dimension filters) below the join.
         // Rechecking them in each aggregate would retain otherwise unused columns.
         val common = aligned.map(_._1.toSet).reduce(_ intersect _)
-        val groups = aligned.map { case (terms, cols) =>
-          val remaining = terms.filterNot(common).reduceLeftOption(And)
-          val filtered = cols.map { col =>
-            col.transformUp {
-              case ae: AggregateExpression => ae.copy(filter = remaining)
-            }.asInstanceOf[NamedExpression]
-          }
-          (remaining, filtered)
-        }
-        val predicates = groups.map(_._1)
+        val predicates = aligned.map(_._1.filterNot(common).reduceLeftOption(And))
         val any = if (predicates.forall(_.isDefined)) {
           predicates.flatten.distinct.reduceLeftOption(Or)
         } else None
@@ -117,7 +108,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val filtered = required.reduceLeftOption(And).map { condition =>
           PushDownPredicates(BooleanSimplification(Filter(condition, base)))
         }.getOrElse(base)
-        Some(Aggregate(Nil, groups.flatMap(_._2), filtered))
+        // Project each mask once before distinct aggregation expands the rows.
+        // Only measure columns and these booleans need to survive the projection.
+        val masks = predicates.flatten.distinct.zipWithIndex.map { case (pred, i) =>
+          Alias(pred, s"_branch_filter_$i")()
+        }
+        val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
+        val measures = AttributeSet(aligned.flatMap(_._2).flatMap(_.references))
+        val projected = Project(base.output.filter(measures.contains) ++ masks, filtered)
+        val outputs = aligned.zip(predicates).flatMap { case ((_, cols), pred) =>
+          cols.map { col =>
+            col.transformUp {
+              case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
+            }.asInstanceOf[NamedExpression]
+          }
+        }
+        Some(Aggregate(Nil, outputs, projected))
       }
     }
   }
