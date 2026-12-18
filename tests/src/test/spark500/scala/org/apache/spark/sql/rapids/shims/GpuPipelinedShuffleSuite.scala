@@ -514,25 +514,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Hybrid scan prunes the gap between fragmented broadcast key clusters") {
-    checkHybridPruning(100000L)
+    checkHybridPruning(Seq(100000L))
   }
 
   test("Hybrid scan prunes despite a broadcast outlier outside the probe range") {
-    checkHybridPruning(1L << 40)
+    checkHybridPruning(Seq(1L << 40))
   }
 
   test("Hybrid scan prunes between two distant broadcast outliers") {
-    checkHybridPruning(1L << 40, bothSides = true)
+    checkHybridPruning(Seq(1L << 40, -(1L << 40)))
   }
 
   test("Hybrid scan prunes between clusters sharing a coarse broadcast prefix") {
-    checkHybridPruning(1L << 40, bothSides = true, split = true)
+    checkHybridPruning(Seq(1L << 40, -(1L << 40)), split = true)
   }
 
-  private def checkHybridPruning(
-      lastKey: Long,
-      bothSides: Boolean = false,
-      split: Boolean = false): Unit = {
+  test("Hybrid scan prunes between clusters with several distant outliers") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true)
+  }
+
+  private def checkHybridPruning(edges: Seq[Long], split: Boolean = false): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "hybrid-broadcast")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
       .set("spark.cudf.sql.metrics.level", "DEBUG")
@@ -545,17 +547,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probe = dir.resolve("probe").toString
         val build = dir.resolve("build").toString
         spark.range(0, 100001, 1, 8).write.parquet(probe)
-        val edge = if (bothSides) s"if(id = 161, -${lastKey}L, ${lastKey}L)" else s"${lastKey}L"
-        val cluster = if (split) "if(id < 80, id, id + 99000)" else "(id div 10) * 1000 + id % 10"
-        spark.range(if (bothSides) 162 else 161).selectExpr(
-          s"if(id >= 160, $edge, $cluster) k").write.parquet(build)
+        import spark.implicits._
+        val clusters = (0L until 160).map { i =>
+          if (split) i + (i / 80) * 99000 else i / 10 * 1000 + i % 10
+        }
+        val buildKeys = clusters ++ edges
+        buildKeys.toDF("k").write.parquet(build)
         val df = spark.sql(
           s"""SELECT /*+ BROADCAST(b) */ id FROM parquet.`$probe` p
              |JOIN parquet.`$build` b ON p.id = b.k""".stripMargin)
-        val buildKeys = (0L until 160).map { i =>
-          if (split) i + (i / 80) * 99000 else i / 10 * 1000 + i % 10
-        } :+ lastKey
-        val keys = buildKeys.filter(_ <= 100000L)
+        val keys = buildKeys.filter(k => k >= 0 && k <= 100000L)
         assert(df.collect().map(_.getLong(0)).sorted.toSeq == keys)
         val plan = df.queryExecution.executedPlan
         val pruned = collect(plan) {

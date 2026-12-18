@@ -40,6 +40,27 @@ private[sql] object BroadcastKeyDomain {
   private val MaxScanRanges = 8
   private val PrefixBits = 8
 
+  // When all distinct keys fit in memory, split on actual gaps. A cluster of
+  // distant outliers can otherwise put all useful keys in one Bloom prefix.
+  private def compactRanges(keys: Array[Long]): Seq[(Long, Long)] = {
+    java.util.Arrays.sort(keys)
+    // Signed endpoints can be more than Long.MaxValue apart.
+    val gaps = (1 until keys.length).flatMap { i =>
+      val missing = BigInt(keys(i)) - keys(i - 1) - 1
+      Option.when(missing > 0)((missing, i))
+    }
+    val kept = gaps.sortBy(-_._1).take(MaxScanRanges - 1)
+    // Apply the same quarter-span threshold as for prefix pruning.
+    if (kept.map(_._1).sum * 4 < BigInt(keys.last) - keys.head + 1) {
+      Nil
+    } else {
+      val cuts = kept.map(_._2).sorted
+      (0 +: cuts).zip(cuts :+ keys.length).map { case (start, end) =>
+        (keys(start), keys(end - 1))
+      }
+    }
+  }
+
   def apply(col: ColumnVector, rows: Int): BroadcastKeyDomain = {
     def value(i: Int): Long = col.dataType() match {
       case ByteType => col.getByte(i).toLong
@@ -83,6 +104,8 @@ private[sql] object BroadcastKeyDomain {
     val dense = count > 0 && complete && BigInt(hi) - lo + 1 == distinct.size
     val ranges = if (dense || exact.isDefined) {
       Nil
+    } else if (complete) {
+      compactRanges(distinct.toArray)
     } else {
       // An isolated extreme can force multiple clusters into a single prefix.
       // Reserve a singleton for each gap exceeding a quarter of the total span
@@ -112,7 +135,7 @@ private[sql] object BroadcastKeyDomain {
         minima(offset) = math.min(minima(offset), v)
         maxima(offset) = math.max(maxima(offset), v)
       }
-      if (complete) distinct.foreach(insert) else visit(insert)
+      visit(insert)
       // Retain the largest gaps even when a few isolated prefixes fragment a
       // cluster. Work in offsets so neither the gap size nor a signed endpoint
       // can overflow. Both endpoints are present in the Bloom filter.
