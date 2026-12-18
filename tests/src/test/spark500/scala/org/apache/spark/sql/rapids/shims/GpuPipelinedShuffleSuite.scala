@@ -300,6 +300,38 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("A dense broadcast domain exposes exact keys to Parquet Bloom filters") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-in")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set(RapidsConf.ENABLE_BROADCAST_PARQUET_IN.key, "true")
+    try {
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+        val probePath = dir.resolve("probe").toString
+        val buildPath = dir.resolve("build").toString
+        // The CPU writer can emit Parquet Bloom filters. Enable the GPU for the query.
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        spark.range(-4, 68).write.option("parquet.bloom.filter.enabled#id", "true")
+          .parquet(probePath)
+        spark.range(0, 64).selectExpr("id % 32 AS k").write.parquet(buildPath)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val probe = spark.read.parquet(probePath)
+        val build = spark.read.parquet(buildPath).hint("broadcast")
+        val df = probe.join(build, $"id" === $"k", "left_semi")
+        assert(df.collect().map(_.getLong(0)).sorted.toList == (0L until 32L).toList)
+        val plan = df.queryExecution.executedPlan
+        val predicates = collect(plan) { case s: GpuFileSourceScanExec => s.dataFilters }.flatten
+        val keys = predicates.collect {
+          case i: org.apache.spark.sql.catalyst.expressions.In =>
+            i.list.collect { case Literal(v: Long, _) => v }
+        }
+        assert(keys.exists(_.sorted == (0L until 32L).toList), plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A dense broadcast filter preserves inner join multiplicity and semi membership") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")

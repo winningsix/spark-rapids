@@ -2085,7 +2085,18 @@ object RapidsPipelinedExchangeUtils {
       val rangePreds = Seq(
         GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
         LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)))
-      (rangePreds, rangePreds)
+      // Parquet Bloom filters can disprove equality and IN, but not a range.
+      // Reuse the exact keys collected while reading the materialized broadcast.
+      // Keep just the cheap range comparisons in the row-level GPU predicate.
+      val scanPreds = domain.exactSmallValues match {
+        case Some(values) if values.nonEmpty && values.size <= MAX_EXACT_IN_VALUES &&
+            RapidsConf.ENABLE_BROADCAST_PARQUET_IN.get(scan.conf) &&
+            scan.relation.fileFormat.isInstanceOf[
+              org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat] =>
+          rangePreds :+ In(attr, values.map(toIntegralOrDateLiteral(_, dt)))
+        case _ => rangePreds
+      }
+      (scanPreds, rangePreds)
     } else {
       val admitRange = scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>

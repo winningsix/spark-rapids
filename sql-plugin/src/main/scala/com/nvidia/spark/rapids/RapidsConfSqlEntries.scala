@@ -206,6 +206,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val ENABLE_BROADCAST_PARQUET_IN = conf("spark.cudf.sql.parquet.broadcastIn.enabled")
+      .doc("Pass small dense broadcast keys to Parquet as an IN predicate so stored " +
+        "Bloom filters can discard row groups even when min/max statistics overlap.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val ENABLE_ROLLUP_PREFIX_SUM = conf("spark.cudf.sql.expand.prefixSum.enabled")
       .doc("Reduce exact decimal sums by nested grouping keys before rollup expansion.")
       .internal()
