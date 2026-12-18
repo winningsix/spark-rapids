@@ -1459,13 +1459,14 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
   /**
    * Reads footer metadata for all files in preparation for a coalescing read.
    * Handles missing/corrupt files according to [[ignoreMissingFiles]] / [[ignoreCorruptFiles]]
-   * and performs the footer reads in parallel when [[numFilesFilterParallel]] > 0.
+   * and parallelizes footer reads when there are multiple groups of files.
    */
   protected def readBlockMetasForCoalescing(
       files: Array[PartitionedFile],
       conf: Configuration,
       poolConf: ThreadPoolConf): Array[BlockMetaWithPartFile] = {
-    val metas = if (numFilesFilterParallel > 0) {
+    // Submitting a single group just blocks the task thread waiting for one worker.
+    val metas = if (numFilesFilterParallel > 0 && files.length > numFilesFilterParallel) {
       val tc = TaskContext.get()
       val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
       files.grouped(numFilesFilterParallel).map { fileGroup =>

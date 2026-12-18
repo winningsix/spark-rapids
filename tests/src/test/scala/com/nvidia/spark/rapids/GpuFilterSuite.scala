@@ -20,9 +20,9 @@ import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.jni.RmmSpark
 
-import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.rapids.GpuAnd
-import org.apache.spark.sql.types.{BooleanType, IntegerType}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualNullSafe, GpuEqualTo, GpuGreaterThan, GpuLessThan, GpuOr}
+import org.apache.spark.sql.types.{BooleanType, DoubleType, IntegerType, ShortType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuFilterSuite extends RmmSparkRetrySuiteBase {
@@ -128,6 +128,52 @@ class GpuFilterSuite extends RmmSparkRetrySuiteBase {
           assert(result.getBase eq batch.column(1).asInstanceOf[GpuColumnVector].getBase)
           withResource(result.copyToHost()) { host =>
             assert(host.getBoolean(0) && host.isNullAt(1) && !host.getBoolean(2))
+          }
+        }
+      }
+    }
+  }
+
+  test("only strict comparisons in a filter conjunction imply non-null inputs") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val check = GpuIsNotNull(a)
+    val cmp = GpuLessThan(b, a)
+    assert(GpuFilter.simplifyCondition(GpuAnd(check, GpuAnd(cmp, GpuIsNotNull(b)))) == cmp)
+    val membership = GpuInSet(a, Seq(1, 2, 3))
+    assert(GpuFilter.simplifyCondition(GpuAnd(check, membership)) == membership)
+    val cast = GpuCast(b, ShortType, ansiMode = true)()
+    val guarded = GpuAnd(GpuAnd(check, cmp), GpuIsNotNull(cast))
+    assert(GpuFilter.simplifyCondition(guarded) == guarded)
+    val other = GpuIsNotNull(a.newInstance())
+    val kept = GpuAnd(cmp, other)
+    assert(GpuFilter.simplifyCondition(GpuAnd(check, kept)) == kept)
+    Seq(GpuEqualNullSafe(a, b), GpuOr(cmp, GpuIsNull(a)),
+      GpuEqualTo(GpuIsNull(a), GpuLiteral(true))).foreach { term =>
+      val condition = GpuAnd(check, term)
+      assert(GpuFilter.simplifyCondition(condition) == condition)
+    }
+  }
+
+  test("scalar floating comparisons agree with column comparisons in both directions") {
+    val ref = GpuBoundReference(0, DoubleType, nullable = true)(ExprId(0), "d")
+    val values = Seq[java.lang.Double](null, Double.NaN, Double.NegativeInfinity,
+      -0.0, 0.0, 1.0, Double.PositiveInfinity)
+    def mask(result: ColumnVector): Seq[Option[Boolean]] = withResource(result) { column =>
+      withResource(column.copyToHost()) { host =>
+        values.indices.map(i => if (host.isNull(i)) None else Some(host.getBoolean(i)))
+      }
+    }
+    val input = ColumnVector.fromBoxedDoubles(values: _*)
+    withResource(GpuColumnVector.from(input, DoubleType)) { column =>
+      values.foreach { value =>
+        withResource(GpuScalar(value, DoubleType)) { scalar =>
+          withResource(GpuColumnVector.from(scalar, values.size)) { repeated =>
+            Seq(GpuEqualTo(ref, ref), GpuEqualNullSafe(ref, ref), GpuLessThan(ref, ref),
+              GpuGreaterThan(ref, ref)).foreach { op =>
+              assert(mask(op.doColumnar(column, scalar)) == mask(op.doColumnar(column, repeated)))
+              assert(mask(op.doColumnar(scalar, column)) == mask(op.doColumnar(repeated, column)))
+            }
           }
         }
       }

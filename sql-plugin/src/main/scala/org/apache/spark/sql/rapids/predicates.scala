@@ -175,6 +175,21 @@ abstract class CudfBinaryComparison extends CudfBinaryOperator with Predicate {
   def hasFloatingPointInputs: Boolean = left.dataType == FloatType || left.dataType == DoubleType ||
     right.dataType == FloatType || right.dataType == DoubleType
 
+  // The NaN correction is (scalarPredicate AND columnMask) OR result. Evaluate
+  // the scalar first so a false predicate needs no mask or extra GPU operations.
+  protected def fixScalarComparison(
+      result: => ColumnVector,
+      scalarPredicate: => Boolean,
+      columnMask: => ColumnVector): ColumnVector = {
+    if (hasFloatingPointInputs && scalarPredicate) {
+      withResource(result) { compared =>
+        withResource(columnMask)(_.or(compared))
+      }
+    } else {
+      result
+    }
+  }
+
   def evaluateAndFixFloatingPointResult(
     result: => ColumnVector,
     lhsNanPredicate: => BinaryOperable with AutoCloseable,
@@ -225,13 +240,11 @@ case class GpuEqualTo(left: Expression, right: Expression) extends CudfBinaryCom
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), Scalar.fromBool(lhs.isNan),
-      rhs.getBase.isNan)
+    fixScalarComparison(super.doColumnar(lhs, rhs), lhs.isNan, rhs.getBase.isNan)
   }
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNan,
-      Scalar.fromBool(rhs.isNan))
+    fixScalarComparison(super.doColumnar(lhs, rhs), rhs.isNan, lhs.getBase.isNan)
   }
 
   override def selfConvertsToAst: Boolean = left.dataType == right.dataType
@@ -259,13 +272,11 @@ case class GpuEqualNullSafe(left: Expression, right: Expression) extends CudfBin
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), Scalar.fromBool(lhs.isNan),
-      rhs.getBase.isNan())
+    fixScalarComparison(super.doColumnar(lhs, rhs), lhs.isNan, rhs.getBase.isNan)
   }
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNan,
-      Scalar.fromBool(rhs.isNan))
+    fixScalarComparison(super.doColumnar(lhs, rhs), rhs.isNan, lhs.getBase.isNan)
   }
 }
 
@@ -313,13 +324,11 @@ case class GpuGreaterThan(left: Expression, right: Expression) extends CudfBinar
   }
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNan,
-      Scalar.fromBool(rhs.isNotNan))
+    fixScalarComparison(super.doColumnar(lhs, rhs), rhs.isNotNan, lhs.getBase.isNan)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), Scalar.fromBool(lhs.isNan),
-      rhs.getBase.isNotNan)
+    fixScalarComparison(super.doColumnar(lhs, rhs), lhs.isNan, rhs.getBase.isNotNan)
   }
 }
 
@@ -423,13 +432,11 @@ case class GpuLessThan(left: Expression, right: Expression) extends CudfBinaryCo
   }
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNotNan,
-      Scalar.fromBool(rhs.isNan))
+    fixScalarComparison(super.doColumnar(lhs, rhs), rhs.isNan, lhs.getBase.isNotNan)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), Scalar.fromBool(lhs.isNotNan),
-      rhs.getBase.isNan)
+    fixScalarComparison(super.doColumnar(lhs, rhs), lhs.isNotNan, rhs.getBase.isNan)
   }
 }
 

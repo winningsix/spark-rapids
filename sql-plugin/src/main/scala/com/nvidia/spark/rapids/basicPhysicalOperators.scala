@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitio
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1204,7 +1204,27 @@ case class GpuProjectExec(
 /**
  * Run a filter on a batch.  The batch will be consumed.
  */
-object GpuFilter {
+object GpuFilter extends ShimPredicateHelper {
+  // Only TRUE survives a filter. A strict comparison on a null input cannot
+  // pass, so its direct operands need no separate IS NOT NULL mask. Keep the
+  // original plan condition for output nullability and avoid changing which
+  // rows reach a short-circuited expression that might throw.
+  private[rapids] def simplifyCondition(condition: Expression): Expression = condition match {
+    case and: GpuAnd if and.deterministic && !and.hasSideEffects =>
+      val terms = splitConjunctivePredicates(and)
+      val required = terms.iterator.flatMap {
+        case c @ (_: GpuEqualTo | _: GpuLessThan | _: GpuLessThanOrEqual |
+            _: GpuGreaterThan | _: GpuGreaterThanOrEqual | _: GpuInSet) =>
+          c.children.collect { case a: Attribute => a.exprId }
+        case _ => Seq.empty
+      }.toSet
+      val kept = terms.filterNot {
+        case GpuIsNotNull(a: Attribute) => required.contains(a.exprId)
+        case _ => false
+      }
+      if (kept.size == terms.size) and else kept.reduceLeft(GpuAnd(_, _))
+    case _ => condition
+  }
 
   def apply(
       batch: ColumnarBatch,
@@ -1474,8 +1494,8 @@ trait GpuFilterExecBase extends ShimUnaryExecNode with GpuExec {
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
     val rdd = child.executeColumnar()
-    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
-      conf, allMetrics)
+    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(
+      Seq(GpuFilter.simplifyCondition(condition)), child.output, conf, allMetrics)
     val selection = selectedColumns.map { columns =>
       val project = GpuBindReferences.bindGpuReferencesTiered(columns, child.output,
         conf, allMetrics)
