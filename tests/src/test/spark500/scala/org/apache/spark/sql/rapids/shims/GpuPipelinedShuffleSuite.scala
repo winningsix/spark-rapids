@@ -392,6 +392,49 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Terminal lookup groups coalesce only when the entire tuple comes from the build") {
+    val dir = Files.createTempDirectory(tmpRoot, "lookup-groups")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, rows: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(3).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("sales", "(1,11L),(1,10L),(2,8L),(3,4L),(NULL,2L) AS f(k,amount)")
+        table("labels", "(1,'a'),(1,'a'),(2,NULL),(3,'b'),(NULL,'x') AS d(dk,label)")
+        def query(keys: String): DataFrame = spark.sql(
+          s"""SELECT /*+ BROADCAST(labels) */ $keys, sum(amount) AS total FROM sales
+             |JOIN labels ON k = dk GROUP BY $keys ORDER BY total DESC LIMIT 2""".stripMargin)
+        val cases = Seq("label", "label,amount")
+        val expected = cases.map(keys => query(keys).collect().toList)
+        assert(expected.head == List(Row("a", 42L), Row(null, 8L)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for (coalesce <- Seq(true, false); (keys, rows) <- cases.zip(expected)) {
+          spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", coalesce)
+          val df = query(keys)
+          assert(df.collect().toList == rows)
+          val plan = df.queryExecution.executedPlan
+          val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
+          assert(widths == Seq(if (coalesce && keys == "label") 1 else 2), plan)
+          assert(plan.toString.contains("GpuHashAggregate"), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Rollup keys narrow only for verified broadcast values and restore long outputs") {
     val dir = Files.createTempDirectory(tmpRoot, "rollup-keys")
     val conf = baseGpuConf("local[2]")

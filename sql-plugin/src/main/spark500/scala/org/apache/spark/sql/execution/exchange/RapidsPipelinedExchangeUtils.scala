@@ -2835,6 +2835,61 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Pipelined reductions have no map statistics for AQE to coalesce. For a
+  // terminal top-k, a tiny broadcast supplying the entire grouping tuple
+  // bounds the number of distinct groups independently of the probe size.
+  private def coalesceLookupGroups(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
+    import org.apache.spark.sql.catalyst.optimizer.BuildLeft
+    import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+
+    def smallLookup(child: SparkPlan, keys: Seq[Expression]): Boolean = child match {
+      case ProjectExec(cols, join: BroadcastHashJoinExec)
+          if join.joinType == Inner && !join.isSkewJoin &&
+            join.left.outputSet.intersect(join.right.outputSet).isEmpty =>
+        val build = if (join.buildSide == BuildLeft) join.left else join.right
+        keys.nonEmpty && keys.forall {
+          case a: Attribute => build.outputSet.contains(a) &&
+            cols.exists {
+              case v: Attribute => v.semanticEquals(a)
+              case _ => false
+            }
+          case _ => false
+        } && unwrapMaterializedBroadcastStage(build).exists { stage =>
+          val bytes = stage.getRuntimeStatistics.sizeInBytes
+          bytes > 0 && bytes <= TINY_BCAST_JOIN_SORT_MAX_BYTES
+        }
+      case _ => false
+    }
+
+    plan match {
+      case top @ TakeOrderedAndProjectExec(_, _, _, f: HashAggregateExec, _)
+          if !f.isStreaming && top.subqueriesAll.isEmpty =>
+        f.child match {
+          case s @ ShuffleExchangeExec(h: HashPartitioning, p: HashAggregateExec,
+              ENSURE_REQUIREMENTS, _, true)
+              if h.numPartitions > 1 && h.expressions == f.groupingExpressions &&
+                f.groupingExpressions == p.groupingExpressions &&
+                f.aggregateExpressions.forall(_.mode == Final) &&
+                p.aggregateExpressions.forall(_.mode == Partial) &&
+                smallLookup(p.child, h.expressions) &&
+                !plan.exists {
+                  case ReusedExchangeExec(_, r: ShuffleExchangeExec) =>
+                    r.pipelinedReuseKey == s.pipelinedReuseKey
+                  case _ => false
+                } =>
+            val single = s.copy(outputPartitioning = SinglePartition)
+            single.copyTagsFrom(s)
+            single.copyPipelinedTransportStateFrom(s)
+            top.withNewChildren(Seq(f.withNewChildren(Seq(single))))
+          case _ => top
+        }
+      case _ => plan
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       plan
@@ -2861,7 +2916,13 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        sanitizeAqePreOverridePlan(compactAggregateShuffles(reenabled), conf)
+        val reduced = if (conf.coalesceShufflePartitionsEnabled &&
+            conf.pipelinedShuffleFullPlanAQEEnabled && isUcxPipelinedEligible(reenabled, conf)) {
+          coalesceLookupGroups(reenabled)
+        } else {
+          reenabled
+        }
+        sanitizeAqePreOverridePlan(compactAggregateShuffles(reduced), conf)
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {
