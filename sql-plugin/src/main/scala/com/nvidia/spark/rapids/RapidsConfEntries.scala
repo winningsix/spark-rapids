@@ -427,6 +427,14 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
       .integerConf
       .createWithDefault(20)
 
+  val SHUFFLE_NATIVE_HASH_ROUTE =
+    conf("spark.cudf.shuffle.partitioning.nativeHashRoute.enabled")
+      .doc("Use the optional native hash router for bounded shuffle gathers on integer " +
+        "and long column keys. Requires a positive gatherTargetSize.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val SHUFFLE_GATHER_TARGET_SIZE =
     conf("spark.cudf.shuffle.partitioning.gatherTargetSize")
       .doc("Target bytes per gather for uncompressed GPU hash shuffle. Partition row " +

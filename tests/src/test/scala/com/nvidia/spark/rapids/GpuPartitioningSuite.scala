@@ -368,6 +368,42 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
   private def cpuHashPartition(keys: Seq[Literal], numPartitions: Int): Int =
     Pmod(new Murmur3Hash(keys), Literal(numPartitions)).eval(InternalRow.empty).asInstanceOf[Int]
 
+  test("native hash router matches Spark for null and composite keys") {
+    val first = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "first")
+    val second = GpuBoundReference(1, LongType, nullable = true)(ExprId(1), "second")
+    val ints = Array[java.lang.Integer](null, 0, -1, 0, 17, Int.MinValue, Int.MaxValue)
+    val longs = Array[java.lang.Long](null, -1L, 0L, null, Long.MinValue, 17L, Long.MaxValue)
+    withResource(new Table.TestBuilder().column(ints: _*).column(longs: _*).build()) { input =>
+      def route(keys: Seq[Expression], n: Int) = GpuHashPartitioningBase.nativePermutation(
+        GpuHashPartitioningBase.toHashExpr(Murmur3Mode, keys), n, input)
+      assert(route(Seq.empty, 3).isEmpty)
+      assert(route(Seq(GpuLiteral(5)), 3).isEmpty)
+      assert(route(Seq(first), 4097).isEmpty)
+      assume(scala.util.Try(Class.forName(
+        "com.nvidia.spark.rapids.jni.NativePipelineOps")).isSuccess)
+      for (n <- Seq(2, 17, 257); keys <- Seq(Seq(first), Seq(second, first))) {
+        val (offsets, indices) = route(keys, n).get
+        val rows = withResource(indices) { ids =>
+          withResource(ids.copyToHost()) { host =>
+            ints.indices.map(i => host.getInt(i)).toList
+          }
+        }
+        assert(rows.sorted == ints.indices.toList)
+        assert(offsets.head == 0 && offsets.last == rows.size)
+        for (part <- 0 until n) {
+          val expected = ints.indices.filter { i =>
+            val values = keys.map { key =>
+              if (key.ordinal == 0) Literal.create(ints(i), IntegerType)
+              else Literal.create(longs(i), LongType)
+            }
+            cpuHashPartition(values, n) == part
+          }
+          assert(rows.slice(offsets(part), offsets(part + 1)).sorted == expected.toList)
+        }
+      }
+    }
+  }
+
   test("chunked hash gather preserves packed rows, nulls and empty partition IDs") {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = new SparkConf().set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")

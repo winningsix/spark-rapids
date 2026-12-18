@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.lang.reflect.InvocationTargetException
+
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, PartitionedTable, Scalar, Table}
@@ -28,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.{Expression, HiveHash, Murmur3H
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuHashExpression, GpuHiveHash, GpuMurmur3Hash, GpuPmod, GpuShuffleEnv}
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -133,6 +135,29 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
 
   private val gatherTarget = RapidsConf.SHUFFLE_GATHER_TARGET_SIZE.get(SQLConf.get)
 
+  private val nativeRoute = RapidsConf.SHUFFLE_NATIVE_HASH_ROUTE.get(SQLConf.get)
+
+  private def rowPermutation(cb: ColumnarBatch, input: Table): (Array[Int], ColumnVector) = {
+    val routed = if (nativeRoute) {
+      GpuHashPartitioningBase.nativePermutation(hashFunc, numPartitions, input)
+    } else {
+      None
+    }
+    routed.getOrElse {
+      withResource(partitionIds(cb, numPartitions, NvtxRegistry.CALCULATE_PART)) { ids =>
+        withResource(Scalar.fromInt(0)) { zero =>
+          withResource(ColumnVector.sequence(zero, cb.numRows())) { rows =>
+            withResource(new Table(rows)) { table =>
+              withResource(table.partition(ids, numPartitions)) { part =>
+                (part.getPartitions, part.getTable.getColumn(0).incRefCount())
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Keep only the permutation and one group of gathered rows live alongside the input
   // and packed outputs. Never split a partition across batches or renumber empty partitions.
   private[rapids] def gatherAndClose(
@@ -140,18 +165,9 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
       targetRows: Int): Array[(ColumnarBatch, Int)] = {
     closeOnExcept(new ArrayBuffer[ColumnarBatch](numPartitions)) { packed =>
       withResource(batch) { cb =>
-        val permutation = withResource(partitionIds(cb, numPartitions,
-            NvtxRegistry.CALCULATE_PART)) { ids =>
-          withResource(Scalar.fromInt(0)) { zero =>
-            withResource(ColumnVector.sequence(zero, cb.numRows())) { rows =>
-              withResource(new Table(rows))(_.partition(ids, numPartitions))
-            }
-          }
-        }
-        withResource(permutation) { part =>
-          val offsets = part.getPartitions
-          val indices = part.getTable.getColumn(0)
-          withResource(GpuColumnVector.from(cb)) { input =>
+        withResource(GpuColumnVector.from(cb)) { input =>
+          val (offsets, permutation) = rowPermutation(cb, input)
+          withResource(permutation) { indices =>
             var first = 0
             while (first < numPartitions) {
               val start = offsets(first)
@@ -209,6 +225,43 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
 object GpuHashPartitioningBase extends Logging {
 
   val DEFAULT_HASH_SEED: Int = 42
+
+  // Keep the plugin usable with JNI releases predating the optional routing API.
+  private lazy val hashRouter = try {
+    Some(Class.forName("com.nvidia.spark.rapids.jni.NativePipelineOps")
+      .getMethod("hashPartition", classOf[Table], classOf[Array[Int]], classOf[Array[Int]]))
+  } catch {
+    case _: ClassNotFoundException | _: NoSuchMethodException =>
+      logWarning("Native hash router unavailable, using cuDF partitioning")
+      None
+  }
+
+  // This router implements Spark's seed-42 Murmur3 and returns a permutation, not
+  // partition IDs. Rows within a partition have no ordering guarantee.
+  private[rapids] def nativePermutation(hash: GpuHashExpression, count: Int,
+      input: Table): Option[(Array[Int], ColumnVector)] = hash match {
+    case GpuMurmur3Hash(keys, DEFAULT_HASH_SEED) if keys.nonEmpty && keys.size <= 16 &&
+        count > 0 && count <= 4096 && input.getRowCount > 0 =>
+      val ordinals = keys.collect {
+        case ref: GpuBoundReference if ref.dataType == IntegerType || ref.dataType == LongType =>
+          ref.ordinal
+      }
+      if (ordinals.size != keys.size) {
+        None
+      } else {
+        hashRouter.map { method =>
+          val offsets = new Array[Int](count + 1)
+          val indices = try {
+            method.invoke(null, input, ordinals.toArray, offsets).asInstanceOf[ColumnVector]
+          } catch {
+            // Preserve retryable GPU allocation failures for the shuffle writer.
+            case e: InvocationTargetException => throw e.getCause
+          }
+          (offsets, indices)
+        }
+      }
+    case _ => None
+  }
 
   private[rapids] def toHashExpr(hashMode: HashMode, keys: Seq[Expression],
       seed: Int = DEFAULT_HASH_SEED): GpuHashExpression = hashMode match {
