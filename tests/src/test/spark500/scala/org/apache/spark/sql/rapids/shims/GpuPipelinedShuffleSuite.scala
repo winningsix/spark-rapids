@@ -549,7 +549,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true)
   }
 
-  private def checkHybridPruning(edges: Seq[Long], split: Boolean = false): Unit = {
+  test("Hybrid scan prunes inside a single Bloom prefix beyond the distinct key limit") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true, size = 6000)
+  }
+
+  private def checkHybridPruning(
+      edges: Seq[Long],
+      split: Boolean = false,
+      size: Int = 160): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "hybrid-broadcast")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
       .set("spark.cudf.sql.metrics.level", "DEBUG")
@@ -563,8 +571,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val build = dir.resolve("build").toString
         spark.range(0, 100001, 1, 8).write.parquet(probe)
         import spark.implicits._
-        val clusters = (0L until 160).map { i =>
-          if (split) i + (i / 80) * 99000 else i / 10 * 1000 + i % 10
+        val half = size / 2
+        val clusters = (0L until size).map { i =>
+          if (split) i + (i / half) * (100000 - size) else i / 10 * 1000 + i % 10
         }
         val buildKeys = clusters ++ edges
         buildKeys.toDF("k").write.parquet(build)

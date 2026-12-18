@@ -103,6 +103,20 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(domain(keys.reverse ++ left).scanRanges == expected)
   }
 
+  test("large domains split a shared prefix without losing shuffled keys or signed edges") {
+    val edges = Seq(Long.MinValue, Long.MinValue + 1, Long.MaxValue - 1, Long.MaxValue)
+    val clusters = (0L until 3000L) ++ (100000L until 103000L)
+    Seq(clusters, clusters.map(k => -k - 1)).foreach { values =>
+      val keys = edges ++ values ++ values.take(20)
+      val ranges = domain(keys).scanRanges
+      assert(ranges == domain(new scala.util.Random(42).shuffle(keys)).scanRanges)
+      assert(ranges.size <= 8)
+      assert(keys.forall(k => ranges.exists { case (l, h) => l <= k && k <= h }))
+      assert(!ranges.exists { case (l, h) => l <= 50000 && h >= 50000 })
+      assert(!ranges.exists { case (l, h) => l <= -50000 && h >= -50000 })
+    }
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

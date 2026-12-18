@@ -61,6 +61,44 @@ private[sql] object BroadcastKeyDomain {
     }
   }
 
+  // Two distant clusters can share one prefix when the build has extreme
+  // keys on both sides. Track the gap at the highest bit that varies within
+  // the prefix. When that bit changes, all previous keys lie on one side.
+  private final class PrefixBounds {
+    var min = Long.MaxValue
+    var max = Long.MinValue
+    private var split = 0L
+    private var leftMax = Long.MinValue
+    private var rightMin = Long.MaxValue
+
+    def add(v: Long): Unit = {
+      // A prefix never crosses the sign bit, so the mask is non-negative.
+      if (min <= max) {
+        val bit = java.lang.Long.highestOneBit(min ^ v)
+        if (bit > split) {
+          split = bit
+          leftMax = if (v < min) v else max
+          rightMin = if (v < min) min else v
+        } else if ((v & split) == 0) {
+          leftMax = math.max(leftMax, v)
+        } else {
+          rightMin = math.min(rightMin, v)
+        }
+      }
+      min = math.min(min, v)
+      max = math.max(max, v)
+    }
+
+    def ranges: Seq[(Long, Long)] = {
+      // Prefix widths are bounded by 2^(64 - PrefixBits).
+      if (split != 0 && (rightMin - leftMax - 1) * 4 >= max - min + 1) {
+        Seq((min, leftMax), (rightMin, max))
+      } else {
+        Seq((min, max))
+      }
+    }
+  }
+
   def apply(col: ColumnVector, rows: Int): BroadcastKeyDomain = {
     def value(i: Int): Long = col.dataType() match {
       case ByteType => col.getByte(i).toLong
@@ -126,14 +164,11 @@ private[sql] object BroadcastKeyDomain {
       // Outliers on both sides can make even an interior prefix wider than the
       // probe table. Track its observed bounds in the same pass. Alignment adds
       // at most one extra bucket beyond the 2^PrefixBits limit.
-      val minima = Array.fill(span)(Long.MaxValue)
-      val maxima = Array.fill(span)(Long.MinValue)
+      val bounds = Array.fill(span)(new PrefixBounds)
       def insert(v: Long): Unit = if (v >= lower && v <= upper) {
         val prefix = v >> shift
         bloom.putLong(prefix)
-        val offset = (prefix - first).toInt
-        minima(offset) = math.min(minima(offset), v)
-        maxima(offset) = math.max(maxima(offset), v)
+        bounds((prefix - first).toInt).add(v)
       }
       visit(insert)
       // Retain the largest gaps even when a few isolated prefixes fragment a
@@ -153,15 +188,27 @@ private[sql] object BroadcastKeyDomain {
         var start = lower
         kept.sortBy(_._1).foreach { case (from, until) =>
           // Leave a Bloom false positive at its full prefix width.
-          val left = from - 1
-          val end = if (minima(left) <= maxima(left)) maxima(left)
+          val left = bounds(from - 1)
+          val right = bounds(until)
+          val end = if (left.min <= left.max) left.max
             else ((first + from) << shift) - 1
           intervals += ((start, end))
-          start = if (minima(until) <= maxima(until)) minima(until)
+          start = if (right.min <= right.max) right.min
             else (first + until) << shift
         }
         intervals += ((start, upper))
-        intervals.toSeq
+        // Spend only unused range slots on gaps within a single prefix.
+        var spare = MaxScanRanges - leftEdge.size - rightEdge.size - intervals.size
+        intervals.toSeq.flatMap { case range @ (l, h) =>
+          if (spare > 0 && (l >> shift) == (h >> shift)) {
+            val bucket = bounds(((l >> shift) - first).toInt)
+            if (bucket.min <= bucket.max) {
+              val parts = bucket.ranges
+              spare -= parts.size - 1
+              parts
+            } else Seq(range)
+          } else Seq(range)
+        }
       } else if (leftEdge.isDefined || rightEdge.isDefined) {
         Seq((lower, upper))
       } else {
