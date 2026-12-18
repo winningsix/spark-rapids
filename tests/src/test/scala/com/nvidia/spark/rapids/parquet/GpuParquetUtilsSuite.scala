@@ -101,6 +101,28 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(!cpu.prepareCoalescedFooter(files, schema).isInstanceOf[EncodedParquetBatch])
   }
 
+  test("only the temporary scan footer omits column statistics after pruning") {
+    val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
+    val input = block(column("a", 120L, 100L, 80L))
+    val stats = input.getColumns.get(0).getStatistics
+    stats.updateStats(42L)
+    def encode(b: BlockMetaData): org.apache.parquet.format.ColumnMetaData = {
+      val out = new ByteArrayOutputStream()
+      val metadata = new FileMetaData(schema, Collections.emptyMap[String, String](), "test")
+      GpuParquetUtils.writeFooter(out, metadata, Seq(b))
+      org.apache.parquet.format.Util.readFileMetaData(
+        new java.io.ByteArrayInputStream(out.toByteArray))
+        .getRow_groups.get(0).getColumns.get(0).getMeta_data
+    }
+    val scan = encode(ScanMetadata.relocate(Seq(input), 4L).head)
+    val cache = encode(GpuParquetUtils.relocateBlock(input, 4L))
+    assert(!scan.isSetStatistics)
+    assert(cache.isSetStatistics)
+    assert(!stats.isEmpty)
+    cache.unsetStatistics()
+    assert(scan == cache)
+  }
+
   test("scan relocation preserves column chunk starts across blocks and footer round trips") {
     val dictionary = column("dictionary", 120L, 100L, 80L)
     val plain = column("plain", 500L, 0L, 40L)

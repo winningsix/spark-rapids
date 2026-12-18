@@ -42,8 +42,16 @@ object GpuParquetUtils extends Logging {
    * Relocate encoded column chunks packed consecutively from outputStart. Only page bytes are
    * copied, so column/offset indexes and bloom filters from the original file are not retained.
    */
+  def relocateBlock(block: BlockMetaData, outputStart: Long): BlockMetaData =
+    relocateBlock(block, outputStart, keepStatistics = true)
+
+  // Scan buffers are decoded after row-group pruning. Avoid converting and serializing
+  // statistics for every chunk, but retain them when constructing reusable cache files.
   @scala.annotation.nowarn("msg=method getPath in class ColumnChunkMetaData is deprecated")
-  def relocateBlock(block: BlockMetaData, outputStart: Long): BlockMetaData = {
+  private[parquet] def relocateBlock(
+      block: BlockMetaData,
+      outputStart: Long,
+      keepStatistics: Boolean): BlockMetaData = {
     var position = outputStart
     val columns = block.getColumns.asScala.map { column =>
       val adjustment = Math.subtractExact(position, column.getStartingPos)
@@ -58,7 +66,7 @@ object GpuParquetUtils extends Logging {
         column.getCodec,
         column.getEncodingStats,
         column.getEncodings,
-        column.getStatistics,
+        if (keepStatistics) column.getStatistics else null,
         // Keep the dictionary page inside the read range even when parquet-mr drops its
         // offset because the source file has no encoding statistics.
         Math.addExact(column.getStartingPos, adjustment),

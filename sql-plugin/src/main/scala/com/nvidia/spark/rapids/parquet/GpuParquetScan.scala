@@ -1927,7 +1927,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       realStartOffset: Long): Seq[BlockMetaData] = {
     var position = realStartOffset
     blocks.map { block =>
-      val relocated = GpuParquetUtils.relocateBlock(block, position)
+      val relocated = GpuParquetUtils.relocateBlock(block, position, keepStatistics = false)
       block.getColumns.asScala.foreach { column =>
         position = Math.addExact(position, column.getTotalSize)
       }
@@ -2164,7 +2164,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
             columnCodec,
             column.getEncodingStats,
             column.getEncodings,
-            column.getStatistics,
+            null, // Match the scan footer used for sizing before CPU decompression.
             columnStartingPos,
             columnDictOffset,
             column.getValueCount,
