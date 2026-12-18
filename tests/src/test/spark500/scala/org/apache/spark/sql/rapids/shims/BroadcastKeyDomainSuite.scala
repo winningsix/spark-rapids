@@ -77,6 +77,21 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     }
   }
 
+  test("isolated extremes leave enough Bloom resolution to prune interior gaps") {
+    val extremes = Seq(Long.MinValue, Long.MaxValue)
+    Seq(100L, 5000L).foreach { n =>
+      val clusters = (0L until n) ++ (100000L until 100000L + n)
+      Seq(extremes, extremes.take(1), extremes.drop(1)).foreach { edges =>
+        val keys = edges ++ clusters ++ edges
+        val ranges = domain(keys).scanRanges
+        assert(ranges == domain(keys.reverse).scanRanges)
+        assert(ranges.size <= 8)
+        assert(keys.forall(k => ranges.exists { case (l, h) => l <= k && k <= h }))
+        assert(!ranges.exists { case (l, h) => l <= 50000 && h >= 50000 })
+      }
+    }
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

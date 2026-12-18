@@ -51,6 +51,8 @@ private[sql] object BroadcastKeyDomain {
 
     var lo = Long.MaxValue
     var hi = Long.MinValue
+    var secondLo = Long.MaxValue
+    var secondHi = Long.MinValue
     var count = 0
     val distinct = mutable.HashSet.empty[Long]
     def visit(f: Long => Unit): Unit = {
@@ -62,8 +64,18 @@ private[sql] object BroadcastKeyDomain {
     }
     visit { v =>
       count += 1
-      lo = math.min(lo, v)
-      hi = math.max(hi, v)
+      if (v < lo) {
+        secondLo = lo
+        lo = v
+      } else if (v > lo && v < secondLo) {
+        secondLo = v
+      }
+      if (v > hi) {
+        secondHi = hi
+        hi = v
+      } else if (v < hi && v > secondHi) {
+        secondHi = v
+      }
       if (distinct.size <= MaxDistinctValues) distinct.add(v)
     }
     val complete = distinct.size <= MaxDistinctValues
@@ -72,12 +84,20 @@ private[sql] object BroadcastKeyDomain {
     val ranges = if (dense || exact.isDefined) {
       Nil
     } else {
+      // An isolated extreme can force multiple clusters into a single prefix.
+      // Reserve a singleton for each gap exceeding a quarter of the total span
+      // and spend the same Bloom budget on the remaining keys.
+      val quarter = (BigInt(hi) - lo) / 4
+      val lower = if (BigInt(secondLo) - lo > quarter) secondLo else lo
+      val upper = if (BigInt(hi) - secondHi > quarter) secondHi else hi
+      val leftEdge = Option.when(lower != lo)((lo, lo))
+      val rightEdge = Option.when(upper != hi)((hi, hi))
       // Bloom-filter aligned key prefixes. A negative rules out a whole interval,
       // so the Parquet reader only needs ordinary range predicates. False positives
       // only widen the scan. Never use these ranges to prove join elimination.
-      val shift = math.max(0, (BigInt(hi) - lo).bitLength - PrefixBits)
-      val first = lo >> shift
-      val last = hi >> shift
+      val shift = math.max(0, (BigInt(upper) - lower).bitLength - PrefixBits)
+      val first = lower >> shift
+      val last = upper >> shift
       val span = (last - first).toInt + 1
       val bloom = BloomFilter.create(span, 0.001)
       // Outliers on both sides can make even an interior prefix wider than the
@@ -85,7 +105,7 @@ private[sql] object BroadcastKeyDomain {
       // at most one extra bucket beyond the 2^PrefixBits limit.
       val minima = Array.fill(span)(Long.MaxValue)
       val maxima = Array.fill(span)(Long.MinValue)
-      def insert(v: Long): Unit = {
+      def insert(v: Long): Unit = if (v >= lower && v <= upper) {
         val prefix = v >> shift
         bloom.putLong(prefix)
         val offset = (prefix - first).toInt
@@ -103,11 +123,11 @@ private[sql] object BroadcastKeyDomain {
         previous = offset
       }
       val kept = gaps.sortBy { case (start, end) => start - end }
-        .take(MaxScanRanges - 1)
+        .take(MaxScanRanges - leftEdge.size - rightEdge.size - 1)
       // Only push when at least a quarter of the span can still be skipped.
-      if (kept.map { case (start, end) => end - start }.sum * 4 >= span) {
+      val interior = if (kept.map { case (start, end) => end - start }.sum * 4 >= span) {
         val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
-        var start = lo
+        var start = lower
         kept.sortBy(_._1).foreach { case (from, until) =>
           // Leave a Bloom false positive at its full prefix width.
           val left = from - 1
@@ -117,11 +137,14 @@ private[sql] object BroadcastKeyDomain {
           start = if (minima(until) <= maxima(until)) minima(until)
             else (first + until) << shift
         }
-        intervals += ((start, hi))
+        intervals += ((start, upper))
         intervals.toSeq
+      } else if (leftEdge.isDefined || rightEdge.isDefined) {
+        Seq((lower, upper))
       } else {
         Nil
       }
+      leftEdge.toSeq ++ interior ++ rightEdge
     }
     BroadcastKeyDomain(count, lo, hi, exact, dense, ranges)
   }
