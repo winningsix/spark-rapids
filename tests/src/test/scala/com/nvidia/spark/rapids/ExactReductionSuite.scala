@@ -165,6 +165,28 @@ class ExactReductionSuite extends AnyFunSuite {
     assert(result == expected)
   }
 
+  test("striped fallback sums and exact digits agree across full and partial warps") {
+    val radix = 1L << 30
+    val maxDigit = radix - 1
+    // All partial sums are exactly representable. Exercise repeated keys in
+    // contiguous lanes and at a stride equal to the number of partials.
+    val keys = Array.tabulate(99)(i => if (i < 32 || (i >= 64 && i % 4 == 0)) "a" else "b")
+    for (digit <- 0 until 3) {
+      val x = Math.scalb(maxDigit.toDouble, -30 * digit)
+      val values = keys.map(k => if (k == "a") x else -x)
+      val result = reduce(keys, values).get.grouped(6).toList
+      assert(result.size == 2)
+      result.foreach { row =>
+        val key = (row(0) & 255).toChar.toString
+        val count = keys.count(_ == key)
+        val sum = count * (if (key == "a") maxDigit else -maxDigit)
+        assert(count > 0 && row(1) == count)
+        assert(java.lang.Double.longBitsToDouble(row(5)) == Math.scalb(sum.toDouble, -30 * digit))
+        assert(row.slice(2, 5).sameElements(Array.fill[Long](3)(0).updated(digit, sum)))
+      }
+    }
+  }
+
   test("unsupported groups and out-of-domain values request a full batch fallback") {
     val many = Array.tabulate(33)(i => (65 + i).toChar.toString)
     assert(reduce(many, Array.fill(many.length)(1.0)).isEmpty)

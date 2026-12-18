@@ -43,13 +43,20 @@ struct result {
 
 __global__ void reduce_terms(inputs in, int rows, result* out)
 {
-  __shared__ result local;
+  // The floating fallback sum is hot for low-cardinality keys. Four partials
+  // per key cost 8 KiB per block. Mix in higher lane bits so keys repeating
+  // every four lanes also spread across counters. Keep exact digits shared.
+  constexpr int stripes = 4;
+  int const stripe = (threadIdx.x ^ (threadIdx.x >> 3)) % stripes;
+  __shared__ double sums[max_terms][slots][stripes];
+  __shared__ word counts[slots];
+  __shared__ word digits[max_terms][3][slots];
   int const slot_in_block = threadIdx.x % slots;
   int const term = threadIdx.x / slots;
-  if (term == 0) local.count[slot_in_block] = 0;
+  if (term == 0) counts[slot_in_block] = 0;
   if (term < in.values) {
-    for (int k = 0; k < 3; ++k) local.digits[term][k][slot_in_block] = 0;
-    local.sums[term][slot_in_block] = 0;
+    for (int k = 0; k < 3; ++k) digits[term][k][slot_in_block] = 0;
+    for (int k = 0; k < stripes; ++k) sums[term][slot_in_block][k] = 0;
   }
   __syncthreads();
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rows;
@@ -79,7 +86,7 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
         if (tries == slots - 1) atomicExch(&out->retry, 1ULL);
         slot = (slot + 1) & (slots - 1);
       }
-      atomicAdd(&local.count[slot], static_cast<word>(__popc(peers)));
+      atomicAdd(&counts[slot], static_cast<word>(__popc(peers)));
     }
     slot = __shfl_sync(peers, slot, leader);
     for (int j = 0; j < in.values; ++j) {
@@ -100,21 +107,23 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
       }
       // Signed base-2^30 digits fit in a signed 64-bit sum for an INT32 row count.
       // Unsigned atomic addition preserves the two's complement bit pattern.
-      atomicAdd(&local.digits[j][0][slot], static_cast<word>(high));
-      atomicAdd(&local.digits[j][1][slot], static_cast<word>(mid));
-      atomicAdd(&local.digits[j][2][slot], static_cast<word>(low));
-      atomicAdd(&local.sums[j][slot], x);
+      atomicAdd(&digits[j][0][slot], static_cast<word>(high));
+      atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
+      atomicAdd(&digits[j][2][slot], static_cast<word>(low));
+      atomicAdd(&sums[j][slot][stripe], x);
     }
   }
   __syncthreads();
   int const slot = threadIdx.x % slots;
   int const j = threadIdx.x / slots;
-  if (local.count[slot] > 0) {
-    if (j == 0) atomicAdd(&out->count[slot], local.count[slot]);
+  if (counts[slot] > 0) {
+    if (j == 0) atomicAdd(&out->count[slot], counts[slot]);
     if (j < in.values) {
       for (int k = 0; k < 3; ++k)
-        atomicAdd(&out->digits[j][k][slot], local.digits[j][k][slot]);
-      atomicAdd(&out->sums[j][slot], local.sums[j][slot]);
+        atomicAdd(&out->digits[j][k][slot], digits[j][k][slot]);
+      double total = 0;
+      for (int k = 0; k < stripes; ++k) total += sums[j][slot][k];
+      atomicAdd(&out->sums[j][slot], total);
     }
   }
 }
