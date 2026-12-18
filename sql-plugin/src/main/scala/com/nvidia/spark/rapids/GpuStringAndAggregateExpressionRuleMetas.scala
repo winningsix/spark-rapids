@@ -529,6 +529,8 @@ case class StddevPopRuleMeta(
     p: Option[RapidsMeta[_, _, _]],
     r: DataFromReplacementRule)
   extends AggExprMeta[StddevPop](a, conf, p, r) {
+  override def tagAggForGpu(): Unit = checkAndTagFloatAgg(a.dataType, conf, this)
+
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression = {
     val legacyStatisticalAggregate = SQLConf.get.legacyStatisticalAggregate
     GpuStddevPop(childExprs.head, !legacyStatisticalAggregate)
@@ -541,6 +543,8 @@ case class StddevSampRuleMeta(
     p: Option[RapidsMeta[_, _, _]],
     r: DataFromReplacementRule)
   extends AggExprMeta[StddevSamp](a, conf, p, r) {
+  override def tagAggForGpu(): Unit = checkAndTagFloatAgg(a.dataType, conf, this)
+
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression = {
     val legacyStatisticalAggregate = SQLConf.get.legacyStatisticalAggregate
     GpuStddevSamp(childExprs.head, !legacyStatisticalAggregate)
@@ -553,6 +557,8 @@ case class VariancePopRuleMeta(
     p: Option[RapidsMeta[_, _, _]],
     r: DataFromReplacementRule)
   extends AggExprMeta[VariancePop](a, conf, p, r) {
+  override def tagAggForGpu(): Unit = checkAndTagFloatAgg(a.dataType, conf, this)
+
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression = {
     val legacyStatisticalAggregate = SQLConf.get.legacyStatisticalAggregate
     GpuVariancePop(childExprs.head, !legacyStatisticalAggregate)
@@ -565,6 +571,8 @@ case class VarianceSampRuleMeta(
     p: Option[RapidsMeta[_, _, _]],
     r: DataFromReplacementRule)
   extends AggExprMeta[VarianceSamp](a, conf, p, r) {
+  override def tagAggForGpu(): Unit = checkAndTagFloatAgg(a.dataType, conf, this)
+
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression = {
     val legacyStatisticalAggregate = SQLConf.get.legacyStatisticalAggregate
     GpuVarianceSamp(childExprs.head, !legacyStatisticalAggregate)

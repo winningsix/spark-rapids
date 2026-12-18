@@ -172,6 +172,27 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
   private def floatAggConf: SparkConf = enableCsvConf()
       .set(RapidsConf.ENABLE_FLOAT_AGG.key, "true")
 
+  test("variable floating point aggregation controls variance and standard deviation") {
+    withCpuSparkSession({ spark =>
+      // Integral input still produces floating point mean and M2 buffers.
+      Seq("stddev_samp", "stddev_pop", "var_samp", "var_pop").foreach { fn =>
+        Seq(false, true).foreach { enabled =>
+          // Tagging can retain a fallback reason on the plan, so use a fresh plan per setting.
+          val plan = spark.range(10).groupBy((col("id") % 2).alias("key"))
+            .agg(expr(s"$fn(id)").alias("value")).queryExecution.sparkPlan
+          val partial = plan.collectFirst {
+            case agg: HashAggregateExec if agg.aggregateExpressions.exists(_.mode == Partial) => agg
+          }.getOrElse(fail(s"Missing partial aggregate for $fn in $plan"))
+          val conf = new RapidsConf(Map(RapidsConf.ENABLE_FLOAT_AGG.key -> enabled.toString))
+          val meta = GpuOverrides.wrapPlan(partial, conf, None)
+          meta.tagForGpu()
+          assert(meta.canThisBeReplaced == enabled, s"$fn: ${meta.explain(all = true)}")
+        }
+      }
+    }, new SparkConf().set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.ansi.enabled", "false"))
+  }
+
   test("incomplete positional typed aggregate result mapping fails closed") {
     withCpuSparkSession({ spark =>
       val plan = spark.range(10)
