@@ -982,13 +982,13 @@ case class GpuProjectExec(
     case _ => false
   }
 
-  private[rapids] def isIdentity(inputWidth: Int): Boolean = exprTiers match {
-    case Seq(tier) if tier.size == inputWidth =>
-      tier.iterator.zipWithIndex.forall { case (expr, i) =>
-        getPassThroughIndex(expr).contains(i)
-      }
-    case _ => false
-  }
+  private lazy val orderedReferences = referencesOnly &&
+    exprTiers.head.iterator.zipWithIndex.forall { case (expr, i) =>
+      getPassThroughIndex(expr).contains(i)
+    }
+
+  private[rapids] def isIdentity(inputWidth: Int): Boolean =
+    orderedReferences && exprTiers.head.size == inputWidth
 
   /**
    * Inject metrics into all expressions across all tiers.
@@ -1187,8 +1187,17 @@ case class GpuProjectExec(
           recurse(tail, projectCb, false)
       }
     }
-    // Process tiers sequentially
-    recurse(exprTiers, batch, true)
+    // A single reference tier needs no AST, expression fusion or null-vector cache.
+    // Preserve contiguous buffers only for an identity. Bound reference evaluation
+    // removes the contiguous marker when projecting a subset or reordering columns.
+    if (isIdentity(batch.numCols())) {
+      GpuColumnVector.incRefCounts(batch)
+    } else if (referencesOnly) {
+      val columns = exprTiers.head.safeMap(_.columnarEval(batch)).toArray[ColumnVector]
+      new ColumnarBatch(columns, batch.numRows())
+    } else {
+      recurse(exprTiers, batch, true)
+    }
   }
 }
 

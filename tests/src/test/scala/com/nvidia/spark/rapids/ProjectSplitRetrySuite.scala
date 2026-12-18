@@ -103,6 +103,28 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     assert(!GpuTieredProject(Seq(addOneExprs(), Seq(a))).isIdentity(1))
   }
 
+  test("single reference tiers retain repeated, reordered and aliased columns") {
+    val a = GpuBoundReference(0, IntegerType, true)(ExprId(0), "a")
+    val b = GpuBoundReference(1, IntegerType, true)(ExprId(1), "b")
+    val alias = GpuAlias(b, "renamed")()
+    val batch = closeOnExcept(GpuColumnVector.from(ColumnVector.fromInts(1), IntegerType)) {
+      first =>
+        val second = GpuColumnVector.from(ColumnVector.fromInts(2), IntegerType)
+        new ColumnarBatch(Array(first, second), 1)
+    }
+    val result = withResource(batch) { input =>
+      withResource(GpuTieredProject(Seq(Seq(a, alias))).project(input)) { identity =>
+        GpuTieredProject(Seq(Seq(alias, a, b))).project(identity)
+      }
+    }
+    withResource(result) { output =>
+      val values = (0 until output.numCols()).map { i =>
+        withResource(output.column(i).asInstanceOf[GpuColumnVector].copyToHost())(_.getInt(0))
+      }
+      assert(values == Seq(2, 1, 2))
+    }
+  }
+
   private def assertClosed(sb: SpillableColumnarBatch): Unit = {
     val wasClosed = try {
       sb.incRefCount()

@@ -64,12 +64,16 @@ Compare the collected rows as well as the physical plans.
 
 * `spark.cudf.sql.broadcast.coalesceSmallScan.enabled` runs a Parquet
   broadcast build in one task when the full relation is smaller than
-  32 MiB. The scan can have deterministic filters and projections.
+  32 MiB. For in-memory file indexes the estimate includes
+  `spark.sql.files.openCostInBytes` for each file after the first. The scan
+  can have deterministic filters and projections.
   Look for `GpuCoalesce 1` under the broadcast exchange. A single task can
   reduce scheduling overhead but also limits scan parallelism.
 * `spark.cudf.sql.parquet.compactScanRanges.enabled` combines at least
   three adjacent or overlapping closed ranges on one integral or date
-  column. If branches have additional comparisons, the plan retains the
+  column. It also combines three or more overlapping closed ranges on a
+  decimal or floating-point column within each conjunct. For integral or date
+  ranges with additional comparisons, the plan retains the
   original predicate above the range filter. Check both filters in the
   executed plan. Measure the cost of the extra pass when most rows qualify.
 * `spark.cudf.shuffle.partitioning.nativeHashRoute.enabled` requires a

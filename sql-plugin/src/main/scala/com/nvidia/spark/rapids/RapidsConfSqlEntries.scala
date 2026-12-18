@@ -207,8 +207,9 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .createWithDefault(false)
 
   val COMPACT_SCAN_RANGES = conf("spark.cudf.sql.parquet.compactScanRanges.enabled")
-      .doc("Combine adjacent integral scan ranges on Spark 500. When branches have " +
-        "additional comparisons, apply a cheap range filter before evaluating them.")
+      .doc("Combine adjacent integral or date ranges and overlapping decimal or floating " +
+        "point ranges on Spark 500. Integral and date ranges with residual comparisons " +
+        "can add a separate range filter.")
       .internal()
       .booleanConf
       .createWithDefault(false)
@@ -216,7 +217,8 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
   val COALESCE_SMALL_BROADCAST_SCAN =
     conf("spark.cudf.sql.broadcast.coalesceSmallScan.enabled")
       .doc("Use one task for broadcast builds over a single Parquet relation smaller " +
-        "than 32 MiB on the Spark 500 adaptive shuffle path.")
+        "than 32 MiB on the Spark 500 adaptive shuffle path. For an in-memory file " +
+        "index the limit includes the open cost of each additional file.")
       .internal()
       .booleanConf
       .createWithDefault(false)

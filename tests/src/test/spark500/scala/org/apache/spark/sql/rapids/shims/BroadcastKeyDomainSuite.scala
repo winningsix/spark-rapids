@@ -55,6 +55,49 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(!canFuseWithDomain(IsNotNull(cast)))
   }
 
+  test("compact independent overlapping decimal and floating point scan ranges") {
+    import org.apache.spark.sql.catalyst.expressions._
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.compactNumericRanges
+    import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType}
+
+    val amount = AttributeReference("amount", DecimalType(30, 2))()
+    val price = AttributeReference("price", DoubleType)()
+    def interval(key: Attribute, low: Literal, high: Literal): Expression =
+      And(GreaterThanOrEqual(key, low), LessThanOrEqual(key, high))
+    def money(cents: Int): Literal =
+      Literal.create(Decimal(BigDecimal("10000000000000000000.00") +
+        BigDecimal(cents, 2)), amount.dataType)
+    def sales(l: Int, h: Int): Expression = interval(amount, money(l), money(h))
+    def range(l: Double, h: Double): Expression = interval(price, Literal(l), Literal(h))
+
+    val decimal = Or(sales(3, 8), Or(sales(1, 3), sales(2, 4)))
+    val floating = Or(Or(range(0.0, 2.0), range(-1.0, -0.0)), range(2.0, 4.0))
+    val extra = IsNotNull(price)
+    assert(compactNumericRanges(And(extra, And(decimal, floating))) ==
+      And(extra, And(sales(1, 8), range(-1.0, 4.0))))
+    val tail = Or(sales(2, 3), sales(3, 6))
+    Seq(sales(7, 8), sales(5, 4), range(1, 2), And(extra, sales(1, 2)),
+        interval(amount, Literal.create(null, amount.dataType), money(3))).foreach { branch =>
+      val original = Or(branch, tail)
+      assert(compactNumericRanges(original) eq original)
+    }
+    val gap = Or(range(0, 1), Or(range(1, 2), range(Math.nextUp(2.0), 3)))
+    assert(compactNumericRanges(gap) eq gap)
+  }
+
+  test("small broadcast tasks account for opening additional files without overflow") {
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.fitsBroadcastTask
+
+    val mib = 1024L * 1024L
+    assert(fitsBroadcastTask(32 * mib - 1, 4 * mib, 1))
+    assert(fitsBroadcastTask(4 * mib, 4 * mib, 7))
+    assert(!fitsBroadcastTask(4 * mib, 4 * mib, 8))
+    assert(!fitsBroadcastTask(1, Long.MaxValue, 3))
+    assert(!fitsBroadcastTask(32 * mib, 1, fail("unexpected file listing")))
+    assert(!fitsBroadcastTask(0, 1, fail("unexpected file listing")))
+    assert(fitsBroadcastTask(1, 0, fail("unexpected file listing")))
+  }
+
   test("nulls, duplicates and exact sets never imply uniqueness") {
     assert(domain(Nil).nonNullCount == 0)
     val small = domain(Seq(4, 1, 4))

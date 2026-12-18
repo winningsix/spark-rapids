@@ -608,6 +608,15 @@ object RapidsPipelinedExchangeUtils {
     case _ => None
   }
 
+  // A single task serializes the scan partitions. Charge Spark's file open cost
+  // for each additional file, retaining the original limit for a single file.
+  // Avoid enumerating files for relations already over the size limit.
+  private[sql] def fitsBroadcastTask(bytes: Long, openCost: Long, files: => Int): Boolean = {
+    val limit = 32L * 1024L * 1024L
+    bytes > 0 && bytes < limit &&
+      (openCost == 0 || BigInt(bytes) + BigInt(openCost) * math.max(0, files - 1) < limit)
+  }
+
   // The exchange consumes every partition and supplies its own distribution. Keep
   // coalesce above the entire scan pipeline so filters stay eligible for pushdown.
   // Use the full relation size, never a selectivity estimate or a compressed
@@ -615,8 +624,16 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def coalesceSmallBroadcastScan(plan: SparkPlan): SparkPlan = {
     def eligible(node: SparkPlan): Boolean = node match {
       case scan: FileSourceScanExec if scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
-        val bytes = scan.relation.location.sizeInBytes
-        bytes > 0 && bytes < 32L * 1024L * 1024L
+        val index = scan.relation.location
+        fitsBroadcastTask(index.sizeInBytes, scan.conf.filesOpenCostInBytes, {
+          // Only count cached listings. Asking other file indexes for paths may
+          // trigger a new metadata job during adaptive planning.
+          index match {
+            case cached: org.apache.spark.sql.execution.datasources.InMemoryFileIndex =>
+              cached.allFiles().size
+            case _ => 1
+          }
+        })
       case FilterExec(condition, child) => condition.deterministic && eligible(child)
       case ProjectExec(columns, child) => columns.forall(_.deterministic) && eligible(child)
       case _ => false
@@ -1727,7 +1744,9 @@ object RapidsPipelinedExchangeUtils {
           compactScanRanges(condition) match {
             case Some((bounds, true)) => f.copy(condition = bounds)
             case Some((bounds, false)) => f.copy(child = FilterExec(bounds, scan))
-            case None => f
+            case None =>
+              val compact = compactNumericRanges(condition)
+              if (compact eq condition) f else f.copy(condition = compact)
           }
       }
     } else {
@@ -2004,6 +2023,57 @@ object RapidsPipelinedExchangeUtils {
       case IntegerType => Literal(v.toInt, IntegerType)
       case DateType => Literal(v.toInt, DateType)
       case _ => Literal(v, LongType)
+    }
+  }
+
+  // A scan can have several independent unions of closed numeric ranges. Combine
+  // overlapping intervals in each conjunct without moving or dropping residuals.
+  // Compare the original literals with Spark ordering (including NaNs and signed
+  // zero). Unlike integral ranges, endpoints must actually touch or overlap.
+  private[sql] def compactNumericRanges(condition: Expression): Expression = {
+    import org.apache.spark.sql.catalyst.expressions.Or
+    import org.apache.spark.sql.catalyst.util.TypeUtils
+    import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType}
+
+    def branches(e: Expression): Seq[Expression] = e match {
+      case Or(l, r) => branches(l) ++ branches(r)
+      case _ => Seq(e)
+    }
+
+    condition match {
+      case a @ And(l, r) =>
+        val left = compactNumericRanges(l)
+        val right = compactNumericRanges(r)
+        if ((left eq l) && (right eq r)) a else And(left, right)
+      case union: Or =>
+        val terms = branches(union)
+        val ranges = terms.collect {
+          case And(GreaterThanOrEqual(a: Attribute, lo: Literal),
+              LessThanOrEqual(b: Attribute, hi: Literal))
+              if a.semanticEquals(b) && a.dataType == lo.dataType && a.dataType == hi.dataType &&
+                lo.value != null && hi.value != null => (a, lo, hi)
+        }
+        if (terms.size < 3 || ranges.size != terms.size) {
+          union
+        } else {
+          val key = ranges.head._1
+          val dt = key.dataType
+          if ((dt == DoubleType || dt == FloatType || dt.isInstanceOf[DecimalType]) &&
+              ranges.forall(_._1.semanticEquals(key))) {
+            val ord = TypeUtils.getInterpretedOrdering(dt)
+            val sorted = ranges.sortBy(_._2.value)(ord)
+            val lower = sorted.head._2
+            var upper = sorted.head._3
+            val connected = sorted.forall { case (_, lo, hi) =>
+              val overlaps = ord.lteq(lo.value, hi.value) && ord.lteq(lo.value, upper.value)
+              if (ord.gt(hi.value, upper.value)) upper = hi
+              overlaps
+            }
+            if (connected) And(GreaterThanOrEqual(key, lower), LessThanOrEqual(key, upper))
+            else union
+          } else union
+        }
+      case _ => condition
     }
   }
 
