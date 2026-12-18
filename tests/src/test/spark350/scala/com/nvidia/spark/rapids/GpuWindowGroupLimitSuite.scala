@@ -55,11 +55,14 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
     assert(tagged(global).convertIfNeeded().children.head.isInstanceOf[GpuSortExec])
   }
 
-  private def checkParity(sql: String, enabled: Boolean): GpuWindowGroupLimitExec = {
+  private def checkParity(
+      sql: String,
+      enabled: Boolean,
+      batchSize: String = "4k"): GpuWindowGroupLimitExec = {
     val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
       .set("spark.sql.shuffle.partitions", "2")
       .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
-      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, batchSize)
       .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
     val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
     withGpuSparkSession({ spark =>
@@ -74,6 +77,47 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
       assert(limits.exists(_.mode == Final) != enabled)
       partial
     }, conf)
+  }
+
+  for ((fn, order, prune) <- Seq(
+      ("rank", "DESC NULLS LAST", true),
+      ("dense_rank", "DESC NULLS LAST", false),
+      ("rank", "DESC NULLS FIRST", false),
+      ("rank", "ASC NULLS LAST", false))) {
+    test(s"Partial decimal $fn $order preserves late winners, ties and missing groups") {
+      // Each partition has three early 5000s per large group. One later 9999 per
+      // partition makes every 5000 (including late ties) a winner at global rank 3.
+      // A group in the first partition only has a distinct third score and a late tie.
+      val sql = s"""WITH positions AS (
+        | SELECT id, id % 600000 AS pos FROM range(0, 1200000, 1, 2)
+        |), scores AS (
+        | SELECT id,
+        |   CASE WHEN id IN (31, 32, 34, 300007) THEN 'single_partition'
+        |        WHEN pos IN (18, 120000, 420000) THEN 'small'
+        |        WHEN pos IN (140000, 280000) THEN 'late'
+        |        WHEN pos = 190000 THEN 'only_nulls'
+        |        WHEN pos % 3 = 0 THEN NULL ELSE 'common' END AS grp,
+        |   CAST(CASE WHEN id IN (31, 32) THEN 7000 - id
+        |             WHEN id IN (34, 300007) THEN 4000
+        |             WHEN pos IN (190000, 300001) THEN NULL
+        |             WHEN pos IN (1, 2, 3, 4, 6, 9, 300003, 300004) THEN 5000
+        |             WHEN pos IN (510000, 510001) THEN 9999
+        |             ELSE pos % 1000 END AS DECIMAL(38,2)) AS cost
+        | FROM positions
+        |)
+        |SELECT * FROM (SELECT id, grp, cost,
+        | $fn() OVER (PARTITION BY grp ORDER BY cost $order) AS r FROM scores)
+        |WHERE r <= 3""".stripMargin
+      val partial = checkParity(sql, enabled = true, batchSize = "128m")
+      val pruned = partial.metrics("rankRowsPruned").value
+      if (prune) {
+        // Per partition: 10 high scores, one null score and 6 rows without cutoffs.
+        // The extra single-partition group contributes 4 more candidates.
+        assertResult(1200000L - 2 * 17 - 4)(pruned)
+      } else {
+        assertResult(0L)(pruned)
+      }
+    }
   }
 
   private val functions = Seq("row_number", "rank", "dense_rank")
