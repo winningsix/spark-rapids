@@ -53,6 +53,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // casts, UDFs and arithmetic can throw, or depend on evaluation order.
   private def safe(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    // SQL <> is represented as NOT over equality. Do not unwrap a
+    // negated conjunction, which may select null keys.
+    case Not(eq: EqualTo) => safe(eq)
     case _: And | _: Or | _: IsNotNull | _: IsNull | _: BinaryComparison =>
       e.children.forall(safe)
     case _ => membership(e).isDefined
@@ -183,6 +186,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Both sides must reject null keys even after removing IS NOT NULL guards.
       case And(l, r) => comparison(l, key) && comparison(r, key)
       case Or(l, r) => comparison(l, key) && comparison(r, key)
+      case Not(eq: EqualTo) => comparison(eq, key)
       case c: BinaryComparison if c.nullIntolerant =>
         c.left.semanticEquals(key) && c.right.isInstanceOf[Literal]
       case _ => membership(e).exists(_.semanticEquals(key))

@@ -2447,11 +2447,12 @@ object RapidsPipelinedExchangeUtils {
       // Grouping sets expand each input row independently of its partition.
       case e: ExpandExec if e.projections.forall(_.forall(_.deterministic)) =>
         e.mapChildren(resize)
-      // Exploding a fixed array or map is row-local. Other generators may
-      // emit additional rows when the partition ends.
+      // Exploding a fixed array or map is row-local, including when Catalyst
+      // folds the collection to a literal. Other generators may emit rows
+      // when the partition ends.
       case g: GenerateExec if g.generator.deterministic => g.generator match {
-        case Explode(_: CreateArray | _: CreateMap) |
-             PosExplode(_: CreateArray | _: CreateMap) => g.mapChildren(resize)
+        case Explode(_: CreateArray | _: CreateMap | _: Literal) |
+             PosExplode(_: CreateArray | _: CreateMap | _: Literal) => g.mapChildren(resize)
         case _ => g
       }
       // A second grouped aggregation usually inserts its partial step between

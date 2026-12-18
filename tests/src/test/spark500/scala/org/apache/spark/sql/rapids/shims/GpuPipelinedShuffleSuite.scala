@@ -123,6 +123,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       lateral = "LATERAL VIEW explode(array(n % 5, n % 7)) vals AS m")
   }
 
+  test("local pipelined nested aggregation coalesces below a folded literal array") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(array(1, 2)) vals AS m")
+  }
+
   test("local pipelined nested aggregation preserves positions below posexplode") {
     checkNestedShuffle("HAVING count(*) > 172", "pos, m",
       lateral = "LATERAL VIEW posexplode(array(n % 5, n % 7)) vals AS pos, m")
@@ -323,6 +328,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
              |(SELECT count(*) FROM facts WHERE k IN (5, 12, 60) $extra) hits,
              |(SELECT sum(k) FROM facts WHERE k NOT IN (5, 12, 60) $extra) excluded,
+             |(SELECT count(*) FROM facts WHERE k <> 11 $extra) different,
              |(SELECT count(*) FROM facts WHERE (k < 5 OR k > 990) $extra) tails,
              |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
         // Catalyst can drop the disjunction from the k > 1000 branch, so it
