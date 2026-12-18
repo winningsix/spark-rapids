@@ -180,12 +180,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     try {
       withCustomSession(conf) { spark =>
         val data = dir.resolve("data").toString
-        spark.range(20000).selectExpr("id % 10 fk", "id v").write.parquet(data)
+        spark.range(20000).selectExpr("id % 10 fk", "id v",
+          "cast(id % 53 AS DECIMAL(7,2)) price", "cast(id % 7 AS DECIMAL(7,2)) discount")
+          .write.parquet(data)
         spark.read.parquet(data).createOrReplaceTempView("measures")
         spark.range(16).selectExpr("id % 8 pk", "cast(id % 3 as string) name")
           .createOrReplaceTempView("labels")
         def query = spark.sql(
-          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*)
+          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount)
             |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)
         val expected = query.collect().toSet
         spark.conf.set("spark.rapids.sql.enabled", "true")

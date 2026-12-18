@@ -20,14 +20,14 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, EvalMode, Literal, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeSet, EvalMode, Expression, Literal, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.joins.HashJoin
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType}
 
 /**
  * Group the probe by its narrow equi-keys before GPU conversion. Keep the original
@@ -35,12 +35,25 @@ import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
  * exactly as it would replicate each input row, even for duplicate dimension keys.
  */
 private[sql] object PreJoinPartialAggregate {
+  // DecimalAggregates can lower a narrow decimal sum to a legacy long sum.
+  // Restrict arithmetic to non-throwing decimal operations on the probe.
+  private def safeDecimal(e: Expression): Boolean = e.dataType.isInstanceOf[DecimalType] &&
+    (e match {
+      case _: Attribute | _: Literal => true
+      case Add(l, r, ctx) if ctx.evalMode == EvalMode.LEGACY =>
+        safeDecimal(l) && safeDecimal(r)
+      case Subtract(l, r, ctx) if ctx.evalMode == EvalMode.LEGACY =>
+        safeDecimal(l) && safeDecimal(r)
+      case _ => false
+    })
+
   private def supported(a: AggregateExpression): Boolean = {
     // Never evaluate throwing expressions on rows that would fail the join, or
     // reassociate floating point, checked or order-dependent aggregates.
     a.mode == Partial && !a.isDistinct && a.filter.isEmpty &&
       a.aggregateFunction.children.forall {
-        case _: Attribute | _: Literal | UnscaledValue(_: Attribute) => true
+        case _: Attribute | _: Literal => true
+        case UnscaledValue(child) => safeDecimal(child)
         case _ => false
       } && (a.aggregateFunction match {
         case _: Count => true

@@ -41,9 +41,12 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         .createOrReplaceTempView("measures")
       Seq((1, "same"), (1, "same"), (2, "same"), (3, null)).toDF("pk", "name")
         .createOrReplaceTempView("labels")
+      spark.sql("SELECT fk, v, cast(v AS DECIMAL(7,2)) price, " +
+        "cast(fk AS DECIMAL(7,2)) discount FROM measures")
+        .createOrReplaceTempView("sales")
       def query(expr: String, join: String = "INNER") = spark.sql(
         s"""SELECT /*+ BROADCAST(labels) */ name, $expr
-           |FROM measures $join JOIN labels ON fk = pk GROUP BY name""".stripMargin)
+           |FROM sales $join JOIN labels ON fk = pk GROUP BY name""".stripMargin)
         .queryExecution.executedPlan
       val original = query("sum(v), count(*), min(v), max(v)")
       val rewritten = PreJoinPartialAggregate(original)
@@ -54,12 +57,16 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       }, rewritten.treeString)
       assert(PreJoinPartialAggregate(rewritten).fastEquals(rewritten))
       assert(rewritten.executeCollect().toSet == original.executeCollect().toSet)
+      val decimal = query("sum(price - discount), sum(price + discount)")
+      val pushed = PreJoinPartialAggregate(decimal)
+      assert(!pushed.fastEquals(decimal), decimal.treeString)
+      assert(pushed.executeCollect().toSet == decimal.executeCollect().toSet)
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
         query("sum(v) FILTER (WHERE v > 2)"), query("sum(CAST(v AS DOUBLE))")).foreach {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")
-      val checked = query("sum(v)")
+      val checked = query("sum(v), sum(price - discount)")
       assert(PreJoinPartialAggregate(checked).fastEquals(checked))
     } finally {
       spark.stop()
