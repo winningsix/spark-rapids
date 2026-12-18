@@ -23,7 +23,7 @@ import java.nio.file.Files
 
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.{ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule}
+import com.nvidia.spark.rapids.{ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, StrategyRules}
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, Equ
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{PlanLater, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -645,6 +645,67 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val plan = df.queryExecution.executedPlan
         assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.nonEmpty, plan)
         assert(rows.toList == (32L until 96L).map(id => Row(id, id)).toList)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Late membership on a composite join key filters only the matching probe") {
+    val dir = Files.createTempDirectory(tmpRoot, "early-membership")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "1m")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, rows: String): DataFrame = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(2).write.parquet(path)
+          spark.read.parquet(path)
+        }
+        val probe = input("probe", "(1,1), (1,1), (2,1), (NULL,1), (1,3) AS t(id,i)")
+        val build = input("build", "(1,1,5), (1,1,6), (2,1,7), (NULL,1,9) AS t(k,j,v)")
+        // Leave a gap so the dense-domain shortcut cannot remove the semi join.
+        val dim = input("dim", "(1), (1), (3), (NULL) AS t(d)")
+        val expected = probe.join(build, probe("id") === build("k") &&
+          probe("i") === build("j")).select("id", "v")
+          .join(dim, probe("id") === dim("d"), "left_semi").collect().toList.sortBy(_.toString)
+        assert(expected == List(Row(1, 5), Row(1, 5), Row(1, 6), Row(1, 6)))
+        val left = probe.queryExecution.analyzed
+        val right = build.queryExecution.analyzed
+        val keys = dim.queryExecution.analyzed
+        val Seq(id, item) = left.output
+        val Seq(k, other, value) = right.output
+        val pair = And(EqualTo(id, k), EqualTo(item, other))
+        val join = Join(left, right, Inner, Some(pair), JoinHint.NONE)
+        val project = Project(Seq(id, value), join)
+        val semi = Join(project, keys, LeftSemi,
+          Some(EqualTo(id, keys.output.head)), JoinHint.NONE)
+        val strategy = new StrategyRules
+        assert(strategy(semi).isEmpty)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val Seq(PlanLater(filtered)) = strategy(semi)
+        assert(filtered == project.copy(child = join.copy(left = semi.copy(left = left))))
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        val df = org.apache.spark.sql.classic.Dataset.ofRows(session, filtered)
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftSemi => j
+        }.nonEmpty, plan)
+        assert(strategy(semi.copy(condition = Some(EqualTo(value, keys.output.head)))).isEmpty)
+        assert(strategy(semi.copy(left = project.copy(child = join.copy(joinType = LeftOuter))))
+          .isEmpty)
+        assert(strategy(semi.copy(left = project.copy(child = join.copy(
+          condition = Some(And(EqualTo(id, k), GreaterThan(item, other))))))).isEmpty)
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+        assert(strategy(semi).isEmpty)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
