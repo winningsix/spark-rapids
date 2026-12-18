@@ -53,6 +53,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // casts, UDFs and arithmetic can throw, or depend on evaluation order.
   private def safe(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    // COALESCE may select a null key through its default. Keep it in the
+    // branch mask and out of simplifyScan's null-rejecting comparisons.
+    case Coalesce(values) => values.forall(safe)
     // SQL <> is represented as NOT over equality. Do not unwrap a
     // negated conjunction, which may select null keys.
     case Not(eq: EqualTo) => safe(eq)
