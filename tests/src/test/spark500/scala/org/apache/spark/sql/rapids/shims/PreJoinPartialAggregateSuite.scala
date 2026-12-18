@@ -57,6 +57,10 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       }, rewritten.treeString)
       assert(PreJoinPartialAggregate(rewritten).fastEquals(rewritten))
       assert(rewritten.executeCollect().toSet == original.executeCollect().toSet)
+      val flags = query("bit_and(v), bit_or(v), bit_xor(v), bit_xor(v) FILTER (WHERE v > 4)")
+      val combined = PreJoinPartialAggregate(flags)
+      assert(!combined.fastEquals(flags), flags.treeString)
+      assert(combined.executeCollect().toSet == flags.executeCollect().toSet)
       val decimal = query("sum(price - discount), sum(price + discount)")
       val pushed = PreJoinPartialAggregate(decimal)
       assert(!pushed.fastEquals(decimal), decimal.treeString)
@@ -100,6 +104,7 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
         query("sum(coalesce(if(v > 3, v, null), pk))"),
         query("sum(coalesce(if(v > 3, v, null), 10 DIV v))"),
+        query("bit_or(pk)"), query("bit_xor(10 DIV v)"),
         query("sum(least(v, pk))"), query("sum(greatest(v, 10 DIV v))"),
         query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
         query("sum(CASE WHEN pk > 1 THEN v ELSE 0 END)"),

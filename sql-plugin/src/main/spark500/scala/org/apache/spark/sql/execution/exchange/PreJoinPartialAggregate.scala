@@ -21,7 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, Greatest, If, In, InSet, IsNotNull, IsNull, Least, Literal, Multiply, Not, Or, Subtract, UnscaledValue}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BitAndAgg, BitOrAgg, BitXorAgg, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
@@ -100,6 +100,9 @@ private[sql] object PreJoinPartialAggregate {
     a.mode == Partial && !a.isDistinct && a.filter.forall(safeFilter) &&
       a.aggregateFunction.children.forall(safeMeasure) && (a.aggregateFunction match {
         case _: Count => true
+        // Bitwise buffers merge with the same associative operation. Duplicate
+        // matches must replicate the buffer even for XOR, where parity matters.
+        case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => true
         case m @ (_: Min | _: Max) => m.dataType == IntegerType || m.dataType == LongType
         case s: Sum => s.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
         case _ => false
