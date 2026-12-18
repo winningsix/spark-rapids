@@ -1251,10 +1251,8 @@ case class GpuBasicDecimalSum(
 /**
  * Sum aggregations for DECIMAL128.
  *
- * The sum aggregation is performed by splitting the original 128-bit values into 32-bit "chunks"
- * and summing those. The chunking accomplishes two things. First, it helps avoid cudf resorting
- * to a much slower aggregation since currently DECIMAL128 sums are only implemented for
- * sort-based aggregations. Second, chunking allows detection of overflows.
+ * Merges and updates that can overflow split 128-bit values into 32-bit chunks
+ * to detect overflow. A single batch with sufficient headroom can sum directly.
  *
  * The chunked approach to sum aggregation works as follows. The 128-bit value is split into its
  * four 32-bit chunks, with the most significant chunk being an INT32 and the remaining three
@@ -1294,7 +1292,15 @@ case class GpuDecimal128Sum(
     DecimalType(dt.precision - GpuDecimalSumOverflow.updateCutoffPrecision, 0)
   }
 
-  override lazy val inputProjection: Seq[Expression] = {
+  // A batch has at most Int.MaxValue rows, so ten more decimal digits cover
+  // every intermediate sum, even when the batch is split and retried. This
+  // bound does not apply to merging partials from an arbitrary number of rows.
+  private lazy val directUpdate = childIsDecimal && childDecimalType.scale == dt.scale &&
+    childDecimalType.precision + 10 <= dt.precision
+
+  override lazy val inputProjection: Seq[Expression] = if (directUpdate) {
+    inputProjectionImpl
+  } else {
     val chunks = (0 until 4).map {
       GpuExtractChunk32(GpuCast(child, dt)(), _, replaceNullsWithZero = true)
     }
@@ -1305,9 +1311,18 @@ case class GpuDecimal128Sum(
 
   private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = updateSumChunks :+ updateIsEmpty
+  override lazy val updateAggregates: Seq[CudfAggregate] = if (directUpdate) {
+    Seq(updateSum)
+  } else {
+    updateSumChunks :+ updateIsEmpty
+  }
 
-  override lazy val postUpdate: Seq[Expression] = {
+  override lazy val postUpdate: Seq[Expression] = if (directUpdate) {
+    // Here a null cuDF sum can only mean no non-null inputs. Spark expects
+    // (zero, true) for that group and reserves a null buffer for overflow.
+    val empty = GpuIsNull(updateSum.attr)
+    Seq(GpuIf(empty, initialValues.head, updateSum.attr), empty)
+  } else {
     Seq(
       // No merge overflow check yet...
       GpuAssembleSumChunks(updateSumChunks.map(_.attr), dt, !failOnErrorOverride, None),
