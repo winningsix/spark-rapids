@@ -65,7 +65,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("only resize a pipelined aggregate consumer below a second exchange") {
-    import org.apache.spark.sql.catalyst.expressions.{CreateArray, Explode}
+    import org.apache.spark.sql.catalyst.expressions.{Concat, CreateArray, Explode}
     import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
     import org.apache.spark.sql.execution.GenerateExec
     import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -101,6 +101,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val generated = wrap(GenerateExec(Explode(CreateArray(Seq(pid.child))), Nil,
         outer = false, Seq(pid.toAttribute), pipe))
       assert(resize(generated).fastEquals(generated))
+      val array = Alias(CreateArray(Seq(Literal(1))), "items")()
+      val concat = Concat(Seq(array.child, array.toAttribute))
+      val unknown = wrap(GenerateExec(Explode(concat), Nil, outer = false,
+        Seq(pid.toAttribute), ProjectExec(Seq(array), pipe)))
+      assert(resize(unknown).fastEquals(unknown))
     }
   }
 
@@ -121,6 +126,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   test("local pipelined nested aggregation coalesces below stack") {
     checkNestedShuffle("HAVING count(*) > 172", "m",
       lateral = "LATERAL VIEW stack(2, n % 5, n % 7) vals AS m")
+  }
+
+  test("local pipelined nested aggregation coalesces below concatenated arrays") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(concat(array(n % 5), array(n % 7, n % 3))) v AS m")
   }
 
   test("local pipelined nested aggregation coalesces below conditional arrays") {
@@ -272,6 +282,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             |(SELECT count(*) FROM facts WHERE v IN (1, 4)) hits,
             |(SELECT max(k) FROM facts WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12)) listed,
             |(SELECT sum(v) FROM facts WHERE k NOT IN (1,2,3,4,5,6,7,8,9,10,11,12)) excluded,
+            |(SELECT bit_and(v) FROM facts WHERE k < 20) commonBits,
+            |(SELECT bit_or(k) FILTER (WHERE v > 2) FROM facts WHERE k < 50) anyBits,
+            |(SELECT bit_xor(v) FROM facts WHERE k > 1000) emptyBits,
             |(SELECT max(id) FROM other) unrelated,
             |(SELECT sum(v) FROM facts WHERE k > 1000) s,
             |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)

@@ -2428,7 +2428,7 @@ object RapidsPipelinedExchangeUtils {
   // Only change an intermediate aggregate consumer bounded above by another
   // exchange. Its partitioning cannot reach a sibling join or a result stage.
   private[sql] def coalesceSmallAggregateStages(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, CreateArray, CreateMap, Explode, If, PosExplode, Stack}
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Concat, CreateArray, CreateMap, Explode, If, PosExplode, Stack}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 
     val shared = mutable.HashSet.empty[Int]
@@ -2443,6 +2443,8 @@ object RapidsPipelinedExchangeUtils {
     // but each branch must still have a statically bounded collection.
     def boundedCollection(e: Expression): Boolean = e match {
       case _: CreateArray | _: CreateMap | _: Literal => true
+      // Concatenating arrays sums their bounds only if every input is bounded.
+      case Concat(arrays) => arrays.forall(boundedCollection)
       case If(_, yes, no) => boundedCollection(yes) && boundedCollection(no)
       case CaseWhen(branches, otherwise) =>
         branches.forall(b => boundedCollection(b._2)) && otherwise.forall(boundedCollection)

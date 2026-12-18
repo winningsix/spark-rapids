@@ -21,7 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, Max, Min, Partial, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project}
@@ -100,6 +100,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => false
     } && (a.aggregateFunction match {
       case _: Count | _: Sum | _: Min | _: Max | _: Average => true
+      case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => true
       case _ => false
     })
 
