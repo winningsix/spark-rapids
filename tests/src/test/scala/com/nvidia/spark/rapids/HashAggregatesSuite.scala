@@ -40,6 +40,36 @@ import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.{BooleanType, DataType, DataTypes, Decimal, DecimalType, IntegerType}
 
 class HashAggregatesSuite extends SparkQueryCompareTestSuite {
+  test("integer sum keeps narrow inputs and accumulates in long on the GPU") {
+    import Arm.withResource
+
+    import org.apache.spark.sql.rapids.aggregate.GpuBasicSum
+    import org.apache.spark.sql.types.LongType
+
+    withGpuSparkSession(_ => ())
+    val input = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "v")
+    val sum = GpuBasicSum(input, LongType, failOnErrorOverride = false)
+    assert(sum.inputProjection == Seq(input))
+    assert(sum.windowInputProjection.head.dataType == LongType)
+    assert(sum.preMerge.head.dataType == LongType)
+    val update = sum.updateAggregates.head
+    val expected = 2L * Int.MaxValue
+    withResource(CudfColumnVector.fromBoxedInts(Int.MaxValue, null, Int.MaxValue)) { values =>
+      withResource(update.reductionAggregate(values)) { scalar =>
+        assert(scalar.getLong == expected)
+      }
+      withResource(CudfColumnVector.fromInts(1, 1, 1)) { keys =>
+        withResource(new ai.rapids.cudf.Table(keys, values)) { table =>
+          withResource(table.groupBy(0).aggregate(update.groupByAggregate.onColumn(1))) { result =>
+            withResource(result.getColumn(1).copyToHost()) { host =>
+              assert(host.getLong(0) == expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("merge M2 reduction result") {
     import Arm.withResource
 

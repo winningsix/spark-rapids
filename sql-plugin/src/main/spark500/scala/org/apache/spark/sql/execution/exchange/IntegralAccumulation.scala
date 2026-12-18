@@ -48,7 +48,10 @@ private[sql] object IntegralAccumulation {
   private def total(a: AggregateExpression, x: Expression, mean: Boolean): Expression = {
     val radix = 1L << 30
     val factor = Literal(radix.toDouble)
-    def digit(e: Expression): Expression = Cast(e, LongType, evalMode = EvalMode.LEGACY)
+    // Each accepted digit fits in an int. SUM widens to long, so only
+    // the partial buffers need 64 bits. Rejected inputs can exceed int
+    // range and must not throw before the per-group check.
+    def digit(e: Expression): Expression = Cast(e, IntegerType, evalMode = EvalMode.LEGACY)
     def remainder(e: Expression, d: Expression): Expression =
       Multiply(Subtract(e, Cast(d, DoubleType)), factor)
 

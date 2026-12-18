@@ -41,8 +41,16 @@ The ordered CPU digest is `6319b771060dffb5` and the sorted digest is
 The earlier timings below used a GPU reference that missed this difference;
 they are historical timings, not correctness-verified records.
 
-Counting local
-sorts breaks ties between plans with equal shuffle counts. This can keep a
+To diagnose q54, check that the plan deduplicates customers across the
+catalog and web branches before joining to store sales. On these inputs
+44,470 qualifying customers occur in both branches. Counting a customer
+once per branch doubles their store revenue. Repeating the calculation with
+that multiplicity reproduces all 100 rows of the older GPU result, including
+the loss of segments 3067, 3152 and 3434. Applying DISTINCT across the union
+and summing integer cents reproduces all 100 CPU rows.
+
+Counting local sorts breaks ties between plans with equal shuffle counts.
+This can keep a
 shuffled hash join while its build stage is pending. For example, a temporary
 sort-merge plan in q50 can materialize the probe shuffle even if AQE later
 returns to a hash join. The minimum file partition count is a suggestion
@@ -98,7 +106,8 @@ Use the same settings for every query in a comparison.
   (addition, subtraction, multiplication), the rule splits values into three
   signed base-2^30 digits. A group qualifies when it has at most 2^33 non-null
   inputs, each has magnitude below 2^30, and each is an exact multiple of
-  2^-60. The rule checks every input. It recombines the three long sums in
+  2^-60. The rule checks every input. GPU reductions read 32-bit digits
+  and accumulate into 64-bit buffers. The rule recombines the three sums in
   decimal arithmetic before conversion to double. Averages divide that
   rounded sum by the count. A single CASE branch can use equality or
   a prefix test on columns and literals with supported double results.

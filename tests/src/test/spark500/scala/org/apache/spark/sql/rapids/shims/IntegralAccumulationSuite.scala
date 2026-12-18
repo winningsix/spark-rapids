@@ -72,6 +72,19 @@ class IntegralAccumulationSuite extends AnyFunSuite {
         assert(stats.getDouble(2) == math.sqrt(0.5) && stats.getDouble(3) == 0.5)
       }
       val high = (1L << 30).toDouble - 0.5
+      for (x <- Seq(high, -high, 1.0 - Math.scalb(1.0, -30), Math.scalb(1.0, -30) - residual)) {
+        Seq.fill(4)(x).toDF("v").coalesce(1).createOrReplaceTempView("xs")
+        assert(result("SELECT sum(v) FROM xs").getDouble(0) == 4 * x)
+      }
+      // Narrowing rejected terms must not corrupt the fallback or
+      // force an unrelated group to discard its exact partials.
+      Seq((0, 1.0), (0, residual), (0, -1.0), (1, 1.0e12), (1, 0.5))
+        .toDF("k", "v").coalesce(1).createOrReplaceTempView("mixed")
+      val grouped = IntegralAccumulation(query(
+        "SELECT k, sum(v), avg(v) FROM mixed GROUP BY k"))
+      val rows = spark.sessionState.executePlan(grouped).executedPlan.executeCollect()
+        .map(r => r.getInt(0) -> (r.getDouble(1), r.getDouble(2))).toMap
+      assert(rows == Map(0 -> (residual, residual / 3), 1 -> (1.0e12 + 0.5, 5.0e11 + 0.25)))
       Seq(high, -high, -0.5, -residual).toDF("v").repartition(3)
         .createOrReplaceTempView("xs")
       assert(result("SELECT sum(v) FROM xs").getDouble(0) == -0.5)

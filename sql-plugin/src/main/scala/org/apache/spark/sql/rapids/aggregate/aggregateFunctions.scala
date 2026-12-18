@@ -1111,6 +1111,10 @@ case class GpuBasicSum(
     (0 until 2).map {
       GpuExtractChunk32(GpuCast(child, LongType)(), _, replaceNullsWithZero = false)
     }
+  } else if (child.dataType == IntegerType && resultType == LongType) {
+    // cuDF groupby SUM promotes INT32 to INT64. CudfSum also requests INT64
+    // explicitly for reductions. Keep the narrower input until aggregation.
+    Seq(child)
   } else {
     inputProjectionImpl
   }
