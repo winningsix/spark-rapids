@@ -100,13 +100,16 @@ Use the same settings for every query in a comparison.
   inputs, each has magnitude below 2^30, and each is an exact multiple of
   2^-60. The rule checks every input. It recombines the three long sums in
   decimal arithmetic before conversion to double. Averages divide that
-  rounded sum by the count.
+  rounded sum by the count. A single CASE branch can use equality or
+  a prefix test on columns and literals with supported double results.
 * For variance and standard deviation over byte, short, and integer columns,
   the rule subtracts the squared sum from the count times the sum of squares
   before converting to double. It supports up to 2^32 non-null inputs per
   group and preserves Spark's behavior for empty groups and singletons.
 
-The rewrite skips filtered and distinct aggregates. It retains the original
+The rewrite skips filtered and distinct aggregates. It also preserves a
+single grouping key paired with a direct sum of one column so that a
+matching membership subquery can share the aggregation. It retains the original
 aggregate for groups that fail the checks, which costs extra work. Inspect
 the final plan for the additional sums and counts. Compare the raw results
 across partition counts. A different floating-point reduction order can

@@ -88,6 +88,20 @@ class IntegralAccumulationSuite extends AnyFunSuite {
       assert(result("SELECT stddev_samp(v) FROM ints").isNullAt(0))
       assert(result("SELECT var_pop(v) FROM ints").getDouble(0) == 0)
       assert(result("SELECT var_pop(v) FROM ints WHERE v IS NULL").isNullAt(0))
+      Seq((1, 2.0), (1, 3.0)).toDF("k", "v").repartition(2)
+        .createOrReplaceTempView("measures")
+      val keyed = query("SELECT k, sum(v) FROM measures GROUP BY k")
+      assert(IntegralAccumulation(keyed).fastEquals(keyed))
+      val computed = query("SELECT k, sum(v * 2D) FROM measures GROUP BY k")
+      assert(!IntegralAccumulation(computed).fastEquals(computed))
+      Seq(("abc", 1.0), ("abc", residual), ("abc", -1.0), ("b", 7.0))
+        .toDF("k", "v").repartition(3).createOrReplaceTempView("labels")
+      val conditional = result("SELECT sum(CASE WHEN startswith(k, 'a') THEN v ELSE 0D END)," +
+        " sum(CASE WHEN k = 'abc' THEN v END) FROM labels")
+      assert(conditional.getDouble(0) == residual && conditional.getDouble(1) == residual)
+      val unsafe = spark.sql("SELECT sum(CASE WHEN cast(k AS INT) = 1 THEN v ELSE 0D END)" +
+        " FROM labels").queryExecution.analyzed
+      assert(IntegralAccumulation(unsafe).fastEquals(unsafe))
       val excluded = spark.sql("SELECT sum(DISTINCT v), avg(v) FILTER (WHERE v > 0), " +
         "stddev_samp(v) FROM xs").queryExecution.analyzed
       assert(IntegralAccumulation(excluded).fastEquals(excluded))

@@ -107,11 +107,26 @@ private[sql] object IntegralAccumulation {
   private def simple(e: Expression): Boolean = e.dataType == DoubleType && (e match {
     case _: Attribute | _: Literal => true
     case _: Multiply | _: Add | _: Subtract => e.children.forall(simple)
+    // The input appears in multiple partials. Do not duplicate arbitrary
+    // predicates, casts, UDFs or expressions that can throw.
+    case CaseWhen(Seq((condition, value)), otherwise) =>
+      val supported = condition match {
+        case _: EqualTo | _: StartsWith => condition.children.forall {
+          case _: Attribute | _: Literal => true
+          case _ => false
+        }
+        case _ => false
+      }
+      supported && simple(value) && otherwise.forall(simple)
     case _ => false
   })
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
-    case agg: Aggregate if agg.resolved && !agg.isStreaming =>
+    // A membership subquery is optimized before its parent. Expanding a
+    // key and one direct SUM here prevents foldSelfMembership from proving
+    // equivalence and can duplicate a scan and a high-cardinality shuffle.
+    case agg: Aggregate if agg.resolved && !agg.isStreaming &&
+        !(agg.groupingExpressions.size == 1 && RapidsPipelinedExchangeUtils.simpleSum(agg)) =>
       agg.transformExpressionsUp {
         case a: AggregateExpression if a.mode == Complete && !a.isDistinct &&
             a.filter.isEmpty && a.getTagValue(fallback).isEmpty =>

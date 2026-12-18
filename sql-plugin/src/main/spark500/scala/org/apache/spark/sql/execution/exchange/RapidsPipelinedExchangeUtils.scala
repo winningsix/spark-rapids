@@ -1308,17 +1308,17 @@ object RapidsPipelinedExchangeUtils {
     if (plan.isStreaming || !plan.resolved) plan else rewrite(plan)
   }
 
+  // sameResult alone does not rule out order-sensitive aggregates (first, last, etc.).
+  private[exchange] def simpleSum(agg: Aggregate): Boolean = agg.aggregateExpressions match {
+    case Seq(_: Attribute, Alias(a: AggregateExpression, _)) =>
+      a.aggregateFunction.isInstanceOf[Sum] && !a.isDistinct && a.filter.isEmpty &&
+        a.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
+    case _ => false
+  }
+
   // GROUP BY k after filtering on k IN (SELECT k ... GROUP BY k HAVING p)
   // can evaluate p directly if both aggregates compute exactly the same groups and values.
   private[sql] def foldSelfMembership(plan: LogicalPlan): LogicalPlan = {
-    // sameResult alone does not rule out order-sensitive aggregates (first, last, etc.).
-    def simpleSum(agg: Aggregate): Boolean = agg.aggregateExpressions match {
-      case Seq(_: Attribute, Alias(a: AggregateExpression, _)) =>
-        a.aggregateFunction.isInstanceOf[Sum] && !a.isDistinct && a.filter.isEmpty &&
-          a.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
-      case _ => false
-    }
-
     val qualified = mutable.HashMap.empty[LogicalPlan, LogicalPlan]
     val folded = plan.transformUp {
       case agg: Aggregate if agg.groupingExpressions.size == 1 =>
