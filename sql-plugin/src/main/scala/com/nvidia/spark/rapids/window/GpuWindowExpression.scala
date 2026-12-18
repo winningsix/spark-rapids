@@ -903,6 +903,7 @@ trait BatchedRunningWindowFixer extends AutoCloseable with Retryable {
 /**
  * Holds a running-window Scalar state with safe checkpoint/restore semantics across OOM retries.
  * A checkpointed Scalar remains open until restored or explicitly cleared after batch completion.
+ * Scalar equality compares values. Use identity to track ownership of the native allocations.
  */
 private[window] final class RetryableScalar extends AutoCloseable {
   private var current: Option[Scalar] = None
@@ -913,7 +914,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
 
   def update(next: Option[Scalar]): Unit = {
     current.foreach { prev =>
-      if (!hasCheckpoint || !checkpointed.contains(prev)) {
+      if (!hasCheckpoint || !checkpointed.exists(_ eq prev)) {
         prev.close()
       }
     }
@@ -929,7 +930,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def restore(): Unit = {
     if (hasCheckpoint) {
       current.foreach { cur =>
-        if (!checkpointed.contains(cur)) {
+        if (!checkpointed.exists(_ eq cur)) {
           cur.close()
         }
       }
@@ -942,7 +943,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def clearCheckpoint(): Unit = {
     if (hasCheckpoint) {
       checkpointed.foreach { ckpt =>
-        if (!current.contains(ckpt)) {
+        if (!current.exists(_ eq ckpt)) {
           ckpt.close()
         }
       }
