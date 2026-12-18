@@ -494,6 +494,35 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Exact broadcast membership survives a probe join with duplicate matches") {
+    val dir = Files.createTempDirectory(tmpRoot, "broadcast-chain")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val probe = dir.resolve("probe").toString
+        val payload = dir.resolve("payload").toString
+        val keys = dir.resolve("keys").toString
+        spark.range(100).selectExpr("id", "id % 4 AS k").write.parquet(probe)
+        spark.range(8).selectExpr("id AS value", "id % 4 AS k").write.parquet(payload)
+        spark.range(64).filter("id <> 17").write.parquet(keys)
+        val df = spark.sql(
+          s"""SELECT /*+ BROADCAST(d, b) */ p.id AS item, d.value
+             |FROM parquet.`$probe` p
+             |JOIN parquet.`$payload` d ON p.k = d.k
+             |JOIN parquet.`$keys` b ON p.id = b.id""".stripMargin)
+        val actual = df.collect().map(r => (r.getLong(0), r.getLong(1))).sorted.toList
+        val expected = (0L until 64L).filterNot(_ == 17L).flatMap { id =>
+          Seq((id, id % 4), (id, id % 4 + 4))
+        }
+        assert(actual == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case j: GpuBroadcastHashJoinExecBase => j }.size == 1, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A dense broadcast filter cannot replace build columns or a residual condition") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-payload")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")

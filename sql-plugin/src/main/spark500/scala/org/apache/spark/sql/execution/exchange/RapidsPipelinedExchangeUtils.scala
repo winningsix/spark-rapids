@@ -2347,8 +2347,19 @@ object RapidsPipelinedExchangeUtils {
         node: SparkPlan,
         key: Attribute,
         domain: BroadcastKeyDomain): Boolean = node match {
-      case ProjectExec(list, child) if list.exists(_.semanticEquals(key)) =>
-        enforcesDomain(child, key, domain)
+      case ProjectExec(list, child) =>
+        list.exists {
+          case a: Attribute if a.semanticEquals(key) => enforcesDomain(child, a, domain)
+          case a @ Alias(source: Attribute, _) if a.exprId == key.exprId =>
+            enforcesDomain(child, source, domain)
+          case _ => false
+        }
+      // These joins may copy or discard a probe row, but cannot change its
+      // key or synthesize a null probe. Never follow a build-side attribute.
+      case j: BroadcastHashJoinExec if j.buildSide == BuildRight &&
+          (j.joinType == Inner || j.joinType == LeftSemi) &&
+          j.left.outputSet.contains(key) && !j.right.outputSet.contains(key) =>
+        enforcesDomain(j.left, key, domain)
       case FilterExec(cond, child) =>
         val low = toIntegralOrDateLiteral(domain.minLong, key.dataType)
         val high = toIntegralOrDateLiteral(domain.maxLong, key.dataType)
