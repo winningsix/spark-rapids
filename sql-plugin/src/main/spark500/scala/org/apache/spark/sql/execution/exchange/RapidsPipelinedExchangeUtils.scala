@@ -1552,7 +1552,7 @@ object RapidsPipelinedExchangeUtils {
       else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
-      if (SQLConf.get.adaptiveExecutionEnabled && new RapidsConf(SQLConf.get).isSqlEnabled) {
+      if (new RapidsConf(SQLConf.get).isSqlEnabled) {
         FuseScalarAggregates(constrained)
       } else {
         constrained
@@ -2441,6 +2441,9 @@ object RapidsPipelinedExchangeUtils {
     def resize(child: SparkPlan): SparkPlan = child match {
       case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
         p.mapChildren(resize)
+      // HAVING can sit between the inner final and outer partial aggregates.
+      // Partition-dependent expressions must keep their original task layout.
+      case f: FilterExec if f.condition.deterministic => f.mapChildren(resize)
       // A second grouped aggregation usually inserts its partial step between
       // the outer shuffle and the final aggregate that consumes the small stage.
       case a: HashAggregateExec if !a.isStreaming &&

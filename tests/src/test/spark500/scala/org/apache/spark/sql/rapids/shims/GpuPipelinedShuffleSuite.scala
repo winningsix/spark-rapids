@@ -31,11 +31,11 @@ import org.apache.spark.SparkConf
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not, SparkPartitionID}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -88,10 +88,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         case s: ShuffleExchangeExec if s.pipelined => s.outputPartitioning.numPartitions
       } == Seq(1), result)
       assert(resize(result).fastEquals(result))
+      val partitionFilter = FilterExec(IsNotNull(SparkPartitionID()), pipe)
+      val guarded = wrap(partitionFilter)
+      assert(resize(guarded).fastEquals(guarded))
     }
   }
 
-  test("local pipelined nested aggregation coalesces its intermediate GPU shuffle") {
+  Seq("", "HAVING count(*) > 172").foreach { having =>
+    test(s"local pipelined nested aggregation coalesces its intermediate GPU shuffle [$having]") {
+      checkNestedShuffle(having)
+    }
+  }
+
+  private def checkNestedShuffle(having: String): Unit = {
     val conf = baseGpuConf("local[8]")
       .set("spark.shuffle.manager.incremental",
         "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
@@ -101,8 +110,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       .set("spark.rapids.sql.enabled", "false")
     withCustomSession(conf) { spark =>
       def query = spark.sql(
-        """SELECT n, count(*) FROM
-          |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29)
+        s"""SELECT n, count(*) FROM
+          |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29 $having)
           |GROUP BY n""".stripMargin)
       val expected = query.collect().sortBy(_.getLong(0))
       spark.conf.set("spark.rapids.sql.enabled", "true")
@@ -169,9 +178,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("GPU scalar branches use one fact scan and preserve empty aggregates") {
+  Seq(true, false).foreach { adaptive =>
+    test(s"GPU scalar branches use one fact scan and preserve empty aggregates (AQE=$adaptive)") {
+      checkScalarFusion(adaptive)
+    }
+  }
+
+  private def checkScalarFusion(adaptive: Boolean): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "scalar-fusion")
-    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", adaptive.toString)
       .set("spark.rapids.sql.enabled", "false")
     try {
       withCustomSession(conf) { spark =>
