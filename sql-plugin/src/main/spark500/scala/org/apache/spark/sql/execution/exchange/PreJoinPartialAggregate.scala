@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.joins.HashJoin
-import org.apache.spark.sql.types.{ByteType, DecimalType, IntegerType, LongType, ShortType, StringType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DecimalType, IntegerType, LongType, ShortType, StringType}
 
 /**
  * Group the probe by its narrow equi-keys before GPU conversion. Keep the original
@@ -98,12 +98,14 @@ private[sql] object PreJoinPartialAggregate {
     // Never evaluate throwing expressions on rows that would fail the join, or
     // reassociate floating point, checked or order-dependent aggregates.
     a.mode == Partial && !a.isDistinct && a.filter.forall(safeFilter) &&
-      a.aggregateFunction.children.forall(safeMeasure) && (a.aggregateFunction match {
+      a.aggregateFunction.children.forall(safeFilter) && (a.aggregateFunction match {
         case _: Count => true
         // Bitwise buffers merge with the same associative operation. Duplicate
         // matches must replicate the buffer even for XOR, where parity matters.
         case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => true
-        case m @ (_: Min | _: Max) => m.dataType == IntegerType || m.dataType == LongType
+        // Catalyst lowers bool_and and bool_or to min and max of a predicate.
+        case m @ (_: Min | _: Max) =>
+          m.dataType == BooleanType || m.dataType == IntegerType || m.dataType == LongType
         case s: Sum => s.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
         case _ => false
       })

@@ -57,6 +57,10 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       }, rewritten.treeString)
       assert(PreJoinPartialAggregate(rewritten).fastEquals(rewritten))
       assert(rewritten.executeCollect().toSet == original.executeCollect().toSet)
+      val predicates = query("bool_and(v > 2), bool_or(v < 5) FILTER (WHERE v > 3)")
+      val booleans = PreJoinPartialAggregate(predicates)
+      assert(!booleans.fastEquals(predicates), predicates.treeString)
+      assert(booleans.executeCollect().toSet == predicates.executeCollect().toSet)
       val flags = query("bit_and(v), bit_or(v), bit_xor(v), bit_xor(v) FILTER (WHERE v > 4)")
       val combined = PreJoinPartialAggregate(flags)
       assert(!combined.fastEquals(flags), flags.treeString)
@@ -104,6 +108,7 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
         query("sum(coalesce(if(v > 3, v, null), pk))"),
         query("sum(coalesce(if(v > 3, v, null), 10 DIV v))"),
+        query("bool_and(pk > 2)"), query("bool_or(10 DIV v > 1)"),
         query("bit_or(pk)"), query("bit_xor(10 DIV v)"),
         query("sum(least(v, pk))"), query("sum(greatest(v, 10 DIV v))"),
         query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
@@ -119,7 +124,8 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")
-      Seq("max(least(v + 2147483647, 5))", "count(*) FILTER (WHERE v * 2147483647 > 1)",
+      Seq("bool_or(v + 2147483647 > 0)", "max(least(v + 2147483647, 5))",
+        "count(*) FILTER (WHERE v * 2147483647 > 1)",
         "max(cast(cast(v AS SMALLINT) AS BIGINT))", "max(cast(10 DIV v AS INT))",
         "max(cast(v * 2147483647 AS BIGINT))").foreach { expr =>
         val plan = query(expr)
