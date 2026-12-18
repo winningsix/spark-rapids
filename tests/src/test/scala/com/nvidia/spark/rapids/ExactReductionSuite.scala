@@ -23,7 +23,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
-import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.types.{Decimal, DecimalType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class ExactReductionSuite extends AnyFunSuite {
@@ -68,6 +68,38 @@ class ExactReductionSuite extends AnyFunSuite {
           GpuAnd(GpuLessThan(y, GpuLiteral(Int.MinValue)), lower)).foreach { predicate =>
           withResource(ExactReduction.rangeMask(predicate, cb).get._1) { mask =>
             withResource(mask.any())(v => assert(!v.getBoolean))
+          }
+        }
+      }
+    }
+  }
+
+  test("decimal ranges compare signed unscaled values and require matching scales") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val price = DecimalType(9, 2)
+    val amount = DecimalType(18, 4)
+    val x = GpuBoundReference(0, price, nullable = true)(ExprId(0), "price")
+    val y = GpuBoundReference(1, amount, nullable = true)(ExprId(1), "amount")
+    val limit = 999999999999999999L
+    val lower = GpuGreaterThan(x, GpuLiteral(Decimal(-101L, 9, 2), price))
+    val upper = GpuLessThanOrEqual(y, GpuLiteral(Decimal(limit - 1, 18, 4), amount))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.decimalFromInts(-2, -101, -100, 0, 1, 2)) { a =>
+        closeOnExcept(ColumnVector.decimalFromBoxedLongs(-4,
+            Long.box(0), Long.box(limit - 1), Long.box(limit), null, Long.box(-limit))) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, price),
+            GpuColumnVector.from(b, amount)), 5)
+        }
+      }
+      withResource(batch) { cb =>
+        val wrongScale = GpuLiteral(Decimal(-101L, 9, 3), DecimalType(9, 3))
+        assert(ExactReduction.rangeMask(GpuAnd(GpuGreaterThan(x, wrongScale), upper), cb).isEmpty)
+        val (mask, rejectsNulls) = ExactReduction.rangeMask(GpuAnd(lower, upper), cb).get
+        withResource(mask) { m =>
+          assert(rejectsNulls)
+          withResource(m.copyToHost()) { host =>
+            assert((0 until 5).map(i => host.getBoolean(i)) ==
+              Seq(false, true, false, false, true))
           }
         }
       }

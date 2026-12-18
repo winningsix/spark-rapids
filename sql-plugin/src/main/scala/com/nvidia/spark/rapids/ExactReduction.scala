@@ -94,6 +94,13 @@ private[rapids] object ExactReduction {
           (lit.dataType, lit.value) match {
             case (LongType, v: Long) => update(v, java.lang.Long.BYTES)
             case (IntegerType | DateType, v: Int) => update(v, Integer.BYTES)
+            // Equal scales make signed storage order identical to decimal order.
+            // A strict bound advances by one unscaled unit, including below zero.
+            case (d: DecimalType, v: Decimal) if d.precision <= Decimal.MAX_LONG_DIGITS &&
+                v.scale == d.scale && v.precision <= d.precision =>
+              val storage = DecimalUtil.createCudfDecimal(d)
+              val col = cb.column(ref.ordinal).asInstanceOf[GpuColumnVector].getBase
+              col.getType == storage && update(v.toUnscaledLong, storage.getSizeInBytes)
             case _ => false
           }
         case _ => false
