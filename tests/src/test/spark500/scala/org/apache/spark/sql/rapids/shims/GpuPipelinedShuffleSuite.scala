@@ -23,6 +23,7 @@ import java.nio.file.Files
 
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.PushSelectiveDimJoinBelowFactJoinRule
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -30,11 +31,13 @@ import org.apache.spark.SparkConf
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Project}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
@@ -272,6 +275,67 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(buildKey) == buildKey)
         spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(semi) == semi)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A selective join precedes a wide dimension projected to a single key") {
+    val dir = Files.createTempDirectory(tmpRoot, "early-dimension")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def path(name: String): String = dir.resolve(name).toString
+        def scan(name: String, bytes: Long): LogicalRelation = {
+          val lr = spark.read.parquet(path(name)).queryExecution.analyzed.collectFirst {
+            case rel: LogicalRelation => rel
+          }.get
+          val fs = lr.relation.asInstanceOf[HadoopFsRelation]
+          // Exercise the planner's size thresholds without a multi-GiB test dataset.
+          val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+            override def sizeInBytes: Long = bytes
+          }
+          lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
+        }
+        spark.range(200).selectExpr("id % 11 AS fk", "id % 5 AS day", "id AS v")
+          .write.parquet(path("fact"))
+        spark.range(5).selectExpr("id AS d").write.parquet(path("dates"))
+        def check(name: String, duplicate: Boolean): Unit = {
+          spark.range(if (duplicate) 9 else 8).selectExpr("id % 8 AS k", "id AS payload")
+            .write.parquet(path(name))
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = try {
+            spark.sql(
+              s"""SELECT k, sum(v) FROM parquet.`${path("fact")}` f
+                 |JOIN parquet.`${path(name)}` c ON fk = k
+                 |JOIN parquet.`${path("dates")}` t ON day = d
+                 |WHERE d > 1 GROUP BY k""".stripMargin).collect().toList.sortBy(_.getLong(0))
+          } finally {
+            spark.conf.set("spark.rapids.sql.enabled", "true")
+          }
+          val fact = scan("fact", 3L << 30)
+          val dim = scan(name, 512L << 20)
+          val dates = scan("dates", 1L << 20)
+          val Seq(fk, day, value) = fact.output
+          val key = dim.output.head
+          val date = dates.output.head
+          val byKey = Join(fact, Project(Seq(key), dim), Inner, Some(EqualTo(fk, key)),
+            JoinHint.NONE)
+          val byDate = Join(byKey, Filter(GreaterThan(date, Literal(1L)), dates), Inner,
+            Some(EqualTo(day, date)), JoinHint.NONE)
+          val original = Aggregate(Seq(key), Seq(key, Alias(Sum(value).toAggregateExpression(),
+            "total")()), Project(Seq(key, value), byDate))
+          val plan = PushSelectiveDimJoinBelowFactJoinRule(original)
+          assert(plan.collect { case j: Join => j }.size == (if (duplicate) 2 else 1), plan)
+          val df = org.apache.spark.sql.classic.Dataset.ofRows(session, plan)
+          assert(df.collect().toList.sortBy(_.getLong(0)) == expected)
+          val executed = df.queryExecution.executedPlan
+          assert(collect(executed) { case a: GpuFileSourceScanExec => a }.nonEmpty, executed)
+        }
+        check("unique", duplicate = false)
+        check("duplicate", duplicate = true)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

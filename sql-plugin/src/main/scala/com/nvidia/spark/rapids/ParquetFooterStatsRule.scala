@@ -1052,6 +1052,18 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
     pureParquetScanBytes(p).isDefined && hasAnySelectiveFilter(p)
   }
 
+  // A projected dimension key can be cheap to probe even if its Parquet files
+  // are wide. Filtering the fact first also exposes the key join to the
+  // existing verified-PK rule when the parent groups by that key.
+  private def isKeyOnlyDimension(p: LogicalPlan): Boolean = {
+    p.output.size == 1 && p.deterministic && !hasAnySelectiveFilter(p) &&
+      pureParquetScanBytesWithLimit(p, MAX_SNOWFLAKE_MID_DIM_BYTES).isDefined &&
+      !p.exists {
+        case Project(cols, _) => !cols.forall(_.isInstanceOf[Attribute])
+        case _ => false
+      }
+  }
+
   private def fitsSnowflakeMidDim(p: LogicalPlan): Boolean = {
     pureParquetScanBytesWithLimit(p, MAX_SNOWFLAKE_MID_DIM_BYTES).isDefined &&
       !hasAnySelectiveFilter(p) && {
@@ -1133,6 +1145,8 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
           case Some((l1, l2, cInner, hInner))
               if isSelectiveSmallParquetDim(smallDim) &&
                  ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||
+                  (isKeyOnlyDimension(l2) && smallDim.deterministic &&
+                   countLargeFactScans(l1) == 1) ||
                   (countLargeFactScans(l1) == 1 &&
                    countLargeFactScans(l2) == 1 &&
                    !hasAnySelectiveFilter(l1) &&
