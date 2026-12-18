@@ -278,7 +278,8 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
                                      numOutputRows: GpuMetric,
                                      partialBudget: Option[Long] = None,
                                      sorter: Option[GpuSorter] = None,
-                                     rowsPruned: GpuMetric = NoopMetric)
+                                     rowsPruned: GpuMetric = NoopMetric,
+                                     hashRank: Boolean = false)
   extends Iterator[ColumnarBatch]
   with Logging {
 
@@ -452,6 +453,43 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
     }
   }
 
+  // Divide the sample into disjoint stripes. Each non-null stripe maximum witnesses
+  // a different row. A score strictly below the minimum of K maxima cannot rank in
+  // the top K. Ties must survive, and the proof does not apply to dense_rank.
+  private def hashRankMask(cols: Array[cudf.ColumnVector]): Option[cudf.ColumnVector] = {
+    val sampleRows = math.min(65536, cols.head.getRowCount.toInt)
+    val opts = GroupByOptions.builder().withIgnoreNullKeys(false).build()
+    val width = (sampleRows + limit - 1) / limit
+    val stripes = withResource(cudf.Scalar.fromInt(0)) { zero =>
+      withResource(cudf.ColumnVector.sequence(zero, sampleRows)) { positions =>
+        withResource(cudf.Scalar.fromInt(width))(positions.div(_, cudf.DType.INT32))
+      }
+    }
+    val maxima = withResource(stripes) { bins =>
+      withResource(cols.safeMap(_.subVector(0, sampleRows))) { sample =>
+        withResource(new cudf.Table(sample.head, bins, sample.last)) { table =>
+          table.groupBy(opts, 0, 1).aggregate(cudf.GroupByAggregation.max().onColumn(2))
+        }
+      }
+    }
+    val groups = withResource(maxima) { table =>
+      table.groupBy(opts, 0).aggregate(cudf.GroupByAggregation.min().onColumn(2),
+        cudf.GroupByAggregation.count(cudf.NullPolicy.EXCLUDE).onColumn(2))
+    }
+    withResource(groups) { table =>
+      if (table.getRowCount * limit > sampleRows / 2) {
+        None
+      } else {
+        val full = withResource(cudf.Scalar.fromInt(limit))(table.getColumn(2).equalTo(_))
+        val thresholds = withResource(full)(table.filter(_))
+        withResource(thresholds) { cutoffs =>
+          if (cutoffs.getRowCount == 0) None
+          else Some(rankMask(cols.head, cols.last, cutoffs))
+        }
+      }
+    }
+  }
+
   private def filterUnsortedBatchNarrow(
       workCB: ColumnarBatch,
       sorter: GpuSorter,
@@ -464,6 +502,24 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
       val pLen = partByPositions.length
       val narrowCols = (partByPositions :+ ordPos).map(
         i => workCB.column(i).asInstanceOf[GpuColumnVector].getBase)
+      if (hashRank && partialBudget.isDefined && rankFunction == RankFunction &&
+          pLen == 1 && limit > 0 && limit <= 1024 && workCB.numRows() >= 65536 &&
+          narrowCols.head.getType == cudf.DType.STRING && narrowCols.last.getType.isDecimalType &&
+          boundOrderSpec.head.direction == Descending &&
+          boundOrderSpec.head.nullOrdering == NullsLast) {
+        hashRankMask(narrowCols) match {
+          case Some(mask) =>
+            return withResource(mask) { keep =>
+              withResource(GpuColumnVector.from(workCB)) { input =>
+                withResource(input.filter(keep)) { winners =>
+                  rowsPruned += workCB.numRows() - winners.getRowCount
+                  GpuColumnVector.from(winners, GpuColumnVector.extractTypes(workCB))
+                }
+              }
+            }
+          case None => // Use exact batch ranks when too few groups have useful cutoffs.
+        }
+      }
       val narrowOrderArgs = (0 until pLen).map(i => cudf.OrderByArg.asc(i, true)) :+
         SortUtils.getOrder(boundOrderSpec.head, pLen)
       withResource(narrowInput(narrowCols, narrowOrderArgs)) { narrowTbl =>
@@ -688,6 +744,7 @@ case class GpuWindowGroupLimitExec(
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output, allMetrics)
     val budget = if (optimizePartial) Some(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)) else None
     val sorter = partialSorter
+    val hashRank = optimizePartial && RapidsConf.ENABLE_PARTIAL_RANK_HASH.get(conf)
 
     child.executeColumnar().mapPartitions { input =>
       new GpuWindowGroupLimitingIterator(input,
@@ -699,7 +756,8 @@ case class GpuWindowGroupLimitExec(
                                          numOutputRows,
                                          budget,
                                          sorter,
-                                         rowsPruned)
+                                         rowsPruned,
+                                         hashRank)
     }
   }
 

@@ -206,6 +206,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val ENABLE_PARTIAL_RANK_HASH = conf("spark.cudf.sql.window.groupLimit.hashRank.enabled")
+      .doc("Use hash aggregates to find conservative cutoffs for unsorted partial rank " +
+        "on descending decimal values. The final window enforces the exact rank.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val ENABLE_WINDOW_GROUP_LIMIT_OPT = conf("spark.cudf.sql.window.groupLimit.opt.enabled")
       .doc("Use batchSizeBytes to bound Partial WindowGroupLimit candidates instead of " +
           "sorting the entire partition. Also skip redundant Final WindowGroupLimit operators " +

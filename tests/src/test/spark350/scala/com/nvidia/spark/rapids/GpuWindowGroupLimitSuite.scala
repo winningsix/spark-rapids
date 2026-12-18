@@ -58,11 +58,13 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
   private def checkParity(
       sql: String,
       enabled: Boolean,
-      batchSize: String = "4k"): GpuWindowGroupLimitExec = {
+      batchSize: String = "4k",
+      hashRank: Boolean = false): GpuWindowGroupLimitExec = {
     val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
       .set("spark.sql.shuffle.partitions", "2")
       .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
       .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, batchSize)
+      .set(RapidsConf.ENABLE_PARTIAL_RANK_HASH.key, hashRank.toString)
       .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
     val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
     withGpuSparkSession({ spark =>
@@ -118,6 +120,20 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
         assertResult(0L)(pruned)
       }
     }
+  }
+
+  test("Partial hash rank keeps late ties, null keys and incomplete stripes") {
+    val sql = """WITH scores AS (
+      | SELECT id, CASE WHEN id % 100000 >= 90000 THEN 'late'
+      |                 WHEN id % 2 = 0 THEN 'common' ELSE NULL END AS grp,
+      | CAST(CASE WHEN id % 100000 >= 89990 THEN 1001
+      |           WHEN id % 19 = 0 THEN NULL ELSE id % 1000 END AS DECIMAL(38,2)) AS cost
+      | FROM range(0, 200000, 1, 2))
+      |SELECT * FROM (SELECT id, grp, cost,
+      | rank() OVER (PARTITION BY grp ORDER BY cost DESC NULLS LAST) AS r FROM scores)
+      |WHERE r <= 3""".stripMargin
+    val partial = checkParity(sql, enabled = true, batchSize = "128m", hashRank = true)
+    assert(partial.metrics("rankRowsPruned").value > 100000L)
   }
 
   private val functions = Seq("row_number", "rank", "dense_rank")
