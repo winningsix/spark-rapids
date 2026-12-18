@@ -65,7 +65,7 @@ private[sql] object BroadcastKeyDomain {
   // Two distant clusters can share one prefix when the build has extreme
   // keys on both sides. Track the gap at the highest bit that varies within
   // the prefix. When that bit changes, all previous keys lie on one side.
-  private final class PrefixBounds {
+  private final class HalfBounds {
     var min = Long.MaxValue
     var max = Long.MinValue
     private var split = 0L
@@ -98,6 +98,40 @@ private[sql] object BroadcastKeyDomain {
         Seq((min, max))
       }
     }
+  }
+
+  // An additional cluster can straddle the highest differing bit and hide a
+  // large gap in either half. Keep one more split per half, without another
+  // pass over the broadcast or increasing the scan predicate budget.
+  private final class PrefixBounds {
+    private var left = new HalfBounds
+    private var right = new HalfBounds
+    private var split = 0L
+
+    def nonEmpty: Boolean = left.min <= left.max
+
+    def add(v: Long): Unit = {
+      val bit = if (nonEmpty) java.lang.Long.highestOneBit(left.min ^ v) else 0L
+      if (bit > split) {
+        // The previous halves now form one half. The old split is still
+        // its highest differing bit, so only the right endpoints are needed.
+        if (split != 0) {
+          left.add(right.min)
+          left.add(right.max)
+        }
+        split = bit
+        if (v < left.min) {
+          right = left
+          left = new HalfBounds
+        } else {
+          right = new HalfBounds
+        }
+      }
+      if ((v & split) == 0) left.add(v) else right.add(v)
+    }
+
+    def ranges: Seq[(Long, Long)] =
+      if (split == 0) left.ranges else left.ranges ++ right.ranges
   }
 
   def apply(col: ColumnVector, rows: Int): BroadcastKeyDomain = {
@@ -179,7 +213,7 @@ private[sql] object BroadcastKeyDomain {
         val bucket = bounds(offset)
         if (!bloom.mightContainLong(prefix)) {
           Nil
-        } else if (bucket.min <= bucket.max) {
+        } else if (bucket.nonEmpty) {
           bucket.ranges
         } else {
           // Keep a false positive at full width. The first and last prefixes

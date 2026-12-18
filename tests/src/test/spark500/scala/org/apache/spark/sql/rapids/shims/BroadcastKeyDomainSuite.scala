@@ -129,6 +129,18 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(domain(0L until 10000L by 2).scanRanges.isEmpty)
   }
 
+  test("multiple clusters in each half of a prefix retain their interior gaps") {
+    val far = 1L << 40
+    val edges = Seq(-far, -far + 1, far - 1, far)
+    val starts = Seq(0L, 97000L, 262144L, 360000L)
+    val keys = edges ++ starts.flatMap(k => k until k + 3000)
+    val expected = Seq((-far, -far + 1)) ++ starts.map(k => (k, k + 2999)) :+ (far - 1, far)
+    assert(domain(keys).scanRanges == expected)
+    assert(domain(new scala.util.Random(42).shuffle(keys)).scanRanges == expected)
+    assert(domain(keys.reverse.map(k => -k - 1)).scanRanges ==
+      expected.reverse.map { case (l, h) => (-h - 1, -l - 1) })
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

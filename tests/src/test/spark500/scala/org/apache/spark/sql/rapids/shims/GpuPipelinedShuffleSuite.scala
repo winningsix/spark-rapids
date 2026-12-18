@@ -577,6 +577,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true, size = 6000)
   }
 
+  test("Hybrid scan prunes a gap obscured by a third cluster in the same prefix") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1, 262144L), split = true, size = 6000)
+  }
+
   private def checkHybridPruning(
       edges: Seq[Long],
       split: Boolean = false,
