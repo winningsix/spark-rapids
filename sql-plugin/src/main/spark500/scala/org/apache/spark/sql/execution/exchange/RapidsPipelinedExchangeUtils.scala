@@ -40,8 +40,9 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
 import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
+import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 
 /**
  * Row-outputting result wrapper mirroring Spark's `PipelinedShuffleResultExec` for the
@@ -2079,6 +2080,19 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def completedBatch(
+      exchange: GpuBroadcastExchangeExec): Option[SerializeConcatHostBuffersDeserializeBatch] = {
+    try {
+      val bc = exchange.relationFuture.get(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
+      Option(bc).map(_.value).collect {
+        case s: SerializeConcatHostBuffersDeserializeBatch
+            if s.numRows >= 0 && s.numRows <= MAX_BCAST_DOMAIN_ROWS => s
+      }
+    } catch {
+      case scala.util.control.NonFatal(_) => None
+    }
+  }
+
   private def extractBroadcastKeyDomain(
       bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec,
       colOrdinal: Int,
@@ -2091,25 +2105,8 @@ object RapidsPipelinedExchangeUtils {
         case b => b
       }
       inner match {
-        case gpuBc: org.apache.spark.sql.rapids.execution.GpuBroadcastExchangeExec
-            if gpuBc.relationFuture.isDone =>
-          val serOpt = try {
-            val bc = gpuBc.relationFuture.get(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
-            if (bc == null) {
-              None
-            } else {
-              bc.value match {
-                case s: org.apache.spark.sql.rapids.execution
-                    .SerializeConcatHostBuffersDeserializeBatch
-                    if s.numRows >= 0 && s.numRows <= MAX_BCAST_DOMAIN_ROWS =>
-                  Some(s)
-                case _ => None
-              }
-            }
-          } catch {
-            case scala.util.control.NonFatal(_) => None
-          }
-          serOpt.flatMap { serBatch =>
+        case gpuBc: GpuBroadcastExchangeExec if gpuBc.relationFuture.isDone =>
+          completedBatch(gpuBc).flatMap { serBatch =>
             val bcId = gpuBc.id
             val cached = broadcastDomainCache.synchronized {
               Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
@@ -2616,7 +2613,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private def compactAggregateShuffles(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.NamedExpression
+    import org.apache.spark.sql.catalyst.expressions.{Concat, NamedExpression, Substring}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Final, Partial}
     import org.apache.spark.sql.catalyst.optimizer.BuildRight
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -2668,19 +2665,80 @@ object RapidsPipelinedExchangeUtils {
     // For a rollup below a partial rank, carry small dimension values through
     // the private aggregate shuffle at their proven width. Never use sampled
     // scan statistics here: the exact broadcast supplying the key is required.
-    def domain(node: SparkPlan, key: Attribute): Option[BroadcastKeyDomain] = node match {
+    case class Encoding(key: Attribute, encode: Expression => Expression, decode: Expression)
+
+    // For fixed-width identifiers keep only the varying middle. Verify every
+    // byte: substring indexes characters, and the grouping must remain binary.
+    def identifier(exchange: SparkPlan, index: Int, out: Attribute): Option[Encoding] = {
+      val batch = exchange match {
+        case b: GpuBroadcastExchangeExec if b.relationFuture.isDone => completedBatch(b)
+        case _ => None
+      }
+      batch.filter(_.numRows <= MAX_DENSE_DOMAIN_VALUES).flatMap { data =>
+        com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
+          val col = cb.column(index)
+          val values = (0 until cb.numRows()).filterNot(col.isNullAt)
+          val minSavings = 8
+          val maxWidth = 128
+          values.headOption.flatMap { first =>
+            val base = col.getUTF8String(first)
+            val width = base.numBytes()
+            var start = width
+            var end = 0
+            val valid = width > minSavings && width <= maxWidth && values.forall { row =>
+              val value = col.getUTF8String(row)
+              value.numBytes() == width && (0 until width).forall { i =>
+                val byte = value.getByte(i)
+                if (byte != base.getByte(i)) {
+                  start = math.min(start, i)
+                  end = math.max(end, i + 1)
+                }
+                byte >= 0
+              }
+            }
+            if (valid && end > start && width - (end - start) >= minSavings) {
+              val key = AttributeReference("_compact_" + out.name, StringType, out.nullable)()
+              val prefix = Literal(base.toString.substring(0, start))
+              val suffix = Literal(base.toString.substring(end))
+              Some(Encoding(key, e => Substring(e, Literal(start + 1), Literal(end - start)),
+                Concat(Seq(prefix, key, suffix))))
+            } else {
+              None
+            }
+          }
+        }
+      }
+    }
+
+    def encoding(node: SparkPlan, key: Attribute, out: Attribute): Option[Encoding] = node match {
       case p: ProjectExec if p.outputSet.size == p.output.size && p.projectList.exists {
           case a: Attribute => a.semanticEquals(key)
           case _ => false
-        } => domain(p.child, key)
+        } => encoding(p.child, key, out)
       case j: BroadcastHashJoinExec if j.joinType == Inner && j.buildSide == BuildRight &&
           !j.isSkewJoin && j.left.outputSet.intersect(j.right.outputSet).isEmpty =>
         if (j.left.outputSet.contains(key)) {
-          domain(j.left, key)
+          encoding(j.left, key, out)
         } else {
           val index = j.right.output.indexWhere(_.semanticEquals(key))
           unwrapMaterializedBroadcastStage(j.right).flatMap { stage =>
-            extractBroadcastKeyDomain(stage, index, LongType).map(_._2)
+            if (index < 0 || j.right.output(index).dataType != key.dataType) {
+              None
+            } else if (key.dataType == StringType) {
+              identifier(stage.plan, index, out)
+            } else {
+              extractBroadcastKeyDomain(stage, index, LongType).map(_._2).filter(d =>
+                d.nonNullCount > 0 && d.minLong >= Short.MinValue &&
+                  d.maxLong <= Short.MaxValue).map { d =>
+                val dt = if (d.minLong >= Byte.MinValue && d.maxLong <= Byte.MaxValue) {
+                  ByteType
+                } else {
+                  ShortType
+                }
+                val attr = AttributeReference("_compact_" + out.name, dt, out.nullable)()
+                Encoding(attr, e => Cast(e, dt), Cast(attr, LongType))
+              }
+            }
           }
         }
       case _ => None
@@ -2691,39 +2749,33 @@ object RapidsPipelinedExchangeUtils {
       val keys = partial.groupingExpressions
       val replacements = expand.output.zipWithIndex.flatMap { case (out, i) =>
         val values = expand.projections.map(_(i)).filterNot {
-          case Literal(null, LongType) => true
+          case Literal(null, dt) if dt == out.dataType => true
           case _ => false
         }
         values.headOption.collect {
-          case a: Attribute if a.dataType == LongType && out.dataType == LongType &&
+          case a: Attribute if a.dataType == out.dataType &&
+              (a.dataType == LongType || (a.dataType == StringType && values.size == 1)) &&
               values.forall {
                 case v: Attribute => v.semanticEquals(a)
                 case _ => false
               } && keys.exists(_.semanticEquals(out)) => a
         }.flatMap { a =>
-          domain(expand.child, a).filter(d => d.nonNullCount > 0 &&
-            d.minLong >= Short.MinValue && d.maxLong <= Short.MaxValue).map { d =>
-            val dt = if (d.minLong >= Byte.MinValue && d.maxLong <= Byte.MaxValue) {
-              ByteType
-            } else {
-              ShortType
-            }
-            out.exprId -> AttributeReference("_compact_" + out.name, dt, out.nullable)()
-          }
+          encoding(expand.child, a, out).map(out.exprId -> _)
         }
       }.toMap
-      def replace(a: NamedExpression): NamedExpression = replacements.getOrElse(a.exprId, a)
+      def replace(a: NamedExpression): NamedExpression =
+        replacements.get(a.exprId).map(_.key).getOrElse(a)
       if (replacements.isEmpty) {
         fin
       } else {
         val projections = expand.projections.map(_.zip(expand.output).map { case (e, attr) =>
-          replacements.get(attr.exprId).map { key =>
-            if (e.isInstanceOf[Literal]) Literal.create(null, key.dataType)
-            else Cast(e, key.dataType)
+          replacements.get(attr.exprId).map { code =>
+            if (e.isInstanceOf[Literal]) Literal.create(null, code.key.dataType)
+            else code.encode(e)
           }.getOrElse(e)
         })
         val input = expand.copy(projections = projections, output = expand.output.map(a =>
-          replacements.getOrElse(a.exprId, a)))
+          replacements.get(a.exprId).map(_.key).getOrElse(a)))
         val grouped = keys.map(replace)
         val next = partial.copy(groupingExpressions = grouped,
           resultExpressions = partial.resultExpressions.map(replace), child = input)
@@ -2731,8 +2783,8 @@ object RapidsPipelinedExchangeUtils {
         shuffle.copyTagsFrom(s)
         shuffle.copyPipelinedTransportStateFrom(s)
         val output = fin.resultExpressions.map { e =>
-          replacements.get(e.exprId).map { key =>
-            Alias(Cast(key, LongType), e.name)(e.exprId, e.qualifier, Some(e.metadata))
+          replacements.get(e.exprId).map { code =>
+            Alias(code.decode, e.name)(e.exprId, e.qualifier, Some(e.metadata))
           }.getOrElse(e)
         }
         fin.copy(groupingExpressions = grouped,

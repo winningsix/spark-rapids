@@ -411,18 +411,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.sql(sql).repartition(2).write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView(name)
         }
-        table("dims", """SELECT * FROM VALUES (1L, -128L, -32768L, 32768L),
-          |(2L, 127L, 32767L, -32769L), (3L, NULL, 128L, 1L),
-          |(3L, 0L, -129L, 1L) AS d(k, small, medium, wide)""".stripMargin)
+        table("dims", """SELECT * FROM VALUES (1L, -128L, -32768L, 32768L, 'headABCtail'),
+          |(2L, 127L, 32767L, -32769L, 'headZBCtail'), (3L, NULL, 128L, 1L, NULL),
+          |(3L, 0L, -129L, 1L, 'headABXtail') AS d(k, small, medium, wide, code)""".stripMargin)
         table("facts", """SELECT id % 4 AS fk, 'x' AS cat, CAST(id AS DECIMAL(7,2)) p,
           |id AS qty FROM range(32)""".stripMargin)
-        def query(): DataFrame = spark.sql(
-          """SELECT * FROM (SELECT *, rank() OVER (PARTITION BY cat ORDER BY total DESC) r
-            |FROM (SELECT /*+ BROADCAST(d) */ cat, small, medium, wide,
-            |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN dims d ON fk = k
-            |GROUP BY ROLLUP(cat,small,medium,wide))) WHERE r <= 100""".stripMargin)
+        def query(dim: String = "dims"): DataFrame = spark.sql(
+          s"""SELECT * FROM (SELECT *, rank() OVER (PARTITION BY cat ORDER BY total DESC) r
+             |FROM (SELECT /*+ BROADCAST(d) */ cat, small, medium, wide, code,
+             |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN $dim d ON fk = k
+             |GROUP BY ROLLUP(cat,small,medium,wide,code))) WHERE r <= 100""".stripMargin)
+        table("mixed", """SELECT k, small, medium, wide,
+          |IF(k = 2L, concat(code, 'x'), code) code FROM dims""".stripMargin)
         val cpu = query()
         val expected = cpu.collect().toList.sortBy(_.toString)
+        val mixedRows = query("mixed").collect().toList.sortBy(_.toString)
         assert(expected.exists(r => !r.isNullAt(3) && r.getLong(3) == -32769L))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         val gpu = query()
@@ -435,7 +438,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(keys.get("_compact_small").contains(org.apache.spark.sql.types.ByteType), plan)
         assert(keys.get("_compact_medium").contains(org.apache.spark.sql.types.ShortType), plan)
         assert(keys.get("wide").contains(LongType), plan)
+        assert(keys.get("_compact_code").contains(StringType), plan)
         assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        val mixed = query("mixed")
+        assert(mixed.collect().toList.sortBy(_.toString) == mixedRows)
+        val mixedPlan = mixed.queryExecution.executedPlan
+        assert(!mixedPlan.toString.contains("_compact_code"), mixedPlan)
+        assert(mixedPlan.toString.contains("_compact_small"), mixedPlan)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
