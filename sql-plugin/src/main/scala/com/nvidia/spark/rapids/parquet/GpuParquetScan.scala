@@ -927,7 +927,7 @@ protected case class GpuParquetFileFilterHandler(
           checkSchemaCompat(clippedSchema, readDataSchema,
             (t: Type, d: DataType) => throwTypeIncompatibleError(t, d, file.filePath.toString()),
             isCaseSensitive, readUseFieldId)
-          val clipped = GpuParquetUtils.clipBlocksToSchema(clippedSchema, blocks)
+          val clipped = GpuParquetUtils.clipScanBlocksInPlace(clippedSchema, blocks)
           (clipped, clippedSchema)
         }
       val hasDateTimeInReadSchema = DataTypeUtils.hasDateOrTimestampType(readDataSchema)

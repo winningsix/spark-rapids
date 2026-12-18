@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.shims.NullIntolerantShim
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util.TypeUtils
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, BooleanType, DataType, DoubleType, FloatType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, BooleanType, DataType, DoubleType, FloatType, IntegralType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
@@ -175,6 +175,23 @@ abstract class CudfBinaryComparison extends CudfBinaryOperator with Predicate {
   def hasFloatingPointInputs: Boolean = left.dataType == FloatType || left.dataType == DoubleType ||
     right.dataType == FloatType || right.dataType == DoubleType
 
+  // Equality only needs correction when both operands can be NaN. Widening an
+  // integer may round it but cannot produce NaN, even for a nullable input.
+  protected def fixColumnEquality(
+      result: => ColumnVector,
+      lhs: GpuColumnVector,
+      rhs: GpuColumnVector): ColumnVector = {
+    def fromInteger(e: Expression): Boolean = e match {
+      case c: GpuCast => c.child.dataType.isInstanceOf[IntegralType]
+      case _ => false
+    }
+    if (hasFloatingPointInputs && !fromInteger(left) && !fromInteger(right)) {
+      evaluateAndFixFloatingPointResult(result, lhs.getBase.isNan, rhs.getBase.isNan)
+    } else {
+      result
+    }
+  }
+
   // The NaN correction is (scalarPredicate AND columnMask) OR result. Evaluate
   // the scalar first so a false predicate needs no mask or extra GPU operations.
   protected def fixScalarComparison(
@@ -235,8 +252,7 @@ case class GpuEqualTo(left: Expression, right: Expression) extends CudfBinaryCom
   override def binaryOp: BinaryOp = BinaryOp.EQUAL
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNan,
-      rhs.getBase.isNan)
+    fixColumnEquality(super.doColumnar(lhs, rhs), lhs, rhs)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
@@ -267,8 +283,7 @@ case class GpuEqualNullSafe(left: Expression, right: Expression) extends CudfBin
   override def binaryOp: BinaryOp = BinaryOp.NULL_EQUALS
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
-    evaluateAndFixFloatingPointResult(super.doColumnar(lhs, rhs), lhs.getBase.isNan,
-      rhs.getBase.isNan)
+    fixColumnEquality(super.doColumnar(lhs, rhs), lhs, rhs)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {

@@ -72,6 +72,35 @@ object GpuParquetUtils extends Logging {
     newBlockMeta(block, columns.toSeq)
   }
 
+  // The native reader already projects the footer. Reuse its task-local blocks when
+  // clipping would keep every chunk. Relocation later builds separate metadata.
+  @scala.annotation.nowarn("msg=method getPath in class ColumnChunkMetaData is deprecated")
+  private[parquet] def clipScanBlocksInPlace(
+      readSchema: MessageType,
+      blocks: java.util.List[BlockMetaData]): Seq[BlockMetaData] = {
+    val paths = readSchema.getPaths.asScala.map(path => ColumnPath.get(path: _*)).toArray
+    def prepareBlock(block: BlockMetaData): Boolean = {
+      val columns = block.getColumns
+      var i = 0
+      var bytes = 0L
+      while (i < paths.length && i < columns.size && columns.get(i).getPath == paths(i)) {
+        bytes += columns.get(i).getTotalUncompressedSize
+        i += 1
+      }
+      val projected = i == paths.length && i == columns.size && block.getPath == null
+      if (projected) {
+        // Native projection removes chunks but leaves the original row group size.
+        block.setTotalByteSize(bytes)
+      }
+      projected
+    }
+    if (blocks.asScala.forall(prepareBlock)) {
+      blocks.asScala.toSeq
+    } else {
+      clipBlocksToSchema(readSchema, blocks)
+    }
+  }
+
   /**
    * Trim block metadata to contain only the column chunks that occur in the specified schema.
    * The column chunks that are returned are preserved verbatim

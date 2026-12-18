@@ -119,6 +119,28 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     result
   }
 
+  test("scan clipping reuses projected blocks and corrects their byte counts") {
+    val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
+    val first = column("a", 100L, 0L, 40L)
+    val second = column("b", 180L, 0L, 20L)
+    val projected = block(first)
+    val full = block(first, second)
+    val stale = block(first)
+    stale.setTotalByteSize(full.getTotalByteSize)
+    def clip(groups: BlockMetaData*): Seq[BlockMetaData] =
+      GpuParquetUtils.clipScanBlocksInPlace(schema, groups.asJava)
+
+    assert(clip(projected).head eq projected)
+    assert(clip(block(second)).head.getColumns.isEmpty)
+    clip(projected, full, stale).foreach { result =>
+      assert(result.getColumns.asScala.toSeq == Seq(first))
+      assert(result.getTotalByteSize == first.getTotalUncompressedSize)
+    }
+    assert(clip(stale).head.getTotalByteSize == first.getTotalUncompressedSize)
+    assert(full.getColumns.size == 2)
+    assert(clip(stale).head eq stale)
+  }
+
   for ((schema, selected) <- Seq(
         ("optional int32 a.b;", Seq(1)),
         ("optional group a { optional int32 b; }", Seq(0)),

@@ -649,10 +649,16 @@ object GpuCast {
         withResource(input.castTo(DType.TIMESTAMP_SECONDS)) { timestampSecs =>
           timestampSecs.castTo(GpuColumnVector.getNonNestedRapidsType(toDataType))
         }
-      case (FloatType, LongType) | (DoubleType, IntegerType | LongType) =>
-        // Float.NaN => Int is casted to a zero but float.NaN => Long returns a small negative
-        // number Double.NaN => Int | Long, returns a small negative number so Nans have to be
-        // converted to zero first
+      case (DoubleType, IntegerType) =>
+        // Legacy casts map NaN to zero. Apply the correction to the narrower result
+        // so the temporary column and the selection both use four bytes per row.
+        withResource(input.isNan) { nan =>
+          withResource(input.castTo(DType.INT32)) { ints =>
+            withResource(Scalar.fromInt(0))(zero => nan.ifElse(zero, ints))
+          }
+        }
+      case (FloatType | DoubleType, LongType) =>
+        // cuDF does not cast floating-point NaNs to long zero.
         withResource(FloatUtils.nanToZero(input)) { inputWithNansToZero =>
           inputWithNansToZero.castTo(GpuColumnVector.getNonNestedRapidsType(toDataType))
         }

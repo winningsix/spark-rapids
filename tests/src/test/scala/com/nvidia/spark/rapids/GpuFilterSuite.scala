@@ -155,6 +155,39 @@ class GpuFilterSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  test("legacy double to int casts preserve nulls and equality on round trip") {
+    val ref = GpuBoundReference(0, DoubleType, nullable = true)(ExprId(0), "d")
+    val digit = GpuCast(ref, IntegerType)()
+    val restored = GpuCast(digit, DoubleType)()
+    val values = Seq[java.lang.Double](null, Double.NaN, Double.NegativeInfinity,
+      Double.PositiveInfinity, -0.0, -2.5, 3.0, Int.MinValue.toDouble, Int.MaxValue.toDouble)
+    val input = ColumnVector.fromBoxedDoubles(values: _*)
+    val batch = closeOnExcept(GpuColumnVector.from(input, DoubleType)) { column =>
+      new ColumnarBatch(Array(column), values.size)
+    }
+    withResource(batch) { cb =>
+      withResource(digit.columnarEval(cb)) { ints =>
+        withResource(ints.copyToHost()) { host =>
+          assert(host.isNullAt(0))
+          values.indices.drop(1).foreach(i => assert(host.getInt(i) == values(i).intValue()))
+        }
+      }
+      Seq((ref, restored), (restored, ref)).foreach { case (a, b) =>
+        Seq(GpuEqualTo(a, b), GpuEqualNullSafe(a, b)).foreach { cmp =>
+          withResource(cmp.columnarEval(cb)) { mask =>
+            withResource(mask.copyToHost()) { host =>
+              if (cmp.nullable) assert(host.isNullAt(0)) else assert(host.getBoolean(0))
+              values.indices.drop(1).foreach { i =>
+                val value = values(i).doubleValue()
+                assert(host.getBoolean(i) == (value == value.toInt.toDouble))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("scalar floating comparisons agree with column comparisons in both directions") {
     val ref = GpuBoundReference(0, DoubleType, nullable = true)(ExprId(0), "d")
     val values = Seq[java.lang.Double](null, Double.NaN, Double.NegativeInfinity,
