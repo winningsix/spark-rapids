@@ -63,6 +63,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |CROSS JOIN (SELECT count(DISTINCT v) m, sum(v) s FROM fact WHERE k >= 4)""".stripMargin)
       check("""SELECT * FROM (SELECT count(*) n FROM fact WHERE k < 0)
         |CROSS JOIN (SELECT count(*) m FROM fact WHERE k > 200)""".stripMargin)
+      check("""SELECT * FROM
+        |(SELECT count(*) FILTER (WHERE v > 2) n, sum(v) FILTER (WHERE k < 3) s
+        | FROM fact WHERE k > 10) CROSS JOIN
+        |(SELECT max(k) FILTER (WHERE v IS NULL) m FROM fact WHERE k < 50)""".stripMargin)
+      check("""SELECT (SELECT count(*) FILTER (WHERE v > 2) FROM fact),
+        |(SELECT sum(k) FILTER (WHERE v > 2) FROM fact WHERE k < 10)""".stripMargin)
+      check("""SELECT (SELECT count(*) FILTER (WHERE 100 DIV k > 1) FROM fact WHERE k > 0),
+        |(SELECT sum(k) FROM fact WHERE k < 10)""".stripMargin, scans = 2)
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")

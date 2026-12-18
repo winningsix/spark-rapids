@@ -2443,6 +2443,9 @@ object RapidsPipelinedExchangeUtils {
       // Partition-dependent expressions must keep their original task layout.
       case p: ProjectExec if p.projectList.forall(_.deterministic) => p.mapChildren(resize)
       case f: FilterExec if f.condition.deterministic => f.mapChildren(resize)
+      // Grouping sets expand each input row independently of its partition.
+      case e: ExpandExec if e.projections.forall(_.forall(_.deterministic)) =>
+        e.mapChildren(resize)
       // A second grouped aggregation usually inserts its partial step between
       // the outer shuffle and the final aggregate that consumes the small stage.
       case a: HashAggregateExec if !a.isStreaming &&

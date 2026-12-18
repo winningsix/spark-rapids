@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, Equ
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
-import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SparkPlan}
+import org.apache.spark.sql.execution.{ExpandExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -91,8 +91,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val partitionFilter = FilterExec(IsNotNull(SparkPartitionID()), pipe)
       val guarded = wrap(partitionFilter)
       assert(resize(guarded).fastEquals(guarded))
-      val projected = wrap(ProjectExec(Seq(Alias(SparkPartitionID(), "pid")()), pipe))
+      val pid = Alias(SparkPartitionID(), "pid")()
+      val projected = wrap(ProjectExec(Seq(pid), pipe))
       assert(resize(projected).fastEquals(projected))
+      val expanded = wrap(ExpandExec(Seq(Seq(pid.child)), Seq(pid.toAttribute), pipe))
+      assert(resize(expanded).fastEquals(expanded))
     }
   }
 
@@ -106,23 +109,41 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkNestedShuffle("HAVING count(*) > 172", "n % 5")
   }
 
-  private def checkNestedShuffle(having: String, key: String = "n"): Unit = {
+  test("local pipelined nested aggregation coalesces below a rollup") {
+    checkNestedShuffle("HAVING count(*) > 172", "n % 5", rollup = true)
+  }
+
+  private def checkNestedShuffle(
+      having: String,
+      key: String = "n",
+      rollup: Boolean = false): Unit = {
     val conf = baseGpuConf("local[8]")
-      .set("spark.shuffle.manager.incremental",
-        "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
-      .set("spark.sql.shuffle.localPipelined.enabled", "true")
       .set("spark.sql.adaptive.enabled", "false")
       .set("spark.sql.shuffle.partitions", "3")
       .set("spark.rapids.sql.enabled", "false")
+    // The local channel manager requires known widths. Expand reports unknown
+    // partitioning, so exercise grouping sets with the GPU transport instead.
+    if (rollup) {
+      conf.set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+        .set("spark.shuffle.manager.incremental",
+          "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+        .set("spark.rapids.shuffle.mode", "UCX")
+        .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+    } else {
+      conf.set("spark.shuffle.manager.incremental",
+        "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
+        .set("spark.sql.shuffle.localPipelined.enabled", "true")
+    }
     withCustomSession(conf) { spark =>
+      val grouping = if (rollup) s"ROLLUP($key)" else key
       def query = spark.sql(
         s"""SELECT $key, count(*) FROM
           |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29 $having)
-          |GROUP BY $key""".stripMargin)
-      val expected = query.collect().sortBy(_.getLong(0))
+          |GROUP BY $grouping""".stripMargin)
+      val expected = query.collect().sortBy(_.toString)
       spark.conf.set("spark.rapids.sql.enabled", "true")
       val df = query
-      assert(df.collect().sortBy(_.getLong(0)).sameElements(expected))
+      assert(df.collect().sortBy(_.toString).sameElements(expected))
       val plan = df.queryExecution.executedPlan
       val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
       assert(widths.contains(1), plan)
@@ -202,6 +223,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.range(7).createOrReplaceTempView("other")
         def query = spark.sql(
           """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
+            |(SELECT sum(k) FILTER (WHERE v > 2) FROM facts WHERE k < 250) filtered,
             |(SELECT max(id) FROM other) unrelated,
             |(SELECT sum(v) FROM facts WHERE k > 1000) s,
             |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)

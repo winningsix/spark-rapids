@@ -67,7 +67,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case c: Cast => supported(c.child)
     case d: Divide if d.right.isInstanceOf[Literal] => supported(d.left)
     case a: AggregateExpression =>
-      a.mode == Complete && a.filter.isEmpty && supportedFunction(a)
+      a.mode == Complete && a.filter.forall(safe) && supportedFunction(a)
     case _ => false
   }
 
@@ -81,7 +81,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     })
 
   private def eligible(a: Aggregate): Boolean =
-    a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.forall(supported)
+    a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
+      a.aggregateExpressions.forall(supported)
 
   private def merge(branches: Seq[LogicalPlan]): Option[Aggregate] = {
     val aggs = branches.collect { case a: Aggregate if eligible(a) => a }
@@ -95,14 +96,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         None
       } else {
         val base = inputs.head.base
-        val aligned = aggs.zip(inputs).map { case (a, i) =>
+        val aligned = aggs.zip(inputs).flatMap { case (a, i) =>
           val mapping = AttributeMap(i.base.output.zip(base.output))
           def align(e: Expression): Expression = e.transformUp {
             case attr: Attribute => mapping(attr)
           }
           val terms = splitConjunctivePredicates(align(i.predicate))
             .filterNot(_ == Literal.TrueLiteral)
-          (terms, a.aggregateExpressions.map(align))
+          // Each supported output wraps one aggregate. Its FILTER narrows only
+          // that measure, even when several outputs share the same WHERE clause.
+          a.aggregateExpressions.map { e =>
+            val col = align(e)
+            val local = col.collect {
+              case ae: AggregateExpression => ae.filter.toSeq.flatMap(splitConjunctivePredicates)
+            }.flatten
+            (terms ++ local, col)
+          }
         }
         // Keep shared constraints (especially dimension filters) below the join.
         // Rechecking them in each aggregate would retain otherwise unused columns.
@@ -121,7 +130,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           Alias(pred, s"_branch_filter_$i")()
         }
         val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
-        val measures = AttributeSet(aligned.flatMap(_._2).flatMap(_.references))
+        val measures = AttributeSet(aligned.flatMap { case (_, col) =>
+          col.collect { case ae: AggregateExpression => ae.aggregateFunction.references }.flatten
+        })
         // Compute dimension-only masks before the join replicates each matching row.
         val maskInputs = AttributeSet(masks.flatMap(_.references))
         val values = base.output.filter(measures.contains)
@@ -136,12 +147,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             Project(values ++ masks.map(_.toAttribute), j.copy(left = build))
           case _ => Project(values ++ masks, filtered)
         }
-        val outputs = aligned.zip(predicates).flatMap { case ((_, cols), pred) =>
-          cols.map { col =>
-            col.transformUp {
-              case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
-            }.asInstanceOf[NamedExpression]
-          }
+        val outputs = aligned.zip(predicates).map { case ((_, col), pred) =>
+          col.transformUp {
+            case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
+          }.asInstanceOf[NamedExpression]
         }
         Some(Aggregate(Nil, outputs, projected))
       }
