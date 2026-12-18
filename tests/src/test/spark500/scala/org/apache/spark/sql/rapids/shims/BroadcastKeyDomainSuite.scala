@@ -37,6 +37,24 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     }
   }
 
+  test("broadcast domains fuse direct key bounds but leave fallible checks separate") {
+    import org.apache.spark.sql.catalyst.expressions._
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.canFuseWithDomain
+    import org.apache.spark.sql.types.StringType
+
+    val k = AttributeReference("k", LongType)()
+    val text = AttributeReference("text", StringType)()
+    val lower = GreaterThanOrEqual(k, Literal(Long.MinValue))
+    val upper = LessThanOrEqual(k, Literal(42L))
+    val checks = And(And(IsNotNull(k), lower), And(upper, IsNotNull(text)))
+    assert(canFuseWithDomain(checks))
+    assert(!canFuseWithDomain(Or(lower, upper)))
+    assert(!canFuseWithDomain(LessThanOrEqual(text, Literal("z"))))
+    val cast = Cast(text, LongType, evalMode = EvalMode.ANSI)
+    assert(!canFuseWithDomain(And(checks, LessThanOrEqual(cast, Literal(42L)))))
+    assert(!canFuseWithDomain(IsNotNull(cast)))
+  }
+
   test("nulls, duplicates and exact sets never imply uniqueness") {
     assert(domain(Nil).nonNullCount == 0)
     val small = domain(Seq(4, 1, 4))

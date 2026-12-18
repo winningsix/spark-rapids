@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression, GpuDecimal128Sum}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuDecimal128Sum}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -560,6 +560,8 @@ class AggHelper(
     }
   }
 
+  private lazy val multipleCounts = cudfAggregates.count(_.isInstanceOf[CudfCount]) > 1
+
   /**
    * Used to produce a group-by aggregate
    *
@@ -574,7 +576,16 @@ class AggHelper(
           .withKeysSorted(doSortAgg)
           .build()
 
+        // cuDF shares identical aggregations on the same ordinal. All null-free
+        // inputs count the same rows in every group, regardless of their values.
+        // Recheck each batch (including retry splits) before sharing a count.
+        var countOrdinal = -1
         val cudfAggsOnColumn = cudfAggregates.zip(aggOrdinals).map {
+          case (count: CudfCount, ord) if multipleCounts && !preProcessed.column(ord).hasNull =>
+            if (countOrdinal < 0) {
+              countOrdinal = ord
+            }
+            count.groupByAggregate.onColumn(countOrdinal)
           case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
         }
 

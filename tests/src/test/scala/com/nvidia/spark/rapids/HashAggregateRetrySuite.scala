@@ -26,7 +26,7 @@ import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfSum}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, CudfSum}
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 
 class HashAggregateRetrySuite
@@ -186,6 +186,34 @@ class HashAggregateRetrySuite
       // columnar batch was obtained once, but since this was not a retriable exception
       // we don't retry it
       verify(reductionBatch, times(1)).getColumnarBatch
+    }
+  }
+
+  test("grouped counts share null-free inputs only within each batch") {
+    val helper = makeGroupByAggHelper(forceMerge = false)
+    val counts = ArrayBuffer.fill[CudfAggregate](3)(new CudfCount(IntegerType))
+    when(helper.cudfAggregates).thenReturn(counts)
+    when(helper.aggOrdinals).thenReturn(ArrayBuffer(1, 2, 3))
+    when(helper.postStepDataTypes).thenReturn(ArrayBuffer.fill[DataType](4)(IntegerType))
+
+    Seq[java.lang.Integer](5, null).foreach { last =>
+      val table = new Table.TestBuilder()
+        .column(Integer.valueOf(1), 1, 1)
+        .column(Integer.valueOf(1), 2, 3)
+        .column(4L, null.asInstanceOf[java.lang.Long], 6L)
+        .column(3, 4, last)
+        .build()
+      val types = Array[DataType](IntegerType, IntegerType, LongType, IntegerType)
+      withResource(table) { t =>
+        withResource(GpuColumnVector.from(t, types)) { input =>
+          withResource(helper.performGroupByAggregation(input)) { output =>
+            val cols = GpuColumnVector.extractColumns(output)
+            val actual = cols.tail.map(c => withResource(c.copyToHost())(_.getInt(0)))
+            assert(actual.toSeq == Seq(3, 2, if (last == null) 2 else 3))
+            assert((cols(1).getBase eq cols(3).getBase) == (last != null))
+          }
+        }
+      }
     }
   }
 

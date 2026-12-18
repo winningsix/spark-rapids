@@ -2248,6 +2248,27 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A fused filter can evaluate both predicates on every input row, including
+  // rows rejected by the broadcast domain. Only accept cheap, total checks.
+  private[sql] def canFuseWithDomain(e: Expression): Boolean = e match {
+    case And(l, r) => canFuseWithDomain(l) && canFuseWithDomain(r)
+    case IsNotNull(_: Attribute) => true
+    case GreaterThanOrEqual(a: Attribute, l: Literal) =>
+      isIntegralOrDateType(a.dataType) && a.dataType == l.dataType
+    case LessThanOrEqual(a: Attribute, l: Literal) =>
+      isIntegralOrDateType(a.dataType) && a.dataType == l.dataType
+    case _ => false
+  }
+
+  // Size exchanges before combining filters. The selectivity estimate for two
+  // consecutive filters can differ from that of their combined predicate.
+  private def fuseDomainFilters(plan: SparkPlan): SparkPlan = plan.transformUp {
+    case f @ FilterExec(checks, FilterExec(domain, scan: FileSourceScanExec))
+        if scan.getTagValue(pushedBcBoundsTag).isDefined &&
+          canFuseWithDomain(domain) && canFuseWithDomain(checks) =>
+      f.copy(condition = And(domain, checks), child = scan)
+  }
+
   private def pushBroadcastKeyBoundsToScans(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Alias, Expression}
     import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
@@ -2696,7 +2717,8 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        coalesceSmallAggregateStages(sanitizeAqePreOverridePlan(reenabled, conf))
+        val sized = coalesceSmallAggregateStages(sanitizeAqePreOverridePlan(reenabled, conf))
+        fuseDomainFilters(sized)
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {
