@@ -54,31 +54,6 @@ class GpuRollupPrefixSuite extends AnyFunSuite {
     }
   }
 
-  test("a nearly unique detail sample skips only that level and retains every input") {
-    val rows = 65536
-    val repeated = Array.fill(rows)(BigInteger.ONE)
-    val ids = Array.tabulate(rows)(i => i % 4096)
-    withResource(ColumnVector.fromStrings(Array.fill(rows)("group"): _*)) { key =>
-      withResource(ColumnVector.fromInts(ids: _*)) { detail =>
-        withResource(ColumnVector.decimalFromBigInt(-2, repeated: _*)) { amount =>
-          withResource(new Table(key, detail, amount)) { table =>
-            val types = Array[DataType](StringType, IntegerType, DecimalType(20, 2))
-            withResource(GpuColumnVector.from(table, types)) { cb =>
-              assert(GpuRollupPrefix.reduce(cb, 2).isEmpty)
-              withResource(GpuRollupPrefix.reduce(cb, 1).get) { subtotal =>
-                assert(subtotal.numRows() == 1)
-                val sum = subtotal.column(2).asInstanceOf[GpuColumnVector].getBase
-                withResource(sum.getScalarElement(0)) { value =>
-                  assert(value.getBigDecimal == new java.math.BigDecimal("655.36"))
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
   test("a subtotal wider than the input decimal keeps the original rows") {
     val max = BigInteger.TEN.pow(20).subtract(BigInteger.ONE)
     withResource(batch(max, BigInteger.ONE, null, null)) { cb =>

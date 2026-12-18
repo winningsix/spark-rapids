@@ -248,65 +248,37 @@ case class GpuExpandExec(
 }
 
 private[rapids] object GpuRollupPrefix {
-  // Only sample the most detailed level. Dropping even one key can turn a nearly
-  // unique batch into a small set of groups. A biased sample may cost more shuffle
-  // bytes, but the final aggregate always combines duplicate partial buffers.
-  private def skipDetail(table: cudf.Table, keyCount: Int): Boolean = {
-    if (keyCount != table.getNumberOfColumns - 1 || table.getRowCount < 65536) {
-      return false
-    }
-    val rows = math.min(table.getRowCount / 16, 131072L).toInt
-    withResource((0 until keyCount).toArray.safeMap { i =>
-      table.getColumn(i).subVector(0, rows)
-    }) { keys =>
-      withResource(new cudf.Table(keys: _*)) { sample =>
-        sample.distinctCount() * 100 >= rows * 99
-      }
-    }
-  }
-
   // One batch has fewer than 10^10 rows. Summing at most 28 digits per input
   // therefore fits DECIMAL128, including after regrouping the same rows. Fall
   // back when a subtotal would exceed the original measure's declared precision.
   def reduce(cb: ColumnarBatch, keyCount: Int): Option[ColumnarBatch] = {
+    val measure = cb.numCols() - 1
     val types = GpuColumnVector.extractTypes(cb)
-    withResource(GpuColumnVector.from(cb)) { table =>
-      if (skipDetail(table, keyCount)) {
-        None
-      } else {
-        aggregate(table, keyCount, types)
-      }
-    }
-  }
-
-  private def aggregate(
-      table: cudf.Table,
-      keyCount: Int,
-      types: Array[org.apache.spark.sql.types.DataType]): Option[ColumnarBatch] = {
-    val measure = types.length - 1
     val opts = cudf.GroupByOptions.builder().withIgnoreNullKeys(false).build()
-    val sums = table.groupBy(opts, (0 until keyCount): _*).aggregate(
-      cudf.GroupByAggregation.sum().onColumn(measure))
-    withResource(sums) { result =>
-      val values = result.getColumn(keyCount)
-      val overflow = withResource(
-          DecimalUtil.outOfBounds(values, types.last.asInstanceOf[DecimalType])) { bad =>
-        withResource(bad.any())(flag => flag.isValid && flag.getBoolean)
-      }
-      if (overflow || result.getRowCount == table.getRowCount) {
-        None
-      } else {
-        val rows = result.getRowCount.toInt
-        val cols = types.indices.toArray.safeMap { i =>
-          if (i < keyCount || i == measure) {
-            val index = if (i == measure) keyCount else i
-            GpuColumnVector.from(result.getColumn(index).incRefCount(), types(i))
-          } else {
-            GpuColumnVector.fromNull(rows, types(i))
-          }
+    withResource(GpuColumnVector.from(cb)) { table =>
+      val sums = table.groupBy(opts, (0 until keyCount): _*).aggregate(
+        cudf.GroupByAggregation.sum().onColumn(measure))
+      withResource(sums) { result =>
+        val values = result.getColumn(keyCount)
+        val overflow = withResource(
+            DecimalUtil.outOfBounds(values, types.last.asInstanceOf[DecimalType])) { bad =>
+          withResource(bad.any())(flag => flag.isValid && flag.getBoolean)
         }
-        Some(new ColumnarBatch(cols.map(c => c: org.apache.spark.sql.vectorized.ColumnVector),
-          rows))
+        if (overflow || result.getRowCount == cb.numRows()) {
+          None
+        } else {
+          val rows = result.getRowCount.toInt
+          val cols = types.indices.toArray.safeMap { i =>
+            if (i < keyCount || i == measure) {
+              val index = if (i == measure) keyCount else i
+              GpuColumnVector.from(result.getColumn(index).incRefCount(), types(i))
+            } else {
+              GpuColumnVector.fromNull(rows, types(i))
+            }
+          }
+          Some(new ColumnarBatch(cols.map(c => c: org.apache.spark.sql.vectorized.ColumnVector),
+            rows))
+        }
       }
     }
   }
