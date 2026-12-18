@@ -649,6 +649,60 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Verified dimension lookup preserves pre-join surrogate key aggregation") {
+    import com.nvidia.spark.rapids.EliminateBijectionKeyJoinSpineRule
+
+    val dir = Files.createTempDirectory(tmpRoot, "verified-lookup")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("dim").toString
+        spark.range(8).selectExpr("id", "format_string('%04d', id) as code",
+          "if(id = 0, null, id + 1) as payload").write.parquet(path)
+        val fact = dir.resolve("fact").toString
+        spark.range(-1, 10).selectExpr("if(id = 9, null, id) as fk", "id + 2 as v")
+          .unionAll(spark.range(2).selectExpr("id", "id + 5")).write.parquet(fact)
+        def scan(p: String): LogicalRelation =
+          spark.read.parquet(p).queryExecution.analyzed.collectFirst {
+            case lr: LogicalRelation => lr
+          }.get
+        def branch(): Aggregate = {
+          val dim = scan(path)
+          val sales = scan(fact)
+          val joined = Join(sales, dim, Inner,
+            Some(EqualTo(sales.output.head, dim.output.head)), JoinHint.NONE)
+          val total = Alias(Sum(sales.output.last).toAggregateExpression(), "total")()
+          Aggregate(dim.output.tail, dim.output.tail :+ total, joined)
+        }
+        val a = branch()
+        val b = branch()
+        val original = Project(Seq(a.output(1), a.output.last, b.output.last),
+          Join(a, b, Inner, Some(EqualTo(a.output.head, b.output.head)), JoinHint.NONE))
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def evaluate(plan: LogicalPlan): DataFrame =
+          org.apache.spark.sql.classic.Dataset.ofRows(session, plan)
+        val expected = evaluate(original).collect().toList.sortBy(_.toString)
+        assert(expected.length == 8 && expected.contains(Row(null, 7L, 7L)))
+        val rewritten = EliminateBijectionKeyJoinSpineRule(original)
+        assert(rewritten.resolved && rewritten.output == original.output)
+        assert(rewritten.collect { case j: Join => j.joinType } == Seq(LeftOuter, Inner))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = evaluate(rewritten)
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val executed = df.queryExecution.executedPlan
+        assert(collect(executed) {
+          case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftOuter => j
+        }.nonEmpty, executed)
+        assert(collect(executed) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+        }.nonEmpty, executed)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("An unsampled Parquet file can contain an unmatched fact key") {
     val dir = Files.createTempDirectory(tmpRoot, "sampled-bounds")
     val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")

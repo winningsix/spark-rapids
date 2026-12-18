@@ -1715,13 +1715,19 @@ object EliminateBijectionKeyJoinSpineRule extends Rule[LogicalPlan] {
                       anchorBranch.pkRawAttr,
                       LongType))
                 }
+                // Every anchor key passed the exact non-null, dense PK range check
+                // in tryDirectSides. The dimension therefore supplies exactly one row.
+                // A left lookup prevents Spark from pushing a redundant semi-join
+                // through each grouped branch and shuffling the unaggregated facts.
                 val joinedTop = Join(
                   newSpine,
                   anchorBranch.rawDimLr,
-                  Inner,
+                  org.apache.spark.sql.catalyst.plans.LeftOuter,
                   Some(joinCond),
                   spineJoinHint)
-                val dMap = anchorBranch.outDimMap
+                val dMap = anchorBranch.outDimMap.map { case (id, attr) =>
+                  id -> attr.withNullability(true)
+                }
                 val newTopProj = topPr.projectList.map {
                   case a: Attribute if dMap.contains(a.exprId) =>
                     val target = dMap(a.exprId)
