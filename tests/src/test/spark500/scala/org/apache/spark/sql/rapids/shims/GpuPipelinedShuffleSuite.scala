@@ -269,6 +269,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       withCustomSession(conf) { spark =>
         val data = dir.resolve("data").toString
         spark.range(20000).selectExpr("id % 10 fk", "id v",
+          "cast(if(id % 5 = 0, null, id) AS INT) units",
           "cast(id % 53 AS DECIMAL(7,2)) price", "cast(id % 7 AS DECIMAL(7,2)) discount")
           .write.parquet(data)
         spark.read.parquet(data).createOrReplaceTempView("measures")
@@ -276,7 +277,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .createOrReplaceTempView("labels")
         def query = spark.sql(
           """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount),
-            |sum(v * (v - 1)), max(v + 1),
+            |sum(v * (v - 1)), max(v + 1), sum(units * v),
             |sum(CASE WHEN v > 18000 THEN v ELSE 0 END), count(if(v < 50, v, null)),
             |sum(v) FILTER (WHERE v > 19000), count(*) FILTER (WHERE v <= 100)
             |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)

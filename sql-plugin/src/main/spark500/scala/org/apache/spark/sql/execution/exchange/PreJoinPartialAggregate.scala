@@ -20,14 +20,14 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.execution.{ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.joins.HashJoin
-import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{ByteType, DecimalType, IntegerType, LongType, ShortType, StringType}
 
 /**
  * Group the probe by its narrow equi-keys before GPU conversion. Keep the original
@@ -64,6 +64,13 @@ private[sql] object PreJoinPartialAggregate {
   // and every possible result are safe on unmatched probe rows.
   private def safeMeasure(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    // Spark widens mixed integral operands before arithmetic. A widening
+    // cast is exact even in ANSI mode, but its input must also be safe.
+    case c: Cast => (c.child.dataType, c.dataType) match {
+      case (ByteType | ShortType, IntegerType) |
+           (ByteType | ShortType | IntegerType, LongType) => safeMeasure(c.child)
+      case _ => false
+    }
     // Legacy integral arithmetic wraps on overflow, so evaluating it on a
     // probe row without a dimension match cannot introduce an overflow error.
     case op: Add => safeIntegral(op)
