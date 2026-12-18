@@ -1387,17 +1387,25 @@ object GpuFilter extends ShimPredicateHelper {
 
   private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
+    def projectedMask(): Option[cudf.ColumnVector] = {
+      withResource(boundCondition.project(cb)) { filterBatch =>
+        val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+        if (allEntriesAreTrue(filterMask)) None else Some(filterMask.getBase.incRefCount())
+      }
+    }
     boundCondition.exprTiers match {
       case Seq(Seq(expr)) if passesNullChecks(expr, cb) => None
-      case _ =>
-        withResource(boundCondition.project(cb)) { filterBatch =>
-          val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
-          if (allEntriesAreTrue(filterMask)) {
-            None
-          } else {
-            Some(filterMask.getBase.incRefCount())
-          }
+      // Amortize descriptor setup over a large batch, only for single-tier predicates.
+      case Seq(Seq(expr: GpuAnd)) if cb.numRows() >= 65536 &&
+          ExactReduction.kernel.isDefined =>
+        ExactReduction.rangeMask(expr, cb) match {
+          case Some(mask) =>
+            withResource(mask) { m =>
+              if (withResource(m.all())(_.getBoolean)) None else Some(m.incRefCount())
+            }
+          case None => projectedMask()
         }
+      case _ => projectedMask()
     }
   }
 

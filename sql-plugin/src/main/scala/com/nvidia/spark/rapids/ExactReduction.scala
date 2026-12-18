@@ -32,6 +32,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
 
 private[rapids] class ExactReduction {
+  @native def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit
   @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
       output: Long, stride: Long): Int
   @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
@@ -62,6 +63,69 @@ private[rapids] object ExactReduction {
   private[rapids] val FieldsPerTerm = 6
   private val MaxTerms = 8
   private val MaxKeys = 4
+
+  // Only filter masks may map UNKNOWN to false. Keep one pair of inclusive
+  // bounds per input, and evaluate nullable keys in the same pass as the ranges.
+  private[rapids] def rangeMask(expr: Expression, cb: ColumnarBatch): Option[ColumnVector] = {
+    case class Bounds(width: Long = 0, lo: Long = Long.MinValue, hi: Long = Long.MaxValue)
+    val bounds = scala.collection.mutable.LinkedHashMap.empty[Int, Bounds]
+
+    def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean): Boolean =
+      (left, right) match {
+        case (ref: GpuBoundReference, lit: GpuLiteral) if ref.dataType == lit.dataType =>
+          def update(value: Long, width: Long): Boolean = {
+            val old = bounds.getOrElse(ref.ordinal, Bounds())
+            bounds(ref.ordinal) = Bounds(width,
+              if (lower) math.max(old.lo, value) else old.lo,
+              if (upper) math.min(old.hi, value) else old.hi)
+            true
+          }
+          (lit.dataType, lit.value) match {
+            case (LongType, v: Long) => update(v, java.lang.Long.BYTES)
+            case (IntegerType | DateType, v: Int) => update(v, Integer.BYTES)
+            case _ => false
+          }
+        case _ => false
+      }
+
+    def collect(e: Expression): Boolean = e match {
+      case GpuAnd(l, r) => collect(l) && collect(r)
+      case GpuIsNotNull(ref: GpuBoundReference) =>
+        bounds.getOrElseUpdate(ref.ordinal, Bounds())
+        true
+      case GpuGreaterThanOrEqual(l, r) => add(l, r, lower = true, upper = false)
+      case GpuLessThanOrEqual(l, r) => add(l, r, lower = false, upper = true)
+      case GpuEqualTo(l, r) => add(l, r, lower = true, upper = true)
+      case _ => false
+    }
+
+    // Match the bounded kernel arguments in ExactReduction.cu.
+    def compatible(index: Int, b: Bounds): Boolean = {
+      val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
+      col.getRowCount == cb.numRows() && (b.width == 0 ||
+        (col.getType.getSizeInBytes == b.width && col.getData != null))
+    }
+    if (cb.numRows() == 0 || !collect(expr) || bounds.size > MaxTerms ||
+        !bounds.forall { case (index, b) => compatible(index, b) }) {
+      None
+    } else {
+      kernel.filter(_ => Cuda.getComputeCapabilityMajor >= 8).map { impl =>
+        val args = bounds.iterator.flatMap { case (index, b) =>
+          val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
+          val data = if (b.width == 0) 0L else col.getData.getAddress
+          val valid = Option(col.getValid).fold(0L)(_.getAddress)
+          Iterator(data, valid, b.width, b.lo, b.hi)
+        }.toArray
+        val rows = cb.numRows()
+        closeOnExcept(DeviceMemoryBuffer.allocate(rows.toLong)) { buffer =>
+          impl.filterRanges(Cuda.DEFAULT_STREAM.getStream, rows, args, buffer.getAddress)
+          new ColumnVector(DType.BOOL8, rows, java.util.Optional.of(Long.box(0L)),
+            buffer, null, null)
+        }
+      }
+    }
+  }
+
   private lazy val factor = GpuLiteral((1L << 30).toDouble)
   private def casts(expr: Expression, e: Expression, t: DataType): Boolean = expr match {
     case c: GpuCast => c.child == e && c.dataType == t && (t == DoubleType || !c.ansiMode)

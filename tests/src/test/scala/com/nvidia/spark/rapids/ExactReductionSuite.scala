@@ -17,11 +17,57 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, HostMemoryBuffer}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.catalyst.expressions.ExprId
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThanOrEqual, GpuLessThanOrEqual, GpuOr}
+import org.apache.spark.sql.types.{IntegerType, LongType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+
 class ExactReductionSuite extends AnyFunSuite {
+  test("fused filter intersects signed ranges and rejects null rows across mask words") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, IntegerType, nullable = true)(ExprId(1), "y")
+    val n = 65539
+    val values = Array.tabulate[java.lang.Long](n) { i =>
+      if (i % 13 == 0) null else Long.box(Long.MinValue + i % 11)
+    }
+    val flags = Array.tabulate[Integer](n)(i => if (i % 7 == 0) null else Int.box(i % 3))
+    val lower = GpuGreaterThanOrEqual(x, GpuLiteral(Long.MinValue + 2))
+    val upper = GpuLessThanOrEqual(x, GpuLiteral(Long.MinValue + 7))
+    val tighter = GpuGreaterThanOrEqual(x, GpuLiteral(Long.MinValue + 4))
+    val range = GpuAnd(GpuAnd(tighter, lower), upper)
+    val condition = GpuAnd(range, GpuEqualTo(y, GpuLiteral(1)))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedLongs(values: _*)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedInts(flags: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, LongType),
+            GpuColumnVector.from(b, IntegerType)), n)
+        }
+      }
+      withResource(batch) { cb =>
+        assert(ExactReduction.rangeMask(GpuOr(lower, upper), cb).isEmpty)
+        withResource(ExactReduction.rangeMask(condition, cb).get) { mask =>
+          assert(mask.getNullCount == 0)
+          withResource(mask.copyToHost()) { host =>
+            assert(values.indices.forall { i =>
+              val keep = i % 13 != 0 && i % 7 != 0 && i % 11 >= 4 && i % 11 <= 7 && i % 3 == 1
+              host.getBoolean(i) == keep
+            })
+          }
+        }
+        val impossible = GpuAnd(GpuIsNotNull(y),
+          GpuAnd(upper, GpuGreaterThanOrEqual(x, GpuLiteral(Long.MaxValue))))
+        withResource(ExactReduction.rangeMask(impossible, cb).get) { mask =>
+          withResource(mask.any())(v => assert(!v.getBoolean))
+        }
+      }
+    }
+  }
+
   private def reduce(keys: Array[String], values: Array[Double]): Option[Array[Long]] = {
     assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
     require(keys.length == values.length)
