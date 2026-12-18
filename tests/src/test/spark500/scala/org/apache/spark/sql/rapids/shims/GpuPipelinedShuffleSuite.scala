@@ -86,6 +86,48 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(width(31 * mib, 2) == 2)
   }
 
+  test("size a pipelined aggregate after fusing broadcast bounds") {
+    import org.apache.spark.sql.catalyst.expressions.{GreaterThanOrEqual, LessThanOrEqual}
+    import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+    import org.apache.spark.sql.execution.FileSourceScanExec
+    import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+
+    val conf = new SparkConf().setMaster("local[2]").setAppName("domain-sizing")
+      .set("spark.sql.adaptive.enabled", "false").set("spark.sql.shuffle.partitions", "16")
+      .set("spark.sql.codegen.wholeStage", "false")
+    val dir = Files.createTempDirectory(tmpRoot, "domain-sizing")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("data").toString
+        spark.range(10).write.parquet(path)
+        val grouped = spark.read.parquet(path).groupBy("id").count().queryExecution.executedPlan
+        // Model a 2 GB input without writing it. With a grouped aggregate the
+        // stacked bounds estimate 28 MB, while the fused filter estimates 35 MB.
+        val source = spark.range(250000000L).queryExecution.optimizedPlan
+        val pipe = grouped.transformUp {
+          case scan: FileSourceScanExec =>
+            val key = scan.output.head
+            scan.setLogicalLink(source)
+            scan.setTagValue(RapidsPipelinedExchangeUtils.pushedBcBoundsTag,
+              Set((1, key.exprId)))
+            def bounds(high: Long) = And(GreaterThanOrEqual(key, Literal(0L)),
+              LessThanOrEqual(key, Literal(high)))
+            FilterExec(bounds(9), FilterExec(bounds(12), scan))
+          case s: ShuffleExchangeExec => s.withPipelinedShuffle
+        }
+        val plan = ShuffleExchangeExec(HashPartitioning(Seq(pipe.output.last), 16), pipe)
+        spark.conf.set("spark.sql.adaptive.enabled", "true")
+        val result = RapidsPipelinedExchangeUtils.applyPreOverridePlanRules(plan)
+        assert(result.collect { case f: FilterExec => f }.size == 1, result)
+        assert(result.collect {
+          case s: ShuffleExchangeExec if s.pipelined => s.outputPartitioning.numPartitions
+        } == Seq(16), result)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("only resize a pipelined aggregate consumer below a second exchange") {
     import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, Concat, CreateArray, Explode}
     import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning

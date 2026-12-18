@@ -2038,7 +2038,7 @@ object RapidsPipelinedExchangeUtils {
     org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch,
     Map[Int, BroadcastKeyDomain]]()
 
-  private val pushedBcBoundsTag =
+  private[sql] val pushedBcBoundsTag =
     TreeNodeTag[Set[(Int, org.apache.spark.sql.catalyst.expressions.ExprId)]](
       "rapids.aqe.pushedBroadcastBounds")
 
@@ -2460,8 +2460,6 @@ object RapidsPipelinedExchangeUtils {
     case _ => false
   }
 
-  // Size exchanges before combining filters. The selectivity estimate for two
-  // consecutive filters can differ from that of their combined predicate.
   private def fuseDomainFilters(plan: SparkPlan): SparkPlan = plan.transformUp {
     case f @ FilterExec(checks, FilterExec(domain, scan: FileSourceScanExec))
         if scan.getTagValue(pushedBcBoundsTag).isDefined &&
@@ -2917,8 +2915,11 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        val sized = coalesceSmallAggregateStages(sanitizeAqePreOverridePlan(reenabled, conf))
-        fuseDomainFilters(sized)
+        // Size intermediate aggregates using the predicate that will run. Applying
+        // selectivity separately to stacked bounds can compound the discounts
+        // below the estimator's floor and collapse a large shuffle to a few tasks.
+        val sanitized = sanitizeAqePreOverridePlan(reenabled, conf)
+        coalesceSmallAggregateStages(fuseDomainFilters(sanitized))
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {
