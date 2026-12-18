@@ -66,18 +66,29 @@ private[rapids] object ExactReduction {
 
   // Only filter masks may map UNKNOWN to false. Keep one pair of inclusive
   // bounds per input, and evaluate nullable keys in the same pass as the ranges.
-  private[rapids] def rangeMask(expr: Expression, cb: ColumnarBatch): Option[ColumnVector] = {
+  private[rapids] def rangeMask(
+      expr: Expression,
+      cb: ColumnarBatch): Option[(ColumnVector, Boolean)] = {
     case class Bounds(width: Long = 0, lo: Long = Long.MinValue, hi: Long = Long.MaxValue)
     val bounds = scala.collection.mutable.LinkedHashMap.empty[Int, Bounds]
 
-    def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean): Boolean =
+    def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean,
+        strict: Boolean = false): Boolean =
       (left, right) match {
         case (ref: GpuBoundReference, lit: GpuLiteral) if ref.dataType == lit.dataType =>
           def update(value: Long, width: Long): Boolean = {
             val old = bounds.getOrElse(ref.ordinal, Bounds())
-            bounds(ref.ordinal) = Bounds(width,
-              if (lower) math.max(old.lo, value) else old.lo,
-              if (upper) math.min(old.hi, value) else old.hi)
+            // Widen before adjusting int/date bounds. Impossible strict long
+            // bounds use an empty interval instead of wrapping at the endpoints.
+            val delta = if (strict) 1L else 0L
+            bounds(ref.ordinal) = if (strict && ((lower && value == Long.MaxValue) ||
+                (upper && value == Long.MinValue))) {
+              Bounds(width, 1L, 0L)
+            } else {
+              Bounds(width,
+                if (lower) math.max(old.lo, value + delta) else old.lo,
+                if (upper) math.min(old.hi, value - delta) else old.hi)
+            }
             true
           }
           (lit.dataType, lit.value) match {
@@ -93,6 +104,8 @@ private[rapids] object ExactReduction {
       case GpuIsNotNull(ref: GpuBoundReference) =>
         bounds.getOrElseUpdate(ref.ordinal, Bounds())
         true
+      case GpuGreaterThan(l, r) => add(l, r, lower = true, upper = false, strict = true)
+      case GpuLessThan(l, r) => add(l, r, lower = false, upper = true, strict = true)
       case GpuGreaterThanOrEqual(l, r) => add(l, r, lower = true, upper = false)
       case GpuLessThanOrEqual(l, r) => add(l, r, lower = false, upper = true)
       case GpuEqualTo(l, r) => add(l, r, lower = true, upper = true)
@@ -116,12 +129,16 @@ private[rapids] object ExactReduction {
           val valid = Option(col.getValid).fold(0L)(_.getAddress)
           Iterator(data, valid, b.width, b.lo, b.hi)
         }.toArray
+        // Every accepted conjunct rejects nulls. A null in any referenced column
+        // proves the mask cannot be all true, even if that column is not projected.
+        val rejectsNulls = bounds.keysIterator.exists(i => cb.column(i).hasNull)
         val rows = cb.numRows()
-        closeOnExcept(DeviceMemoryBuffer.allocate(rows.toLong)) { buffer =>
+        val mask = closeOnExcept(DeviceMemoryBuffer.allocate(rows.toLong)) { buffer =>
           impl.filterRanges(Cuda.DEFAULT_STREAM.getStream, rows, args, buffer.getAddress)
           new ColumnVector(DType.BOOL8, rows, java.util.Optional.of(Long.box(0L)),
             buffer, null, null)
         }
+        (mask, rejectsNulls)
       }
     }
   }

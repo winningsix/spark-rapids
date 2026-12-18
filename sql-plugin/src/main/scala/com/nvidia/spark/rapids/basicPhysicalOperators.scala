@@ -1399,7 +1399,8 @@ object GpuFilter extends ShimPredicateHelper {
       case Seq(Seq(expr: GpuAnd)) if cb.numRows() >= 65536 &&
           ExactReduction.kernel.isDefined =>
         ExactReduction.rangeMask(expr, cb) match {
-          case Some(mask) =>
+          case Some((mask, true)) => Some(mask)
+          case Some((mask, false)) =>
             withResource(mask) { m =>
               if (withResource(m.all())(_.getBoolean)) None else Some(m.incRefCount())
             }

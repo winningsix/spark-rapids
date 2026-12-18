@@ -22,12 +22,12 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThanOrEqual, GpuLessThanOrEqual, GpuOr}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
 import org.apache.spark.sql.types.{IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class ExactReductionSuite extends AnyFunSuite {
-  test("fused filter intersects signed ranges and rejects null rows across mask words") {
+  test("range selection preserves order and rejects nulls across validity words") {
     assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
     val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
     val y = GpuBoundReference(1, IntegerType, nullable = true)(ExprId(1), "y")
@@ -38,7 +38,7 @@ class ExactReductionSuite extends AnyFunSuite {
     val flags = Array.tabulate[Integer](n)(i => if (i % 7 == 0) null else Int.box(i % 3))
     val lower = GpuGreaterThanOrEqual(x, GpuLiteral(Long.MinValue + 2))
     val upper = GpuLessThanOrEqual(x, GpuLiteral(Long.MinValue + 7))
-    val tighter = GpuGreaterThanOrEqual(x, GpuLiteral(Long.MinValue + 4))
+    val tighter = GpuGreaterThan(x, GpuLiteral(Long.MinValue + 3))
     val range = GpuAnd(GpuAnd(tighter, lower), upper)
     val condition = GpuAnd(range, GpuEqualTo(y, GpuLiteral(1)))
     withRetryNoSplit[Unit] {
@@ -50,7 +50,9 @@ class ExactReductionSuite extends AnyFunSuite {
       }
       withResource(batch) { cb =>
         assert(ExactReduction.rangeMask(GpuOr(lower, upper), cb).isEmpty)
-        withResource(ExactReduction.rangeMask(condition, cb).get) { mask =>
+        val (mixed, rejectsNulls) = ExactReduction.rangeMask(condition, cb).get
+        withResource(mixed) { mask =>
+          assert(rejectsNulls)
           assert(mask.getNullCount == 0)
           withResource(mask.copyToHost()) { host =>
             assert(values.indices.forall { i =>
@@ -61,8 +63,30 @@ class ExactReductionSuite extends AnyFunSuite {
         }
         val impossible = GpuAnd(GpuIsNotNull(y),
           GpuAnd(upper, GpuGreaterThanOrEqual(x, GpuLiteral(Long.MaxValue))))
-        withResource(ExactReduction.rangeMask(impossible, cb).get) { mask =>
-          withResource(mask.any())(v => assert(!v.getBoolean))
+        Seq(impossible, GpuAnd(upper, GpuGreaterThan(x, GpuLiteral(Long.MaxValue))),
+          GpuAnd(GpuLessThan(x, GpuLiteral(Long.MinValue)), upper),
+          GpuAnd(GpuLessThan(y, GpuLiteral(Int.MinValue)), lower)).foreach { predicate =>
+          withResource(ExactReduction.rangeMask(predicate, cb).get._1) { mask =>
+            withResource(mask.any())(v => assert(!v.getBoolean))
+          }
+        }
+      }
+    }
+  }
+
+  test("strict ranges on non-null keys retain the all-pass check") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val id = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "id")
+    val all = GpuAnd(GpuGreaterThan(id, GpuLiteral(-1)), GpuLessThan(id, GpuLiteral(3)))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromInts(0, 1, 2)) { ids =>
+        new ColumnarBatch(Array(GpuColumnVector.from(ids, IntegerType)), 3)
+      }
+      withResource(batch) { cb =>
+        val (mask, rejectsNulls) = ExactReduction.rangeMask(all, cb).get
+        withResource(mask) { m =>
+          assert(!rejectsNulls)
+          withResource(m.all())(v => assert(v.getBoolean))
         }
       }
     }
