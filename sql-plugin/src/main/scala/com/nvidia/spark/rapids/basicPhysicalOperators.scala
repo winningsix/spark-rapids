@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitio
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1188,12 +1188,33 @@ object GpuFilter {
     }
   }
 
+  // Join keys often have nullable schemas even when a whole batch has no nulls.
+  // Use the actual column null counts to avoid building and reducing a boolean mask.
+  def passesNullChecks(expr: Expression, batch: ColumnarBatch): Boolean = expr match {
+    case GpuIsNotNull(ref: GpuBoundReference) => !batch.column(ref.ordinal).hasNull
+    case GpuAnd(left, right) => passesNullChecks(left, batch) && passesNullChecks(right, batch)
+    case _ => false
+  }
+
   def filterAndClose(batch: ColumnarBatch,
       boundCondition: GpuTieredProject,
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
-    if (boundCondition.areAllRetryable) {
+    // Only a single tier binds its final predicate directly to the input batch.
+    val passThrough = closeOnExcept(batch) { input =>
+      boundCondition.exprTiers match {
+        case Seq(Seq(expr)) => passesNullChecks(expr, input)
+        case _ => false
+      }
+    }
+    if (passThrough) {
+      closeOnExcept(batch) { input =>
+        numOutputBatches += 1
+        numOutputRows += input.numRows()
+        Iterator.single(input)
+      }
+    } else if (boundCondition.areAllRetryable) {
       val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
       filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches, filterTime)
     } else {

@@ -116,6 +116,17 @@ abstract class CudfBinaryPredicateWithSideEffect extends CudfBinaryOperator with
 
 case class GpuAnd(left: Expression, right: Expression) extends CudfBinaryPredicateWithSideEffect {
 
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    // TRUE AND x preserves x, including nulls. Only elide checks on bound input columns.
+    if (GpuFilter.passesNullChecks(left, batch)) {
+      right.asInstanceOf[GpuExpression].columnarEval(batch)
+    } else if (GpuFilter.passesNullChecks(right, batch)) {
+      left.asInstanceOf[GpuExpression].columnarEval(batch)
+    } else {
+      super.columnarEval(batch)
+    }
+  }
+
   override def symbol: String = "&&"
 
   override def sqlOperator: String = "AND"
