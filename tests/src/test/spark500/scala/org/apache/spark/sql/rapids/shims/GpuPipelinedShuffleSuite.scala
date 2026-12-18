@@ -104,6 +104,64 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Paired membership sums share a scan without merging duplicate or missing keys") {
+    val dir = Files.createTempDirectory(tmpRoot, "paired-sums")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("facts", """SELECT CAST(k AS BIGINT) k, CAST(d AS BIGINT) d,
+          |CAST(v AS DECIMAL(15,2)) v FROM VALUES
+          |(1, 1, 2), (1, 1, 2), (1, 2, -1), (1, 3, 5), (2, 1, 8), (2, 2, NULL),
+          |(3, 1, 10), (4, 2, 11), (5, 3, 12), (NULL, 3, 9), (6, NULL, 8),
+          |(7, 1, NULL), (7, 2, 6) AS t(k,d,v)""".stripMargin)
+        input("keys", """SELECT CAST(d AS BIGINT) d, side FROM VALUES
+          |(1,1), (1,1), (2,2), (3,1), (3,2), (3,2), (NULL,1), (NULL,2)
+          |AS t(d,side)""".stripMargin)
+        def query(rhs: String = "v"): DataFrame = spark.sql(
+          s"""SELECT l.lk, l.lv, r.rk, r.rv FROM
+             |(SELECT k AS lk, sum(v) AS lv FROM facts
+             | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
+             | GROUP BY k HAVING sum(v) IS NOT NULL) l
+             |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
+             | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
+             | GROUP BY k) r ON l.lk = r.rk""".stripMargin)
+        val expected = query().collect().sortBy(_.getLong(0)).toList
+        assert(expected.map(_.getLong(0)) == Seq(1L, 2L, 5L))
+        assert(expected(1).isNullAt(3))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query()
+        assert(df.collect().sortBy(_.getLong(0)).toList == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
+        }.size == 1, df.queryExecution.optimizedPlan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+              if a.output.exists(_.name == "_seen_sets") => a
+        }.nonEmpty, plan)
+        assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        assert(!query("v + 1").queryExecution.optimizedPlan.toString.contains("_set_mask"))
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        assert(!query().queryExecution.optimizedPlan.toString.contains("_set_mask"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Rollup decimal measures are computed once without changing grouping nulls") {
     val dir = Files.createTempDirectory(tmpRoot, "rollup")
     val conf = baseGpuConf("local[2]")

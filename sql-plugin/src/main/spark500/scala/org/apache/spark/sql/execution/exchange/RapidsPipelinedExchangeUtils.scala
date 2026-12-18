@@ -1532,6 +1532,100 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Merge a pair of grouped sums over the same fact scan, each restricted
+  // by a different small set of keys, before adding semi-join broadcast hints.
+  private def combineMembershipSums(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, EvalMode, If}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+    import org.apache.spark.sql.types.DecimalType
+
+    lazy val enabled = {
+      val conf = new RapidsConf(SQLConf.get)
+      SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf)
+    }
+    def scan(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => scan(child)
+      case Filter(cond, child) if cond.deterministic && !SubqueryExpression.hasSubquery(cond) =>
+        scan(child)
+      case r: LogicalRelation => r.relation match {
+        case fs: HadoopFsRelation => fs.fileFormat.isInstanceOf[ParquetFileFormat]
+        case _ => false
+      }
+      case _ => false
+    }
+
+    case class Branch(fact: LogicalPlan, keys: LogicalPlan, probe: Attribute, group: Attribute,
+        key: Alias, total: Alias, expr: AggregateExpression, sum: Sum)
+
+    def branch(a: Aggregate): Option[Branch] = a.child match {
+      case Project(cols, Join(fact, keys, LeftSemi, Some(EqualTo(probe: Attribute,
+          build: Attribute)), JoinHint.NONE)) if cols.forall(_.isInstanceOf[Attribute]) &&
+            fact.outputSet.contains(probe) && keys.output.size == 1 &&
+            keys.outputSet.contains(build) &&
+            probe.dataType == LongType && scan(fact) && scan(keys) =>
+        a.aggregateExpressions match {
+          case Seq(k @ Alias(g: Attribute, _), t @ Alias(e @ AggregateExpression(
+              s: Sum, Complete, false, None, _), _)) if a.groupingExpressions.size == 1 &&
+                a.groupingExpressions.head.semanticEquals(g) &&
+                g.dataType == LongType && s.child.dataType.isInstanceOf[DecimalType] &&
+                s.evalContext.evalMode == EvalMode.LEGACY && s.child.deterministic &&
+                !SubqueryExpression.hasSubquery(s.child) =>
+            Some(Branch(fact, keys, probe, g, k, t, e, s))
+          case _ => None
+        }
+      case _ => None
+    }
+
+    def merge(l: Branch, r: Branch, pred: Expression): LogicalPlan = {
+      // A lookup key may occur repeatedly or in both sets. One mask per key
+      // preserves the two independent semi joins without multiplying fact rows.
+      def tagged(keys: LogicalPlan, bit: Int): LogicalPlan =
+        Project(keys.output :+ Alias(Literal(bit), "_set_bit")(), keys)
+      val union = Union(Seq(tagged(l.keys, 1), tagged(r.keys, 2)))
+      val id = union.output.head
+      val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_set_mask")()
+      val lookup = Aggregate(Seq(id), Seq(id, mask), union)
+      val input = Join(l.fact, lookup, Inner, Some(EqualTo(l.probe, id)), JoinHint.NONE)
+      def total(b: Branch, bit: Int): Expression = {
+        val member = EqualTo(BitwiseAnd(mask.toAttribute, Literal(bit)), Literal(bit))
+        val value = l.sum.child
+        val term = If(member, value, Literal.create(null, value.dataType))
+        b.expr.copy(aggregateFunction = b.sum.copy(child = term))
+      }
+      // A null sum does not prove absence. Only the union of the matched
+      // membership bits determines whether the original inner join had a row.
+      val seen = Alias(BitOrAgg(mask.toAttribute).toAggregateExpression(), "_seen_sets")()
+      def replace(a: Alias, child: Expression): Alias =
+        Alias(child, a.name)(a.exprId, a.qualifier, Some(a.metadata))
+      val sums = Aggregate(Seq(l.group), Seq(l.key, replace(l.total, total(l, 1)),
+        replace(r.key, l.group), replace(r.total, total(r, 2)), seen), input)
+      val keep = And(EqualTo(seen.toAttribute, Literal(3)), IsNotNull(l.key.toAttribute))
+      Project(sums.output.dropRight(1), Filter(pred, Filter(keep, sums)))
+    }
+
+    plan.transformUp {
+      case j @ Join(Filter(pred, a: Aggregate), b: Aggregate, Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming &&
+            pred.deterministic && !SubqueryExpression.hasSubquery(pred) =>
+        val merged = for {
+          l <- branch(a)
+          r <- branch(b)
+          if eq.references == AttributeSet(Seq(l.key.toAttribute, r.key.toAttribute))
+          if l.fact.sameResult(r.fact) && l.fact.output.size == r.fact.output.size
+          if l.fact.outputSet.size == l.fact.output.size &&
+            r.fact.outputSet.size == r.fact.output.size
+          mapping = r.fact.output.zip(l.fact.output).map { case (x, y) => x.exprId -> y }.toMap
+          if mapping.get(r.group.exprId).exists(_.semanticEquals(l.group)) &&
+            mapping.get(r.probe.exprId).exists(_.semanticEquals(l.probe))
+          if r.sum.transformUp { case x: Attribute => mapping(x.exprId) }.semanticEquals(l.sum)
+          size = l.keys.stats.sizeInBytes + r.keys.stats.sizeInBytes
+          if size <= j.conf.autoBroadcastJoinThreshold
+        } yield merge(l, r, pred)
+        merged.getOrElse(j)
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1548,8 +1642,9 @@ object RapidsPipelinedExchangeUtils {
         plan
       }
     val semiPlan = optimizeSmallDomainSemiJoins(
-      if (folded.resolved && !folded.isStreaming) filterProbeBeforeOuterJoin(folded)
-      else folded)
+      if (folded.resolved && !folded.isStreaming) {
+        combineMembershipSums(filterProbeBeforeOuterJoin(folded))
+      } else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       constrainFactPairs(projectRollupMeasure(semiPlan))
     } else {
