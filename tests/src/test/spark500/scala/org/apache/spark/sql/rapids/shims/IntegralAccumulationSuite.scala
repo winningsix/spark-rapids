@@ -92,6 +92,9 @@ class IntegralAccumulationSuite extends AnyFunSuite {
         .createOrReplaceTempView("measures")
       val keyed = query("SELECT k, sum(v) FROM measures GROUP BY k")
       assert(IntegralAccumulation(keyed).fastEquals(keyed))
+      val joined = query("SELECT a.k, sum(a.v) FROM measures a JOIN measures b" +
+        " ON a.k = b.k GROUP BY a.k")
+      assert(!IntegralAccumulation(joined).fastEquals(joined))
       val computed = query("SELECT k, sum(v * 2D) FROM measures GROUP BY k")
       assert(!IntegralAccumulation(computed).fastEquals(computed))
       Seq(("abc", 1.0), ("abc", residual), ("abc", -1.0), ("b", 7.0))

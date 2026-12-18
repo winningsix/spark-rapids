@@ -121,12 +121,16 @@ private[sql] object IntegralAccumulation {
     case _ => false
   })
 
+  private def membershipCandidate(agg: Aggregate): Boolean =
+    agg.groupingExpressions.size == 1 && RapidsPipelinedExchangeUtils.simpleSum(agg) &&
+      !agg.child.exists(node => node.isInstanceOf[Aggregate] || node.children.size > 1)
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
     // A membership subquery is optimized before its parent. Expanding a
     // key and one direct SUM here prevents foldSelfMembership from proving
     // equivalence and can duplicate a scan and a high-cardinality shuffle.
-    case agg: Aggregate if agg.resolved && !agg.isStreaming &&
-        !(agg.groupingExpressions.size == 1 && RapidsPipelinedExchangeUtils.simpleSum(agg)) =>
+    // Sums above joins or other aggregates cannot match that scan pattern.
+    case agg: Aggregate if agg.resolved && !agg.isStreaming && !membershipCandidate(agg) =>
       agg.transformExpressionsUp {
         case a: AggregateExpression if a.mode == Complete && !a.isDistinct &&
             a.filter.isEmpty && a.getTagValue(fallback).isEmpty =>

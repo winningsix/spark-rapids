@@ -108,8 +108,8 @@ Use the same settings for every query in a comparison.
   group and preserves Spark's behavior for empty groups and singletons.
 
 The rewrite skips filtered and distinct aggregates. It also preserves a
-single grouping key paired with a direct sum of one column so that a
-matching membership subquery can share the aggregation. It retains the original
+single grouping key paired with a direct sum over a single input scan.
+This lets a membership subquery share the aggregation. It retains the original
 aggregate for groups that fail the checks, which costs extra work. Inspect
 the final plan for the additional sums and counts. Compare the raw results
 across partition counts. A different floating-point reduction order can
