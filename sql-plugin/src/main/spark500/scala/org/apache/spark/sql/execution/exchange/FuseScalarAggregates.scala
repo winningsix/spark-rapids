@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.IntegralType
+import org.apache.spark.sql.types.{BooleanType, IntegralType}
 
 /** Share one scan and one global aggregation across differently filtered scalar branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -97,6 +97,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def supportedFunction(a: AggregateExpression): Boolean =
     a.aggregateFunction.children.forall {
       case _: Literal | _: Attribute | UnscaledValue(_: Attribute) => true
+      // Boolean aggregates can evaluate their predicate on other branches'
+      // rows. Apply the same non-throwing checks as for branch filters.
+      case predicate if predicate.dataType == BooleanType => safe(predicate)
       case _ => false
     } && (a.aggregateFunction match {
       case _: Count | _: Sum | _: Min | _: Max | _: Average => true

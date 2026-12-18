@@ -106,6 +106,11 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(SELECT bit_xor(v) FROM fact WHERE k > 100)""".stripMargin)
       check("""SELECT (SELECT bit_or(10 DIV k) FROM fact WHERE k > 0),
         |(SELECT bit_xor(k) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT bool_and(v > 1) FROM fact WHERE k < 20),
+        |(SELECT bool_or(v < 3) FILTER (WHERE k > 2) FROM fact WHERE k < 50),
+        |(SELECT bool_or(v IS NULL) FROM fact WHERE k > 100)""".stripMargin)
+      check("""SELECT (SELECT bool_and(10 DIV k > 0) FROM fact WHERE k > 0),
+        |(SELECT bool_or(v > 5) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
