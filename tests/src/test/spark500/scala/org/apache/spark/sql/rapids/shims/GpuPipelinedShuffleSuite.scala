@@ -618,6 +618,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Parallel Parquet key verification checks both halves across file boundaries") {
+    val dir = Files.createTempDirectory(tmpRoot, "unique-keys")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("keys").toString
+        // The duplicate in the last file repeats the very first row. Other columns
+        // vary only one half of a key and force collisions in the open-addressed table.
+        spark.range(0, 32768, 1, 8).selectExpr(
+          "format_string('%016x', id) as suffix",
+          "format_string('%08x00000000', id) as prefix",
+          "format_string('%016x', id % 32767) as repeated",
+          "if(id = 0, 'x', format_string('%016x', id)) as mixed",
+          "if(id = 0, null, format_string('%016x', id)) as missing").write.parquet(path)
+        val fs = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case lr: LogicalRelation => lr.relation.asInstanceOf[HadoopFsRelation]
+        }.get
+        assert(fs.location.inputFiles.length == 8)
+        def unique(column: String): Boolean =
+          ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, column)
+        assert(unique("suffix"))
+        assert(unique("prefix"))
+        assert(!unique("repeated"))
+        assert(!unique("mixed"))
+        assert(!unique("missing"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("An unsampled Parquet file can contain an unmatched fact key") {
     val dir = Files.createTempDirectory(tmpRoot, "sampled-bounds")
     val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")

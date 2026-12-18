@@ -210,7 +210,7 @@ object ParquetFooterStatsRule extends Logging {
           }
         }
 
-        val entries = pathsQueue.asScala.toSeq
+        val entries = pathsQueue.asScala.toArray
         val totalRows = entries.map(_._2).sum
         if (!okFooters.get() || totalRows <= 0L || totalRows > MAX_STRING_UNIQUE_ROWS) {
           false
@@ -218,49 +218,40 @@ object ParquetFooterStatsRule extends Logging {
           val rawCap = java.lang.Integer.highestOneBit((totalRows * 2L).toInt) << 1
           val cap = math.max(1024, rawCap)
           val mask = cap - 1
-          val keysHi = new Array[Long](cap)
-          val keysLo = new Array[Long](cap)
-          val used = new java.util.BitSet(cap)
-          val tableLock = new AnyRef
+          // Each file owns a disjoint slice. Publish the initialized pair by CAS on
+          // its one-based row index. A losing writer must compare against the winner
+          // before probing the next slot, even when both files contain the same key.
+          val offsets = entries.scanLeft(0)((start, file) => start + file._2.toInt)
+          val keysHi = new Array[Long](totalRows.toInt)
+          val keysLo = new Array[Long](totalRows.toInt)
+          val slots = new java.util.concurrent.atomic.AtomicIntegerArray(cap)
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
-          val insertedTotal = new java.util.concurrent.atomic.AtomicLong(0L)
 
-          pathsQueue.parallelStream().forEach { entry =>
-            val path = entry._1
+          java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
+            val path = entries(file)._1
             if (validData.get()) {
-              val localPairs = new Array[Long](8192)
-              var localCount = 0
-              def flushLocal(): Unit = {
-                if (localCount > 0 && validData.get()) {
-                  tableLock.synchronized {
-                    var idx = 0
-                    while (idx < localCount && validData.get()) {
-                      val hi = localPairs(idx * 2)
-                      val lo = localPairs(idx * 2 + 1)
-                      var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
-                      mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
-                      var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
-                      var done = false
-                      while (!done) {
-                        if (!used.get(slot)) {
-                          used.set(slot)
-                          keysHi(slot) = hi
-                          keysLo(slot) = lo
-                          insertedTotal.incrementAndGet()
-                          done = true
-                        } else if (keysHi(slot) == hi && keysLo(slot) == lo) {
-                          validData.set(false)
-                          done = true
-                        } else {
-                          slot = (slot + 1) & mask
-                        }
-                      }
-                      idx += 1
-                    }
-                  }
-                  localCount = 0
+              var row = offsets(file)
+              val end = offsets(file + 1)
+              def insert(hi: Long, lo: Long): Unit = {
+                if (row >= end) {
+                  validData.set(false)
+                  return
                 }
+                keysHi(row) = hi
+                keysLo(row) = lo
+                var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
+                mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
+                var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
+                while (!slots.compareAndSet(slot, 0, row + 1)) {
+                  val other = slots.get(slot) - 1
+                  if (keysHi(other) == hi && keysLo(other) == lo) {
+                    validData.set(false)
+                    return
+                  }
+                  slot = (slot + 1) & mask
+                }
+                row += 1
               }
 
               val inFile = HadoopInputFile.fromPath(path, hadoopConf)
@@ -312,10 +303,7 @@ object ParquetFooterStatsRule extends Logging {
                                 lo = (lo << 8) | (bytes(bi) & 0xffL)
                                 bi += 1
                               }
-                              localPairs(localCount * 2) = hi
-                              localPairs(localCount * 2 + 1) = lo
-                              localCount += 1
-                              if (localCount == 4096) flushLocal()
+                              insert(hi, lo)
                             }
                           }
                         }
@@ -334,12 +322,12 @@ object ParquetFooterStatsRule extends Logging {
                       if (bad) validData.set(false)
                       pages = if (validData.get()) reader.readNextRowGroup() else null
                     }
-                    flushLocal()
+                    if (row != end) validData.set(false)
                 }
               }
             }
           }
-          validData.get() && insertedTotal.get() == totalRows
+          validData.get()
         }
       } catch {
         case NonFatal(_) => false
