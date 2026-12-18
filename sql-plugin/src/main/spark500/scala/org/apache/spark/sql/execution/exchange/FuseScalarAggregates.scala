@@ -1,0 +1,288 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.execution.exchange
+
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
+import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.types.{BooleanType, IntegralType}
+
+/** Share one scan and one global aggregation across differently filtered scalar branches. */
+private[sql] object FuseScalarAggregates extends PredicateHelper {
+  private case class Input(base: LogicalPlan, predicate: Expression)
+
+  // Catalyst can replace a literal IN list with InSet before the fusion rule.
+  // Only share direct integral lookups, never evaluate list expressions on extra rows.
+  private def membership(e: Expression): Option[Attribute] = e match {
+    // NOT IN preserves unknown for null keys only with a nonempty list.
+    // Keep the predicate intact, including null elements, in the branch mask.
+    case Not(child) => membership(child)
+    case In(a: Attribute, list) if a.dataType.isInstanceOf[IntegralType] &&
+        list.nonEmpty && list.forall(_.isInstanceOf[Literal]) => Some(a)
+    case InSet(a: Attribute, set) if a.dataType.isInstanceOf[IntegralType] && set.nonEmpty =>
+      Some(a)
+    case _ => None
+  }
+
+  // Moving a predicate out of a scan can expose it to additional rows. In particular
+  // casts, UDFs and arithmetic can throw, or depend on evaluation order.
+  private def safe(e: Expression): Boolean = e match {
+    case _: Attribute | _: Literal => true
+    // COALESCE may select a null key through its default. Keep it in the
+    // branch mask and out of simplifyScan's null-rejecting comparisons.
+    case Coalesce(values) => values.forall(safe)
+    // Integral LEAST and GREATEST also skip null operands. Their other
+    // arguments can select a row even when the input column is null.
+    case _: Least | _: Greatest if e.dataType.isInstanceOf[IntegralType] =>
+      e.children.forall(safe)
+    // SQL <> is represented as NOT over equality. Do not unwrap a
+    // negated conjunction, which may select null keys.
+    case Not(eq: EqualTo) => safe(eq)
+    case _: And | _: Or | _: IsNotNull | _: IsNull | _: BinaryComparison =>
+      e.children.forall(safe)
+    case _ => membership(e).isDefined
+  }
+
+  private def input(plan: LogicalPlan): Option[Input] = plan match {
+    case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
+        l.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
+      Some(Input(l, Literal.TrueLiteral))
+    case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => input(child)
+    case Filter(cond, child) if safe(cond) =>
+      input(child).map(i => i.copy(predicate = And(i.predicate, cond)))
+    case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) if safe(cond) =>
+      for {
+        l <- input(left)
+        r <- input(right)
+        if l.base.outputSet.intersect(r.base.outputSet).isEmpty
+      } yield Input(j.copy(left = l.base, right = r.base), And(l.predicate, r.predicate))
+    case _ => None
+  }
+
+  private def supported(e: Expression): Boolean = e match {
+    case Alias(child, _) => supported(child)
+    // Decimal optimization can already have run inside a scalar subquery.
+    case c: Cast => supported(c.child)
+    case d: Divide if d.right.isInstanceOf[Literal] => supported(d.left)
+    case a: AggregateExpression =>
+      a.mode == Complete && a.filter.forall(safe) && supportedFunction(a)
+    case _ => false
+  }
+
+  private def supportedFunction(a: AggregateExpression): Boolean =
+    a.aggregateFunction.children.forall {
+      case _: Literal | _: Attribute | UnscaledValue(_: Attribute) => true
+      // Boolean aggregates can evaluate their predicate on other branches'
+      // rows. Apply the same non-throwing checks as for branch filters.
+      case predicate if predicate.dataType == BooleanType => safe(predicate)
+      case _ => false
+    } && (a.aggregateFunction match {
+      case _: Count | _: Sum | _: Min | _: Max | _: Average => true
+      case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => true
+      case _ => false
+    })
+
+  private def eligible(a: Aggregate): Boolean =
+    a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
+      a.aggregateExpressions.forall(supported)
+
+  private def merge(branches: Seq[LogicalPlan]): Option[Aggregate] = {
+    val aggs = branches.collect { case a: Aggregate if eligible(a) => a }
+    if (aggs.length < 2 || aggs.length != branches.length) {
+      None
+    } else {
+      val inputs = aggs.flatMap(a => input(a.child))
+      val outputs = aggs.flatMap(_.output)
+      if (inputs.size != aggs.size || outputs.map(_.exprId).distinct.size != outputs.size ||
+          !inputs.tail.forall(_.base.sameResult(inputs.head.base))) {
+        None
+      } else {
+        val base = inputs.head.base
+        val aligned = aggs.zip(inputs).flatMap { case (a, i) =>
+          val mapping = AttributeMap(i.base.output.zip(base.output))
+          def align(e: Expression): Expression = e.transformUp {
+            case attr: Attribute => mapping(attr)
+          }
+          val terms = splitConjunctivePredicates(align(i.predicate))
+            .filterNot(_ == Literal.TrueLiteral)
+          // Each supported output wraps one aggregate. Its FILTER narrows only
+          // that measure, even when several outputs share the same WHERE clause.
+          a.aggregateExpressions.map { e =>
+            val col = align(e)
+            val local = col.collect {
+              case ae: AggregateExpression => ae.filter.toSeq.flatMap(splitConjunctivePredicates)
+            }.flatten
+            (terms ++ local, col)
+          }
+        }
+        // Keep shared constraints (especially dimension filters) below the join.
+        // Rechecking them in each aggregate would retain otherwise unused columns.
+        val common = aligned.map(_._1.toSet).reduce(_ intersect _)
+        val predicates = aligned.map(_._1.filterNot(common).reduceLeftOption(And))
+        val any = if (predicates.forall(_.isDefined)) {
+          predicates.flatten.distinct.reduceLeftOption(Or)
+        } else None
+        val required = aligned.head._1.filter(common) ++ any
+        val filtered = required.reduceLeftOption(And).map { condition =>
+          PushDownPredicates(BooleanSimplification(Filter(condition, base)))
+        }.getOrElse(base)
+        // Project each mask once before distinct aggregation expands the rows.
+        // Only measure columns and these booleans need to survive the projection.
+        val masks = predicates.flatten.distinct.zipWithIndex.map { case (pred, i) =>
+          Alias(pred, s"_branch_filter_$i")()
+        }
+        val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
+        val measures = AttributeSet(aligned.flatMap { case (_, col) =>
+          col.collect { case ae: AggregateExpression => ae.aggregateFunction.references }.flatten
+        })
+        // Compute dimension-only masks before the join replicates each matching row.
+        val maskInputs = AttributeSet(masks.flatMap(_.references))
+        val values = base.output.filter(measures.contains)
+        val projected = filtered match {
+          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.right.outputSet) &&
+              j.right.stats.sizeInBytes < j.left.stats.sizeInBytes =>
+            val build = Project(j.right.output ++ masks, j.right)
+            Project(values ++ masks.map(_.toAttribute), j.copy(right = build))
+          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.left.outputSet) &&
+              j.left.stats.sizeInBytes < j.right.stats.sizeInBytes =>
+            val build = Project(j.left.output ++ masks, j.left)
+            Project(values ++ masks.map(_.toAttribute), j.copy(left = build))
+          case _ => Project(values ++ masks, filtered)
+        }
+        val outputs = aligned.zip(predicates).map { case ((_, col), pred) =>
+          col.transformUp {
+            case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
+          }.asInstanceOf[NamedExpression]
+        }
+        Some(Aggregate(Nil, outputs, projected))
+      }
+    }
+  }
+
+  private def branches(plan: LogicalPlan): Seq[LogicalPlan] = plan match {
+    case Join(l, r, Inner | Cross, None, JoinHint.NONE) => branches(l) ++ branches(r)
+    case _ => Seq(plan)
+  }
+
+  // A filtered global aggregate already ignores every row outside the union of
+  // its masks. For a single numeric column, keep the union in Parquet dataFilters
+  // but avoid a redundant GPU filter and gather before computing the masks.
+  def simplifyScan(plan: SparkPlan): SparkPlan = {
+    def comparison(e: Expression, key: Attribute): Boolean = e match {
+      // Both sides must reject null keys even after removing IS NOT NULL guards.
+      case And(l, r) => comparison(l, key) && comparison(r, key)
+      case Or(l, r) => comparison(l, key) && comparison(r, key)
+      case Not(eq: EqualTo) => comparison(eq, key)
+      case c: BinaryComparison if c.nullIntolerant =>
+        c.left.semanticEquals(key) && c.right.isInstanceOf[Literal]
+      case _ => membership(e).exists(_.semanticEquals(key))
+    }
+
+    plan.transformUp {
+      case a: HashAggregateExec if !a.isStreaming && a.groupingExpressions.isEmpty &&
+          a.aggregateExpressions.size > 1 && a.aggregateExpressions.forall { ae =>
+            ae.mode == Partial && !ae.isDistinct && ae.filter.isDefined &&
+              supportedFunction(ae)
+          } =>
+        a.child match {
+          case p @ ProjectExec(cols, FilterExec(cond, scan: FileSourceScanExec))
+              if scan.output.size == 1 && scan.output.head.dataType.isInstanceOf[IntegralType] &&
+                scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
+            val key = scan.output.head
+            // Catalyst may factor IS NOT NULL across some branches but not
+            // others. Compare on non-null keys only. The supported comparisons
+            // and literal membership tests cannot select a null key.
+            // Never strip a check inside NOT. Negating a guarded membership
+            // test can select null keys even when plain NOT IN cannot.
+            def onNonNull(e: Expression): Expression = e match {
+              case And(IsNotNull(k), value) if k.semanticEquals(key) => onNonNull(value)
+              case And(value, IsNotNull(k)) if k.semanticEquals(key) => onNonNull(value)
+              case And(l, r) => And(onNonNull(l), onNonNull(r))
+              case Or(l, r) => Or(onNonNull(l), onNonNull(r))
+              case _ => e
+            }
+            val masks = cols.collect {
+              case m: Alias => m.exprId -> onNonNull(m.child)
+            }.filter { case (_, mask) => comparison(mask, key) }.toMap
+            val filters = a.aggregateExpressions.flatMap(_.filter.collect {
+              case attr: Attribute if masks.contains(attr.exprId) => masks(attr.exprId)
+            })
+            val union = filters.distinct.reduceLeftOption(Or)
+            if (filters.size == a.aggregateExpressions.size &&
+                cols.forall(c => c.semanticEquals(key) || masks.contains(c.exprId)) &&
+                union.exists(onNonNull(cond).semanticEquals)) {
+              // The filter may have marked the input non-nullable.
+              val project = p.withNewChildren(Seq(scan)).transformExpressionsUp {
+                case attr: Attribute if attr.semanticEquals(key) => key
+              }
+              val rebound = AttributeMap(p.output.zip(project.output))
+              a.withNewChildren(Seq(project)).transformExpressionsUp {
+                case attr: Attribute if rebound.contains(attr) => rebound(attr)
+              }
+            } else a
+          case _ => a
+        }
+    }
+  }
+
+  def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
+      merge(branches(j)).getOrElse(j)
+    case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
+        cols.forall(_.deterministic) =>
+      val subs = cols.flatMap(_.collect {
+        case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
+            s.plan.output.size == 1 => s
+      }).distinctBy(_.exprId)
+      // An unrelated scalar (or an unsupported aggregate) must not prevent
+      // sharing other scans. Group by the same canonical input used by sameResult.
+      val groups = subs.flatMap { sub =>
+        sub.plan match {
+          case a: Aggregate if eligible(a) => input(a.child).map(_.base.canonicalized -> sub)
+          case _ => None
+        }
+      }.groupMap(_._1)(_._2).values.filter(_.size > 1).toSeq.sortBy(_.head.exprId.id)
+      val (source, replacements) = groups.foldLeft((child, Map.empty[ExprId, Attribute])) {
+        case ((current, attrs), group) =>
+          merge(group.map(_.plan)) match {
+            case Some(agg) if agg.outputSet.intersect(current.outputSet).isEmpty =>
+              val joined = current match {
+                case _: OneRowRelation => agg
+                case _ => Join(current, agg, Cross, None, JoinHint.NONE)
+              }
+              (joined, attrs ++ group.map(_.exprId).zip(agg.output))
+            case _ => (current, attrs)
+          }
+      }
+      if (replacements.isEmpty) p else {
+        p.copy(child = source).transformExpressionsUp {
+          case s: ScalarSubquery if replacements.contains(s.exprId) => replacements(s.exprId)
+        }
+      }
+  }
+}

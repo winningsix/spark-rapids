@@ -1595,7 +1595,12 @@ object RapidsPipelinedExchangeUtils {
       if (folded.resolved && !folded.isStreaming) filterProbeBeforeOuterJoin(folded)
       else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
-      constrainFactPairs(projectRollupMeasure(semiPlan))
+      val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
+      if (new RapidsConf(SQLConf.get).isSqlEnabled) {
+        FuseScalarAggregates(constrained)
+      } else {
+        constrained
+      }
     } else {
       semiPlan
     }
@@ -1848,38 +1853,7 @@ object RapidsPipelinedExchangeUtils {
   }
   private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(32L * 1024L * 1024L)
   private val MAX_BCAST_DOMAIN_ROWS: Int = 262144
-  private val MAX_EXACT_IN_VALUES: Int = 32
-  private val MAX_DENSE_DOMAIN_VALUES: Int = 4096
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
-
-  private final case class BroadcastKeyDomain(
-      nonNullCount: Int,
-      minLong: Long,
-      maxLong: Long,
-      exactSmallValues: Option[Seq[Long]],
-      isDenseRange: Boolean = false,
-      runs: Seq[(Long, Long)] = Nil) {
-    def unique: Boolean = if (isDenseRange) {
-      maxLong - minLong == nonNullCount.toLong - 1L
-    } else {
-      exactSmallValues.exists(_.size == nonNullCount) ||
-        (runs.nonEmpty && runs.map { case (lo, hi) => hi - lo + 1L }.sum == nonNullCount)
-    }
-
-    // The scan and the proof for join removal must use the same exact predicate.
-    def sparsePredicate(key: Attribute): Option[Expression] = {
-      import org.apache.spark.sql.catalyst.expressions.{In, Or}
-      def lit(v: Long): Literal = toIntegralOrDateLiteral(v, key.dataType)
-      if (runs.nonEmpty) {
-        Some(runs.map[Expression] {
-          case (lo, hi) if lo == hi => EqualTo(key, lit(lo))
-          case (lo, hi) => And(GreaterThanOrEqual(key, lit(lo)), LessThanOrEqual(key, lit(hi)))
-        }.reduceLeft(Or))
-      } else {
-        exactSmallValues.filter(_.nonEmpty).map(values => In(key, values.map(lit)))
-      }
-    }
-  }
 
   // Bound the cost of evaluating disjoint intervals on every probe row. Only
   // consecutive values can share an interval. Never bridge a missing key.
@@ -2012,7 +1986,7 @@ object RapidsPipelinedExchangeUtils {
     case _ => false
   }
 
-  private def toIntegralOrDateLiteral(
+  private[exchange] def toIntegralOrDateLiteral(
       v: Long,
       dt: org.apache.spark.sql.types.DataType)
     : org.apache.spark.sql.catalyst.expressions.Literal = {
@@ -2098,6 +2072,47 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  def prepareBroadcastKeyDomains(
+      mode: org.apache.spark.sql.catalyst.plans.physical.BroadcastMode,
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch)
+      : Unit = {
+    import org.apache.spark.sql.catalyst.expressions.BoundReference
+    import org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode
+
+    mode match {
+      case HashedRelationBroadcastMode(keys, false) if batch.numRows <= MAX_BCAST_DOMAIN_ROWS =>
+        // Spark may pack several keys into one expression. Only a direct column
+        // identifies the same key that the adaptive join can push to a scan.
+        val ordinals = keys.collect {
+          case b: BoundReference if isIntegralOrDateType(b.dataType) => b.ordinal
+          case Cast(b: BoundReference, LongType, _, _) if isIntegralOrDateType(b.dataType) =>
+            b.ordinal
+        }.distinct
+        if (ordinals.nonEmpty) cacheDomains(batch, ordinals)
+      case _ =>
+    }
+  }
+
+  private def cacheDomains(
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch,
+      ordinals: Seq[Int]): Map[Int, BroadcastKeyDomain] = {
+    try {
+      val computed = com.nvidia.spark.rapids.Arm.withResource(batch.hostBatch) { cb =>
+        ordinals.filter(i => i >= 0 && i < cb.numCols()).map { i =>
+          i -> BroadcastKeyDomain(cb.column(i), cb.numRows())
+        }.toMap
+      }
+      broadcastDomainCache.synchronized {
+        val previous = Option(broadcastDomainCache.get(batch)).getOrElse(Map.empty)
+        broadcastDomainCache.put(batch, previous ++ computed)
+      }
+      computed
+    } catch {
+      // Pruning is optional. A failed host decode must not fail the broadcast.
+      case scala.util.control.NonFatal(_) => Map.empty
+    }
+  }
+
   private def extractBroadcastKeyDomain(
       bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec,
       colOrdinal: Int,
@@ -2133,72 +2148,8 @@ object RapidsPipelinedExchangeUtils {
             val cached = broadcastDomainCache.synchronized {
               Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
             }
-            if (cached.isDefined) {
-              cached.map(bcId -> _)
-            } else {
-              try {
-                val computed = com.nvidia.spark.rapids.Arm.withResource(serBatch.hostBatch) { cb =>
-                  val rows = cb.numRows()
-                  if (rows == 0 || cb.numCols() <= colOrdinal) {
-                    BroadcastKeyDomain(0, 0L, -1L, Some(Nil))
-                  } else {
-                    val col = cb.column(colOrdinal)
-                    var lo = Long.MaxValue
-                    var hi = Long.MinValue
-                    var nonNull = 0
-                    val smallSet = new mutable.HashSet[Long]()
-                    var keepSmall = true
-                    var i = 0
-                    while (i < rows) {
-                      if (!col.isNullAt(i)) {
-                        val v: Long = dt match {
-                          case org.apache.spark.sql.types.ByteType => col.getByte(i).toLong
-                          case org.apache.spark.sql.types.ShortType => col.getShort(i).toLong
-                          case org.apache.spark.sql.types.IntegerType |
-                               org.apache.spark.sql.types.DateType => col.getInt(i).toLong
-                          case _ => col.getLong(i)
-                        }
-                        nonNull += 1
-                        if (v < lo) lo = v
-                        if (v > hi) hi = v
-                        if (keepSmall) {
-                          smallSet.add(v)
-                          if (smallSet.size > MAX_DENSE_DOMAIN_VALUES) {
-                            keepSmall = false
-                            smallSet.clear()
-                          }
-                        }
-                      }
-                      i += 1
-                    }
-                    val exactSeq = if (nonNull == 0) {
-                      Some(Nil)
-                    } else if (keepSmall && smallSet.size <= MAX_EXACT_IN_VALUES) {
-                      Some(smallSet.toSeq.sorted)
-                    } else {
-                      None
-                    }
-                    val dense = nonNull > 0 &&
-                      keepSmall &&
-                      hi >= lo &&
-                      (hi - lo + 1L) == smallSet.size.toLong
-                    val runs = if (keepSmall && !dense && exactSeq.isEmpty) {
-                      compactBroadcastRuns(smallSet.toSeq)
-                    } else {
-                      Nil
-                    }
-                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, dense, runs)
-                  }
-                }
-                broadcastDomainCache.synchronized {
-                  val previous = Option(broadcastDomainCache.get(serBatch)).getOrElse(Map.empty)
-                  broadcastDomainCache.put(serBatch, previous.updated(colOrdinal, computed))
-                }
-                Some((bcId, computed))
-              } catch {
-                case scala.util.control.NonFatal(_) => None
-              }
-            }
+            cached.orElse(cacheDomains(serBatch, Seq(colOrdinal)).get(colOrdinal))
+              .map(bcId -> _)
           }
         case _ => None
       }
@@ -2241,7 +2192,7 @@ object RapidsPipelinedExchangeUtils {
       // Reuse the exact keys collected while reading the materialized broadcast.
       // Keep just the cheap range comparisons in the row-level GPU predicate.
       val scanPreds = domain.exactSmallValues match {
-        case Some(values) if values.nonEmpty && values.size <= MAX_EXACT_IN_VALUES &&
+        case Some(values) if values.nonEmpty &&
             RapidsConf.ENABLE_BROADCAST_PARQUET_IN.get(scan.conf) &&
             scan.relation.fileFormat.isInstanceOf[
               org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat] =>
@@ -2253,7 +2204,7 @@ object RapidsPipelinedExchangeUtils {
       val intervals = domain.sparsePredicate(attr).toList
       (intervals, intervals)
     } else {
-      val admitRange = scan.relation match {
+      val admitRange = domain.scanRanges.isEmpty && (scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
           lookupParquetColLongBounds(fs, attr.name)
             .exists { case (cLo, cHi) =>
@@ -2270,7 +2221,7 @@ object RapidsPipelinedExchangeUtils {
               }
             }
         case _ => false
-      }
+      })
       val rangePreds = if (admitRange) {
         Seq(
           GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
@@ -2278,8 +2229,16 @@ object RapidsPipelinedExchangeUtils {
       } else {
         Nil
       }
-      val predicates = rangePreds ++ domain.sparsePredicate(attr)
-      (predicates, predicates)
+      if (domain.scanRanges.nonEmpty) {
+        val intervals = domain.scanRanges.map { case (lo, hi) =>
+          And(GreaterThanOrEqual(attr, toIntegralOrDateLiteral(lo, dt)),
+            LessThanOrEqual(attr, toIntegralOrDateLiteral(hi, dt))): Expression
+        }
+        (Seq(intervals.reduceLeft(Or)), Nil)
+      } else {
+        val predicates = rangePreds ++ domain.sparsePredicate(attr)
+        (predicates, predicates)
+      }
     }
   }
 
@@ -2524,7 +2483,7 @@ object RapidsPipelinedExchangeUtils {
           if (!nextTags.contains(tagKey)) {
             scan.output.find(_.exprId == c.targetExprId).foreach { attr =>
               val (sPreds, fPreds) = buildScanDomainPredicates(scan, attr, c.domain)
-              if (fPreds.nonEmpty) {
+              if (sPreds.nonEmpty || fPreds.nonEmpty) {
                 addedScanPreds ++= sPreds
                 addedFilterPreds ++= fPreds
                 nextTags = nextTags + tagKey
@@ -2532,7 +2491,7 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        if (addedFilterPreds.isEmpty) {
+        if (addedFilterPreds.isEmpty && addedScanPreds.isEmpty) {
           scan
         } else {
           val updatedScan =
@@ -2540,8 +2499,8 @@ object RapidsPipelinedExchangeUtils {
             else scan
           updatedScan.copyTagsFrom(scan)
           updatedScan.setTagValue(pushedBcBoundsTag, nextTags)
-          val combined = addedFilterPreds.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
-          FilterExec(combined, updatedScan)
+          if (addedFilterPreds.isEmpty) updatedScan
+          else FilterExec(addedFilterPreds.reduceLeft(And), updatedScan)
         }
       case u: UnionExec if active.nonEmpty =>
         val uOut = u.output
@@ -2621,10 +2580,94 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
+  private[sql] def smallStageWidth(bytes: BigInt, current: Int): Int = {
+    val taskBytes = 8L * 1024 * 1024
+    if (bytes <= 0 || bytes >= 4 * taskBytes) current
+    else math.min(current, ((bytes + taskBytes - 1) / taskBytes).toInt)
+  }
+
+  // Only change an intermediate aggregate consumer bounded above by another
+  // exchange. Its partitioning cannot reach a sibling join or a result stage.
+  private[sql] def coalesceSmallAggregateStages(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, CaseWhen, Concat, CreateArray, CreateMap, Explode, If, PosExplode, Stack}
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    val shared = mutable.HashSet.empty[Int]
+    val seen = mutable.HashSet.empty[Int]
+    plan.foreachWithSubqueries {
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) => shared += s.pipelinedReuseKey
+      case s: ShuffleExchangeExec if !seen.add(s.pipelinedReuseKey) =>
+        shared += s.pipelinedReuseKey
+      case _ =>
+    }
+    // A conditional can change the number of generated rows per input,
+    // but each branch must still have a statically bounded collection.
+    def boundedCollection(e: Expression): Boolean = e match {
+      case _: CreateArray | _: CreateMap | _: Literal => true
+      // Concatenating arrays sums their bounds only if every input is bounded.
+      case Concat(arrays) => arrays.forall(boundedCollection)
+      // Removing duplicates can only reduce the input array's bound.
+      case ArrayDistinct(array) => boundedCollection(array)
+      case If(_, yes, no) => boundedCollection(yes) && boundedCollection(no)
+      case CaseWhen(branches, otherwise) =>
+        branches.forall(b => boundedCollection(b._2)) && otherwise.forall(boundedCollection)
+      case _ => false
+    }
+    def resize(child: SparkPlan): SparkPlan = child match {
+      // HAVING and computed grouping keys can separate the two aggregates.
+      // Partition-dependent expressions must keep their original task layout.
+      case p: ProjectExec if p.projectList.forall(_.deterministic) => p.mapChildren(resize)
+      case f: FilterExec if f.condition.deterministic => f.mapChildren(resize)
+      // Grouping sets expand each input row independently of its partition.
+      case e: ExpandExec if e.projections.forall(_.forall(_.deterministic)) =>
+        e.mapChildren(resize)
+      // STACK and bounded collection explosions emit rows per input row,
+      // including when Catalyst folds the collection to a literal. Other
+      // generators may emit rows when the partition ends.
+      case g: GenerateExec if g.generator.deterministic => g.generator match {
+        case _: Stack => g.mapChildren(resize)
+        case Explode(values) if boundedCollection(values) => g.mapChildren(resize)
+        case PosExplode(values) if boundedCollection(values) => g.mapChildren(resize)
+        case _ => g
+      }
+      // A second grouped aggregation usually inserts its partial step between
+      // the outer shuffle and the final aggregate that consumes the small stage.
+      case a: HashAggregateExec if !a.isStreaming &&
+          a.requiredChildDistributionExpressions.isEmpty &&
+          a.expressions.forall(_.deterministic) =>
+        a.mapChildren(resize)
+      case a: HashAggregateExec if !a.isStreaming &&
+          a.requiredChildDistributionExpressions.exists(_.nonEmpty) =>
+        a.child match {
+          case s: ShuffleExchangeExec if s.pipelined && s.shuffleOrigin == ENSURE_REQUIREMENTS &&
+              !shared.contains(s.pipelinedReuseKey) &&
+              s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+            val hp = s.outputPartitioning.asInstanceOf[HashPartitioning]
+            val width = smallStageWidth(estimatedPlanBytes(s.child), hp.numPartitions)
+            if (width < hp.numPartitions) {
+              val updated = s.copy(outputPartitioning = hp.copy(numPartitions = width))
+              updated.copyTagsFrom(s)
+              updated.copyPipelinedTransportStateFrom(s)
+              a.withNewChildren(Seq(updated))
+            } else a
+          case _ => a
+        }
+      case _ => child
+    }
+    plan.transformUp {
+      case outer: ShuffleExchangeExec if outer.shuffleOrigin == ENSURE_REQUIREMENTS &&
+          !shared.contains(outer.pipelinedReuseKey) =>
+        outer.mapChildren(resize)
+    }
+  }
+
+  def applyPreOverridePlanRules(input: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
-      plan
+      input
     } else {
+      // Moving partial buffers only requires the physical join keys. Apply before
+      // shuffle reuse and pipelining so both planning paths see the same probe.
+      val plan = PreJoinPartialAggregate(FuseScalarAggregates.simplifyScan(input))
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
         val withCollapsedSort = collapseSmallGlobalSortExchange(plan)
@@ -2647,7 +2690,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           withPushedBounds
         }
-        sanitizeAqePreOverridePlan(reenabled, conf)
+        coalesceSmallAggregateStages(sanitizeAqePreOverridePlan(reenabled, conf))
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
           isUcxPipelinedEligible(plan, conf)) {
         val withReuse = if (conf.exchangeReuseEnabled) {
@@ -2655,7 +2698,7 @@ object RapidsPipelinedExchangeUtils {
         } else {
           plan
         }
-        val rewritten = EnablePipelinedShuffle.apply(withReuse)
+        val rewritten = coalesceSmallAggregateStages(EnablePipelinedShuffle.apply(withReuse))
         if (conf.exchangeReuseEnabled) {
           unwrapRegularReusedExchanges(rewritten, conf)
         } else {

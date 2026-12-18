@@ -1,0 +1,152 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import java.nio.file.Files
+
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
+import org.apache.spark.util.Utils
+
+class FuseScalarAggregatesSuite extends AnyFunSuite {
+  test("filtered scalar and cross-joined aggregates preserve empty input and distinct semantics") {
+    val dir = Files.createTempDirectory("aggregate-fusion")
+    var enabled = false
+    val spark = SparkSession.builder().master("local[2]").config("spark.ui.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "2")
+      .withExtensions(_.injectPreCBORule(_ => (p: LogicalPlan) =>
+        if (enabled) FuseScalarAggregates(p) else p))
+      .getOrCreate()
+    try {
+      val path = dir.resolve("fact").toString
+      spark.range(100).selectExpr("id k", "if(id % 3 = 0, null, id % 7) v",
+        "cast(id as decimal(7,2)) price").write.parquet(path)
+      spark.read.parquet(path).createOrReplaceTempView("fact")
+      def check(sql: String, scans: Int = 1): Unit = {
+        enabled = false
+        val original = spark.sql(sql)
+        val expected = original.collect().toList
+        enabled = true
+        val df = spark.sql(sql)
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan.resolved && plan.output.map(_.dataType) == original.schema.map(_.dataType))
+        assert(plan.collectWithSubqueries { case r: LogicalRelation => r }.size == scans, plan)
+        assert(FuseScalarAggregates(plan).fastEquals(plan))
+        assert(df.collect().toList == expected)
+      }
+      check("""SELECT (SELECT count(*) FROM fact WHERE k < 10) n,
+        |(SELECT sum(v) FROM fact WHERE k > 100) s,
+        |(SELECT avg(price) FROM fact WHERE k > 20) a""".stripMargin)
+      check("""SELECT * FROM (SELECT count(DISTINCT v) n, avg(v) a FROM fact WHERE k < 4)
+        |CROSS JOIN (SELECT count(DISTINCT v) m, sum(v) s FROM fact WHERE k >= 4)""".stripMargin)
+      check("""SELECT * FROM (SELECT count(*) n FROM fact WHERE k < 0)
+        |CROSS JOIN (SELECT count(*) m FROM fact WHERE k > 200)""".stripMargin)
+      check("""SELECT * FROM
+        |(SELECT count(*) FILTER (WHERE v > 2) n, sum(v) FILTER (WHERE k < 3) s
+        | FROM fact WHERE k > 10) CROSS JOIN
+        |(SELECT max(k) FILTER (WHERE v IS NULL) m FROM fact WHERE k < 50)""".stripMargin)
+      check("""SELECT (SELECT count(*) FILTER (WHERE v > 2) FROM fact),
+        |(SELECT sum(k) FILTER (WHERE v > 2) FROM fact WHERE k < 10)""".stripMargin)
+      check("""SELECT (SELECT count(*) FILTER (WHERE 100 DIV k > 1) FROM fact WHERE k > 0),
+        |(SELECT sum(k) FROM fact WHERE k < 10)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE v IN (1, 2, NULL)),
+        |(SELECT sum(k) FILTER (WHERE v IN (1, 4)) FROM fact),
+        |(SELECT max(v) FROM fact WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12))""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND v IN (1, 10 DIV k)),
+        |(SELECT sum(k) FROM fact WHERE k IN (0, 2))""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE v NOT IN (1, 2, NULL)),
+        |(SELECT sum(k) FILTER (WHERE v NOT IN (1, 4)) FROM fact),
+        |(SELECT max(v) FROM fact WHERE k NOT IN (1,2,3,4,5,6,7,8,9,10,11,12))""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND v NOT IN (1, 10 DIV k)),
+        |(SELECT sum(k) FROM fact WHERE k NOT IN (0, 2))""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE NOT (v IS NOT NULL AND v IN (1, 2))),
+        |(SELECT count(*) FROM fact WHERE v NOT IN (3, 4))""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE v < 2 OR v > 4),
+        |(SELECT sum(k) FROM fact WHERE v IS NULL OR v > 5),
+        |(SELECT max(v) FROM fact WHERE v < 1 OR v BETWEEN 2 AND 4)""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE v <> 2),
+        |(SELECT sum(k) FILTER (WHERE v <> 3) FROM fact),
+        |(SELECT max(v) FROM fact WHERE k <> 10)""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND 10 DIV k <> 1),
+        |(SELECT sum(k) FROM fact WHERE k <> 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE coalesce(v, 0) < 2),
+        |(SELECT sum(k) FILTER (WHERE coalesce(v, k, 0) > 4) FROM fact),
+        |(SELECT max(v) FROM fact WHERE coalesce(v, 7) > 6)""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND coalesce(v, 10 DIV k) > 1),
+        |(SELECT sum(k) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT count(*) FROM fact WHERE greatest(v, 1) < 2),
+        |(SELECT sum(k) FILTER (WHERE least(v, 5) > 4) FROM fact),
+        |(SELECT max(k) FROM fact WHERE greatest(least(v, 5), 2) = 2)""".stripMargin)
+      check("""SELECT (SELECT count(*) FROM fact WHERE k > 0 AND least(v, 10 DIV k) > 1),
+        |(SELECT sum(k) FROM fact WHERE greatest(v, 1) < 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT bit_and(v) FROM fact WHERE k < 10),
+        |(SELECT bit_or(k) FILTER (WHERE v > 2) FROM fact WHERE k < 50),
+        |(SELECT bit_xor(v) FROM fact WHERE k > 100)""".stripMargin)
+      check("""SELECT (SELECT bit_or(10 DIV k) FROM fact WHERE k > 0),
+        |(SELECT bit_xor(k) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
+      check("""SELECT (SELECT bool_and(v > 1) FROM fact WHERE k < 20),
+        |(SELECT bool_or(v < 3) FILTER (WHERE k > 2) FROM fact WHERE k < 50),
+        |(SELECT bool_or(v IS NULL) FROM fact WHERE k > 100)""".stripMargin)
+      check("""SELECT (SELECT bool_and(10 DIV k > 0) FROM fact WHERE k > 0),
+        |(SELECT bool_or(v > 5) FROM fact WHERE k < 2)""".stripMargin, scans = 2)
+      val other = dir.resolve("other").toString
+      spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
+      spark.read.parquet(other).createOrReplaceTempView("other")
+      // The first branch has no residual predicate after factoring out a shared filter.
+      check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
+        |(SELECT sum(k) FROM fact WHERE v > 0 AND k < 10) s""".stripMargin)
+      check("""SELECT * FROM
+        |(SELECT count(*) n FROM fact f JOIN other d ON f.k = d.k
+        | WHERE f.v > 0 AND d.k < 4) CROSS JOIN
+        |(SELECT count(*) m FROM fact f JOIN other d ON f.k = d.k
+        | WHERE f.v > 0 AND d.k >= 4)""".stripMargin, scans = 2)
+      val dimensionMasks =
+        """SELECT * FROM
+          |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
+          |CROSS JOIN
+          |(SELECT count(*) m FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 1)
+          |""".stripMargin
+      check(dimensionMasks, scans = 2)
+      val optimized = spark.sql(dimensionMasks).queryExecution.optimizedPlan
+      assert(optimized.exists {
+        case j: Join => j.right.output.count(_.name.startsWith("_branch_filter_")) == 2
+        case _ => false
+      }, optimized)
+      // Interleaved scalar groups retain their original column order. Leave
+      // the unsupported expression on its own scan even with the same input.
+      check("""SELECT (SELECT count(*) FROM fact WHERE k < 5),
+        |(SELECT sum(flag) FROM other WHERE k < 3),
+        |(SELECT sum(v + 2) FROM fact WHERE k > 30),
+        |(SELECT max(v) FROM fact WHERE k > 10),
+        |(SELECT count(*) FROM other WHERE k > 12)""".stripMargin, scans = 3)
+      val mixed = spark.sql("SELECT (SELECT count(*) FROM fact WHERE k < 5), " +
+        "(SELECT count(*) FROM other WHERE k > 1)").queryExecution.optimizedPlan
+      assert(mixed.collectWithSubqueries { case r: LogicalRelation => r }.size == 2)
+    } finally {
+      spark.stop()
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+}

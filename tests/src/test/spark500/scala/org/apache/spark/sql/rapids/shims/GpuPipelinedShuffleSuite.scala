@@ -31,11 +31,11 @@ import org.apache.spark.SparkConf
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not, SparkPartitionID}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{ExpandExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
@@ -69,6 +69,167 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       pair.copy(right = pair.left),
       pair.copy(right = Project(Seq(Alias(Literal(4), "d")()), OneRowRelation()))).foreach { j =>
       assertResult(j)(RapidsPipelinedExchangeUtils.collapseScalarProducts(j))
+    }
+  }
+
+  test("tiny pipelined aggregate stages respect size and original partition limits") {
+    val mib = BigInt(1024 * 1024)
+    def width(size: BigInt, current: Int = 16): Int =
+      RapidsPipelinedExchangeUtils.smallStageWidth(size, current)
+    assert(width(0) == 16)
+    assert(width(1) == 1)
+    assert(width(8 * mib) == 1)
+    assert(width(8 * mib + 1) == 2)
+    assert(width(24 * mib) == 3)
+    assert(width(32 * mib - 1) == 4)
+    assert(width(32 * mib) == 16)
+    assert(width(31 * mib, 2) == 2)
+  }
+
+  test("only resize a pipelined aggregate consumer below a second exchange") {
+    import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, Concat, CreateArray, Explode}
+    import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+    import org.apache.spark.sql.execution.GenerateExec
+    import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+
+    val conf = new SparkConf().setMaster("local[2]").setAppName("intermediate-stage")
+      .set("spark.sql.adaptive.enabled", "false").set("spark.sql.shuffle.partitions", "16")
+      .set("spark.sql.codegen.wholeStage", "false")
+    withCustomSession(conf) { spark =>
+      val grouped = spark.range(1000).selectExpr("id % 3 k").groupBy("k").count()
+        .queryExecution.executedPlan
+      def wrap(p: SparkPlan) = ShuffleExchangeExec(HashPartitioning(Seq(p.output.last), 16), p)
+      val pipe = grouped.transformUp {
+        case s: ShuffleExchangeExec => s.withPipelinedShuffle
+      }
+      val resize = RapidsPipelinedExchangeUtils.coalesceSmallAggregateStages _
+      assert(resize(pipe).fastEquals(pipe))
+      val regular = wrap(grouped)
+      assert(resize(regular).fastEquals(regular))
+      val result = resize(wrap(pipe))
+      assert(result.outputPartitioning.numPartitions == 16)
+      assert(result.collect {
+        case s: ShuffleExchangeExec if s.pipelined => s.outputPartitioning.numPartitions
+      } == Seq(1), result)
+      assert(resize(result).fastEquals(result))
+      val partitionFilter = FilterExec(IsNotNull(SparkPartitionID()), pipe)
+      val guarded = wrap(partitionFilter)
+      assert(resize(guarded).fastEquals(guarded))
+      val pid = Alias(SparkPartitionID(), "pid")()
+      val projected = wrap(ProjectExec(Seq(pid), pipe))
+      assert(resize(projected).fastEquals(projected))
+      val expanded = wrap(ExpandExec(Seq(Seq(pid.child)), Seq(pid.toAttribute), pipe))
+      assert(resize(expanded).fastEquals(expanded))
+      val generated = wrap(GenerateExec(Explode(CreateArray(Seq(pid.child))), Nil,
+        outer = false, Seq(pid.toAttribute), pipe))
+      assert(resize(generated).fastEquals(generated))
+      val array = Alias(CreateArray(Seq(Literal(1))), "items")()
+      val concat = Concat(Seq(array.child, array.toAttribute))
+      val unknown = wrap(GenerateExec(Explode(concat), Nil, outer = false,
+        Seq(pid.toAttribute), ProjectExec(Seq(array), pipe)))
+      assert(resize(unknown).fastEquals(unknown))
+      val distinct = wrap(GenerateExec(Explode(ArrayDistinct(array.toAttribute)), Nil,
+        outer = false, Seq(pid.toAttribute), ProjectExec(Seq(array), pipe)))
+      assert(resize(distinct).fastEquals(distinct))
+    }
+  }
+
+  Seq("", "HAVING count(*) > 172").foreach { having =>
+    test(s"local pipelined nested aggregation coalesces its intermediate GPU shuffle [$having]") {
+      checkNestedShuffle(having)
+    }
+  }
+
+  test("local pipelined nested aggregation coalesces across computed grouping keys") {
+    checkNestedShuffle("HAVING count(*) > 172", "n % 5")
+  }
+
+  test("local pipelined nested aggregation coalesces below a rollup") {
+    checkNestedShuffle("HAVING count(*) > 172", "n % 5", rollup = true)
+  }
+
+  test("local pipelined nested aggregation coalesces below stack") {
+    checkNestedShuffle("HAVING count(*) > 172", "m",
+      lateral = "LATERAL VIEW stack(2, n % 5, n % 7) vals AS m")
+  }
+
+  test("local pipelined nested aggregation coalesces below deduplicated arrays") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(array_distinct(array(n % 5, n % 7, n % 5))) v AS m")
+  }
+
+  test("local pipelined nested aggregation coalesces below concatenated arrays") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(concat(array(n % 5), array(n % 7, n % 3))) v AS m")
+  }
+
+  test("local pipelined nested aggregation coalesces below conditional arrays") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(if(n % 2 = 0, array(n % 5, n % 7), array(n % 3))) v AS m")
+  }
+
+  test("local pipelined nested aggregation preserves positions in conditional arrays") {
+    checkNestedShuffle("", "pos, m",
+      lateral = "LATERAL VIEW posexplode(CASE WHEN n % 2 = 0 THEN array(1, 2) " +
+        "WHEN n > 0 THEN array(3) END) v AS pos, m")
+  }
+
+  test("local pipelined nested aggregation coalesces below a fixed array explosion") {
+    checkNestedShuffle("HAVING count(*) > 172", "m",
+      lateral = "LATERAL VIEW explode(array(n % 5, n % 7)) vals AS m")
+  }
+
+  test("local pipelined nested aggregation coalesces below a folded literal array") {
+    checkNestedShuffle("HAVING count(*) > 172", "n, m",
+      lateral = "LATERAL VIEW explode(array(1, 2)) vals AS m")
+  }
+
+  test("local pipelined nested aggregation preserves positions below posexplode") {
+    checkNestedShuffle("HAVING count(*) > 172", "pos, m",
+      lateral = "LATERAL VIEW posexplode(array(n % 5, n % 7)) vals AS pos, m")
+  }
+
+  test("local pipelined nested aggregation coalesces below a map explosion") {
+    checkNestedShuffle("HAVING count(*) > 172", "tag, m",
+      lateral = "LATERAL VIEW explode(map(1, n % 5, 2, n % 7)) vals AS tag, m")
+  }
+
+  private def checkNestedShuffle(
+      having: String,
+      key: String = "n",
+      rollup: Boolean = false,
+      lateral: String = ""): Unit = {
+    val conf = baseGpuConf("local[8]")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.shuffle.partitions", "3")
+      .set("spark.rapids.sql.enabled", "false")
+    // The local channel manager requires known widths. Expand reports unknown
+    // partitioning, so exercise grouping sets with the GPU transport instead.
+    if (rollup) {
+      conf.set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+        .set("spark.shuffle.manager.incremental",
+          "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+        .set("spark.rapids.shuffle.mode", "UCX")
+        .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+    } else {
+      conf.set("spark.shuffle.manager.incremental",
+        "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
+        .set("spark.sql.shuffle.localPipelined.enabled", "true")
+    }
+    withCustomSession(conf) { spark =>
+      val grouping = if (rollup) s"ROLLUP($key)" else key
+      def query = spark.sql(
+        s"""SELECT $key, count(*) FROM
+          |(SELECT id % 29 k, count(*) n FROM range(0, 5000, 1, 2) GROUP BY id % 29 $having)
+          |$lateral GROUP BY $grouping""".stripMargin)
+      val expected = query.collect().sortBy(_.toString)
+      spark.conf.set("spark.rapids.sql.enabled", "true")
+      val df = query
+      assert(df.collect().sortBy(_.toString).sameElements(expected))
+      val plan = df.queryExecution.executedPlan
+      val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
+      assert(widths.contains(1), plan)
+      assert(plan.outputPartitioning.numPartitions == 3, plan)
     }
   }
 
@@ -123,6 +284,141 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   private def collectPipelinedExchanges(plan: SparkPlan): Seq[GpuShuffleExchangeExec] = {
     collect(plan) {
       case g: GpuShuffleExchangeExec if g.pipelined => g
+    }
+  }
+
+  Seq(true, false).foreach { adaptive =>
+    test(s"GPU scalar branches use one fact scan and preserve empty aggregates (AQE=$adaptive)") {
+      checkScalarFusion(adaptive)
+    }
+  }
+
+  private def checkScalarFusion(adaptive: Boolean): Unit = {
+    val dir = Files.createTempDirectory(tmpRoot, "scalar-fusion")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", adaptive.toString)
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.range(1000).selectExpr("id k", "if(id % 5 = 0, null, id % 7) v").write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        spark.range(7).createOrReplaceTempView("other")
+        def query = spark.sql(
+          """SELECT (SELECT count(*) FROM facts WHERE k < 50) n,
+            |(SELECT sum(k) FILTER (WHERE v > 2) FROM facts WHERE k < 250) filtered,
+            |(SELECT count(*) FROM facts WHERE greatest(v, 1) < 2) floored,
+            |(SELECT sum(k) FROM facts WHERE least(v, 5) > 4) capped,
+            |(SELECT count(*) FROM facts WHERE coalesce(v, 0) < 2) filled,
+            |(SELECT count(*) FROM facts WHERE v IN (1, 4)) hits,
+            |(SELECT max(k) FROM facts WHERE k IN (1,2,3,4,5,6,7,8,9,10,11,12)) listed,
+            |(SELECT sum(v) FROM facts WHERE k NOT IN (1,2,3,4,5,6,7,8,9,10,11,12)) excluded,
+            |(SELECT bool_and(v > 1) FROM facts WHERE k < 20) above,
+            |(SELECT bool_or(v < 3) FILTER (WHERE k > 2) FROM facts WHERE k < 50) below,
+            |(SELECT bool_or(v IS NULL) FROM facts WHERE k > 1000) emptyFlag,
+            |(SELECT bit_and(v) FROM facts WHERE k < 20) commonBits,
+            |(SELECT bit_or(k) FILTER (WHERE v > 2) FROM facts WHERE k < 50) anyBits,
+            |(SELECT bit_xor(v) FROM facts WHERE k > 1000) emptyBits,
+            |(SELECT max(id) FROM other) unrelated,
+            |(SELECT sum(v) FROM facts WHERE k > 1000) s,
+            |(SELECT max(v) FROM facts WHERE k > 500) m""".stripMargin)
+        val expected = query.collect().toList
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case f: GpuFileSourceScanExec => f }.size == 1, plan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+        }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  Seq(true, false).foreach { adaptive =>
+    test(s"GPU partial aggregation precedes a wide dimension broadcast (AQE=$adaptive)") {
+      checkPartialAggregation(adaptive)
+    }
+  }
+
+  private def checkPartialAggregation(adaptive: Boolean): Unit = {
+    val dir = Files.createTempDirectory(tmpRoot, "prejoin")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", adaptive.toString)
+      .set("spark.sql.ansi.enabled", "false").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val data = dir.resolve("data").toString
+        spark.range(20000).selectExpr("id % 10 fk", "id v",
+          "cast(if(id % 5 = 0, null, id) AS INT) units",
+          "cast(id % 53 AS DECIMAL(7,2)) price", "cast(id % 7 AS DECIMAL(7,2)) discount")
+          .write.parquet(data)
+        spark.read.parquet(data).createOrReplaceTempView("measures")
+        spark.range(16).selectExpr("id % 8 pk", "cast(id % 3 as string) name")
+          .createOrReplaceTempView("labels")
+        def query = spark.sql(
+          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount),
+            |bool_and(units > 1), bool_or(units > 19000) FILTER (WHERE v > 10000),
+            |bit_and(units), bit_or(v), bit_xor(units), bit_xor(v) FILTER (WHERE v > 5000),
+            |sum(least(greatest(units, 2), 50)), max(greatest(units, v)),
+            |sum(v * (v - 1)), max(v + 1), sum(units * v), sum(coalesce(units, 1)),
+            |sum(CASE WHEN v > 18000 THEN v ELSE 0 END), count(if(v < 50, v, null)),
+            |sum(v) FILTER (WHERE coalesce(units, 0) * v > 50000),
+            |count(*) FILTER (WHERE units + 2147483648L > 2147483650L),
+            |sum(v) FILTER (WHERE units IN (1, 3, 5, NULL)),
+            |count(*) FILTER (WHERE units NOT IN (1,2,3,4,5,6,7,8,9,10,11)),
+            |sum(v) FILTER (WHERE v > 19000), count(*) FILTER (WHERE v <= 100)
+            |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)
+        val expected = query.collect().toSet
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query
+        assert(df.collect().toSet == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: GpuBroadcastHashJoinExecBase if j.left.exists(
+              _.isInstanceOf[com.nvidia.spark.rapids.GpuHashAggregateExec]) => j
+        }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("single-column scalar masks keep Parquet pruning and skip redundant row filtering") {
+    val dir = Files.createTempDirectory(tmpRoot, "scalar-masks")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.range(1000).selectExpr("if(id % 3 = 0, null, id) k").write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        def query(extra: String) = spark.sql(
+          s"""SELECT (SELECT count(*) FROM facts WHERE k < 50 $extra) n,
+             |(SELECT sum(k) FROM facts WHERE k > 1000 $extra) s,
+             |(SELECT count(*) FROM facts WHERE k IN (5, 12, 60) $extra) hits,
+             |(SELECT sum(k) FROM facts WHERE k NOT IN (5, 12, 60) $extra) excluded,
+             |(SELECT count(*) FROM facts WHERE k <> 11 $extra) different,
+             |(SELECT count(*) FROM facts WHERE (k < 5 OR k > 990) $extra) tails,
+             |(SELECT max(k) FROM facts WHERE k BETWEEN 80 AND 150 $extra) m""".stripMargin)
+        // Catalyst can drop the disjunction from the k > 1000 branch, so it
+        // stays in the other masks. A shared exclusion must still filter the scan.
+        val shared = "AND k NOT IN (1, 90, 1200)"
+        Seq("", "AND (k < 10 OR k > 120)", shared).foreach { extra =>
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = query(extra).collect().toList
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val df = query(extra)
+          assert(df.collect().toList == expected)
+          val plan = df.queryExecution.executedPlan
+          val scans = collect(plan) { case f: GpuFileSourceScanExec => f }
+          assert(scans.size == 1 && scans.head.dataFilters.nonEmpty, plan)
+          val filters = collect(plan) { case f: com.nvidia.spark.rapids.GpuFilterExec => f }
+          assert(filters.nonEmpty == (extra == shared), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
     }
   }
 
@@ -400,6 +696,32 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("A sparse broadcast prunes scan ranges without a separate Bloom aggregate") {
+    val dir = Files.createTempDirectory(tmpRoot, "sparse-broadcast")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val probe = dir.resolve("probe").toString
+        val build = dir.resolve("build").toString
+        spark.range(10000).write.parquet(probe)
+        spark.range(100).selectExpr("if(id < 50, id, id + 9900) k").write.parquet(build)
+        val df = spark.read.parquet(probe).join(
+          spark.read.parquet(build).hint("broadcast"), org.apache.spark.sql.functions.col("id") ===
+            org.apache.spark.sql.functions.col("k"))
+        val expected = (0L until 50L) ++ (9950L until 10000L)
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case f: GpuFileSourceScanExec if f.dataFilters.exists(
+              _.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Or]) => f
+        }.nonEmpty, plan)
+        assert(!plan.toString.contains("bloom_filter_agg"), plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Small broadcast scans coalesce once below the size bound and preserve duplicates") {
     import org.apache.spark.sql.execution.{CoalesceExec, FileSourceScanExec}
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
@@ -435,6 +757,108 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collect(executed) {
           case c: com.nvidia.spark.rapids.GpuCoalesceExec => c
         }.nonEmpty, executed)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Hybrid scan prunes the gap between fragmented broadcast key clusters") {
+    checkHybridPruning(Seq(100000L))
+  }
+
+  test("Hybrid scan prunes despite a broadcast outlier outside the probe range") {
+    checkHybridPruning(Seq(1L << 40))
+  }
+
+  test("Hybrid scan prunes between two distant broadcast outliers") {
+    checkHybridPruning(Seq(1L << 40, -(1L << 40)))
+  }
+
+  test("Hybrid scan prunes between clusters sharing a coarse broadcast prefix") {
+    checkHybridPruning(Seq(1L << 40, -(1L << 40)), split = true)
+  }
+
+  test("Hybrid scan prunes between clusters with several distant outliers") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true)
+  }
+
+  test("Hybrid scan prunes inside a single Bloom prefix beyond the distinct key limit") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes between adjacent occupied Bloom prefixes") {
+    val far = 1L << 22
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1), split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes a gap obscured by a third cluster in the same prefix") {
+    val far = 1L << 40
+    checkHybridPruning(Seq(far, far - 1, -far, -far + 1, 262144L), split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes between long runs with multiple interior outliers") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    checkHybridPruning(edges, split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes gaps without dropping overlapping broadcast matches") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    checkHybridPruning(edges ++ (100L until 300L), split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes gaps when duplicate keys alternate between previous runs") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    val repeats = Seq.fill(10)(Seq(100L, 98000L)).flatten
+    checkHybridPruning(edges ++ repeats, split = true, size = 6000)
+  }
+
+  test("Hybrid scan prunes when later keys extend both earlier clusters") {
+    val far = 1L << 40
+    val edges = Seq(far, far - 1, -far, -far + 1, 262144L, 1048576L)
+    val tails = (0L until 20L).flatMap(i => Seq(3000L + i, 96999L - i))
+    checkHybridPruning(edges ++ tails, split = true, size = 6000)
+  }
+
+  private def checkHybridPruning(
+      edges: Seq[Long],
+      split: Boolean = false,
+      size: Int = 160): Unit = {
+    val dir = Files.createTempDirectory(tmpRoot, "hybrid-broadcast")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.cudf.sql.metrics.level", "DEBUG")
+      .set("spark.cudf.sql.reader.chunked", "false")
+      .set("spark.cudf.sql.format.parquet.reader.type", "PERFILE")
+      .set("spark.cudf.sql.format.parquet.hybridScan.enabled", "true")
+      .set("spark.cudf.sql.test.format.parquet.hybridScan.failOnFallback", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val probe = dir.resolve("probe").toString
+        val build = dir.resolve("build").toString
+        spark.range(0, 100001, 1, 8).write.parquet(probe)
+        import spark.implicits._
+        val half = size / 2
+        val clusters = (0L until size).map { i =>
+          if (split) i + (i / half) * (100000 - size) else i / 10 * 1000 + i % 10
+        }
+        val buildKeys = clusters ++ edges
+        buildKeys.toDF("k").write.parquet(build)
+        val df = spark.sql(
+          s"""SELECT /*+ BROADCAST(b) */ id FROM parquet.`$probe` p
+             |JOIN parquet.`$build` b ON p.id = b.k""".stripMargin)
+        val keys = buildKeys.filter(k => k >= 0 && k <= 100000L)
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq == keys.sorted)
+        val plan = df.queryExecution.executedPlan
+        val pruned = collect(plan) {
+          case f: GpuFileSourceScanExec =>
+            f.metrics(GpuMetric.ROW_GROUPS_PRUNED_BY_STATS).value
+        }
+        assert(pruned.sum > 0, plan)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

@@ -645,8 +645,12 @@ abstract class GpuBroadcastExchangeExecBase(
             None
           }
           emptyRelation.getOrElse {
-            GpuBroadcastExchangeExecBase.makeBroadcastBatch(
+            val batch = GpuBroadcastExchangeExecBase.makeBroadcastBatch(
               collected, output, numOutputBatches, numOutputRows, dataSize, conf)
+            if (conf.adaptiveExecutionEnabled) {
+              SparkShimImpl.prepareBroadcastKeyDomains(mode, batch)
+            }
+            batch
           }
         }
       }
