@@ -490,7 +490,10 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     }
 
     val prunedPartSchema = Some(StructType(neededPartIndexes.map(fss.relation.partitionSchema)))
-    fss.copy(requiredPartitionSchema = prunedPartSchema)(fss.rapidsConf, fss.partitionPlanningScan)
+    val pruned = fss.copy(requiredPartitionSchema = prunedPartSchema)(
+      fss.rapidsConf, fss.partitionPlanningScan)
+    pruned.copyTagsFrom(fss)
+    pruned
   }
 
   // This tries to prune the partition schema for GpuFileSourceScanExec by leveraging

@@ -639,7 +639,16 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
     if (RapidsConf.COALESCE_SMALL_BROADCAST_SCAN.get(plan.conf) && eligible(plan)) {
-      CoalesceExec(1, plan)
+      // Coalesce alone still opens every split in sequence. Mark only this copy of
+      // the build branch since another consumer can share the original scan.
+      val build = plan.clone()
+      build.foreach {
+        case scan: FileSourceScanExec =>
+          scan.setTagValue(org.apache.spark.sql.rapids.GpuFileSourceScanExec
+            .singleTaskBroadcast, ())
+        case _ =>
+      }
+      CoalesceExec(1, build)
     } else {
       plan
     }

@@ -729,6 +729,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
     val dir = Files.createTempDirectory(tmpRoot, "small-build")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.files.minPartitionNum", "16")
+      .set("spark.sql.files.openCostInBytes", "128")
     try {
       withCustomSession(conf) { spark =>
         val path = dir.resolve("build").toString
@@ -741,6 +743,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collapsed == CoalesceExec(1, plan))
         assert(coalesceSmallBroadcastScan(collapsed) eq collapsed)
         val scan = plan.collectFirst { case f: FileSourceScanExec => f }.get
+        assert(scan.getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isEmpty)
+        assert(scan.inputRDD.getNumPartitions > 1)
         val fs = scan.relation
         for (bytes <- Seq(0L, 32L * 1024 * 1024)) {
           val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
@@ -754,6 +758,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expected = (0L until 64).filter(_ % 16 < 4).map(i => Row(i % 16, i + 1))
         assert(joined.collect().sortBy(_.getLong(1)).toList == expected.toList)
         val executed = joined.queryExecution.executedPlan
+        val reads = collect(executed) {
+          case g: GpuFileSourceScanExec => g.inputRDD.getNumPartitions
+        }
+        assert(reads == Seq(1), executed)
         assert(collect(executed) {
           case c: com.nvidia.spark.rapids.GpuCoalesceExec => c
         }.nonEmpty, executed)

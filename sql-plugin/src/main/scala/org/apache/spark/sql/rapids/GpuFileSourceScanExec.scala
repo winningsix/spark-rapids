@@ -593,9 +593,16 @@ case class GpuFileSourceScanExec(
       fsRelation: HadoopFsRelation): RDD[InternalRow] = {
     val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
       val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
-      val maxSplitBytes = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
-        dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
-        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
+      // The broadcast already runs in one task. Splitting for minimum parallelism
+      // here only repeats footer reads, often for splits with no row groups.
+      val maxSplitBytes = if (getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isDefined &&
+          !queryUsesInputFile && historyKey.isEmpty) {
+        fsRelation.sparkSession.sessionState.conf.filesMaxPartitionBytes
+      } else {
+        ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
+          dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
+          FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
+      }
       val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
         maxSplitBytes)
 
@@ -740,6 +747,9 @@ case class GpuFileSourceScanExec(
 }
 
 object GpuFileSourceScanExec {
+  private[sql] val singleTaskBroadcast =
+    org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("rapids.singleTaskBroadcast")
+
   def tagSupport(meta: SparkPlanMeta[FileSourceScanExec]): Unit = {
     val cls = meta.wrapped.relation.fileFormat.getClass
     if (ExternalSource.isSupportedFormat(cls)) {
