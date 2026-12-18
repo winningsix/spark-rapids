@@ -2620,10 +2620,17 @@ object SpillFramework extends Logging {
       rapidsConf.spillToDiskBounceBufferCount,
       HostMemoryBuffer.allocate)
 
-    chunkedPackBounceBufferPool = new BounceBufferPool[DeviceMemoryBuffer](
+    val deviceBuffers = new BounceBufferPool[DeviceMemoryBuffer](
       rapidsConf.chunkedPackBounceBufferSize,
       rapidsConf.chunkedPackBounceBufferCount,
       DeviceMemoryBuffer.allocate)
+    // Async allocations belong to this thread's default stream. A task or shutdown
+    // thread may borrow or free the buffers on a different per-thread default stream.
+    // Complete the allocations once at initialization before publishing the pool.
+    chunkedPackBounceBufferPool = closeOnExcept(deviceBuffers) { pool =>
+      Cuda.DEFAULT_STREAM.sync()
+      pool
+    }
     storesInternal = new SpillableStores {
       override var deviceStore: SpillableDeviceStore = new SpillableDeviceStore
       override var hostStore: SpillableHostStore = new SpillableHostStore(hostSpillStorageSize)

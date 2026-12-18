@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.File
 import java.nio.channels.InterruptibleChannel
+import java.util.concurrent.{FutureTask, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -30,6 +31,21 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.types.DataType
 
 class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
+
+  test("spill buffers can be released from another per-thread default stream") {
+    // Exercise shutdown without any intervening GPU work. With async allocation
+    // Compute Sanitizer can then detect a free racing the initializing stream.
+    val device = Cuda.getDevice
+    val shutdown = new FutureTask[Unit](() => {
+      Cuda.setDevice(device)
+      SpillFramework.shutdown()
+    })
+    val thread = new Thread(shutdown, "spill-shutdown-test")
+    thread.setDaemon(true)
+    thread.start()
+    shutdown.get(60, TimeUnit.SECONDS)
+    assert(SpillFramework.chunkedPackBounceBufferPool == null)
+  }
 
   test("add table registers with device store") {
     val (ct, dataTypes) = buildContiguousTable()
