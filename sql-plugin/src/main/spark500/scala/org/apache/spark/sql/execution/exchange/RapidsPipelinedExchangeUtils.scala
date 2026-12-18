@@ -1556,7 +1556,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     case class Branch(fact: LogicalPlan, keys: LogicalPlan, probe: Attribute, group: Attribute,
-        key: Alias, total: Alias, expr: AggregateExpression, sum: Sum)
+        key: Alias, total: Alias, sum: Sum)
 
     def branch(a: Aggregate): Option[Branch] = a.child match {
       case Project(cols, Join(fact, keys, LeftSemi, Some(EqualTo(probe: Attribute,
@@ -1565,13 +1565,13 @@ object RapidsPipelinedExchangeUtils {
             keys.outputSet.contains(build) &&
             probe.dataType == LongType && scan(fact) && scan(keys) =>
         a.aggregateExpressions match {
-          case Seq(k @ Alias(g: Attribute, _), t @ Alias(e @ AggregateExpression(
+          case Seq(k @ Alias(g: Attribute, _), t @ Alias(AggregateExpression(
               s: Sum, Complete, false, None, _), _)) if a.groupingExpressions.size == 1 &&
                 a.groupingExpressions.head.semanticEquals(g) &&
                 g.dataType == LongType && s.child.dataType.isInstanceOf[DecimalType] &&
                 s.evalContext.evalMode == EvalMode.LEGACY && s.child.deterministic &&
                 !SubqueryExpression.hasSubquery(s.child) =>
-            Some(Branch(fact, keys, probe, g, k, t, e, s))
+            Some(Branch(fact, keys, probe, g, k, t, s))
           case _ => None
         }
       case _ => None
@@ -1591,7 +1591,9 @@ object RapidsPipelinedExchangeUtils {
         val member = EqualTo(BitwiseAnd(mask.toAttribute, Literal(bit)), Literal(bit))
         val value = l.sum.child
         val term = If(member, value, Literal.create(null, value.dataType))
-        b.expr.copy(aggregateFunction = b.sum.copy(child = term))
+        // Inlined CTEs can share an aggregate result ID across separate plans.
+        // Each conditional sum needs its own slot in the combined aggregate.
+        b.sum.copy(child = term).toAggregateExpression()
       }
       // A null sum does not prove absence. Only the union of the matched
       // membership bits determines whether the original inner join had a row.

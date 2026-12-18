@@ -32,7 +32,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
-import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalLimit, LogicalPlan, Project}
 import org.apache.spark.sql.execution.SparkPlan
@@ -138,11 +138,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
              | GROUP BY k) r ON l.lk = r.rk""".stripMargin)
-        val expected = query().collect().sortBy(_.getLong(0)).toList
+        val original = query()
+        val expected = original.collect().sortBy(_.getLong(0)).toList
+        // Reproduce the result ID shared by two separate inlined CTE usages.
+        val shared = org.apache.spark.sql.catalyst.expressions.NamedExpression.newExprId
+        val reused = original.queryExecution.optimizedPlan.transformAllExpressions {
+          case a: AggregateExpression if a.aggregateFunction.isInstanceOf[Sum] =>
+            a.copy(resultId = shared)
+        }
         assert(expected.map(_.getLong(0)) == Seq(1L, 2L, 5L))
         assert(expected(1).isNullAt(3))
         spark.conf.set("spark.rapids.sql.enabled", "true")
-        val df = query()
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        val df = org.apache.spark.sql.classic.Dataset.ofRows(session, reused)
         assert(df.collect().sortBy(_.getLong(0)).toList == expected)
         val plan = df.queryExecution.executedPlan
         assert(collect(plan) {
