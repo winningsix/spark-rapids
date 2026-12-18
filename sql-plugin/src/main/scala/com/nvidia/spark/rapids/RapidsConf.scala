@@ -23,6 +23,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
 import ai.rapids.cudf.Cuda
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
@@ -32,7 +33,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
@@ -440,6 +441,17 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val sizeEstimateThreshold = JOIN_GATHERER_SIZE_ESTIMATE_THRESHOLD.get(conf)
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
   }
+
+  def fileIOConfig(conf: SQLConf): FileIOConfig = {
+    val impl = FILE_IO_IMPL.get(conf)
+    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
+      new FileIOConfig(impl, util.Collections.emptyIterator())
+    } else {
+      new FileIOConfig(impl,
+        TrampolineUtil.getPrefixedSqlConfs(
+          conf, FileIOConfig.PREFIX, CudfConfKeys.legacyKey(FileIOConfig.PREFIX)).iterator.asJava)
+    }
+  }
 }
 
 class RapidsConf(rawConf: Map[String, String]) extends Logging {
@@ -470,6 +482,9 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   }
 
   def getStr(key: String): Option[String] = lookup(key)
+
+  lazy val fileIOConfig: FileIOConfig =
+    new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
 
   lazy val rapidsConfMap: util.Map[String, String] = {
     val pluginConfs = conf.filterKeys(key =>
@@ -814,6 +829,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isRlikeRegexRewriteEnabled: Boolean = get(ENABLE_RLIKE_REGEX_REWRITE)
 
+  lazy val isNativeExpressionsEnabled: Boolean = get(ENABLE_NATIVE_EXPRESSIONS)
+
   lazy val isExpandPreprojectEnabled: Boolean = get(ENABLE_EXPAND_PREPROJECT)
 
   lazy val isCoalesceAfterExpandEnabled: Boolean = get(ENABLE_COALESCE_AFTER_EXPAND)
@@ -850,6 +867,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val isParquetEnabled: Boolean = get(ENABLE_PARQUET)
 
   lazy val isParquetInt96WriteEnabled: Boolean = get(ENABLE_PARQUET_INT96_WRITE)
+
+  lazy val parquetCacheRowGroupSizeBytes: Long = get(PARQUET_CACHE_ROW_GROUP_SIZE_BYTES)
 
   lazy val parquetWriterRowGroupSizeRows: Option[Integer] =
     get(PARQUET_WRITER_ROW_GROUP_SIZE_ROWS)
@@ -996,6 +1015,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val validateIcebergDeletionVectorCrc: Boolean =
     get(VALIDATE_ICEBERG_DELETION_VECTOR_CRC)
+
+  lazy val icebergDictionaryHeaderReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxInitialReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxPageBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES).toInt
 
   lazy val isIcebergWriteEnabled: Boolean = get(ENABLE_ICEBERG_WRITE)
 
