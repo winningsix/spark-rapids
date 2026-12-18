@@ -1857,7 +1857,51 @@ object RapidsPipelinedExchangeUtils {
       minLong: Long,
       maxLong: Long,
       exactSmallValues: Option[Seq[Long]],
-      isDenseRange: Boolean = false)
+      isDenseRange: Boolean = false,
+      runs: Seq[(Long, Long)] = Nil) {
+    def unique: Boolean = if (isDenseRange) {
+      maxLong - minLong == nonNullCount.toLong - 1L
+    } else {
+      exactSmallValues.exists(_.size == nonNullCount) ||
+        (runs.nonEmpty && runs.map { case (lo, hi) => hi - lo + 1L }.sum == nonNullCount)
+    }
+
+    // The scan and the proof for join removal must use the same exact predicate.
+    def sparsePredicate(key: Attribute): Option[Expression] = {
+      import org.apache.spark.sql.catalyst.expressions.{In, Or}
+      def lit(v: Long): Literal = toIntegralOrDateLiteral(v, key.dataType)
+      if (runs.nonEmpty) {
+        Some(runs.map[Expression] {
+          case (lo, hi) if lo == hi => EqualTo(key, lit(lo))
+          case (lo, hi) => And(GreaterThanOrEqual(key, lit(lo)), LessThanOrEqual(key, lit(hi)))
+        }.reduceLeft(Or))
+      } else {
+        exactSmallValues.filter(_.nonEmpty).map(values => In(key, values.map(lit)))
+      }
+    }
+  }
+
+  // Bound the cost of evaluating disjoint intervals on every probe row. Only
+  // consecutive values can share an interval. Never bridge a missing key.
+  private[sql] def compactBroadcastRuns(keys: Seq[Long]): Seq[(Long, Long)] = {
+    val runs = mutable.ArrayBuffer.empty[(Long, Long)]
+    val iter = keys.distinct.sorted.iterator
+    if (iter.hasNext) {
+      var start = iter.next()
+      var end = start
+      while (iter.hasNext) {
+        val next = iter.next()
+        if (next != end + 1L) {
+          if (runs.size == 3) return Nil
+          runs += ((start, end))
+          start = next
+        }
+        end = next
+      }
+      runs += ((start, end))
+    }
+    runs.toList
+  }
 
   private final case class BroadcastKeyConstraint(
       bcKeyId: (Int, Int),
@@ -2138,7 +2182,12 @@ object RapidsPipelinedExchangeUtils {
                       keepSmall &&
                       hi >= lo &&
                       (hi - lo + 1L) == smallSet.size.toLong
-                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, isDenseRange = dense)
+                    val runs = if (keepSmall && !dense && exactSeq.isEmpty) {
+                      compactBroadcastRuns(smallSet.toSeq)
+                    } else {
+                      Nil
+                    }
+                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, dense, runs)
                   }
                 }
                 broadcastDomainCache.synchronized {
@@ -2173,7 +2222,6 @@ object RapidsPipelinedExchangeUtils {
     : (Seq[org.apache.spark.sql.catalyst.expressions.Expression],
        Seq[org.apache.spark.sql.catalyst.expressions.Expression]) = {
     import org.apache.spark.sql.catalyst.expressions._
-    import org.apache.spark.sql.types._
     val dt = attr.dataType
     if (!isIntegralOrDateType(dt)) {
       (Nil, Nil)
@@ -2201,6 +2249,9 @@ object RapidsPipelinedExchangeUtils {
         case _ => rangePreds
       }
       (scanPreds, rangePreds)
+    } else if (domain.runs.nonEmpty) {
+      val intervals = domain.sparsePredicate(attr).toList
+      (intervals, intervals)
     } else {
       val admitRange = scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
@@ -2227,24 +2278,8 @@ object RapidsPipelinedExchangeUtils {
       } else {
         Nil
       }
-      domain.exactSmallValues match {
-        case Some(vals) =>
-          val typedSet: Set[Any] = vals.map { v =>
-            (dt match {
-              case ByteType => java.lang.Byte.valueOf(v.toByte)
-              case ShortType => java.lang.Short.valueOf(v.toShort)
-              case IntegerType | DateType => java.lang.Integer.valueOf(v.toInt)
-              case _ => java.lang.Long.valueOf(v)
-            }): Any
-          }.toSet
-          val inPred =
-            if (vals.size <= 32) In(attr, vals.map(toIntegralOrDateLiteral(_, dt)))
-            else InSet(attr, typedSet)
-          val scanPreds = if (vals.size <= 32) rangePreds :+ inPred else rangePreds
-          (scanPreds, rangePreds :+ inPred)
-        case None =>
-          (rangePreds, rangePreds)
-      }
+      val predicates = rangePreds ++ domain.sparsePredicate(attr)
+      (predicates, predicates)
     }
   }
 
@@ -2321,7 +2356,9 @@ object RapidsPipelinedExchangeUtils {
           case And(l, r) => contains(l, target) || contains(r, target)
           case other => other.semanticEquals(target)
         }
-        val exact = if (domain.minLong == domain.maxLong) {
+        val exact = if (!domain.isDenseRange) {
+          domain.sparsePredicate(key).exists(contains(cond, _))
+        } else if (domain.minLong == domain.maxLong) {
           contains(cond, EqualTo(key, low))
         } else {
           contains(cond, GreaterThanOrEqual(key, low)) &&
@@ -2417,11 +2454,9 @@ object RapidsPipelinedExchangeUtils {
               (bhj.joinType == LeftSemi || projectsProbeOnly) =>
             newConstraints.exists { c =>
               val d = c.domain
-              // Density proves membership. For an inner join we must also prove
-              // there is exactly one matching build row per non-null key.
-              d.isDenseRange && (bhj.joinType == LeftSemi ||
-                d.maxLong - d.minLong == d.nonNullCount.toLong - 1L) &&
-                enforcesDomain(newLeft, key, d)
+              // A semi join requires membership only. Inner joins also need
+              // exactly one matching build row per surviving key.
+              (bhj.joinType == LeftSemi || d.unique) && enforcesDomain(newLeft, key, d)
             }
           case _ => false
         }

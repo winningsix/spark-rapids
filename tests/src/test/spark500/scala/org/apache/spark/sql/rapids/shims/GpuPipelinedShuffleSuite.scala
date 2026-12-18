@@ -441,7 +441,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("A dense broadcast filter preserves inner join multiplicity and semi membership") {
+  test("Sparse broadcast runs retain gaps at both long endpoints and bound predicate size") {
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.compactBroadcastRuns
+    val lo = Long.MinValue
+    val hi = Long.MaxValue
+    assert(compactBroadcastRuns(Seq(hi, -1L, 0L, lo, lo, 2L, hi - 1L)) ==
+      Seq((lo, lo), (-1L, 0L), (2L, 2L), (hi - 1L, hi)))
+    assert(compactBroadcastRuns(Seq(0L, 2L, 4L, 6L, 8L)).isEmpty)
+    assert(compactBroadcastRuns(Nil).isEmpty)
+  }
+
+  test("An exact broadcast filter preserves inner join multiplicity and semi membership") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
     try {
@@ -453,14 +463,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probe = spark.read.parquet(probePath)
         val dense = (0L until 64L).toList
         def check(name: String, joinType: String, gap: Boolean, elided: Boolean,
-            duplicate: Boolean = true): Unit = {
+            duplicate: Boolean = true, size: Int = 64): Unit = {
           val path = dir.resolve(name).toString
-          val values = spark.range(if (duplicate) 65 else 64).selectExpr("id % 64 AS k")
+          val values = spark.range(if (duplicate) size + 1L else size.toLong)
+            .selectExpr(s"id % $size AS k")
           val data = if (gap) values.filter($"k" =!= 7L) else values
           data.write.parquet(path)
           val build = spark.read.parquet(path).hint("broadcast")
           val df = probe.join(build, $"id" === $"k", joinType).select("id")
-          val keys = (if (duplicate) 0L :: dense else dense).filterNot(k => gap && k == 7L)
+          val domain = dense.take(size)
+          val keys = (if (duplicate) 0L :: domain else domain).filterNot(k => gap && k == 7L)
           val expected = if (joinType == "left_semi") keys.distinct else keys
           assert(df.collect().map(_.getLong(0)).sorted.toList == expected.sorted)
           val plan = df.queryExecution.executedPlan
@@ -470,9 +482,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         check("duplicate", "inner", gap = false, elided = false)
         check("semi", "left_semi", gap = false, elided = true)
-        check("gap", "left_semi", gap = true, elided = false)
+        check("gap", "left_semi", gap = true, elided = true)
+        check("duplicateGap", "inner", gap = true, elided = false)
+        check("small", "inner", gap = true, elided = true, duplicate = false, size = 16)
+        check("smallDup", "inner", gap = true, elided = false, size = 16)
         check("unique", "inner", gap = false, elided = true, duplicate = false)
-        check("missing", "inner", gap = true, elided = false, duplicate = false)
+        check("missing", "inner", gap = true, elided = true, duplicate = false)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
