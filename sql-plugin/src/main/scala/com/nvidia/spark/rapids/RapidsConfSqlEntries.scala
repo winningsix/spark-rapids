@@ -206,6 +206,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val ENABLE_ROLLUP_PREFIX_SUM = conf("spark.cudf.sql.expand.prefixSum.enabled")
+      .doc("Reduce exact decimal sums by nested grouping keys before rollup expansion.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val ENABLE_PARTIAL_RANK_HASH = conf("spark.cudf.sql.window.groupLimit.hashRank.enabled")
       .doc("Use hash aggregates to find conservative cutoffs for unsorted partial rank " +
         "on descending decimal values. The final window enforces the exact rank.")

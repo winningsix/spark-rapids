@@ -18,7 +18,11 @@ package com.nvidia.spark.rapids
 import scala.collection.mutable
 import scala.util.Random
 
+import ai.rapids.cudf
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
@@ -28,6 +32,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.{ExpandExec, SparkPlan}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, Sum}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuExpandExecMeta(
@@ -45,6 +52,47 @@ class GpuExpandExecMeta(
 
   override val childExprs: Seq[BaseExprMeta[_]] = gpuProjections.flatten ++ outputs
 
+  // Recognize nested prefixes followed by a constant grouping id and one invariant
+  // measure. No consumer other than the unfiltered partial sum may observe row counts.
+  private def canReducePrefixes: Boolean = {
+    val cols = expand.child.output
+    val keys = cols.dropRight(1)
+    val levels = expand.projections
+    if (!RapidsConf.ENABLE_ROLLUP_PREFIX_SUM.get(expand.conf) || keys.size < 3 ||
+        levels.size != keys.size + 1 || expand.output.size != cols.size + 1 ||
+        expand.outputSet.size != expand.output.size ||
+        !keys.forall(a => Set[org.apache.spark.sql.types.DataType](
+          IntegerType, LongType, StringType).contains(a.dataType))) {
+      return false
+    }
+    val exact = cols.last.dataType match {
+      case d: DecimalType => d.precision >= 19 && d.precision <= 28
+      case _ => false
+    }
+    exact && levels.zipWithIndex.forall { case (level, dropped) =>
+      val n = keys.size - dropped
+      level.take(n) == keys.take(n) &&
+        level.slice(n, keys.size).forall {
+          case Literal(null, _) => true
+          case _ => false
+        } && level(keys.size).isInstanceOf[Literal] && level.last == cols.last
+    } && parent.exists(_.wrapped match {
+      case agg: BaseAggregateExec if agg.groupingExpressions.forall {
+          case a: Attribute => expand.output.dropRight(1).exists(_.exprId == a.exprId)
+          case _ => false
+        } =>
+        agg.aggregateExpressions match {
+          case Seq(a) if a.mode == Partial && !a.isDistinct && a.filter.isEmpty =>
+            a.aggregateFunction match {
+              case sum: Sum => sum.child == expand.output.last
+              case _ => false
+            }
+          case _ => false
+        }
+      case _ => false
+    })
+  }
+
   /**
    * Convert what this wraps to a GPU enabled version.
    */
@@ -55,7 +103,8 @@ class GpuExpandExecMeta(
         expand.output.exists(_.dataType == org.apache.spark.sql.types.StringType)
     GpuExpandExec(projections, expand.output, childPlans.head.convertIfNeeded())(
       preprojectEnabled = conf.isExpandPreprojectEnabled,
-      coalesceAfter = conf.isCoalesceAfterExpandEnabled && !skipCoalesceForWideStringExpand)
+      coalesceAfter = conf.isCoalesceAfterExpandEnabled && !skipCoalesceForWideStringExpand,
+      reducePrefixes = canReducePrefixes)
   }
 }
 
@@ -75,12 +124,14 @@ case class GpuExpandExec(
     output: Seq[Attribute],
     child: SparkPlan)(
     preprojectEnabled: Boolean = false,
-    override val coalesceAfter: Boolean = true
+    override val coalesceAfter: Boolean = true,
+    val reducePrefixes: Boolean = false
 ) extends ShimUnaryExecNode with GpuExec {
 
   override def otherCopyArgs: Seq[AnyRef] = Seq[AnyRef](
     preprojectEnabled.asInstanceOf[java.lang.Boolean],
-    coalesceAfter.asInstanceOf[java.lang.Boolean]
+    coalesceAfter.asInstanceOf[java.lang.Boolean],
+    reducePrefixes.asInstanceOf[java.lang.Boolean]
   )
 
   private val PRE_PROJECT_TIME = "preprojectTime"
@@ -133,8 +184,9 @@ case class GpuExpandExec(
       GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
     }
 
+    val reduce = reducePrefixes
     child.executeColumnar().mapPartitions { it =>
-      new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
+      new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it), reduce)
     }
   }
 
@@ -195,10 +247,48 @@ case class GpuExpandExec(
   }
 }
 
+private[rapids] object GpuRollupPrefix {
+  // One batch has fewer than 10^10 rows. Summing at most 28 digits per input
+  // therefore fits DECIMAL128, including after regrouping the same rows. Fall
+  // back when a subtotal would exceed the original measure's declared precision.
+  def reduce(cb: ColumnarBatch, keyCount: Int): Option[ColumnarBatch] = {
+    val measure = cb.numCols() - 1
+    val types = GpuColumnVector.extractTypes(cb)
+    val opts = cudf.GroupByOptions.builder().withIgnoreNullKeys(false).build()
+    withResource(GpuColumnVector.from(cb)) { table =>
+      val sums = table.groupBy(opts, (0 until keyCount): _*).aggregate(
+        cudf.GroupByAggregation.sum().onColumn(measure))
+      withResource(sums) { result =>
+        val values = result.getColumn(keyCount)
+        val overflow = withResource(
+            DecimalUtil.outOfBounds(values, types.last.asInstanceOf[DecimalType])) { bad =>
+          withResource(bad.any())(flag => flag.isValid && flag.getBoolean)
+        }
+        if (overflow || result.getRowCount == cb.numRows()) {
+          None
+        } else {
+          val rows = result.getRowCount.toInt
+          val cols = types.indices.toArray.safeMap { i =>
+            if (i < keyCount || i == measure) {
+              val index = if (i == measure) keyCount else i
+              GpuColumnVector.from(result.getColumn(index).incRefCount(), types(i))
+            } else {
+              GpuColumnVector.fromNull(rows, types(i))
+            }
+          }
+          Some(new ColumnarBatch(cols.map(c => c: org.apache.spark.sql.vectorized.ColumnVector),
+            rows))
+        }
+      }
+    }
+  }
+}
+
 class GpuExpandIterator(
     boundProjections: Seq[GpuTieredProject],
     metrics: Map[String, GpuMetric],
-    it: Iterator[ColumnarBatch])
+    it: Iterator[ColumnarBatch],
+    reducePrefixes: Boolean = false)
   extends Iterator[ColumnarBatch] {
 
   private var sb: Option[SpillableColumnarBatch] = None
@@ -228,6 +318,17 @@ class GpuExpandIterator(
     }
 
     val projectedBatch = NvtxIdWithMetrics(NvtxRegistry.EXPAND_EXEC_PROJECTIONS, opTime) {
+      val keyCount = boundProjections.size - 1 - projectionIndex
+      if (reducePrefixes && keyCount > 0 && sb.get.numRows() >= 65536) {
+        val replacement = withRetryNoSplit {
+          withResource(sb.get.getColumnarBatch())(GpuRollupPrefix.reduce(_, keyCount))
+        }
+        replacement.foreach { reduced =>
+          val previous = sb.get
+          sb = Some(SpillableColumnarBatch(reduced, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+          previous.close()
+        }
+      }
       boundProjections(projectionIndex).projectWithRetrySingleBatch(sb.get)
     }
 
