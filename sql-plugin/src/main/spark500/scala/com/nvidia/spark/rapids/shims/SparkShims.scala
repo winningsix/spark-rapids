@@ -52,6 +52,11 @@ object SparkShimImpl extends Spark420PlusShims {
     RapidsPipelinedExchangeUtils.applyPreOverridePlanRules(base)
   }
 
+  override def prepareBroadcastKeyDomains(
+      mode: org.apache.spark.sql.catalyst.plans.physical.BroadcastMode,
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch)
+      : Unit = RapidsPipelinedExchangeUtils.prepareBroadcastKeyDomains(mode, batch)
+
   override def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     RapidsPipelinedExchangeUtils.prepareAqeQueryStagePrep(plan)
   }

@@ -1,0 +1,65 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import scala.util.Using
+
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.execution.exchange.BroadcastKeyDomain
+import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
+import org.apache.spark.sql.types.LongType
+
+class BroadcastKeyDomainSuite extends AnyFunSuite {
+  private def domain(values: Seq[Long]): BroadcastKeyDomain = {
+    Using.resource(new OnHeapColumnVector(values.size + 1, LongType)) { col =>
+      col.putNull(0)
+      values.zipWithIndex.foreach { case (v, i) => col.putLong(i + 1, v) }
+      BroadcastKeyDomain(col, values.size + 1)
+    }
+  }
+
+  test("nulls, duplicates and exact sets never imply uniqueness") {
+    assert(domain(Nil).nonNullCount == 0)
+    val small = domain(Seq(4, 1, 4))
+    assert(small.exactSmallValues.contains(Seq(1, 4)))
+    assert(!small.isDenseRange && small.nonNullCount == 3)
+    val dense = domain(Seq(2, 3, 3, 4))
+    assert(dense.isDenseRange && dense.nonNullCount == 4)
+    assert(domain(0L until 32L).exactSmallValues.isDefined)
+    assert(domain(0L until 33L).exactSmallValues.isEmpty)
+  }
+
+  test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
+    Seq((0L until 100L) ++ (10000L until 10100L),
+      (-6000L until -3000L) ++ (3000L until 6000L),
+      (Long.MinValue until Long.MinValue + 100) ++
+        (Long.MaxValue - 100 to Long.MaxValue)).foreach { keys =>
+      val d = domain(keys)
+      assert(d.exactSmallValues.isEmpty && !d.isDenseRange)
+      assert(d.minLong == keys.min && d.maxLong == keys.max)
+      assert(d.scanRanges.size >= 2 && d.scanRanges.size <= 8)
+      assert(keys.forall(v => d.scanRanges.exists { case (l, h) => l <= v && v <= h }))
+      val gap = if (keys.head == 0L) 5000L else 0L
+      assert(!d.scanRanges.exists { case (l, h) => l <= gap && gap <= h })
+    }
+  }
+}

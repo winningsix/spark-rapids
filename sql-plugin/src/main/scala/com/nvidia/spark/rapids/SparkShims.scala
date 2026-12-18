@@ -228,6 +228,11 @@ trait SparkShims {
 
   def applyShimPlanRules(plan: SparkPlan, conf: RapidsConf): SparkPlan = plan
 
+  def prepareBroadcastKeyDomains(
+      mode: BroadcastMode,
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch)
+      : Unit = ()
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = plan
 
   def applyPostOverrideShimRules(

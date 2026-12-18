@@ -1790,16 +1790,7 @@ object RapidsPipelinedExchangeUtils {
   }
   private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(32L * 1024L * 1024L)
   private val MAX_BCAST_DOMAIN_ROWS: Int = 262144
-  private val MAX_EXACT_IN_VALUES: Int = 32
-  private val MAX_DENSE_DOMAIN_VALUES: Int = 4096
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
-
-  private final case class BroadcastKeyDomain(
-      nonNullCount: Int,
-      minLong: Long,
-      maxLong: Long,
-      exactSmallValues: Option[Seq[Long]],
-      isDenseRange: Boolean = false)
 
   private final case class BroadcastKeyConstraint(
       bcKeyId: (Int, Int),
@@ -1925,6 +1916,47 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  def prepareBroadcastKeyDomains(
+      mode: org.apache.spark.sql.catalyst.plans.physical.BroadcastMode,
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch)
+      : Unit = {
+    import org.apache.spark.sql.catalyst.expressions.BoundReference
+    import org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode
+
+    mode match {
+      case HashedRelationBroadcastMode(keys, false) if batch.numRows <= MAX_BCAST_DOMAIN_ROWS =>
+        // Spark may pack several keys into one expression. Only a direct column
+        // identifies the same key that the adaptive join can push to a scan.
+        val ordinals = keys.collect {
+          case b: BoundReference if isIntegralOrDateType(b.dataType) => b.ordinal
+          case Cast(b: BoundReference, LongType, _, _) if isIntegralOrDateType(b.dataType) =>
+            b.ordinal
+        }.distinct
+        if (ordinals.nonEmpty) cacheDomains(batch, ordinals)
+      case _ =>
+    }
+  }
+
+  private def cacheDomains(
+      batch: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch,
+      ordinals: Seq[Int]): Map[Int, BroadcastKeyDomain] = {
+    try {
+      val computed = com.nvidia.spark.rapids.Arm.withResource(batch.hostBatch) { cb =>
+        ordinals.filter(i => i >= 0 && i < cb.numCols()).map { i =>
+          i -> BroadcastKeyDomain(cb.column(i), cb.numRows())
+        }.toMap
+      }
+      broadcastDomainCache.synchronized {
+        val previous = Option(broadcastDomainCache.get(batch)).getOrElse(Map.empty)
+        broadcastDomainCache.put(batch, previous ++ computed)
+      }
+      computed
+    } catch {
+      // Pruning is optional. A failed host decode must not fail the broadcast.
+      case scala.util.control.NonFatal(_) => Map.empty
+    }
+  }
+
   private def extractBroadcastKeyDomain(
       bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec,
       colOrdinal: Int,
@@ -1960,67 +1992,8 @@ object RapidsPipelinedExchangeUtils {
             val cached = broadcastDomainCache.synchronized {
               Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
             }
-            if (cached.isDefined) {
-              cached.map(bcId -> _)
-            } else {
-              try {
-                val computed = com.nvidia.spark.rapids.Arm.withResource(serBatch.hostBatch) { cb =>
-                  val rows = cb.numRows()
-                  if (rows == 0 || cb.numCols() <= colOrdinal) {
-                    BroadcastKeyDomain(0, 0L, -1L, Some(Nil))
-                  } else {
-                    val col = cb.column(colOrdinal)
-                    var lo = Long.MaxValue
-                    var hi = Long.MinValue
-                    var nonNull = 0
-                    val smallSet = new mutable.HashSet[Long]()
-                    var keepSmall = true
-                    var i = 0
-                    while (i < rows) {
-                      if (!col.isNullAt(i)) {
-                        val v: Long = dt match {
-                          case org.apache.spark.sql.types.ByteType => col.getByte(i).toLong
-                          case org.apache.spark.sql.types.ShortType => col.getShort(i).toLong
-                          case org.apache.spark.sql.types.IntegerType |
-                               org.apache.spark.sql.types.DateType => col.getInt(i).toLong
-                          case _ => col.getLong(i)
-                        }
-                        nonNull += 1
-                        if (v < lo) lo = v
-                        if (v > hi) hi = v
-                        if (keepSmall) {
-                          smallSet.add(v)
-                          if (smallSet.size > MAX_DENSE_DOMAIN_VALUES) {
-                            keepSmall = false
-                            smallSet.clear()
-                          }
-                        }
-                      }
-                      i += 1
-                    }
-                    val exactSeq = if (nonNull == 0) {
-                      Some(Nil)
-                    } else if (keepSmall && smallSet.size <= MAX_EXACT_IN_VALUES) {
-                      Some(smallSet.toSeq.sorted)
-                    } else {
-                      None
-                    }
-                    val dense = nonNull > 0 &&
-                      keepSmall &&
-                      hi >= lo &&
-                      (hi - lo + 1L) == smallSet.size.toLong
-                    BroadcastKeyDomain(nonNull, lo, hi, exactSeq, isDenseRange = dense)
-                  }
-                }
-                broadcastDomainCache.synchronized {
-                  val previous = Option(broadcastDomainCache.get(serBatch)).getOrElse(Map.empty)
-                  broadcastDomainCache.put(serBatch, previous.updated(colOrdinal, computed))
-                }
-                Some((bcId, computed))
-              } catch {
-                case scala.util.control.NonFatal(_) => None
-              }
-            }
+            cached.orElse(cacheDomains(serBatch, Seq(colOrdinal)).get(colOrdinal))
+              .map(bcId -> _)
           }
         case _ => None
       }
@@ -2062,7 +2035,7 @@ object RapidsPipelinedExchangeUtils {
         LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)))
       (rangePreds, rangePreds)
     } else {
-      val admitRange = scan.relation match {
+      val admitRange = domain.scanRanges.isEmpty && (scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
           lookupParquetColLongBounds(fs, attr.name)
             .exists { case (cLo, cHi) =>
@@ -2079,7 +2052,7 @@ object RapidsPipelinedExchangeUtils {
               }
             }
         case _ => false
-      }
+      })
       val rangePreds = if (admitRange) {
         Seq(
           GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
@@ -2102,6 +2075,12 @@ object RapidsPipelinedExchangeUtils {
             else InSet(attr, typedSet)
           val scanPreds = if (vals.size <= 32) rangePreds :+ inPred else rangePreds
           (scanPreds, rangePreds :+ inPred)
+        case None if domain.scanRanges.nonEmpty =>
+          val intervals = domain.scanRanges.map { case (lo, hi) =>
+            And(GreaterThanOrEqual(attr, toIntegralOrDateLiteral(lo, dt)),
+              LessThanOrEqual(attr, toIntegralOrDateLiteral(hi, dt))): Expression
+          }
+          (Seq(intervals.reduceLeft(Or)), rangePreds)
         case None =>
           (rangePreds, rangePreds)
       }
@@ -2338,7 +2317,7 @@ object RapidsPipelinedExchangeUtils {
           if (!nextTags.contains(tagKey)) {
             scan.output.find(_.exprId == c.targetExprId).foreach { attr =>
               val (sPreds, fPreds) = buildScanDomainPredicates(scan, attr, c.domain)
-              if (fPreds.nonEmpty) {
+              if (sPreds.nonEmpty || fPreds.nonEmpty) {
                 addedScanPreds ++= sPreds
                 addedFilterPreds ++= fPreds
                 nextTags = nextTags + tagKey
@@ -2346,7 +2325,7 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        if (addedFilterPreds.isEmpty) {
+        if (addedFilterPreds.isEmpty && addedScanPreds.isEmpty) {
           scan
         } else {
           val updatedScan =
@@ -2354,8 +2333,8 @@ object RapidsPipelinedExchangeUtils {
             else scan
           updatedScan.copyTagsFrom(scan)
           updatedScan.setTagValue(pushedBcBoundsTag, nextTags)
-          val combined = addedFilterPreds.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
-          FilterExec(combined, updatedScan)
+          if (addedFilterPreds.isEmpty) updatedScan
+          else FilterExec(addedFilterPreds.reduceLeft(And), updatedScan)
         }
       case u: UnionExec if active.nonEmpty =>
         val uOut = u.output

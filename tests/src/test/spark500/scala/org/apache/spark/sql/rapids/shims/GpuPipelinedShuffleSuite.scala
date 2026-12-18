@@ -307,6 +307,32 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("A sparse broadcast prunes scan ranges without a separate Bloom aggregate") {
+    val dir = Files.createTempDirectory(tmpRoot, "sparse-broadcast")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val probe = dir.resolve("probe").toString
+        val build = dir.resolve("build").toString
+        spark.range(10000).write.parquet(probe)
+        spark.range(100).selectExpr("if(id < 50, id, id + 9900) k").write.parquet(build)
+        val df = spark.read.parquet(probe).join(
+          spark.read.parquet(build).hint("broadcast"), org.apache.spark.sql.functions.col("id") ===
+            org.apache.spark.sql.functions.col("k"))
+        val expected = (0L until 50L) ++ (9950L until 10000L)
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case f: GpuFileSourceScanExec if f.dataFilters.exists(
+              _.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Or]) => f
+        }.nonEmpty, plan)
+        assert(!plan.toString.contains("bloom_filter_agg"), plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A dense broadcast filter preserves inner join multiplicity and semi membership") {
     val dir = Files.createTempDirectory(tmpRoot, "broadcast-range")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
