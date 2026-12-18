@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.{Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
+import java.io.{ByteArrayOutputStream, Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
@@ -25,7 +25,7 @@ import java.util.{Collections, Locale}
 
 import scala.annotation.tailrec
 import scala.collection.JavaConverters._
-import scala.collection.mutable.ArrayBuffer
+import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
 import scala.language.implicitConversions
 
 import ai.rapids.cudf._
@@ -1899,6 +1899,24 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
     GpuParquetUtils.writeFooter(out, fileMeta, blocks)
   }
 
+  // Workers copy encoded pages in file order. Without CPU decompression the relocated
+  // metadata used for sizing is already final, unless a worker skips a file.
+  private[parquet] def prepareCoalescedFooter(
+      files: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
+      schema: ParquetSchemaWrapper): BatchContext = {
+    val blocks: Seq[BlockMetaData] = files.valuesIterator.flatten.toVector
+    if (compressCfg.shouldDecompress(blocks)) {
+      new BatchContext(files, schema)
+    } else {
+      val start = ParquetPartitionReader.PARQUET_MAGIC.length.toLong
+      val relocated = computeBlockMetaData(blocks, start)
+      val offset = start + ParquetPartitionReader.computeOutputSize(blocks, compressCfg)
+      val footer = new ByteArrayOutputStream()
+      writeFooter(footer, relocated, schema.schema)
+      new EncodedParquetBatch(files, schema, offset, blocks.size, footer)
+    }
+  }
+
   /**
    * Computes new block metadata to reflect where the blocks and columns will appear in the
    * computed Parquet file.
@@ -2573,6 +2591,19 @@ case class ParquetSingleDataBlockMeta(
   readSchema: StructType,
   extraInfo: ParquetExtraInfo) extends SingleDataBlockInfo
 
+private[parquet] final class EncodedParquetBatch(
+    files: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
+    clippedSchema: ParquetSchemaWrapper,
+    footerOffset: Long,
+    blockCount: Int,
+    footer: ByteArrayOutputStream) extends BatchContext(files, clippedSchema) {
+  // Include the footer length and trailing magic.
+  val outputSize: Long = footerOffset + footer.size() + 8
+
+  def footerFor(offset: Long, count: Int): Option[ByteArrayOutputStream] =
+    if (offset == footerOffset && count == blockCount) Some(footer) else None
+}
+
 /**
  * Abstract base class for coalescing Parquet partition readers.
  *
@@ -2690,13 +2721,27 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
     )
   }
 
-  override def calculateEstimatedBlocksOutputSize(batchContext: BatchContext): Long = {
-    val allBlocks = batchContext.origChunkedBlocks.values.flatten.toSeq
-    // Some Parquet versions sanity check the block metadata, and since the blocks could be from
-    // multiple files they will not pass the checks as they are.
-    val blockStartOffset = ParquetPartitionReader.PARQUET_MAGIC.length
-    val updatedBlocks = computeBlockMetaData(allBlocks, blockStartOffset)
-    calculateParquetOutputSize(updatedBlocks, batchContext.schema)
+  override protected def createBatchContext(
+      chunkedBlocks: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
+      clippedSchema: SchemaBase): BatchContext =
+    prepareCoalescedFooter(chunkedBlocks, clippedSchema.asInstanceOf[ParquetSchemaWrapper])
+
+  override def calculateEstimatedBlocksOutputSize(batchContext: BatchContext): Long =
+    batchContext match {
+      case encoded: EncodedParquetBatch => encoded.outputSize
+      case _ =>
+        // Parquet checks offsets across files, so relocate before estimating a rewritten file.
+        val allBlocks = batchContext.origChunkedBlocks.values.flatten.toSeq
+        val updated = computeBlockMetaData(allBlocks, ParquetPartitionReader.PARQUET_MAGIC.length)
+        calculateParquetOutputSize(updated, batchContext.schema)
+    }
+
+  private def preparedFooter(
+      context: BatchContext,
+      offset: Long,
+      count: Int): Option[ByteArrayOutputStream] = context match {
+    case encoded: EncodedParquetBatch => encoded.footerFor(offset, count)
+    case _ => None
   }
 
   override def getBatchRunner(
@@ -2736,7 +2781,8 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
   override def calculateFinalBlocksOutputSize(footerOffset: Long,
       blocks: collection.Seq[DataBlockBase], bContext: BatchContext): Long = {
 
-    val actualFooterSize = calculateParquetFooterSize(blocks.toSeq, bContext.schema)
+    val actualFooterSize = preparedFooter(bContext, footerOffset, blocks.size)
+      .map(_.size().toLong).getOrElse(calculateParquetFooterSize(blocks.toSeq, bContext.schema))
     // 4 + 4 is for writing size and the ending PARQUET_MAGIC.
     footerOffset + actualFooterSize + 4 + 4
   }
@@ -2749,7 +2795,10 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
     val finalSize = closeOnExcept(buffer) { _ =>
       withResource(buffer.slice(footerOffset, lenLeft)) { finalizehmb =>
         withResource(new HostMemoryOutputStream(finalizehmb)) { footerOut =>
-          writeFooter(footerOut, blocks, bContext.schema)
+          preparedFooter(bContext, footerOffset, blocks.size) match {
+            case Some(footer) => footer.writeTo(footerOut)
+            case None => writeFooter(footerOut, blocks, bContext.schema)
+          }
           BytesUtils.writeIntLittleEndian(footerOut, footerOut.getPos.toInt)
           footerOut.write(ParquetPartitionReader.PARQUET_MAGIC)
           footerOffset + footerOut.getPos

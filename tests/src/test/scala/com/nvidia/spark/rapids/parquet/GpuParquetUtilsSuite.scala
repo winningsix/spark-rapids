@@ -21,10 +21,12 @@ import java.nio.charset.StandardCharsets
 import java.util.Collections
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
 
-import com.nvidia.spark.rapids.GpuMetric
+import com.nvidia.spark.rapids.{DataBlockBase, GpuMetric}
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.statistics.Statistics
@@ -38,16 +40,18 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
 class GpuParquetUtilsSuite extends AnyFunSuite {
-  private object ScanMetadata extends ParquetPartitionReaderBase {
+  private class ScanReader(override val compressCfg: CpuCompressionConfig)
+      extends ParquetPartitionReaderBase {
     override def fileIO: RapidsFileIO = throw new UnsupportedOperationException
     override def conf: Configuration = new Configuration(false)
     override def execMetrics: Map[String, GpuMetric] = Map.empty
     override def isSchemaCaseSensitive: Boolean = true
-    override def compressCfg: CpuCompressionConfig = CpuCompressionConfig.disabled()
 
     def relocate(blocks: Seq[BlockMetaData], start: Long): Seq[BlockMetaData] =
       computeBlockMetaData(blocks, start)
   }
+
+  private val ScanMetadata = new ScanReader(CpuCompressionConfig.disabled())
 
   private def column(name: String, data: Long, dictionary: Long,
       bytes: Long): ColumnChunkMetaData = {
@@ -64,6 +68,34 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     columns.foreach(result.addColumn)
     result.setTotalByteSize(columns.map(_.getTotalUncompressedSize).sum)
     result
+  }
+
+  test("coalesced footer matches worker offsets and excludes skipped or rewritten files") {
+    val schema = ParquetSchemaWrapper(MessageTypeParser.parseMessageType(
+      "message root { required int64 a; }"))
+    val first = block(column("a", 120L, 100L, 80L))
+    val second = block(column("a", 20L, 0L, 40L))
+    def file(b: BlockMetaData): ArrayBuffer[DataBlockBase] =
+      ArrayBuffer(ParquetDataBlock(b, ScanMetadata.compressCfg))
+    val files = LinkedHashMap(new Path("z") -> file(first), new Path("a") -> file(second))
+    val batch = ScanMetadata.prepareCoalescedFooter(files, schema)
+      .asInstanceOf[EncodedParquetBatch]
+    val expected = new ByteArrayOutputStream()
+    val metadata = new FileMetaData(schema.schema, Collections.emptyMap[String, String](),
+      ParquetPartitionReader.PARQUET_CREATOR)
+    val copied = ScanMetadata.relocate(Seq(first), 4L) ++ ScanMetadata.relocate(Seq(second), 84L)
+    GpuParquetUtils.writeFooter(expected, metadata, copied)
+    val end = 124L
+    assert(batch.footerFor(end, 2).get.toByteArray.sameElements(expected.toByteArray))
+    assert(batch.outputSize == end + expected.size() + 8)
+    assert(batch.footerFor(end, 1).isEmpty)
+    assert(batch.footerFor(end + 1, 2).isEmpty)
+
+    val compressed = mock(classOf[ColumnChunkMetaData])
+    when(compressed.getCodec).thenReturn(CompressionCodecName.SNAPPY)
+    val cpu = new ScanReader(CpuCompressionConfig(true, false, false))
+    files(new Path("a")) = file(block(compressed))
+    assert(!cpu.prepareCoalescedFooter(files, schema).isInstanceOf[EncodedParquetBatch])
   }
 
   test("scan relocation preserves column chunk starts across blocks and footer round trips") {
