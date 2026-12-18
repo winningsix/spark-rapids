@@ -31,7 +31,15 @@ spark.cudf.sql.reader.kvikio.numThreads 8
 spark.cudf.sql.format.parquet.reader.footer.type NATIVE
 spark.cudf.sql.metrics.level ESSENTIAL
 spark.sql.optimizer.runtime.bloomFilter.enabled false
+spark.cudf.sql.optimizer.aggPushdownEnabled false
 ```
+
+Keep aggregate pushdown disabled in this profile. On the same inputs,
+enabling it changed three of the first 100 revenue segments in q54.
+The ordered CPU digest is `6319b771060dffb5` and the sorted digest is
+`3ecb2577cdd889f0`. Both match the GPU run with pushdown disabled.
+The earlier timings below used a GPU reference that missed this difference;
+they are historical timings, not correctness-verified records.
 
 Counting local
 sorts breaks ties between plans with equal shuffle counts. This can keep a
@@ -40,7 +48,27 @@ sort-merge plan in q50 can materialize the probe shuffle even if AQE later
 returns to a hash join. The minimum file partition count is a suggestion
 for splitting input, not a fixed number of scan tasks or shuffle readers.
 
-## Validation on `3c2cfbef3`
+## Validation on `4d8b67141`
+
+Run the 103 SQL files sequentially after warmup, with the driver set to
+`-XX:ActiveProcessorCount=16`. Sum one measured execution per file. Both
+variants move selective membership checks before unmatched-row shuffles.
+The candidate also filters the fact side before a projected key-only
+dimension and retains exact bounds when eliminating verified key joins.
+
+| Build | Total seconds | q23a + q23b | q78 | Pipelined / GPU exchanges |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate | 173.857 | 8.962 | 3.294 | 108 / 524 |
+| Control (`2fd36914b`) | 180.203 | 15.852 | 3.260 | 106 / 524 |
+| Candidate | 172.980 | 9.001 | 3.221 | 108 / 524 |
+
+All three matched the 103 counts and sorted digests, including CPU q30
+and q54, with no query errors or OOMs. The q54 rows also matched the CPU
+in order. The main measured difference was the removal of the customer
+shuffle in the q23 scalar subqueries. The control already includes the
+q78 change, so these times do not isolate its contribution.
+
+## Historical validation on `3c2cfbef3`
 
 This build includes dense unique broadcast key filtering and a 384 MiB
 coalescing cap for pipelined GPU shuffle readers. The 768 MiB global
