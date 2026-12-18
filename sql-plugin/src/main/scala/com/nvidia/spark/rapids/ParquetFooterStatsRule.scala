@@ -143,31 +143,13 @@ object ParquetFooterStatsRule extends Logging {
       lo: Long,
       hi: Long): org.apache.spark.sql.catalyst.expressions.Expression = {
     import org.apache.spark.sql.catalyst.expressions.{And, GreaterThanOrEqual, IsNotNull, LessThanOrEqual, Literal}
-    var origins = 0
-    var withinCount = 0
-    keepSide.foreach {
-      case lr: LogicalRelation if lr.outputSet.contains(fk) =>
-        origins += 1
-        lr.relation match {
-          case fs: HadoopFsRelation if fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
-            lookupLongBounds(fs, fk.name) match {
-              case Some((kLo, kHi)) if kLo >= lo && kHi <= hi =>
-                withinCount += 1
-              case _ =>
-            }
-          case _ =>
-        }
-      case _ =>
+    // Sampled footer bounds are cost estimates, not a proof that every fact
+    // key matches. Keep the exact domain check when removing the join.
+    val (loLit, hiLit) = fk.dataType match {
+      case IntegerType => (Literal(lo.toInt, IntegerType), Literal(hi.toInt, IntegerType))
+      case _ => (Literal(lo, LongType), Literal(hi, LongType))
     }
-    if (origins > 0 && withinCount == origins) {
-      IsNotNull(fk)
-    } else {
-      val (loLit, hiLit) = fk.dataType match {
-        case IntegerType => (Literal(lo.toInt, IntegerType), Literal(hi.toInt, IntegerType))
-        case _ => (Literal(lo, LongType), Literal(hi, LongType))
-      }
-      And(IsNotNull(fk), And(GreaterThanOrEqual(fk, loLit), LessThanOrEqual(fk, hiLit)))
-    }
+    And(IsNotNull(fk), And(GreaterThanOrEqual(fk, loLit), LessThanOrEqual(fk, hiLit)))
   }
 
   def lookupVerifiedUniqueColumn(fs: HadoopFsRelation, colName: String): Boolean = {

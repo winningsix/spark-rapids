@@ -23,7 +23,7 @@ import java.nio.file.Files
 
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.PushSelectiveDimJoinBelowFactJoinRule
+import com.nvidia.spark.rapids.{ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule}
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -275,6 +275,38 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(buildKey) == buildKey)
         spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(semi) == semi)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("An unsampled Parquet file can contain an unmatched fact key") {
+    val dir = Files.createTempDirectory(tmpRoot, "sampled-bounds")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("keys").toString
+        spark.range(0, 33, 1, 33).write.parquet(path)
+        val rel = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case lr: LogicalRelation => lr
+        }.get
+        val fs = rel.relation.asInstanceOf[HadoopFsRelation]
+        // Fix the file order so the 32-file sample misses the final partition.
+        val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+          override def inputFiles: Array[String] = super.inputFiles.sorted
+        }
+        val ordered = fs.copy(location = index)(fs.sparkSession)
+        val fact = rel.copy(relation = ordered)
+        val key = fact.output.head
+        assert(ParquetFooterStatsRule.lookupLongBounds(ordered, key.name).contains((0L, 31L)))
+        val domain = ParquetFooterStatsRule.makeMinimalFkFilter(fact, key, 0L, 31L)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        val df = org.apache.spark.sql.classic.Dataset.ofRows(session, Filter(domain, fact))
+        assert(df.collect().map(_.getLong(0)).sorted.toList == (0L to 31L).toList)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
