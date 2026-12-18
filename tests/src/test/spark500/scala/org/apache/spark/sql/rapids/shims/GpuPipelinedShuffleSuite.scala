@@ -172,6 +172,65 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Repeated lookup tuples weight a grouped decimal sum without merging distinct payloads") {
+    val dir = Files.createTempDirectory(tmpRoot, "multiplicity")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, query: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(query).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("amounts", """SELECT a, b, cast(v AS DECIMAL(7,2)) price FROM VALUES
+          |('A','1',4.50), ('A','1',-0.25), ('A','1',NULL), ('B','2',NULL),
+          |('Z','0',9.00), (NULL,'1',3.00) AS t(a,b,v)""".stripMargin)
+        input("labels", """SELECT * FROM VALUES
+          |('a','1','x'), ('a','1','x'), ('A','1','x'), ('a','1','y'),
+          |('b','2',NULL), ('b','2',NULL), (NULL,'1','x') AS t(c,d,label)""".stripMargin)
+        def query(value: String): DataFrame = spark.sql(
+          s"""SELECT label, $value FROM amounts JOIN labels
+             |ON a = upper(c) AND b = d GROUP BY label""".stripMargin)
+        val expected = query("sum(price)").collect().toList.sortBy(_.toString)
+        assert(expected == Seq(Row(null, null), Row("x", new java.math.BigDecimal("12.75")),
+          Row("y", new java.math.BigDecimal("4.25"))))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query("sum(price)")
+        assert(df.collect().toList.sortBy(_.toString) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+              if a.output.exists(_.name == "_copies") => a
+        }.nonEmpty, plan)
+        assert(collect(plan) {
+          case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+              if a.aggregateExpressions.exists(_.references.exists(_.name == "_copies")) => a
+        }.nonEmpty, plan)
+        Seq("sum(distinct price)", "sum(price), count(*)", "sum(price) filter (where price > 0)",
+          "try_sum(price)").foreach { value =>
+          val untouched = query(value).queryExecution.sparkPlan
+          assert(!untouched.toString.contains("_copies"), untouched)
+        }
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        assert(!query("sum(price)").queryExecution.sparkPlan.toString.contains("_copies"))
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        spark.conf.set("spark.sql.adaptive.enabled", "false")
+        assert(!query("sum(price)").queryExecution.sparkPlan.toString.contains("_copies"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Rollup decimal measures are computed once without changing grouping nulls") {
     val dir = Files.createTempDirectory(tmpRoot, "rollup")
     val conf = baseGpuConf("local[2]")

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import com.nvidia.spark.rapids.delta.DeltaProvider
 
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 
 /**
  * Provides a Strategy that can implement rules for translating
@@ -39,7 +40,9 @@ class StrategyRules extends SparkStrategy {
     val rapidsConf = new RapidsConf(plan.conf)
     if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU) {
       // Using view since the strategies are first fit.
-      strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse(Nil)
+      strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse {
+        PipelinedShuffleShims.compressSumJoin(plan, rapidsConf).map(planLater).toList
+      }
     } else {
       Nil
     }
