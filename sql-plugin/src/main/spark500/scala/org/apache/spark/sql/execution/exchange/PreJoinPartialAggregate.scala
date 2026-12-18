@@ -50,14 +50,15 @@ private[sql] object PreJoinPartialAggregate {
   // Filters are evaluated before the join too. Only move predicates that cannot
   // throw or depend on row order when evaluated on an unmatched probe row.
   private def safeFilter(e: Expression): Boolean = e match {
-    case _: Attribute | _: Literal => true
     // Catalyst converts longer literal lists to InSet. Leave membership
     // evaluation (including nulls and negation) to the original predicate.
     case In(value, list) => safeFilter(value) && list.forall(_.isInstanceOf[Literal])
     case in: InSet => safeFilter(in.child)
     case _: Not | _: BinaryComparison | _: IsNull | _: IsNotNull | _: And | _: Or =>
       e.children.forall(safeFilter)
-    case _ => false
+    // A computed comparison operand must satisfy the same non-throwing
+    // rules as a measure, including the evaluation mode of nested arithmetic.
+    case value => safeMeasure(value)
   }
 
   private def safeIntegral(op: BinaryArithmetic): Boolean =

@@ -74,6 +74,11 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val moved = PreJoinPartialAggregate(filtered)
       assert(!moved.fastEquals(filtered), filtered.treeString)
       assert(moved.executeCollect().toSet == filtered.executeCollect().toSet)
+      val computed = query("sum(v) FILTER (WHERE v * (v - 1) > 5), " +
+        "count(*) FILTER (WHERE coalesce(v, 0) + 2147483648L > 2147483650L)")
+      val compared = PreJoinPartialAggregate(computed)
+      assert(!compared.fastEquals(computed), computed.treeString)
+      assert(compared.executeCollect().toSet == computed.executeCollect().toSet)
       val lists = query("sum(v) FILTER (WHERE v IN (1, 3, NULL)), " +
         "count(*) FILTER (WHERE v NOT IN (1,2,3,4,5,6,7,8,9,10,11))")
       val selected = PreJoinPartialAggregate(lists)
@@ -97,12 +102,15 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
         query("sum(v) FILTER (WHERE v IN (1, pk))"),
         query("sum(v) FILTER (WHERE (10 DIV v) NOT IN (1, 2))"),
         query("sum(v) FILTER (WHERE pk > 2)"),
+        query("sum(v) FILTER (WHERE v * pk > 2)"),
+        query("sum(v) FILTER (WHERE coalesce(10 DIV v, 0) + v > 1)"),
         query("sum(v) FILTER (WHERE 10 DIV v > 2)"),
         query("sum(CAST(v AS DOUBLE))")).foreach {
         plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
       }
       spark.conf.set("spark.sql.ansi.enabled", "true")
-      Seq("max(cast(cast(v AS SMALLINT) AS BIGINT))", "max(cast(10 DIV v AS INT))",
+      Seq("count(*) FILTER (WHERE v * 2147483647 > 1)",
+        "max(cast(cast(v AS SMALLINT) AS BIGINT))", "max(cast(10 DIV v AS INT))",
         "max(cast(v * 2147483647 AS BIGINT))").foreach { expr =>
         val plan = query(expr)
         assert(PreJoinPartialAggregate(plan).fastEquals(plan), plan.treeString)
