@@ -29,7 +29,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 
 /** Share one scan and one global aggregation across differently filtered scalar branches. */
-private[sql] object FuseScalarAggregates {
+private[sql] object FuseScalarAggregates extends PredicateHelper {
   private case class Input(base: LogicalPlan, predicate: Expression)
 
   // Moving a predicate out of a scan can expose it to additional rows. In particular
@@ -93,18 +93,31 @@ private[sql] object FuseScalarAggregates {
           def align(e: Expression): Expression = e.transformUp {
             case attr: Attribute => mapping(attr)
           }
-          val pred = align(i.predicate)
-          val cols = a.aggregateExpressions.map { col =>
-            align(col).transformUp {
-              case ae: AggregateExpression => ae.copy(filter = Some(pred))
+          val terms = splitConjunctivePredicates(align(i.predicate))
+            .filterNot(_ == Literal.TrueLiteral)
+          (terms, a.aggregateExpressions.map(align))
+        }
+        // Keep shared constraints (especially dimension filters) below the join.
+        // Rechecking them in each aggregate would retain otherwise unused columns.
+        val common = aligned.map(_._1.toSet).reduce(_ intersect _)
+        val groups = aligned.map { case (terms, cols) =>
+          val remaining = terms.filterNot(common).reduceLeftOption(And)
+          val filtered = cols.map { col =>
+            col.transformUp {
+              case ae: AggregateExpression => ae.copy(filter = remaining)
             }.asInstanceOf[NamedExpression]
           }
-          (pred, cols)
+          (remaining, filtered)
         }
-        // Keep the combined filter below the aggregate for partition and row-group pruning.
-        val any = aligned.map(_._1).distinct.reduceLeft(Or)
-        val filtered = PushDownPredicates(BooleanSimplification(Filter(any, base)))
-        Some(Aggregate(Nil, aligned.flatMap(_._2), filtered))
+        val predicates = groups.map(_._1)
+        val any = if (predicates.forall(_.isDefined)) {
+          predicates.flatten.distinct.reduceLeftOption(Or)
+        } else None
+        val required = aligned.head._1.filter(common) ++ any
+        val filtered = required.reduceLeftOption(And).map { condition =>
+          PushDownPredicates(BooleanSimplification(Filter(condition, base)))
+        }.getOrElse(base)
+        Some(Aggregate(Nil, groups.flatMap(_._2), filtered))
       }
     }
   }

@@ -44,7 +44,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       spark.range(100).selectExpr("id k", "if(id % 3 = 0, null, id % 7) v",
         "cast(id as decimal(7,2)) price").write.parquet(path)
       spark.read.parquet(path).createOrReplaceTempView("fact")
-      def check(sql: String): Unit = {
+      def check(sql: String, scans: Int = 1): Unit = {
         enabled = false
         val original = spark.sql(sql)
         val expected = original.collect().toList
@@ -52,7 +52,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val df = spark.sql(sql)
         val plan = df.queryExecution.optimizedPlan
         assert(plan.resolved && plan.output.map(_.dataType) == original.schema.map(_.dataType))
-        assert(plan.collectWithSubqueries { case r: LogicalRelation => r }.size == 1, plan)
+        assert(plan.collectWithSubqueries { case r: LogicalRelation => r }.size == scans, plan)
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
@@ -66,6 +66,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
+      // The first branch has no residual predicate after factoring out a shared filter.
+      check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
+        |(SELECT sum(k) FROM fact WHERE v > 0 AND k < 10) s""".stripMargin)
+      check("""SELECT * FROM
+        |(SELECT count(*) n FROM fact f JOIN other d ON f.k = d.k
+        | WHERE f.v > 0 AND d.k < 4) CROSS JOIN
+        |(SELECT count(*) m FROM fact f JOIN other d ON f.k = d.k
+        | WHERE f.v > 0 AND d.k >= 4)""".stripMargin, scans = 2)
       val mixed = spark.sql("SELECT (SELECT count(*) FROM fact WHERE k < 5), " +
         "(SELECT count(*) FROM other WHERE k > 1)").queryExecution.optimizedPlan
       assert(mixed.collectWithSubqueries { case r: LogicalRelation => r }.size == 2)
