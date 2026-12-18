@@ -1708,7 +1708,20 @@ object RapidsPipelinedExchangeUtils {
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
     val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
-    val cleaned = elideTinyScanBloomSubqueries(elidedAgg)
+    val pruned = elideTinyScanBloomSubqueries(elidedAgg)
+    val cleaned = if (RapidsConf.COMPACT_SCAN_RANGES.get(pruned.conf)) {
+      pruned.transformUp {
+        case f @ FilterExec(condition, scan: FileSourceScanExec)
+            if scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] =>
+          compactScanRanges(condition) match {
+            case Some((bounds, true)) => f.copy(condition = bounds)
+            case Some((bounds, false)) => f.copy(child = FilterExec(bounds, scan))
+            case None => f
+          }
+      }
+    } else {
+      pruned
+    }
     val conf = cleaned.conf
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
@@ -1967,6 +1980,77 @@ object RapidsPipelinedExchangeUtils {
       case IntegerType => Literal(v.toInt, IntegerType)
       case DateType => Literal(v.toInt, DateType)
       case _ => Literal(v, LongType)
+    }
+  }
+
+  // Merged aggregate subqueries often scan the union of several buckets. Return
+  // the common interval and whether it is exact in a WHERE clause. Restrict residuals
+  // to non-throwing comparisons so early rejection cannot hide evaluation errors.
+  private[sql] def compactScanRanges(condition: Expression): Option[(Expression, Boolean)] = {
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Or}
+
+    def flatten(e: Expression, disjunction: Boolean): Seq[Expression] = e match {
+      case Or(l, r) if disjunction => flatten(l, true) ++ flatten(r, true)
+      case And(l, r) if !disjunction => flatten(l, false) ++ flatten(r, false)
+      case _ => Seq(e)
+    }
+
+    def safe(e: Expression): Boolean = e match {
+      case And(l, r) => safe(l) && safe(r)
+      case Or(l, r) => safe(l) && safe(r)
+      case b: BinaryComparison =>
+        b.left.isInstanceOf[Attribute] && b.right.isInstanceOf[Literal]
+      case IsNotNull(_: Attribute) => true
+      case _ => false
+    }
+
+    val terms = flatten(condition, false)
+    val unions = terms.collect { case o: Or => o }
+    if (unions.size != 1 || !safe(condition)) return None
+    val branches = flatten(unions.head, true).map(flatten(_, false))
+    if (branches.size < 3) return None
+    val key = branches.head.collectFirst {
+      case GreaterThanOrEqual(a: Attribute, _: Literal) if isIntegralOrDateType(a.dataType) => a
+    }
+    key.flatMap { attr =>
+      def valid(a: Expression, l: Literal): Boolean =
+        a.semanticEquals(attr) && l.dataType == attr.dataType && l.value != null
+      def nonNull(e: Expression): Boolean = e match {
+        case IsNotNull(a) => a.semanticEquals(attr)
+        case _ => false
+      }
+      val intervals = branches.flatMap { predicates =>
+        val lo = predicates.collectFirst {
+          case GreaterThanOrEqual(a, l: Literal) if valid(a, l) =>
+            l.value.asInstanceOf[Number].longValue()
+        }
+        val hi = predicates.collectFirst {
+          case LessThanOrEqual(a, l: Literal) if valid(a, l) =>
+            l.value.asInstanceOf[Number].longValue()
+        }
+        for (l <- lo; h <- hi if l <= h) yield (l, h)
+      }.sortBy(_._1)
+      if (intervals.size != branches.size) {
+        None
+      } else {
+        val lower = intervals.head._1
+        var upper = intervals.head._2
+        var contiguous = true
+        intervals.tail.foreach { case (l, h) =>
+          if (upper != Long.MaxValue && l > upper + 1) contiguous = false
+          upper = math.max(upper, h)
+        }
+        if (!contiguous) {
+          None
+        } else {
+          val bounds = And(IsNotNull(attr), And(
+            GreaterThanOrEqual(attr, toIntegralOrDateLiteral(lower, attr.dataType)),
+            LessThanOrEqual(attr, toIntegralOrDateLiteral(upper, attr.dataType))))
+          val exact = terms.forall(t => (t eq unions.head) || nonNull(t)) &&
+            branches.forall(_.count(e => !nonNull(e)) == 2)
+          Some((bounds, exact))
+        }
+      }
     }
   }
 

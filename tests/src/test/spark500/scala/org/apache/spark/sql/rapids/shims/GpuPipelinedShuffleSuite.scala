@@ -332,6 +332,59 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Merged scan ranges preserve nulls, gaps, residuals and long endpoints") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThanOrEqual,
+      LessThanOrEqual, Or}
+    import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils.compactScanRanges
+    import org.apache.spark.sql.types.LongType
+
+    val key = AttributeReference("k", LongType)()
+    val other = AttributeReference("v", LongType)()
+    def interval(l: Long, h: Long, attr: AttributeReference = key) =
+      And(GreaterThanOrEqual(attr, Literal(l)), LessThanOrEqual(attr, Literal(h)))
+    val left = interval(Long.MinValue, -1)
+    val mid = interval(0, 3)
+    val right = interval(4, Long.MaxValue)
+    val union = Or(right, Or(And(IsNotNull(key), left), mid))
+    val expected = And(IsNotNull(key), interval(Long.MinValue, Long.MaxValue))
+    assert(compactScanRanges(union).contains((expected, true)))
+    assert(compactScanRanges(And(IsNotNull(key), union)).contains((expected, true)))
+    val extra = GreaterThan(other, Literal(0L))
+    assert(compactScanRanges(And(extra, union)).contains((expected, false)))
+    assert(compactScanRanges(Or(left, Or(mid, And(extra, right)))).contains((expected, false)))
+    assert(compactScanRanges(Or(left, Or(mid, interval(5, 6)))).isEmpty)
+    assert(compactScanRanges(Or(left, Or(mid, interval(4, 6, other)))).isEmpty)
+    assert(compactScanRanges(Or(left, Or(mid, interval(4, 3)))).isEmpty)
+    assert(compactScanRanges(Or(left, Or(mid, Not(right)))).isEmpty)
+    assert(compactScanRanges(Or(left, mid)).isEmpty)
+    assert(compactScanRanges(And(Not(extra), union)).isEmpty)
+  }
+
+  test("Merged scan ranges retain branch-specific filters on the GPU") {
+    val dir = Files.createTempDirectory(tmpRoot, "merged-ranges")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set(RapidsConf.COMPACT_SCAN_RANGES.key, "true")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("values").toString
+        spark.sql("SELECT * FROM VALUES (NULL, 0), (0, NULL), (0, 1), (2, 2), (4, 3), " +
+          "(5, 2), (5, 3), (6, 3) AS t(k, v)").write.parquet(path)
+        val input = spark.read.parquet(path)
+        val selected = input.filter("(k BETWEEN 0 AND 1 AND v = 1) OR " +
+          "(k BETWEEN 2 AND 3 AND v = 2) OR (k BETWEEN 4 AND 5 AND v = 3)")
+        val result = selected.groupBy("v").count()
+        assert(result.collect().sortBy(_.getInt(0)).toList ==
+          List(Row(1, 1L), Row(2, 1L), Row(3, 2L)))
+        val plan = result.queryExecution.executedPlan
+        assert(collect(plan) {
+          case f: com.nvidia.spark.rapids.GpuFilterExec => f
+        }.size >= 2, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Small broadcast scans coalesce once below the size bound and preserve duplicates") {
     import org.apache.spark.sql.execution.{CoalesceExec, FileSourceScanExec}
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
