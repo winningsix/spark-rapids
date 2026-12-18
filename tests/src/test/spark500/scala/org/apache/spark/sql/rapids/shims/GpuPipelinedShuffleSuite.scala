@@ -119,7 +119,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       withCustomSession(conf) { spark =>
         val path = dir.resolve("items").toString
         spark.sql(
-          """SELECT a, b, c, CAST(p AS DECIMAL(7,2)) price, CAST(q AS BIGINT) qty
+          """SELECT a, b, c, CAST(p AS DECIMAL(7,2)) price, CAST(q AS BIGINT) qty,
+            |CAST(q AS DECIMAL(33,0)) wide
             |FROM VALUES (1,2,3,2.25,3), (1,2,3,2.25,3), (1,2,NULL,-1.50,2),
             |(1,NULL,5,NULL,4), (NULL,3,2,6.00,NULL) AS t(a,b,c,p,q)""".stripMargin)
           .repartition(2).write.parquet(path)
@@ -132,10 +133,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expected = cpu.collect().toList.sortBy(_.toString)
         assert(expected.exists(r => r.getLong(3) == 7L && r.getDecimal(4).toString == "10.50"))
         val original = cpu.queryExecution.optimizedPlan
+        val varying = original.transformUp {
+          case e: org.apache.spark.sql.catalyst.plans.logical.Expand =>
+            val idx = e.output.indexWhere(_.name == "price")
+            assert(idx >= 0)
+            val last = e.projections.last.updated(idx, Literal.create(null, e.output(idx).dataType))
+            e.copy(projections = e.projections.init :+ last)
+        }
+        assert(varying.resolved && varying != original)
         def rewrite(p: LogicalPlan): LogicalPlan =
           RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p)
         assert(rewrite(original) == original)
-        val untouched = Seq(query("sum(distinct price * qty)"),
+        val untouched = Seq(query("sum(distinct price * qty)"), query("sum(price * wide)"),
           query("sum(price * qty) FILTER (WHERE a = 1)"), query(value, "a,b"),
           query("sum(price * cast(qty as decimal(3,0)))"),
           query("sum(price * qty), count(*)")).map(_.queryExecution.optimizedPlan)
@@ -143,7 +152,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val actual = rewrite(original)
         assert(actual != original && actual.resolved && actual.output == original.output)
         assert(rewrite(actual) == actual)
-        untouched.foreach(p => assert(rewrite(p) == p, p))
+        (untouched :+ varying).foreach(p => assert(rewrite(p) == p, p))
+        spark.conf.set("spark.sql.adaptive.enabled", "false")
+        assert(rewrite(original) == original)
+        spark.conf.set("spark.sql.adaptive.enabled", "true")
         val df = query(value)
         assert(df.collect().toList.sortBy(_.toString) == expected)
         val plan = df.queryExecution.executedPlan
