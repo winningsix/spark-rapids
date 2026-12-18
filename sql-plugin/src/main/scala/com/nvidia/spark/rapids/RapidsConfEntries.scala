@@ -377,6 +377,16 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .stringConf
     .createWithDefault("none")
 
+  val SHUFFLE_COMPRESSION_MIN_SPLIT_SIZE =
+    conf("spark.cudf.shuffle.compression.minSplitSize")
+      .doc("Minimum packed size of a nonempty GPU shuffle partition split for compression. " +
+        "Smaller splits stay uncompressed. Zero enables compression at every size when a " +
+        "codec is configured.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Minimum split size must be nonnegative.")
+      .createWithDefault(0L)
+
 val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz4.chunkSize")
     .doc("A configurable chunk size to use when compressing with LZ4.")
     .internal()

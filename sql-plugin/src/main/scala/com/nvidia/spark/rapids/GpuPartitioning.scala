@@ -47,6 +47,9 @@ trait GpuPartitioning extends Partitioning with Serializable {
       GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
   }
 
+  private val minCompressionSplitSize =
+    RapidsConf.SHUFFLE_COMPRESSION_MIN_SPLIT_SIZE.get(SQLConf.get)
+
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
   // protected[rapids] so tests can override it to exercise the guard below.
   protected[rapids] def maxGpuSerializedSliceBytes: Long = Int.MaxValue
@@ -326,27 +329,40 @@ trait GpuPartitioning extends Partitioning with Serializable {
       outputBatches: ArrayBuffer[ColumnarBatch],
       codec: TableCompressionCodec,
       contiguousTables: Array[ContiguousTable]): Unit = {
+    def shouldCompress(table: ContiguousTable): Boolean = {
+      table.getRowCount != 0 &&
+        (minCompressionSplitSize == 0 || table.getBuffer.getLength >= minCompressionSplitSize)
+    }
+
     // Until ownership transfers, the array owns each split, including empty
     // partitions. On a retry, close only entries still owned by this group.
     withResource(contiguousTables) { splits =>
-      withResource(codec.createBatchCompressor(maxCompressionBatchSize,
-          Cuda.DEFAULT_STREAM)) { compressor =>
-        splits.indices.foreach { i =>
-          val table = splits(i)
-          if (table.getRowCount != 0) {
-            // addTableToCompress takes ownership even when compression fails.
-            splits(i) = null
-            compressor.addTableToCompress(table)
-          }
-        }
-        withResource(compressor.finish()) { compressed =>
-          val nonEmpty = compressed.iterator
+      def appendPacked(i: Int): Unit = {
+        outputBatches.append(GpuPackedTableColumn.from(splits(i)))
+        splits(i) = null
+      }
+
+      if (minCompressionSplitSize > 0 && !splits.exists(shouldCompress)) {
+        splits.indices.foreach(appendPacked)
+      } else {
+        withResource(codec.createBatchCompressor(maxCompressionBatchSize,
+            Cuda.DEFAULT_STREAM)) { compressor =>
           splits.indices.foreach { i =>
-            if (splits(i) == null) {
-              outputBatches.append(GpuCompressedColumnVector.from(nonEmpty.next()))
-            } else {
-              outputBatches.append(GpuPackedTableColumn.from(splits(i)))
+            val table = splits(i)
+            if (shouldCompress(table)) {
+              // addTableToCompress takes ownership even when compression fails.
               splits(i) = null
+              compressor.addTableToCompress(table)
+            }
+          }
+          withResource(compressor.finish()) { compressed =>
+            val encoded = compressed.iterator
+            splits.indices.foreach { i =>
+              if (splits(i) == null) {
+                outputBatches.append(GpuCompressedColumnVector.from(encoded.next()))
+              } else {
+                appendPacked(i)
+              }
             }
           }
         }

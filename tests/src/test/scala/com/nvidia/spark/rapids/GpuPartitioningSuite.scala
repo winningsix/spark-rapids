@@ -162,6 +162,51 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  test("GPU shuffle keeps small splits packed between compressed partitions") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = new SparkConf()
+      .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "lz4")
+      .set(RapidsConf.SHUFFLE_COMPRESSION_MIN_SPLIT_SIZE.key, "4k")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val gp = new GpuPartitioning {
+        override val numPartitions: Int = 5
+      }
+      val offsets = Array(0, 2048, 2049, 2049, 4097)
+      val rows = 4098
+      withResource(Scalar.fromInt(0)) { zero =>
+        withResource(ColumnVector.sequence(zero, rows)) { ids =>
+          val col = GpuColumnVector.from(ids.incRefCount(), IntegerType)
+          withResource(gp.sliceInternalOnGpuAndClose(rows, offsets, Array(col))) { batches =>
+            assert(batches.map(GpuCompressedColumnVector.isBatchCompressed).toList ==
+              List(true, false, false, true, false))
+            batches.indices.foreach { i =>
+              val end = if (i + 1 < offsets.length) offsets(i + 1) else rows
+              assert(batches(i).numRows() == end - offsets(i))
+              if (end > offsets(i)) {
+                withResource(extractColumnVectors(batches(i))) { cols =>
+                  withResource(cols.head.copyToHost()) { host =>
+                    assert((offsets(i) until end).forall(j => host.getInt(j - offsets(i)) == j))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      withResource(buildBatch()) { batch =>
+        GpuColumnVector.incRefCounts(batch)
+        val columns = GpuColumnVector.extractColumns(batch)
+        withResource(gp.sliceInternalOnGpuAndClose(10, Array(0, 2, 4, 6, 8), columns)) { parts =>
+          assert(parts.forall(TestUtils.isBatchPacked))
+          parts.zipWithIndex.foreach { case (part, i) =>
+            withResource(buildSubBatch(batch, 2 * i, 2 * i + 2))(compareBatches(_, part))
+          }
+        }
+      }
+    }
+  }
+
   test("GPU partition with lz4 compression") {
     testGpuPartitionWithCompression("lz4")
   }
