@@ -67,6 +67,16 @@ class BroadcastKeyDomainSuite extends AnyFunSuite {
     assert(negative.last == (-10000L, -1L))
   }
 
+  test("interior clusters retain tight bounds with outliers on both sides") {
+    val outlier = 1L << 40
+    Seq(100L, 10000L).foreach { size =>
+      val keys = Seq(-outlier, outlier) ++ (-size until size)
+      val ranges = domain(keys).scanRanges
+      assert(keys.forall(k => ranges.exists { case (lo, hi) => lo <= k && k <= hi }))
+      assert(ranges.contains((-size, size - 1)))
+    }
+  }
+
   test("Bloom prefix ranges retain every key across signed boundaries and large sets") {
     Seq((0L until 100L) ++ (10000L until 10100L),
       (-6000L until -3000L) ++ (3000L until 6000L),

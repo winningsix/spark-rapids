@@ -78,22 +78,24 @@ private[sql] object BroadcastKeyDomain {
       val shift = math.max(0, (BigInt(hi) - lo).bitLength - PrefixBits)
       val first = lo >> shift
       val last = hi >> shift
-      val bloom = BloomFilter.create(last - first + 1, 0.001)
-      // A single outlier can make a prefix wider than the entire probe table.
-      // Keep exact inner edges of the first and last buckets during insertion.
-      var firstMax = lo
-      var lastMin = hi
+      val span = (last - first).toInt + 1
+      val bloom = BloomFilter.create(span, 0.001)
+      // Outliers on both sides can make even an interior prefix wider than the
+      // probe table. Track its observed bounds in the same pass. Alignment adds
+      // at most one extra bucket beyond the 2^PrefixBits limit.
+      val minima = Array.fill(span)(Long.MaxValue)
+      val maxima = Array.fill(span)(Long.MinValue)
       def insert(v: Long): Unit = {
         val prefix = v >> shift
         bloom.putLong(prefix)
-        if (prefix == first) firstMax = math.max(firstMax, v)
-        if (prefix == last) lastMin = math.min(lastMin, v)
+        val offset = (prefix - first).toInt
+        minima(offset) = math.min(minima(offset), v)
+        maxima(offset) = math.max(maxima(offset), v)
       }
       if (complete) distinct.foreach(insert) else visit(insert)
       // Retain the largest gaps even when a few isolated prefixes fragment a
       // cluster. Work in offsets so neither the gap size nor a signed endpoint
       // can overflow. Both endpoints are present in the Bloom filter.
-      val span = (last - first).toInt + 1
       val gaps = mutable.ArrayBuffer.empty[(Int, Int)]
       var previous = 0
       for (offset <- 1 until span if bloom.mightContainLong(first + offset)) {
@@ -107,9 +109,13 @@ private[sql] object BroadcastKeyDomain {
         val intervals = mutable.ArrayBuffer.empty[(Long, Long)]
         var start = lo
         kept.sortBy(_._1).foreach { case (from, until) =>
-          val end = if (from == 1) firstMax else ((first + from) << shift) - 1
+          // Leave a Bloom false positive at its full prefix width.
+          val left = from - 1
+          val end = if (minima(left) <= maxima(left)) maxima(left)
+            else ((first + from) << shift) - 1
           intervals += ((start, end))
-          start = if (until == span - 1) lastMin else (first + until) << shift
+          start = if (minima(until) <= maxima(until)) minima(until)
+            else (first + until) << shift
         }
         intervals += ((start, hi))
         intervals.toSeq

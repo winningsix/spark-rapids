@@ -458,7 +458,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     checkHybridPruning(1L << 40)
   }
 
-  private def checkHybridPruning(lastKey: Long): Unit = {
+  test("Hybrid scan prunes between two distant broadcast outliers") {
+    checkHybridPruning(1L << 40, bothSides = true)
+  }
+
+  private def checkHybridPruning(lastKey: Long, bothSides: Boolean = false): Unit = {
     val dir = Files.createTempDirectory(tmpRoot, "hybrid-broadcast")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
       .set("spark.cudf.sql.metrics.level", "DEBUG")
@@ -471,8 +475,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probe = dir.resolve("probe").toString
         val build = dir.resolve("build").toString
         spark.range(0, 100001, 1, 8).write.parquet(probe)
-        spark.range(161).selectExpr(
-          s"if(id = 160, ${lastKey}L, (id div 10) * 1000 + id % 10) k").write.parquet(build)
+        val edge = if (bothSides) s"if(id = 161, -${lastKey}L, ${lastKey}L)" else s"${lastKey}L"
+        spark.range(if (bothSides) 162 else 161).selectExpr(
+          s"if(id >= 160, $edge, (id div 10) * 1000 + id % 10) k").write.parquet(build)
         val df = spark.sql(
           s"""SELECT /*+ BROADCAST(b) */ id FROM parquet.`$probe` p
              |JOIN parquet.`$build` b ON p.id = b.k""".stripMargin)
