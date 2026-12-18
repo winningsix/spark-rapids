@@ -22,8 +22,9 @@ package com.nvidia.spark.rapids.shims
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
+import org.apache.spark.sql.catalyst.expressions.{EvalMode, Expression, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.execution.{EmptyRelationExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{GpuPipelinedShuffleResultExec, RapidsPipelinedExchangeUtils}
 
@@ -34,6 +35,9 @@ object SparkShimImpl extends Spark420PlusShims {
           _: StringTranslate => true
       case _ => super.isBridgeCloneSafeStatefulExpression(expr)
     }
+
+  // A planned sum can have an explicit evaluation mode independent of the session.
+  override def sumFailOnError(sum: Sum): Boolean = sum.evalContext.evalMode == EvalMode.ANSI
 
   override def canonicalizeArraySortComparator(expr: Expression): Expression = {
     // Spark 5 stores mutable evaluator state in NamedLambdaVariable's case-class value field.

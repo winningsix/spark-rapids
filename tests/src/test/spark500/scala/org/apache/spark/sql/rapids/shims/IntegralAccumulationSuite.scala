@@ -20,12 +20,27 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
+import com.nvidia.spark.rapids.{GpuOverrides, RapidsConf}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.{EvalMode, Literal, NumericEvalContext}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.execution.exchange.IntegralAccumulation
 
 class IntegralAccumulationSuite extends AnyFunSuite {
+  test("GPU sum honors the expression overflow mode even when it differs from the session") {
+    import org.apache.spark.sql.rapids.aggregate.GpuBasicSum
+
+    val conf = new RapidsConf(Map.empty[String, String])
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val sum = Sum(Literal(1L), NumericEvalContext(mode))
+      val meta = GpuOverrides.wrapExpr(sum, conf, None)
+      val gpu = meta.convertToGpu().asInstanceOf[GpuBasicSum]
+      assert(gpu.failOnErrorOverride == (mode == EvalMode.ANSI))
+    }
+  }
+
   test("exact partials preserve small residuals, integer variance and fallback semantics") {
     val spark = SparkSession.builder().master("local[2]")
       .config("spark.sql.adaptive.enabled", "false")

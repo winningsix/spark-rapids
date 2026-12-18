@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTablePartitio
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap, Expression,
   MapConcat, MapFromArrays, MapFromEntries, ScalaUDF, StringToMap}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, Partitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.util.DateFormatter
@@ -61,6 +62,8 @@ trait SparkShims {
         _: MapFromEntries | _: StringToMap => true
     case _ => false
   }
+
+  def sumFailOnError(sum: Sum): Boolean = SQLConf.get.ansiEnabled
 
   def canonicalizeArraySortComparator(expr: Expression): Expression = expr.canonicalized
 

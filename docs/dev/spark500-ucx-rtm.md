@@ -87,6 +87,31 @@ For memory comparisons record host spill volume from the executor logs
 alongside peak device memory. Pooled device allocations can obscure changes
 in the memory used by an individual shuffle.
 
+## Checking reduction order on Spark 5
+
+Set `spark.cudf.sql.optimizer.integralAccumulation.enabled=true` to test
+integer partials with the Spark 5 optimizer extension. The switch defaults to
+false and requires GPU SQL and `spark.cudf.sql.variableFloatAgg.enabled`.
+Use the same settings for every query in a comparison.
+
+* For sums and averages over double columns and simple double arithmetic
+  (addition, subtraction, multiplication), the rule splits values into three
+  signed base-2^30 digits. A group qualifies when it has at most 2^33 non-null
+  inputs, each has magnitude below 2^30, and each is an exact multiple of
+  2^-60. The rule checks every input. It recombines the three long sums in
+  decimal arithmetic before conversion to double. Averages divide that
+  rounded sum by the count.
+* For variance and standard deviation over byte, short, and integer columns,
+  the rule subtracts the squared sum from the count times the sum of squares
+  before converting to double. It supports up to 2^32 non-null inputs per
+  group and preserves Spark's behavior for empty groups and singletons.
+
+The rewrite skips filtered and distinct aggregates. It retains the original
+aggregate for groups that fail the checks, which costs extra work. Inspect
+the final plan for the additional sums and counts. Compare the raw results
+across partition counts. A different floating-point reduction order can
+produce different low bits even when both runs print the same values.
+
 ## Validation on `4d8b67141`
 
 Run the 103 SQL files sequentially after warmup, with the driver set to

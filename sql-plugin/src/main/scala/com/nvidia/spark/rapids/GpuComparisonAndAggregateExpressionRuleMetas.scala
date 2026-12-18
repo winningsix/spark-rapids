@@ -331,7 +331,7 @@ case class SumRuleMeta(
   override def needsAnsiCheck: Boolean = false
 
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuSum(childExprs.head, a.dataType)
+    GpuSum(childExprs.head, a.dataType, SparkShimImpl.sumFailOnError(a))
 }
 
 case class NthValueRuleMeta(
