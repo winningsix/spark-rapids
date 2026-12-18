@@ -2231,6 +2231,46 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def compactMembershipProbes(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.catalyst.optimizer.BuildRight
+    import org.apache.spark.sql.catalyst.plans.Inner
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+
+    def direct(e: Expression): Boolean = e match {
+      case _: Attribute | Alias(_: Attribute, _) | Alias(_: Literal, _) => true
+      case _ => false
+    }
+
+    def compact(branch: SparkPlan): SparkPlan = branch match {
+      case p @ ProjectExec(cols, j: BroadcastHashJoinExec)
+          if cols.forall(direct) && j.joinType == Inner && j.buildSide == BuildRight &&
+            j.condition.isEmpty && j.left.isInstanceOf[ProjectExec] &&
+            j.left.output.size == 1 && j.leftKeys.size == 1 &&
+            j.leftKeys.head.semanticEquals(j.left.output.head) &&
+            j.rightKeys.forall(_.isInstanceOf[Attribute]) &&
+            isIntegralOrDateType(j.left.output.head.dataType) =>
+        val key = j.left.output
+        val local = HashAggregateExec(None, false, None, key, Nil, Nil, 0, key, j.left)
+        p.copy(child = j.copy(left = local))
+      case _ => branch
+    }
+
+    // Repeating an identical probe row cannot change a group's bitwise OR.
+    // Only compact locally: the outer aggregate still combines partitions.
+    plan.transformUp {
+      case a: HashAggregateExec if !a.isStreaming && a.child.isInstanceOf[UnionExec] &&
+          a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          a.aggregateExpressions.size == 1 && a.aggregateExpressions.forall { e =>
+            e.mode == Partial && e.filter.isEmpty && !e.isDistinct &&
+              e.aggregateFunction.isInstanceOf[BitOrAgg] &&
+              e.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
+          } =>
+        a.copy(child = a.child.mapChildren(compact))
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       plan
@@ -2238,7 +2278,8 @@ object RapidsPipelinedExchangeUtils {
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
         val withCollapsedSort = collapseSmallGlobalSortExchange(plan)
-        val withPushedBounds = pushBroadcastKeyBoundsToScans(withCollapsedSort)
+        val withPushedBounds = compactMembershipProbes(
+          pushBroadcastKeyBoundsToScans(withCollapsedSort))
         // When AQE materializes a ShuffleQueryStageExec (e.g. CTE stageCache reuse or < 128 MiB
         // dimension stage) and runs `reOptimize`, newly planned ShuffleExchangeExec nodes in the
         // final ResultQueryStage start with `pipelined = false`. Re-run `AQEEnablePipelinedShuffle`

@@ -374,6 +374,45 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Local membership probes preserve duplicate build keys and ordinary counts") {
+    val dir = Files.createTempDirectory(tmpRoot, "membership-probes")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("data").toString
+        spark.sql("""SELECT * FROM VALUES (0, 1), (0, 1), (0, 2), (0, NULL), (1, 1),
+          |(1, 3), (2, 1), (2, 1), (2, NULL), (11, 1), (12, 1), (13, 2)
+          |AS t(src, k)""".stripMargin).repartition(2).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("probe_rows")
+        val branches = (0 to 2).map { n =>
+          s"""SELECT /*+ BROADCAST(d) */ d.src AS grp, ${1 << n} AS bit
+             |FROM probe_rows f JOIN probe_rows d ON f.k = d.k
+             |WHERE f.src = $n AND d.src >= 10""".stripMargin
+        }.mkString(" UNION ALL ")
+        def query(fn: String): DataFrame =
+          spark.sql(s"SELECT grp, $fn(bit) FROM ($branches) GROUP BY grp ORDER BY grp")
+        val expected = query("bit_or").collect().toList
+        val counts = query("count").collect().toList
+        assert(expected == List(Row(11, 7), Row(12, 7), Row(13, 1)))
+        assert(counts == List(Row(11, 5L), Row(12, 5L), Row(13, 1L)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        def check(fn: String, rows: List[Row], locals: Int): Unit = {
+          val df = query(fn)
+          assert(df.collect().toList == rows)
+          val plan = df.queryExecution.executedPlan
+          val probes = collect(plan) { case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+            if a.aggregateExpressions.isEmpty && a.groupingExpressions.size == 1 => a }
+          assert(probes.size == locals, plan)
+        }
+        check("bit_or", expected, 3)
+        check("count", counts, 0)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped intersection keeps common nulls and ignores duplicate input rows") {
     val dir = Files.createTempDirectory(tmpRoot, "grouped-intersection")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
