@@ -104,6 +104,35 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("GPU partial aggregation precedes a wide dimension broadcast") {
+    val dir = Files.createTempDirectory(tmpRoot, "prejoin")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "false").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val data = dir.resolve("data").toString
+        spark.range(20000).selectExpr("id % 10 fk", "id v").write.parquet(data)
+        spark.read.parquet(data).createOrReplaceTempView("measures")
+        spark.range(16).selectExpr("id % 8 pk", "cast(id % 3 as string) name")
+          .createOrReplaceTempView("labels")
+        def query = spark.sql(
+          """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*)
+            |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)
+        val expected = query.collect().toSet
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query
+        assert(df.collect().toSet == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: GpuBroadcastHashJoinExecBase if j.left.exists(
+              _.isInstanceOf[com.nvidia.spark.rapids.GpuHashAggregateExec]) => j
+        }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Rollup decimal measures are computed once without changing grouping nulls") {
     val dir = Files.createTempDirectory(tmpRoot, "rollup")
     val conf = baseGpuConf("local[2]")

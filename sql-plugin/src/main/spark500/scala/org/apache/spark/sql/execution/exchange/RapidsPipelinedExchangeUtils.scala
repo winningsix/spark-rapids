@@ -2441,7 +2441,7 @@ object RapidsPipelinedExchangeUtils {
     } else {
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
-        val withCollapsedSort = collapseSmallGlobalSortExchange(plan)
+        val withCollapsedSort = collapseSmallGlobalSortExchange(PreJoinPartialAggregate(plan))
         val withPushedBounds = compactMembershipProbes(
           pushBroadcastKeyBoundsToScans(withCollapsedSort))
         // When AQE materializes a ShuffleQueryStageExec (e.g. CTE stageCache reuse or < 128 MiB

@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["500"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+
+package org.apache.spark.sql.rapids.shims
+
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.exchange.PreJoinPartialAggregate
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+
+class PreJoinPartialAggregateSuite extends AnyFunSuite {
+  test("partial buffers survive duplicate, missing and null dimension matches") {
+    val spark = SparkSession.builder().master("local[2]")
+      .config("spark.sql.adaptive.enabled", "false")
+      .config("spark.sql.codegen.wholeStage", "false")
+      .config("spark.sql.ansi.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "2")
+      .getOrCreate()
+    try {
+      import spark.implicits._
+      Seq((1, 3), (1, 5), (2, 7), (3, 1), (4, 9)).toDF("fk", "v")
+        .createOrReplaceTempView("measures")
+      Seq((1, "same"), (1, "same"), (2, "same"), (3, null)).toDF("pk", "name")
+        .createOrReplaceTempView("labels")
+      def query(expr: String, join: String = "INNER") = spark.sql(
+        s"""SELECT /*+ BROADCAST(labels) */ name, $expr
+           |FROM measures $join JOIN labels ON fk = pk GROUP BY name""".stripMargin)
+        .queryExecution.executedPlan
+      val original = query("sum(v), count(*), min(v), max(v)")
+      val rewritten = PreJoinPartialAggregate(original)
+      assert(rewritten.output == original.output)
+      assert(rewritten.exists {
+        case j: BroadcastHashJoinExec => j.left.isInstanceOf[HashAggregateExec]
+        case _ => false
+      }, rewritten.treeString)
+      assert(PreJoinPartialAggregate(rewritten).fastEquals(rewritten))
+      assert(rewritten.executeCollect().toSet == original.executeCollect().toSet)
+      Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
+        query("sum(v) FILTER (WHERE v > 2)"), query("sum(CAST(v AS DOUBLE))")).foreach {
+        plan => assert(PreJoinPartialAggregate(plan).fastEquals(plan))
+      }
+      spark.conf.set("spark.sql.ansi.enabled", "true")
+      val checked = query("sum(v)")
+      assert(PreJoinPartialAggregate(checked).fastEquals(checked))
+    } finally {
+      spark.stop()
+    }
+  }
+}
