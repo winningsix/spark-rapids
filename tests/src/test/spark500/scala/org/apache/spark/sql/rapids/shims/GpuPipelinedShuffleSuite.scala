@@ -283,7 +283,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .createOrReplaceTempView("labels")
         def query = spark.sql(
           """SELECT /*+ BROADCAST(labels) */ name, sum(v), count(*), sum(price - discount),
-            |sum(v * (v - 1)), max(v + 1), sum(units * v),
+            |sum(v * (v - 1)), max(v + 1), sum(units * v), sum(coalesce(units, 1)),
             |sum(CASE WHEN v > 18000 THEN v ELSE 0 END), count(if(v < 50, v, null)),
             |sum(v) FILTER (WHERE v > 19000), count(*) FILTER (WHERE v <= 100)
             |FROM measures JOIN labels ON fk = pk GROUP BY name""".stripMargin)

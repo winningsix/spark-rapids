@@ -74,12 +74,18 @@ class PreJoinPartialAggregateSuite extends AnyFunSuite {
       val moved = PreJoinPartialAggregate(filtered)
       assert(!moved.fastEquals(filtered), filtered.treeString)
       assert(moved.executeCollect().toSet == filtered.executeCollect().toSet)
+      val defaults = query("sum(coalesce(if(v > 3, v, null), fk, 0))")
+      val filled = PreJoinPartialAggregate(defaults)
+      assert(!filled.fastEquals(defaults), defaults.treeString)
+      assert(filled.executeCollect().toSet == defaults.executeCollect().toSet)
       val conditional = query("sum(CASE WHEN v > 5 THEN v WHEN v > 3 THEN 1 END), " +
         "count(if(v < 5, v, null))")
       val preJoined = PreJoinPartialAggregate(conditional)
       assert(!preJoined.fastEquals(conditional), conditional.treeString)
       assert(preJoined.executeCollect().toSet == conditional.executeCollect().toSet)
       Seq(query("sum(v)", "LEFT"), query("sum(pk)"), query("first(v)"),
+        query("sum(coalesce(if(v > 3, v, null), pk))"),
+        query("sum(coalesce(if(v > 3, v, null), 10 DIV v))"),
         query("sum(v * pk)"), query("sum(v + (10 DIV v))"),
         query("sum(CASE WHEN pk > 1 THEN v ELSE 0 END)"),
         query("count(if(v > 5, 10 DIV v, null))"),

@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
+import org.apache.spark.sql.catalyst.expressions.{Add, And, Attribute, AttributeSet, BinaryArithmetic, BinaryComparison, CaseWhen, Cast, Coalesce, EvalMode, Expression, If, IsNotNull, IsNull, Literal, Multiply, Or, Subtract, UnscaledValue}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -76,6 +76,7 @@ private[sql] object PreJoinPartialAggregate {
     case op: Add => safeIntegral(op)
     case op: Subtract => safeIntegral(op)
     case op: Multiply => safeIntegral(op)
+    case Coalesce(values) => values.forall(safeMeasure)
     case If(cond, yes, no) => safeFilter(cond) && safeMeasure(yes) && safeMeasure(no)
     case CaseWhen(branches, otherwise) =>
       branches.forall { case (cond, value) => safeFilter(cond) && safeMeasure(value) } &&
