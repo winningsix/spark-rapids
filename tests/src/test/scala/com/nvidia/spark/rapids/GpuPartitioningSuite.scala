@@ -404,9 +404,15 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("chunked hash gather preserves packed rows, nulls and empty partition IDs") {
+  Seq("none", "lz4", "zstd", "copy").foreach { codec =>
+    test(s"chunked hash gather preserves rows, nulls and empty partition IDs with $codec") {
+      checkChunkedGather(codec)
+    }
+  }
+
+  private def checkChunkedGather(codec: String): Unit = {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = new SparkConf().set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+    val conf = new SparkConf().set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, codec)
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       val key = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")
@@ -417,7 +423,11 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
           val actual = gp.gatherAndClose(buildBatch(), target)
           withResource(actual.map(_._1)) { batches =>
             assertResult((0 until n).toList)(actual.map(_._2).toList)
-            expected.zip(batches).foreach { case (a, b) => compareBatches(a, b) }
+            expected.zip(batches).foreach { case (a, b) =>
+              assert(GpuCompressedColumnVector.isBatchCompressed(b) ==
+                (codec != "none" && a.numRows() > 0))
+              compareBatches(a, b)
+            }
           }
         }
       }

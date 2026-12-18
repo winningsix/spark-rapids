@@ -179,9 +179,14 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
               val tables = withResource(indices.subVector(start, offsets(end))) { map =>
                 withResource(input.gather(map))(_.contiguousSplit(splits: _*))
               }
-              closeOnExcept(tables) { group =>
-                val batches = group.map(GpuPackedTableColumn.from)
-                packed ++= batches
+              // Append in permutation order. Finish each group before gathering the
+              // next so the compressor never retains an entire uncompressed shuffle.
+              GpuShuffleEnv.rapidsShuffleCodec match {
+                case Some(codec) => compressSplits(packed, codec, tables)
+                case None =>
+                  closeOnExcept(tables) { group =>
+                    packed ++= group.map(GpuPackedTableColumn.from)
+                  }
               }
               first = end
             }
@@ -199,8 +204,7 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
     NvtxRegistry.HASH_PARTITION {
       val numRows = batch.numRows
       val bytes = if (gatherTarget > 0 && numRows > 0 && batch.numCols() > 0 &&
-          numPartitions > 1 && usesGPUShuffle && !usesKudoGPUSlicing &&
-          GpuShuffleEnv.rapidsShuffleCodec.isEmpty) {
+          numPartitions > 1 && usesGPUShuffle && !usesKudoGPUSlicing) {
         GpuColumnVector.getTotalDeviceMemoryUsed(batch)
       } else {
         0L

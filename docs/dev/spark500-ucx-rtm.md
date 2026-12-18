@@ -67,12 +67,13 @@ Compare the collected rows as well as the physical plans.
 * `spark.cudf.shuffle.partitioning.nativeHashRoute.enabled` requires a
   positive `spark.cudf.shuffle.partitioning.gatherTargetSize` and a JNI
   build with `NativePipelineOps.hashPartition`. The bounded gather path
-  uses the native permutation for uncompressed GPU shuffle with up to 16
+  uses the native permutation for GPU shuffle with up to 16
   integer or long column keys, Spark's default Murmur3 seed and at most
   4096 partitions. Other key expressions and older JNI builds use cuDF
-  partitioning. Whole partitions can exceed the gather target. Row order
-  within each hash partition can vary, which can change floating-point
-  reductions.
+  partitioning. With a shuffle codec enabled, each gather group is compressed
+  separately. Empty partitions retain their original indices. Whole partitions
+  can exceed the gather target. Row order within each hash partition can
+  vary, which can change floating-point reductions.
 
 For memory comparisons record host spill volume from the executor logs
 alongside peak device memory. Pooled device allocations can obscure changes

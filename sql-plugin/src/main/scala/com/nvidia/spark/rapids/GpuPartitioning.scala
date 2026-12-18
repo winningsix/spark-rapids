@@ -326,40 +326,29 @@ trait GpuPartitioning extends Partitioning with Serializable {
       outputBatches: ArrayBuffer[ColumnarBatch],
       codec: TableCompressionCodec,
       contiguousTables: Array[ContiguousTable]): Unit = {
-    withResource(codec.createBatchCompressor(maxCompressionBatchSize,
-        Cuda.DEFAULT_STREAM)) { compressor =>
-      // tracks batches with no data and the corresponding output index for the batch
-      val emptyBatches = new ArrayBuffer[(ColumnarBatch, Int)]
-
-      // add each table either to the batch to be compressed or to the empty batch tracker
-      contiguousTables.zipWithIndex.foreach { case (ct, i) =>
-        if (ct.getRowCount == 0) {
-          emptyBatches.append((GpuPackedTableColumn.from(ct), i))
-        } else {
-          compressor.addTableToCompress(ct)
-        }
-      }
-
-      withResource(compressor.finish()) { compressedTables =>
-        var compressedTableIndex = 0
-        var outputIndex = 0
-        emptyBatches.foreach { case (emptyBatch, emptyOutputIndex) =>
-          require(emptyOutputIndex >= outputIndex)
-          // add any compressed batches that need to appear before the next empty batch
-          val numCompressedToAdd = emptyOutputIndex - outputIndex
-          (0 until numCompressedToAdd).foreach { _ =>
-            val compressedTable = compressedTables(compressedTableIndex)
-            outputBatches.append(GpuCompressedColumnVector.from(compressedTable))
-            compressedTableIndex += 1
+    // Until ownership transfers, the array owns each split, including empty
+    // partitions. On a retry, close only entries still owned by this group.
+    withResource(contiguousTables) { splits =>
+      withResource(codec.createBatchCompressor(maxCompressionBatchSize,
+          Cuda.DEFAULT_STREAM)) { compressor =>
+        splits.indices.foreach { i =>
+          val table = splits(i)
+          if (table.getRowCount != 0) {
+            // addTableToCompress takes ownership even when compression fails.
+            splits(i) = null
+            compressor.addTableToCompress(table)
           }
-          outputBatches.append(emptyBatch)
-          outputIndex = emptyOutputIndex + 1
         }
-
-        // add any compressed batches that remain after the last empty batch
-        (compressedTableIndex until compressedTables.length).foreach { i =>
-          val ct = compressedTables(i)
-          outputBatches.append(GpuCompressedColumnVector.from(ct))
+        withResource(compressor.finish()) { compressed =>
+          val nonEmpty = compressed.iterator
+          splits.indices.foreach { i =>
+            if (splits(i) == null) {
+              outputBatches.append(GpuCompressedColumnVector.from(nonEmpty.next()))
+            } else {
+              outputBatches.append(GpuPackedTableColumn.from(splits(i)))
+              splits(i) = null
+            }
+          }
         }
       }
     }
