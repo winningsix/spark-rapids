@@ -42,23 +42,37 @@ private[sql] object IntegralAccumulation {
     copy
   }
 
-  // Each Long limb summed over at most Long.MaxValue rows fits in 38 digits.
-  // Scaling a binary fraction by 2^60 introduces no rounding. Reject the whole
-  // group if even one non-null input fails to round-trip through both limbs.
+  // Split each input into three signed base-2^30 digits. Scaling a binary
+  // fraction by a power of two introduces no rounding. Reject the group if
+  // any input fails to round-trip, including NaNs and infinities.
   private def total(a: AggregateExpression, x: Expression, mean: Boolean): Expression = {
-    val scale = 1L << 60
-    val factor = Literal(scale.toDouble)
-    val whole = Cast(x, LongType, evalMode = EvalMode.LEGACY)
-    val fraction = Multiply(Subtract(x, Cast(whole, DoubleType)), factor)
-    val low = Cast(fraction, LongType, evalMode = EvalMode.LEGACY)
-    val valid = And(LessThan(Abs(x), Literal((1L << 30).toDouble)),
-      EqualTo(fraction, Cast(low, DoubleType)))
+    val radix = 1L << 30
+    val factor = Literal(radix.toDouble)
+    def digit(e: Expression): Expression = Cast(e, LongType, evalMode = EvalMode.LEGACY)
+    def remainder(e: Expression, d: Expression): Expression =
+      Multiply(Subtract(e, Cast(d, DoubleType)), factor)
+
+    val whole = digit(x)
+    val fraction = remainder(x, whole)
+    val middle = digit(fraction)
+    val residual = remainder(fraction, middle)
+    val low = digit(residual)
+    val valid = And(LessThan(Abs(x), factor), EqualTo(residual, Cast(low, DoubleType)))
     val n = count(x)
     val allValid = EqualTo(n, count(If(valid, Literal(1), Literal.create(null, IntegerType))))
-    // The recombined sum has magnitude below 2^(30+35+60) < 10^38.
-    val safe = And(allValid, LessThanOrEqual(n, Literal(1L << 35)))
-    val fixed = Add(Multiply(sum(whole), Cast(Literal(scale), wide)), sum(low))
-    val value = Divide(Cast(fixed, DoubleType), factor)
+
+    // Every digit has magnitude < 2^30. Up to 2^33 non-null rows, every
+    // partial fits in a signed long and the recombined result in 38 digits.
+    // Spark also computes sums for rejected groups. Their unused buffers
+    // must never raise overflow even in ANSI mode.
+    def limb(e: Expression): Expression =
+      Cast(Sum(e, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression(), wide)
+    def append(high: Expression, next: Expression): Expression =
+      Add(Multiply(high, Cast(Literal(radix), wide)), limb(next))
+
+    val safe = And(allValid, LessThanOrEqual(n, Literal(1L << 33)))
+    val fixed = append(append(limb(whole), middle), low)
+    val value = Divide(Cast(fixed, DoubleType), Literal((radix * radix).toDouble))
     val result = if (mean) Divide(value, Cast(n, DoubleType)) else value
     If(And(GreaterThan(n, Literal(0L)), safe), result, original(a))
   }

@@ -56,6 +56,13 @@ class IntegralAccumulationSuite extends AnyFunSuite {
         assert(stats.getDouble(0) == 0.5 && stats.getDouble(1) == 0.25)
         assert(stats.getDouble(2) == math.sqrt(0.5) && stats.getDouble(3) == 0.5)
       }
+      val high = (1L << 30).toDouble - 0.5
+      Seq(high, -high, -0.5, -residual).toDF("v").repartition(3)
+        .createOrReplaceTempView("xs")
+      assert(result("SELECT sum(v) FROM xs").getDouble(0) == -0.5)
+      Seq(Double.MaxValue, Double.MaxValue).toDF("v").repartition(2)
+        .createOrReplaceTempView("xs")
+      assert(result("SELECT sum(v) FROM xs").getDouble(0) == Double.PositiveInfinity)
       for (x <- Seq(residual / 2, Double.PositiveInfinity, Double.MaxValue, Double.NaN)) {
         Seq(x).toDF("v").repartition(2).createOrReplaceTempView("xs")
         val row = result("SELECT sum(v), avg(v) FROM xs")
