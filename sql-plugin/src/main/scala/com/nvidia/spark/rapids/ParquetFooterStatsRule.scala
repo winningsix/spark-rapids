@@ -25,7 +25,7 @@ import scala.collection.mutable
 import scala.language.existentials
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
+import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetKeyReaderFactory}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
@@ -229,6 +229,7 @@ object ParquetFooterStatsRule extends Logging {
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
 
+          val readers = new ParquetKeyReaderFactory
           java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
             val path = entries(file)._1
             if (validData.get()) {
@@ -256,7 +257,7 @@ object ParquetFooterStatsRule extends Logging {
               }
 
               val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-              Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+              Arm.withResource(readers.open(inFile)) { reader =>
                 val fullSchema = reader.getFooter.getFileMetaData.getSchema
                 val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
                 val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
@@ -436,6 +437,7 @@ object ParquetFooterStatsRule extends Logging {
             val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
             val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
 
+            val readers = new ParquetKeyReaderFactory
             java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
               val entry = entries(file)
               val path = entry._1
@@ -445,7 +447,7 @@ object ParquetFooterStatsRule extends Logging {
                 val localBits = new java.util.BitSet(width.toInt)
                 var localCount = 0L
                 val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-                Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+                Arm.withResource(readers.open(inFile)) { reader =>
                   val fullSchema = reader.getFooter.getFileMetaData.getSchema
                   val createdBy =
                     VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)

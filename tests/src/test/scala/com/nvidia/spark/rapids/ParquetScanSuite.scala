@@ -63,6 +63,30 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("key verification reads compressed files independently across codecs") {
+    withTempPath { dir =>
+      withCpuSparkSession({ spark =>
+        val path = dir.getCanonicalPath
+        Seq("snappy", "gzip").zipWithIndex.foreach { case (codec, index) =>
+          val start = index * 4096L
+          spark.range(start, start + 4096L, 1, 4).selectExpr(
+            "id",
+            "lpad(cast(id as string), 16, '0') as unique_key",
+            "lpad(cast(id % 4096 as string), 16, '0') as repeated_key")
+            .write.mode("append").option("compression", codec).parquet(path)
+        }
+        val fs = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case lr: LogicalRelation => lr.relation.asInstanceOf[HadoopFsRelation]
+        }.get
+        assert(fs.location.inputFiles.length == 8)
+        assert(ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, "id")
+          .contains((0L, 8191L)))
+        assert(ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, "unique_key"))
+        assert(!ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, "repeated_key"))
+      }, new SparkConf().set("spark.sql.sources.useV1SourceList", "parquet"))
+    }
+  }
+
   test("early close of a combining multithreaded Parquet reader releases deferred files") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
