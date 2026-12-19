@@ -158,6 +158,30 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(scan == cache)
   }
 
+  test("native footer frames preserve row group statistics and column offsets") {
+    val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
+    val metadata = new FileMetaData(schema, Collections.singletonMap("key", "value"), "test")
+    val first = block(column("a", 500L, 0L, 40L))
+    val second = block(column("a", 600L, 0L, 80L))
+    first.getColumns.get(0).getStatistics.updateStats(42L)
+    second.getColumns.get(0).getStatistics.updateStats(99L)
+    val framed = new ByteArrayOutputStream()
+    val magic = "PAR1".getBytes(StandardCharsets.US_ASCII)
+    framed.write(magic)
+    GpuParquetUtils.writeFooter(framed, metadata, Seq(first, second))
+    BytesUtils.writeIntLittleEndian(framed, framed.size() - magic.length)
+    framed.write(magic)
+
+    withResource(HostMemoryBuffer.allocate(framed.size())) { buffer =>
+      buffer.setBytes(0, framed.toByteArray, 0, framed.size())
+      val footer = GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(buffer))
+      assert(footer.getFileMetaData.getKeyValueMetaData.get("key") == "value")
+      val columns = footer.getBlocks.asScala.map(_.getColumns.get(0))
+      assert(columns.map(_.getStartingPos) == Seq(500L, 600L))
+      assert(columns.map(_.getStatistics.genericGetMin) == Seq(42L, 99L))
+    }
+  }
+
   test("scan relocation preserves column chunk starts across blocks and footer round trips") {
     val dictionary = column("dictionary", 120L, 100L, 80L)
     val plain = column("plain", 500L, 0L, 40L)

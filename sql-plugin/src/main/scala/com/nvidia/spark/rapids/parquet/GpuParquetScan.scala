@@ -866,22 +866,18 @@ protected case class GpuParquetFileFilterHandler(
                 GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(serialized))
               }
             }
-            // Fix up row index offsets. ParquetFileReader.readFooter computes row
-            // index offsets assuming the row groups it receives are the entire file.
-            // The native footer reader filters row groups by byte range in C++ before
-            // serialization, so readFooter can see only a subset and compute wrong
-            // offsets (e.g. always 0 for a single surviving row group). This breaks
-            // any logic relying on file-global row indices such as deletion vector
-            // filtering.
-            // So we compute the correct offsets from all row groups before filtering,
-            // and then apply them to the filtered blocks.
+            // The filtered footer alone cannot recover file-global row indices.
+            // Apply the offsets computed before native range filtering so deletion
+            // vectors also work for splits that start after the first row group.
             val blocks = footer.getBlocks
             require(blocks.size() == rowIndexOffsets.length,
               s"Row index offsets length (${rowIndexOffsets.length}) != " +
               s"blocks count (${blocks.size()}) for $filePath " +
               s"[range=${file.start}:${file.length}]")
-            blocks.asScala.zip(rowIndexOffsets).foreach { case (block, offset) =>
-              GpuParquetUtilsShims.setRowIndexOffset(block, offset)
+            var i = 0
+            while (i < rowIndexOffsets.length) {
+              GpuParquetUtilsShims.setRowIndexOffset(blocks.get(i), rowIndexOffsets(i))
+              i += 1
             }
             footer
           case _ =>
