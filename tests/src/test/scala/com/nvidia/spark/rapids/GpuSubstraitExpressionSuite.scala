@@ -69,9 +69,27 @@ class GpuSubstraitExpressionSuite extends AnyFunSuite {
       }
       val attempt = CatalystSqlParser.parseExpression("TRY_CAST(2147483648L AS INT)")
       attempt match {
-        case _: Cast =>
+        case c: Cast =>
           withResource(compile(Seq(IntegerType), attempt)) { plan =>
             withResource(plan.execute(values))(out => assert(out.getColumn(0).getNullCount == 3))
+          }
+          val first = AttributeReference("first", LongType)()
+          val second = AttributeReference("second", LongType)()
+          val input = BoundReference(0, LongType, nullable = true)
+          val bound = c.withNewChildren(Seq(input))
+          val bridge = GpuCpuBridgeExpression(Seq(second), bound, IntegerType, true)
+          val bytes = GpuSubstraitExpressionSerializer.serialize(
+            Seq(bridge), Seq(first, second)).get
+          withResource(NativeSubstraitExpr.compile(bytes)) { plan =>
+            withResource(ColumnVector.fromLongs(0, 0)) { left =>
+              withResource(ColumnVector.fromLongs(42, Long.MaxValue)) { right =>
+                withResource(plan.execute(left, right)) { result =>
+                  withResource(result.getColumn(0).copyToHost()) { out =>
+                    assert(out.getInt(0) == 42 && out.isNull(1))
+                  }
+                }
+              }
+            }
           }
         case other =>
           // Spark 3.3 has a separate TryCast node. Keep it on the original path.

@@ -220,6 +220,25 @@ private[rapids] object GpuSubstraitExpressionSerializer {
 
     private def mode(ansi: Boolean): String = if (ansi) "ANSI" else "LEGACY"
 
+    private def tryCast(bridge: GpuCpuBridgeExpression): Bytes = {
+      def integral(t: DataType): Boolean =
+        t == ByteType || t == ShortType || t == IntegerType || t == LongType
+
+      bridge.cpuExpression match {
+        case c: Cast if AnsiCastShim.getEvalMode(c) == GpuEvalMode.TRY &&
+            integral(c.child.dataType) && integral(c.dataType) &&
+            c.dataType == bridge.dataType && bridge.gpuInputs.forall(_.isInstanceOf[Attribute]) =>
+          // The bridge uses its own ordinals, independent of the operator input order.
+          expression(c.transformUp {
+            case b: BoundReference =>
+              val attr = bridge.gpuInputs.lift(b.ordinal).getOrElse(throw Unsupported)
+              if (attr.dataType != b.dataType) throw Unsupported
+              attr
+          })
+        case _ => throw Unsupported
+      }
+    }
+
     private def expression(e: Expression): Bytes = {
       remaining -= 1
       if (remaining < 0) throw Unsupported
@@ -248,6 +267,7 @@ private[rapids] object GpuSubstraitExpressionSerializer {
         case l: GpuLiteral => literal(l.value, l.dataType)
         case a: Alias => expression(a.child)
         case a: GpuAlias => expression(a.child)
+        case b: GpuCpuBridgeExpression => tryCast(b)
         case a: GpuNativeExpression => expression(a.child)
         case a: GpuProjectAstExpressionBase => expression(a.child)
         case a: GpuAdd => op("add", mode(a.failOnError))
