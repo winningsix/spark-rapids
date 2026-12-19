@@ -23,6 +23,7 @@ import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.{ExternalSourceBase, GpuFileSourceScanExec}
@@ -33,6 +34,34 @@ class UnclaimedParquetFileFormat extends ParquetFileFormat
 
 class ParquetScanSuite extends SparkQueryCompareTestSuite {
   private val fileSplitsParquet = frameFromParquet("file-splits.parquet")
+
+  test("dense key verification checks local duplicates and overlapping Parquet files") {
+    withTempPath { dir =>
+      withCpuSparkSession({ spark =>
+        val path = dir.getCanonicalPath
+        // Three four-row files. The duplicate columns still have the expected global span.
+        spark.range(0, 12, 1, 3).selectExpr(
+          "cast(3 - id as int) as descending",
+          "id % 4 * 3 + id div 4 as interleaved",
+          "if(id = 2, 1, id) as local_dup",
+          "if(id between 4 and 7, id - 1, id) as cross_dup",
+          "if(id = 5, null, id) as missing").write.parquet(path)
+        val plan = spark.read.parquet(path).queryExecution.analyzed
+        val fs = plan.collectFirst {
+          case lr: LogicalRelation => lr.relation.asInstanceOf[HadoopFsRelation]
+        }.get
+        assert(fs.location.inputFiles.length == 3)
+        def verify(name: String): Option[(Long, Long)] =
+          ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, name)
+
+        assert(verify("descending").contains((-8L, 3L)))
+        assert(verify("interleaved").contains((0L, 11L)))
+        assert(verify("local_dup").isEmpty)
+        assert(verify("cross_dup").isEmpty)
+        assert(verify("missing").isEmpty)
+      }, new SparkConf().set("spark.sql.sources.useV1SourceList", "parquet"))
+    }
+  }
 
   test("early close of a combining multithreaded Parquet reader releases deferred files") {
     withTempPath { dir =>

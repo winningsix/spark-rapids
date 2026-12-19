@@ -412,7 +412,7 @@ object ParquetFooterStatsRule extends Logging {
           }
         }
 
-        val entries = footerMeta.asScala.toSeq
+        val entries = footerMeta.asScala.toArray.sortBy(_._3)
         if (!okFooters.get() || entries.isEmpty) {
           None
         } else {
@@ -423,15 +423,25 @@ object ParquetFooterStatsRule extends Logging {
           if (totalRows <= 0L || totalRows > MAX_DENSE_PK_ROWS || span != totalRows) {
             None
           } else {
-            val spanInt = span.toInt
-            val globalBits = new java.util.BitSet(spanInt)
+            // When files tile the key range, each worker can prove uniqueness in its
+            // own interval. Still check every decoded value against that interval.
+            // Interleaved files need the shared bitmap to detect cross-file duplicates.
+            val tiled = entries.forall { case (_, rows, lo, hi) =>
+              lo <= hi && hi - lo + 1L == rows
+            } && entries.iterator.zip(entries.iterator.drop(1)).forall { case (a, b) =>
+              a._4 < b._3
+            }
+            val globalBits = if (tiled) None else Some(new java.util.BitSet(span.toInt))
             val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
             val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
 
-            footerMeta.parallelStream().forEach { entry =>
+            java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
+              val entry = entries(file)
               val path = entry._1
               if (validData.get()) {
-                val localBits = new java.util.BitSet(spanInt)
+                val lower = if (tiled) entry._3 else globalMin
+                val width = if (tiled) entry._2 else span
+                val localBits = new java.util.BitSet(width.toInt)
                 var localCount = 0L
                 val inFile = HadoopInputFile.fromPath(path, hadoopConf)
                 Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
@@ -459,8 +469,8 @@ object ParquetFooterStatsRule extends Logging {
                         var dupOrOut = false
                         val conv = new PrimitiveConverter {
                           override def addInt(value: Int): Unit = {
-                            val off = value.toLong - globalMin
-                            if (off < 0L || off >= span) {
+                            val off = value.toLong - lower
+                            if (off < 0L || off >= width) {
                               dupOrOut = true
                             } else {
                               val bi = off.toInt
@@ -468,8 +478,8 @@ object ParquetFooterStatsRule extends Logging {
                             }
                           }
                           override def addLong(value: Long): Unit = {
-                            val off = value - globalMin
-                            if (off < 0L || off >= span) {
+                            val off = value - lower
+                            if (off < 0L || off >= width) {
                               dupOrOut = true
                             } else {
                               val bi = off.toInt
@@ -496,11 +506,15 @@ object ParquetFooterStatsRule extends Logging {
                 }
                 if (validData.get()) {
                   readRowsSum.addAndGet(localCount)
-                  globalBits.synchronized {
-                    if (globalBits.intersects(localBits)) {
-                      validData.set(false)
-                    } else {
-                      globalBits.or(localBits)
+                  globalBits match {
+                    case None =>
+                      if (localCount != width) validData.set(false)
+                    case Some(bits) => bits.synchronized {
+                      if (bits.intersects(localBits)) {
+                        validData.set(false)
+                      } else {
+                        bits.or(localBits)
+                      }
                     }
                   }
                 }
@@ -509,7 +523,7 @@ object ParquetFooterStatsRule extends Logging {
 
             if (validData.get() &&
                 readRowsSum.get() == totalRows &&
-                globalBits.cardinality().toLong == totalRows) {
+                globalBits.forall(_.cardinality().toLong == totalRows)) {
               Some((globalMin, globalMax))
             } else {
               None
