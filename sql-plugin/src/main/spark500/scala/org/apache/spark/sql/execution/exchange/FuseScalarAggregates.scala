@@ -23,7 +23,7 @@ package org.apache.spark.sql.execution.exchange
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
@@ -75,6 +75,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => input(child)
     case Filter(cond, child) if safe(cond) =>
       input(child).map(i => i.copy(predicate = And(i.predicate, cond)))
+    // A semi join exposes only the probe columns. Keep the entire lookup
+    // (including its filters) in the plan compared by sameResult. Only the
+    // probe predicates can become branch masks after the membership test.
+    case j @ Join(left, right, LeftSemi, Some(EqualTo(x: Attribute, y: Attribute)), _)
+        if (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
+          (left.outputSet.contains(y) && right.outputSet.contains(x)) =>
+      for {
+        l <- input(left)
+        r <- input(right)
+        if r.base.isInstanceOf[LogicalRelation] &&
+          l.base.outputSet.intersect(right.outputSet).isEmpty
+      } yield Input(j.copy(left = l.base), l.predicate)
     case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) if safe(cond) =>
       for {
         l <- input(left)
@@ -278,6 +290,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // columns from one side. merge checks sameResult before aligning the masks.
   private def groupedInput(base: LogicalPlan): Boolean = base match {
     case _: LogicalRelation => true
+    // input already verified the lookup and its connecting equality.
+    case Join(l, _, LeftSemi, _, _) => groupedInput(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE)
         if groupedInput(l) && groupedInput(r) =>
       splitConjunctivePredicates(cond).exists {

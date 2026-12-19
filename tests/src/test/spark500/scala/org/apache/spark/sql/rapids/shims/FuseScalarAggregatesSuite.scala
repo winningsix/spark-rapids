@@ -256,6 +256,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(lookups.replace("e.flag WHERE d.k >", "e.k WHERE d.k >"), scans = 6)
       check(lookups.replace("f.v = e.flag", "f.v < e.k"), scans = 6)
       check(lookups.replace("d.k > 3", "e.k > 3"), scans = 3)
+      // Duplicate build keys must preserve membership semantics. Different
+      // lookup filters or probe keys require separate membership tests.
+      val membership = combined.replace("ON f.v = d.flag",
+        "ON f.v = d.flag LEFT SEMI JOIN " +
+          "(SELECT flag FROM other WHERE k < 6) e ON f.v = e.flag")
+      check(membership, scans = 3)
+      check(membership.replaceFirst("k < 6", "k < 1"), scans = 6)
+      check(membership.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
