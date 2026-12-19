@@ -583,42 +583,58 @@ object ParquetFooterStatsRule extends Logging {
                           fullSchema.getName, fullSchema.getType(idx))
                       reader.setRequestedSchema(projSchema)
                       val maxDef = colDesc.getMaxDefinitionLevel
+                      val bytesPerKey = colDesc.getPrimitiveType.getPrimitiveTypeName match {
+                        case PrimitiveTypeName.INT32 => Integer.BYTES
+                        case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
+                        case _ => 0
+                      }
                       var pages = reader.readNextRowGroup()
                       while (pages != null && validData.get()) {
                         val rgRows = pages.getRowCount
-                        val pr = pages.getPageReader(colDesc)
+                        val pr = new KeyPages(pages.getPageReader(colDesc))
                         var dupOrOut = false
-                        val conv = new PrimitiveConverter {
-                          override def addInt(value: Int): Unit = {
-                            val off = value.toLong - lower
-                            if (off < 0L || off >= width) {
-                              dupOrOut = true
-                            } else {
-                              val bi = off.toInt
-                              if (localBits.get(bi)) dupOrOut = true else localBits.set(bi)
-                            }
-                          }
-                          override def addLong(value: Long): Unit = {
-                            val off = value - lower
-                            if (off < 0L || off >= width) {
-                              dupOrOut = true
-                            } else {
-                              val bi = off.toInt
-                              if (localBits.get(bi)) dupOrOut = true else localBits.set(bi)
-                            }
-                          }
-                        }
-                        val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
-                        var r = 0L
-                        while (r < rgRows && !dupOrOut) {
-                          if (cr.getCurrentDefinitionLevel != maxDef) {
+                        def addKey(value: Long): Unit = {
+                          val off = value - lower
+                          if (off < 0L || off >= width || localBits.get(off.toInt)) {
                             dupOrOut = true
                           } else {
-                            cr.writeCurrentValueToConverter()
+                            localBits.set(off.toInt)
                             localCount += 1L
                           }
-                          cr.consume()
-                          r += 1L
+                        }
+                        val plain = if (bytesPerKey != 0 && colDesc.getMaxRepetitionLevel == 0) {
+                          pr.plainValues(rgRows, maxDef)
+                        } else {
+                          None
+                        }
+                        plain match {
+                          case Some(bytes) =>
+                            // PLAIN integers are little endian. Require exactly one fixed-width
+                            // value per row before decoding directly into the uniqueness bitmap.
+                            bytes.order(ByteOrder.LITTLE_ENDIAN)
+                            if (bytes.remaining() != rgRows * bytesPerKey) {
+                              dupOrOut = true
+                            } else if (bytesPerKey == Integer.BYTES) {
+                              while (bytes.hasRemaining && !dupOrOut) addKey(bytes.getInt().toLong)
+                            } else {
+                              while (bytes.hasRemaining && !dupOrOut) addKey(bytes.getLong())
+                            }
+                          case None =>
+                            val conv = new PrimitiveConverter {
+                              override def addInt(value: Int): Unit = addKey(value.toLong)
+                              override def addLong(value: Long): Unit = addKey(value)
+                            }
+                            val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                            var r = 0L
+                            while (r < rgRows && !dupOrOut) {
+                              if (cr.getCurrentDefinitionLevel != maxDef) {
+                                dupOrOut = true
+                              } else {
+                                cr.writeCurrentValueToConverter()
+                              }
+                              cr.consume()
+                              r += 1L
+                            }
                         }
                         if (dupOrOut) validData.set(false)
                         pages = if (validData.get()) reader.readNextRowGroup() else null

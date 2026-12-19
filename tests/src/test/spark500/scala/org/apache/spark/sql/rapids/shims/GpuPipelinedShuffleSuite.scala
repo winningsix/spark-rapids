@@ -1663,6 +1663,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           // The shorter and longer values cancel out in the total payload size.
           "case id when 1 then '1234567' when 2 then '123456789' " +
             "else format_string('%08x', id) end as mixed",
+          "cast(id - 2048 as int) as signed_key",
+          "if(id >= 0, 4294967296L - id, null) as wide_key",
+          // Preserve the exact span while duplicating a key across the page boundary.
+          "if(id = 4094, 1, id) as duplicate_key",
+          "if(id = 2000, null, id) as nullable_key",
           "format_string('%08x', id % 4095) as repeated")
         val keys = spark.range(0, 4096, 1, 1).selectExpr(columns: _*)
         for ((version, pageSize) <- Seq(("v1", 1048576), ("v1", 1024), ("v2", 1048576))) {
@@ -1678,6 +1683,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           widths.foreach(n => assert(unique(s"k$n") == (n <= 16)))
           assert(!unique("mixed"))
           assert(!unique("repeated"))
+
+          def dense(name: String): Option[(Long, Long)] =
+            ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, name)
+          assert(dense("signed_key").contains((-2048L, 2047L)))
+          assert(dense("wide_key").contains((4294963201L, 4294967296L)))
+          assert(dense("duplicate_key").isEmpty)
+          assert(dense("nullable_key").isEmpty)
         }
       }
     } finally {
