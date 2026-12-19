@@ -310,6 +310,48 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("grouped literal counts include null keys without projecting a constant") {
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.{ExprId, Expression}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuCount}
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", LongType)()
+    def count(child: Expression, id: Long): GpuAggregateExpression =
+      GpuAggregateExpression(GpuCount(Seq(child), failOnError = false),
+        Partial, isDistinct = false, None, ExprId(id))
+
+    val rows = count(GpuLiteral(1, IntegerType), 1)
+    val counts = Seq(rows, count(value, 2), count(GpuLiteral(null, IntegerType), 3))
+    val helper = new AggHelper(Seq(key, value), Seq(key), counts,
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    assert(helper.aggOrdinals.toList == List(0, 1, 2))
+    assert(helper.preStepBound.outputExprs.size == 3)
+    val table = new Table.TestBuilder()
+      .column(null.asInstanceOf[java.lang.Integer], null, 1, 1, 1)
+      .column(1L, null.asInstanceOf[java.lang.Long], 3L, 4L, 5L)
+      .build()
+    withResource(table) { t =>
+      withResource(GpuColumnVector.from(t, Array[DataType](IntegerType, LongType))) { cb =>
+        withResource(helper.preStepBound.project(cb)) { input =>
+          withResource(helper.performGroupByAggregation(input)) { output =>
+            assert(output.numRows() == 2)
+            withResource(GpuColumnVector.extractBases(output).safeMap(_.copyToHost())) { cols =>
+              for (i <- 0 until output.numRows()) {
+                val nullKey = cols(0).isNull(i)
+                assert(cols(1).getInt(i) == (if (nullKey) 2 else 3))
+                assert(cols(2).getInt(i) == (if (nullKey) 1 else 3))
+                assert(cols(3).getInt(i) == 0)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("grouped counts share null-free inputs only within each batch") {
     val helper = makeGroupByAggHelper(forceMerge = false)
     val counts = ArrayBuffer.fill[CudfAggregate](3)(new CudfCount(IntegerType))

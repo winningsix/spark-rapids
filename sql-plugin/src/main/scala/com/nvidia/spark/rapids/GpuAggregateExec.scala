@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuBasicDecimalSum, GpuDecimal128Sum}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuBasicDecimalSum, GpuCount, GpuDecimal128Sum}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -417,13 +417,20 @@ class AggHelper(
   for (aggExp <- aggregateExpressions) {
     val aggFn = aggExp.aggregateFunction
     if ((aggExp.mode == Partial || aggExp.mode == Complete) && !forceMerge) {
-      val ordinals = (ix until ix + aggFn.updateAggregates.length)
-      aggOrdinals ++= ordinals
-      ix += ordinals.length
       val updateAggs = aggFn.updateAggregates
+      aggFn match {
+        // A grouped count of a non-null constant needs only the group size. Reuse
+        // a key ordinal so the projection needn't fill a column with the literal.
+        case GpuCount(Seq(GpuLiteral(value, _)), _) if value != null &&
+            groupingOrdinals.nonEmpty && !aggExp.isDistinct =>
+          aggOrdinals += groupingOrdinals.head
+        case _ =>
+          aggOrdinals ++= (ix until ix + updateAggs.length)
+          ix += updateAggs.length
+          preStep ++= aggFn.inputProjection
+      }
       postStepDataTypes ++= updateAggs.map(_.dataType)
       cudfAggregates ++= updateAggs
-      preStep ++= aggFn.inputProjection
       postStep ++= aggFn.postUpdate
       postStepAttr ++= aggFn.postUpdateAttr
     } else {
@@ -634,16 +641,13 @@ class AggHelper(
           .withKeysSorted(doSortAgg)
           .build()
 
-        // cuDF shares identical aggregations on the same ordinal. All null-free
-        // inputs count the same rows in every group, regardless of their values.
-        // Recheck each batch (including retry splits) before sharing a count.
-        var countOrdinal = -1
+        // cuDF shares identical aggregations on the same ordinal. Count every row
+        // (including null keys) for literals mapped to the key prefix and for
+        // counts sharing null-free inputs. Recheck each batch and retry split.
         val cudfAggsOnColumn = cudfAggregates.zip(aggOrdinals).map {
-          case (count: CudfCount, ord) if multipleCounts && !preProcessed.column(ord).hasNull =>
-            if (countOrdinal < 0) {
-              countOrdinal = ord
-            }
-            count.groupByAggregate.onColumn(countOrdinal)
+          case (_: CudfCount, ord) if ord < groupingOrdinals.length ||
+              (multipleCounts && !preProcessed.column(ord).hasNull) =>
+            cudf.GroupByAggregation.count(cudf.NullPolicy.INCLUDE).onColumn(groupingOrdinals.head)
           case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
         }
 
