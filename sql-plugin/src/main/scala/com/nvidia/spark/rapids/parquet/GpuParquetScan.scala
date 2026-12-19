@@ -676,8 +676,12 @@ private[parquet] object GpuParquetFileFilterHandler {
       conf: Configuration,
       filters: Array[Filter],
       smallLocalFiles: => Boolean): Boolean =
-    (filters.forall(isRangeOrNullCheck) || smallLocalFiles) &&
-      conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)
+    // With both additional row group filters disabled, reopening the file would
+    // apply the same statistics predicate, even for equality on a large file.
+    conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true) &&
+      (filters.forall(isRangeOrNullCheck) || smallLocalFiles ||
+        (!conf.getBoolean(ParquetInputFormat.DICTIONARY_FILTERING_ENABLED, true) &&
+          !conf.getBoolean(ParquetInputFormat.BLOOM_FILTERING_ENABLED, true)))
 
   // Only share the broadcast configuration when filterBlocks cannot unset encryption
   // options or install a predicate for ParquetFileReader. Otherwise each worker needs

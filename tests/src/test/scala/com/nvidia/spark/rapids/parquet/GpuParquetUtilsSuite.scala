@@ -72,7 +72,20 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     }
   }
 
-  test("share equality filter configuration only for small local files with stats enabled") {
+  test("share equality filter configuration when only statistics filtering is enabled") {
+    val filters = Array[Filter](EqualTo("id", 42))
+    for (dictionary <- Seq(true, false); bloom <- Seq(true, false)) {
+      val conf = new Configuration(false)
+      conf.setBoolean(ParquetInputFormat.DICTIONARY_FILTERING_ENABLED, dictionary)
+      conf.setBoolean(ParquetInputFormat.BLOOM_FILTERING_ENABLED, bloom)
+      val worker = GpuParquetFileFilterHandler.filterConf(conf, filters)
+      assert((worker eq conf) == (!dictionary && !bloom))
+      conf.setBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, false)
+      assert(GpuParquetFileFilterHandler.filterConf(conf, filters) ne conf)
+    }
+  }
+
+  test("share equality filter configuration for small local files with stats enabled") {
     val conf = new Configuration(false)
     val filters = Array[Filter](EqualTo("id", 42))
     val limit = 1024L * 1024
