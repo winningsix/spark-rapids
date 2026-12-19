@@ -16,7 +16,9 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.ByteArrayOutputStream
 import java.math.{BigDecimal => JBigDecimal, BigInteger => JBigInteger}
+import java.nio.{ByteBuffer, ByteOrder}
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 
@@ -29,10 +31,14 @@ import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetKeyRe
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
+import org.apache.parquet.bytes.BytesUtils
+import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.impl.ColumnReaderImpl
+import org.apache.parquet.column.page.{DataPage, DataPageV1, DictionaryPage, PageReader}
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.io.api.{Binary, PrimitiveConverter}
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
@@ -171,6 +177,49 @@ object ParquetFooterStatsRule extends Logging {
           ok
         }
       }
+    }
+  }
+
+  // Peek at the first page without taking a second copy of the column. Replay it to
+  // ColumnReaderImpl for dictionaries, multiple pages and other unsupported layouts.
+  private final class KeyPages(source: PageReader) extends PageReader {
+    private val dictionary = source.readDictionaryPage()
+    private var first = source.readPage()
+
+    override def readDictionaryPage(): DictionaryPage = dictionary
+    override def getTotalValueCount(): Long = source.getTotalValueCount
+    override def readPage(): DataPage = {
+      if (first == null) {
+        source.readPage()
+      } else {
+        val page = first
+        first = null
+        page
+      }
+    }
+
+    // A flat V1 page has no repetition levels. For an optional key, require a
+    // single RLE run of present values, including the exact level section length.
+    def plainValues(rows: Long, maxDef: Int): Option[ByteBuffer] = first match {
+      case p: DataPageV1 if dictionary == null && rows > 0 && rows == getTotalValueCount() &&
+          rows == p.getValueCount && p.getValueEncoding == Encoding.PLAIN =>
+        val in = p.getBytes.toInputStream
+        val allPresent = maxDef == 0 || (maxDef == 1 && p.getDlEncoding == Encoding.RLE && {
+          // Compare the exact expected header instead of decoding an unbounded varint.
+          // The low bit distinguishes an RLE run from a bit-packed group.
+          val run = new ByteArrayOutputStream()
+          BytesUtils.writeUnsignedVarInt(rows.toInt << 1, run)
+          run.write(1)
+          BytesUtils.readIntLittleEndian(in) == run.size() &&
+            run.toByteArray.forall(b => in.read() == (b & 0xff))
+        })
+        if (allPresent) {
+          val remaining = Math.toIntExact(p.getBytes.size() - in.position())
+          Some(in.slice(remaining).order(ByteOrder.BIG_ENDIAN))
+        } else {
+          None
+        }
+      case _ => None
     }
   }
 
@@ -330,55 +379,65 @@ object ParquetFooterStatsRule extends Logging {
                     var pages = reader.readNextRowGroup()
                     while (pages != null && validData.get()) {
                       val rgRows = pages.getRowCount
-                      val pr = pages.getPageReader(colDesc)
+                      val pr = new KeyPages(pages.getPageReader(colDesc))
                       var bad = false
-                      val conv = new PrimitiveConverter {
-                        override def addBinary(value: Binary): Unit = {
-                          val blen = value.length()
-                          if (blen < 1 || blen > 16) {
-                            bad = true
-                          } else {
-                            val curExp = expectedLen.get()
-                            val lenOk = if (curExp == -1) {
-                              expectedLen.compareAndSet(-1, blen) || expectedLen.get() == blen
-                            } else {
-                              curExp == blen
-                            }
-                            if (!lenOk) {
-                              bad = true
-                            } else {
-                              val bytes = value.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN)
-                              val start = bytes.position()
-                              if (blen == java.lang.Long.BYTES) {
-                                insert(bytes.getLong(start), 0L)
-                              } else if (blen > java.lang.Long.BYTES) {
-                                // At a fixed width of 8 to 16 bytes, the first and last
-                                // words cover every byte, even when they overlap.
-                                insert(bytes.getLong(start),
-                                  bytes.getLong(start + blen - java.lang.Long.BYTES))
-                              } else {
-                                var hi = 0L
-                                var bi = 0
-                                while (bi < blen) {
-                                  hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
-                                  bi += 1
-                                }
-                                insert(hi, 0L)
-                              }
-                            }
+                      def addKey(bytes: ByteBuffer, len: Int): Unit = {
+                        if (expectedLen.get() == -1) expectedLen.compareAndSet(-1, len)
+                        val start = bytes.position()
+                        if (len < 1 || len > 16 || expectedLen.get() != len) {
+                          bad = true
+                        } else if (len == java.lang.Long.BYTES) {
+                          insert(bytes.getLong(start), 0L)
+                        } else if (len > java.lang.Long.BYTES) {
+                          // At a fixed width of 8 to 16 bytes, the first and last
+                          // words cover every byte, even when they overlap.
+                          insert(bytes.getLong(start),
+                            bytes.getLong(start + len - java.lang.Long.BYTES))
+                        } else {
+                          var hi = 0L
+                          var bi = 0
+                          while (bi < len) {
+                            hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
+                            bi += 1
                           }
+                          insert(hi, 0L)
                         }
                       }
-                      val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
-                      var r = 0L
-                      while (r < rgRows && !bad && validData.get()) {
-                        if (cr.getCurrentDefinitionLevel != maxDef) {
-                          bad = true
-                        } else {
-                          cr.writeCurrentValueToConverter()
-                        }
-                        cr.consume()
-                        r += 1L
+                      val binary = colDesc.getPrimitiveType.getPrimitiveTypeName ==
+                        PrimitiveTypeName.BINARY
+                      val plain = if (binary && colDesc.getMaxRepetitionLevel == 0) {
+                        pr.plainValues(rgRows, maxDef)
+                      } else {
+                        None
+                      }
+                      plain match {
+                        case Some(bytes) =>
+                          // PLAIN binary length prefixes are little endian. Read the keys
+                          // in place without allocating a Binary and buffer for each row.
+                          var r = 0L
+                          while (r < rgRows && !bad && validData.get()) {
+                            val len = Integer.reverseBytes(bytes.getInt())
+                            addKey(bytes, len)
+                            if (!bad) bytes.position(bytes.position() + len)
+                            r += 1L
+                          }
+                          if (bytes.hasRemaining) bad = true
+                        case None =>
+                          val conv = new PrimitiveConverter {
+                            override def addBinary(value: Binary): Unit =
+                              addKey(value.toByteBuffer.order(ByteOrder.BIG_ENDIAN), value.length())
+                          }
+                          val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                          var r = 0L
+                          while (r < rgRows && !bad && validData.get()) {
+                            if (cr.getCurrentDefinitionLevel != maxDef) {
+                              bad = true
+                            } else {
+                              cr.writeCurrentValueToConverter()
+                            }
+                            cr.consume()
+                            r += 1L
+                          }
                       }
                       if (bad) validData.set(false)
                       pages = if (validData.get()) reader.readNextRowGroup() else null

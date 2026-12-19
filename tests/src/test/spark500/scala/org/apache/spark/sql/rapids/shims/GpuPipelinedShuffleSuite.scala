@@ -1653,6 +1653,38 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Parallel Parquet key verification handles plain pages and reader fallback") {
+    val dir = Files.createTempDirectory(tmpRoot, "plain-keys")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val widths = Seq(7, 8, 9, 16, 17)
+        val columns = widths.map(n => s"format_string('%0${n}x', id) as k$n") ++ Seq(
+          // The shorter and longer values cancel out in the total payload size.
+          "case id when 1 then '1234567' when 2 then '123456789' " +
+            "else format_string('%08x', id) end as mixed",
+          "format_string('%08x', id % 4095) as repeated")
+        val keys = spark.range(0, 4096, 1, 1).selectExpr(columns: _*)
+        for ((version, pageSize) <- Seq(("v1", 1048576), ("v1", 1024), ("v2", 1048576))) {
+          val path = dir.resolve(s"$version-$pageSize").toString
+          keys.write.option("parquet.writer.version", version)
+            .option("parquet.enable.dictionary", "false")
+            .option("parquet.page.size", pageSize).parquet(path)
+          val fs = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+            case lr: LogicalRelation => lr.relation.asInstanceOf[HadoopFsRelation]
+          }.get
+          def unique(name: String): Boolean =
+            ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, name)
+          widths.foreach(n => assert(unique(s"k$n") == (n <= 16)))
+          assert(!unique("mixed"))
+          assert(!unique("repeated"))
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Verified dimension lookup preserves pre-join surrogate key aggregation") {
     import com.nvidia.spark.rapids.EliminateBijectionKeyJoinSpineRule
 
