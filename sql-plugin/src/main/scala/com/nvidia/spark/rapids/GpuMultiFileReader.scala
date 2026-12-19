@@ -201,6 +201,15 @@ object MultiFileReaderThreadPool extends Logging {
   @volatile
   private var threadPool: Option[ThreadPoolExecutor] = None
 
+  // The first blocking scan may already have installed an unbounded executor. Do not
+  // replace it or let a streaming stage group change admission for later blocking scans.
+  private var streamingStageGroupPool: Option[ThreadPoolExecutor] = None
+
+  private[rapids] def shutdownStreamingStageGroupPool(): Unit = synchronized {
+    streamingStageGroupPool.foreach(_.shutdown())
+    streamingStageGroupPool = None
+  }
+
   private def initThreadPool(conf: ThreadPoolConf): ThreadPoolExecutor = synchronized {
     if (threadPool.isEmpty) {
       threadPool = Some(createThreadPool( "multithreaded file reader worker", conf))
@@ -242,7 +251,21 @@ object MultiFileReaderThreadPool extends Logging {
    *       if it is not the right size compared to the number of cores available.
    */
   def getOrCreateThreadPool(tpc: ThreadPoolConf): ThreadPoolExecutor = {
-    if (tpc.stageLevelPool) {
+    val tc = TaskContext.get()
+    val budget =
+      if (tc == null) null else tc.getLocalProperty(StreamingStageGroupPriority.ScanBudget)
+    if (budget != null) {
+      synchronized {
+        streamingStageGroupPool.getOrElse {
+          val conf = new RapidsConf(SparkEnv.get.conf)
+          val bounded = MemoryBoundedPoolConf(tpc.maxThreadNumber, stageLevelPool = false,
+            math.max(1L, budget.toLong), conf.multiThreadReadMemoryAcquireTimeout)
+          val pool = createThreadPool("streaming stage group file reader", bounded)
+          streamingStageGroupPool = Some(pool)
+          pool
+        }
+      }
+    } else if (tpc.stageLevelPool) {
       val stageId = TaskContext.get().stageId()
       getOrCreateStageThreadPool(stageId, tpc)
     } else {

@@ -194,8 +194,15 @@ object PipelinedShuffleShims {
       metrics: Map[String, SQLMetric],
       multiplicity: Int,
       replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+    val input: RDD[_ <: Product2[Int, ColumnarBatch]] =
+      if (SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+        new StreamingStageGroupRDD[Product2[Int, ColumnarBatch]](
+          rdd.asInstanceOf[RDD[Product2[Int, ColumnarBatch]]])
+      } else {
+        rdd
+      }
     val dep = new GpuPipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
-      rdd,
+      input,
       partitioner,
       sparkTypes,
       serializer,

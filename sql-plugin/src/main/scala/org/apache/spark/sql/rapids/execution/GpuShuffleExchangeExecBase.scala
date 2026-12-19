@@ -163,9 +163,12 @@ abstract class GpuShuffleExchangeExecBaseWithMetrics(
     if (inputBatchRDD.getNumPartitions == 0) {
       Future.successful(null)
     } else {
-      sparkContext.submitMapStage(shuffleDependencyColumnar)
+      submitMapStage()
     }
   }
+
+  protected def submitMapStage(): Future[MapOutputStatistics] =
+    sparkContext.submitMapStage(shuffleDependencyColumnar)
 }
 
 /**
@@ -195,7 +198,7 @@ abstract class GpuShuffleExchangeExecBase(
 
   protected def pipelinedReplayCount: Int = 0
 
-  protected def recordAllocatedShuffleId(idValue: Int): Unit = {}
+  protected def recordAllocatedShuffle(dependency: ShuffleDependency[_, _, _]): Unit = {}
 
   private lazy val useGPUShuffle = if (isPipelinedShuffle) {
     usesPipelinedGPUShuffle
@@ -294,8 +297,11 @@ abstract class GpuShuffleExchangeExecBase(
    * the partitioning scheme defined in `newPartitioning`. Those partitions of
    * the returned ShuffleDependency will be the input of shuffle.
    */
+  def shuffleDependencyColumnar: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] =
+    initialDependency
+
   @transient
-  lazy val shuffleDependencyColumnar : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+  private lazy val initialDependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val descendantOpTimeMetrics = getDescendantOpTimeMetrics
     val opTimeNewShuffleWrite = allMetrics.get(OP_TIME_NEW_SHUFFLE_WRITE)
     val shuffleOutputPartitioning =
@@ -320,7 +326,7 @@ abstract class GpuShuffleExchangeExecBase(
       isPipelined = isPipelinedShuffle,
       pipelinedMultiplicity = pipelinedMultiplicity,
       pipelinedReplayCount = pipelinedReplayCount)
-    recordAllocatedShuffleId(dependency.shuffleId)
+    recordAllocatedShuffle(dependency)
     if (!isPipelinedShuffle) {
       UcxShuffleReclaimAdmission.admit(this, dependency)
     }

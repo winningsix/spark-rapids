@@ -64,14 +64,14 @@ case class GpuPipelinedShuffleResultExec(
 
   private def collectPlan(): SparkPlan = {
     val id = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
-    if (id == null) {
+    if (id == null || exchangeIds.isEmpty) {
       child
     } else {
       val qe = SQLExecution.getQueryExecution(id.toLong)
       if (qe == null || !(qe.executedPlan eq this)) {
         child
       } else {
-        val selected = fullInput.clone()
+        val selected = StreamingStageGroupPlanning.annotate(fullInput.clone())
         selected.setTagValue(DistributedPipelinedShuffle.ownsShuffles, ())
         SQLExecution.updatePhysicalPlan(id.toLong, qe.withExecutedPlan(selected))
         selected
@@ -79,12 +79,19 @@ case class GpuPipelinedShuffleResultExec(
     }
   }
 
-  override def executeCollect(): Array[InternalRow] = collectPlan().executeCollect()
+  override def executeCollect(): Array[InternalRow] =
+    StreamingStageGroupRecovery.run(collectPlan())(_.executeCollect())
 
   override private[spark] def executeCollectIterator(): (Long, Iterator[InternalRow]) = {
     val plan = if (child.isInstanceOf[TakeOrderedAndProjectExec]) child else collectPlan()
-    plan.executeCollectIterator()
+    StreamingStageGroupRecovery.run(plan)(_.executeCollectIterator())
   }
+
+  override def executeTake(n: Int): Array[InternalRow] =
+    StreamingStageGroupRecovery.run(child)(_.executeTake(n))
+
+  override def executeTail(n: Int): Array[InternalRow] =
+    StreamingStageGroupRecovery.run(child)(_.executeTail(n))
 
   override protected def doExecute(): RDD[InternalRow] = child.execute()
 
@@ -184,7 +191,9 @@ object RapidsPipelinedExchangeUtils {
           if !g.pipelined && g.getTagValue(gpuCandidateIdTag).exists(ids.contains) =>
         g.withPipelinedShuffle
     }
-    syncMultiplicityAndReplay(marked)
+    // Non-AQE candidates only become pipelined here, after the initial admission pass.
+    val admitted = capConnectedPipelinedGroups(marked, ids, memoryOnly = true)
+    StreamingStageGroupPlanning.annotate(syncMultiplicityAndReplay(admitted))
   }
 
   /**
@@ -3198,7 +3207,8 @@ object RapidsPipelinedExchangeUtils {
    * total cluster slots). Keeping deepest exchanges pipelined first while cutting upper edges into
    * GPU-VRAM UCX segments preserves zero D2H/H2D and leaves ample slots for producer scans.
    */
-  private def capConnectedPipelinedGroups(plan: SparkPlan, keys: Set[Int]): SparkPlan = {
+  private def capConnectedPipelinedGroups(plan: SparkPlan, keys: Set[Int],
+      memoryOnly: Boolean = false): SparkPlan = {
     val scOpt = org.apache.spark.SparkContext.getActive
     val isRapidsPipelined = scOpt.isDefined &&
       Option(SparkEnv.get).exists { env =>
@@ -3211,14 +3221,14 @@ object RapidsPipelinedExchangeUtils {
       val sc = scOpt.get
       val clusterSlots =
         sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
-      if (clusterSlots <= 0 || sc.isLocal) {
-        plan
-      } else clusterSlotAdmissionLock.synchronized {
+      // Local execution skips cluster scheduling heuristics, not memory admission.
+      val checkSlots = !memoryOnly && clusterSlots > 0 && !sc.isLocal
+      clusterSlotAdmissionLock.synchronized {
         val isSubStage = plan.isInstanceOf[Exchange]
         val isPostStageCreation = isSubStage ||
           plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])
         val execution = Option(sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY))
-        val inFlight = if (isPostStageCreation) {
+        val inFlight = if (checkSlots && isPostStageCreation) {
           currentClusterInFlightConsumerTasks(keys, execution)
         } else 0
         val (singleStageCap, chainedGroupCap) = if (isSubStage || inFlight >= 32) {
@@ -3242,7 +3252,7 @@ object RapidsPipelinedExchangeUtils {
           }
         }
         val demotedKeys = collectDemotedKeysInTree(
-          plan, singleStageCap, chainedGroupCap, reusedKeys.toSet, execution)
+          plan, singleStageCap, chainedGroupCap, reusedKeys.toSet, execution, checkSlots)
         if (demotedKeys.isEmpty) {
           plan
         } else {
@@ -3488,8 +3498,10 @@ object RapidsPipelinedExchangeUtils {
       singleStageCap: Int,
       chainedGroupCap: Int,
       protectedReuseKeys: Set[Int],
-      execution: Option[String]): Set[Int] = {
+      execution: Option[String],
+      checkSlots: Boolean): Set[Int] = {
     val demoted = mutable.HashSet.empty[Int]
+    val memory = StreamingStageGroupPlanning.budget(plan)
     val bcastThreshold = SQLConf.get
       .getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
       .getOrElse(SQLConf.get.autoBroadcastJoinThreshold)
@@ -3601,7 +3613,11 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      demoteJoinBuildFrontiers(scopeRoot)
+      if (checkSlots) {
+        demoteJoinBuildFrontiers(scopeRoot)
+      } else {
+        scopeRoot.foreach(_.subqueries.foreach(capScope))
+      }
 
       // 2. Bound each remaining connected pipelined component's concurrent consumer task demand
       // and cap concurrent shuffled-hash-join consumer stages per group (`<= 2`), prioritizing
@@ -3838,16 +3854,22 @@ object RapidsPipelinedExchangeUtils {
           val joinConsumerStages = prospectiveConsumers.count(stageHasShuffledJoin.contains)
           val limit =
             if (prospectiveConsumers.size <= 1) singleStageCap else chainedGroupCap
+          val predictedBytes = edges.iterator.filter { e =>
+            e.key == k ||
+              (acceptedKeys.contains(e.key) && mergedRoots.contains(find(e.producerStage)))
+          }.map(_.estBytes).sum
           // Never allow a multi-branch Union stage (`> 64` tasks, which can pack 64 tasks onto a
           // single 64-core executor and starve local producer tasks, e.g. TPC-DS Q75) to act as a
           // wide pipelined consumer stage, cap concurrent pipelined exchanges per connected
           // job subgroup to `<= MAX_PIPELINED_EXCHANGES_PER_SCOPE`, and enforce series-parallel
           // sibling wave bounds across regular shuffle boundaries.
-          if (mergedExchanges <= MAX_PIPELINED_EXCHANGES_PER_SCOPE &&
-              maxSingleStageWidth <= 64 &&
-              totalConsumerTasks <= limit &&
-              joinConsumerStages <= MAX_JOIN_CONSUMER_STAGES_PER_GROUP &&
-              fitsSeriesParallelSchedule(k)) {
+          val schedulable = !checkSlots || (mergedExchanges <= MAX_PIPELINED_EXCHANGES_PER_SCOPE &&
+            maxSingleStageWidth <= 64 &&
+            totalConsumerTasks <= limit &&
+            joinConsumerStages <= MAX_JOIN_CONSUMER_STAGES_PER_GROUP &&
+            fitsSeriesParallelSchedule(k))
+          if (schedulable && memory.fits(mergedExchanges, totalConsumerTasks,
+              joinConsumerStages, predictedBytes)) {
             acceptedKeys += k
             groupEdges.foreach(acceptEdge)
             val newRoot = find(groupEdges.head.consumerStage)
@@ -3859,8 +3881,8 @@ object RapidsPipelinedExchangeUtils {
         }
         // Converted AQE exchanges need not have a logical link. Sibling stages are
         // planned before their shuffles register, so reserve their consumer slots now.
-        if (plan.isInstanceOf[Exchange] ||
-            Thread.currentThread().getName.startsWith("subquery")) {
+        if (checkSlots && (plan.isInstanceOf[Exchange] ||
+            Thread.currentThread().getName.startsWith("subquery"))) {
           acceptedKeys.iterator.filterNot(frozenStageKeys.contains).foreach { k =>
             val tasks = stageWidth.getOrElse(byKey(k).head.consumerStage, 1)
             if (tasks >= 16) {
@@ -3887,11 +3909,16 @@ object RapidsPipelinedExchangeUtils {
     val resultIdsOpt = plan.getTagValue(gpuResultIdsTag).orElse {
       plan.children.headOption.flatMap(_.getTagValue(gpuResultIdsTag))
     }
-    val synced = tuneStreamingCoalesceTargets(syncMultiplicityAndReplay(plan))
+    val synced = StreamingStageGroupPlanning.annotate(
+      tuneStreamingCoalesceTargets(syncMultiplicityAndReplay(plan)))
     resultIdsOpt match {
       case Some(ids) if !synced.supportsColumnar &&
           !synced.isInstanceOf[GpuPipelinedShuffleResultExec] =>
         GpuPipelinedShuffleResultExec(synced, ids)
+      case None if !synced.supportsColumnar && !synced.isInstanceOf[Exchange] &&
+          !synced.isInstanceOf[GpuPipelinedShuffleResultExec] &&
+          StreamingStageGroupRecovery.containsGroup(synced) =>
+        GpuPipelinedShuffleResultExec(synced, Set.empty)
       case _ =>
         synced
     }

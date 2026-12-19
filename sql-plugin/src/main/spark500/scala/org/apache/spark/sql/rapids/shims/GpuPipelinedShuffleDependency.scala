@@ -20,14 +20,56 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
+import java.io.ObjectInputStream
+
 import scala.reflect.ClassTag
 
-import org.apache.spark.{Aggregator, Partitioner, PipelinedShuffleDependency, SparkEnv}
-import org.apache.spark.rdd.RDD
+import com.nvidia.spark.rapids.StreamingStageGroupPriority
+import com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager
+
+import org.apache.spark.{Aggregator, Partition, Partitioner, PipelinedShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.rdd.{MapPartitionsRDD, RDD}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.ShuffleWriteProcessor
+import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.DataType
+
+private[spark] case class StreamingStageGroup(
+    keys: Set[Int], upstreamDepth: Int, hostBytesPerExchange: Long, leafBatchBytes: Long) {
+  val stageCount: Int = keys.size + 1
+}
+
+// ShuffleMapTask constructs its input iterator *before* calling getWriter. Install the
+// producer tier before that iterator can start a scan, build a join or acquire the GPU.
+private[shims] final class StreamingStageGroupRDD[T: ClassTag](parent: RDD[T])
+    extends MapPartitionsRDD[T, T](parent, (_, _, it) => it, preservesPartitioning = true) {
+  var group: Option[(StreamingStageGroup, Int, Int)] = None
+
+  override def compute(split: Partition, context: TaskContext): Iterator[T] = {
+    group.foreach { case (g, shuffleId, partitions) =>
+      context.getLocalProperties.setProperty(StreamingStageGroupPriority.UpstreamDepth,
+        g.upstreamDepth.toString)
+      StreamingStageGroupPriority.registerProducer(context, g.upstreamDepth)
+      if (g.leafBatchBytes > 0) {
+        context.getLocalProperties.setProperty(StreamingStageGroupPriority.ScanBudget,
+          (g.hostBytesPerExchange * g.keys.size).toString)
+        // Reserve the compressed input, not a full GPU batch for every small file split.
+        // HostMemoryPool still charges the reader's actual async resource requests.
+        val scanBytes = split match {
+          case files: FilePartition =>
+            files.files.foldLeft(0L) { (bytes, file) =>
+              bytes + math.min(file.length, g.leafBatchBytes - bytes)
+            }
+          case _ => g.leafBatchBytes
+        }
+        RapidsUcxOutputQueueManager.getOrCreate(shuffleId, partitions)
+          .admitStreamingStageGroupLeaf(context, math.max(1L, scanBytes), g.hostBytesPerExchange)
+      }
+    }
+    super.compute(split, context)
+  }
+}
 
 class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     rdd: RDD[_ <: Product2[K, V]],
@@ -49,4 +91,24 @@ class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     shuffleWriterProcessor) {
 
   override def toString: String = "GPU Pipelined Shuffle Dependency"
+
+  private[spark] var streamingStageGroup: Option[StreamingStageGroup] = None
+
+  private[spark] def setStreamingStageGroup(group: StreamingStageGroup): Unit = {
+    streamingStageGroup = Some(group)
+    super.rdd.asInstanceOf[StreamingStageGroupRDD[_]].group =
+      Some((group, shuffleId, partitioner.numPartitions))
+  }
+
+  // Both reader and writer task binaries carry the dependency. Do not use the job's
+  // run epoch as a membership flag: it also reaches unrelated blocking stages.
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    streamingStageGroup.foreach { g =>
+      Option(TaskContext.get()).foreach { tc =>
+        tc.getLocalProperties.setProperty(StreamingStageGroupPriority.StageCount,
+          g.stageCount.toString)
+      }
+    }
+  }
 }
