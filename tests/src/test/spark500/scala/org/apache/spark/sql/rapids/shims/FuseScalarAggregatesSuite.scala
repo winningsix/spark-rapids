@@ -89,7 +89,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |JOIN (SELECT v, count(*) FILTER (WHERE k < 0) c FROM fact WHERE k > 5 GROUP BY v) t
         |ON t.v = r.v ORDER BY r.v""".stripMargin)
       check(s"SELECT * FROM $left JOIN $right ON l.v = r.v ORDER BY l.v")
-      check(s"SELECT * FROM $left JOIN $right ON l.v <=> r.v ORDER BY l.v", scans = 2)
+      check(s"SELECT * FROM $left JOIN $right ON l.v <=> r.v ORDER BY l.v")
+      check(s"""SELECT * FROM $left JOIN $right ON l.v <=> r.v
+        |JOIN (SELECT v, max(k) m FROM fact GROUP BY v) t ON t.v = r.v
+        |ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM $left JOIN $right ON l.v <=> r.v
+        |JOIN (SELECT v, max(k) m FROM fact WHERE v IS NOT NULL GROUP BY v) t
+        |ON t.v <=> l.v ORDER BY l.v""".stripMargin)
       check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v", scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
         |ON l.v = r.k ORDER BY l.v""".stripMargin, scans = 2)
@@ -105,7 +111,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ON t.k = r.k AND l.v = t.v ORDER BY t.k""".stripMargin)
       check(pairs + "l.k = r.k ORDER BY l.k", scans = 2)
       check(pairs + "l.k = r.v AND l.v = r.k ORDER BY l.k", scans = 2)
-      check(pairs + "l.k = r.k AND l.v <=> r.v ORDER BY l.k", scans = 2)
+      check(pairs + "l.k = r.k AND l.v <=> r.v ORDER BY l.k")
+      check(pairs + "r.v = l.v AND l.k <=> r.k ORDER BY l.k")
+      check(pairs + "r.v <=> l.v AND l.k <=> r.k ORDER BY l.k")
+      check(pairs + "l.k <=> r.v AND l.v <=> r.k ORDER BY l.k", scans = 2)
       check(pairs + "l.k = r.k AND l.v = r.v AND l.n > r.s ORDER BY l.k", scans = 2)
       // Seventeen pairs of measures exceed the 32-measure fusion limit.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
