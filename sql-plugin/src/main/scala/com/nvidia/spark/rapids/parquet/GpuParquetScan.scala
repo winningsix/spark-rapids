@@ -1901,16 +1901,26 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
   private[parquet] def prepareCoalescedFooter(
       files: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
       schema: ParquetSchemaWrapper): BatchContext = {
-    val blocks: Seq[BlockMetaData] = files.valuesIterator.flatten.toVector
+    val blocks = files.valuesIterator.flatten.map(b => toBlockMetaData(b)).toVector
     if (compressCfg.shouldDecompress(blocks)) {
       new BatchContext(files, schema)
     } else {
+      // Retain the relocated blocks per file. Copy workers need these same offsets
+      // when a missing or corrupt file leaves a hole in the output buffer.
       val start = ParquetPartitionReader.PARQUET_MAGIC.length.toLong
       val relocated = computeBlockMetaData(blocks, start)
-      val offset = start + ParquetPartitionReader.computeOutputSize(blocks, compressCfg)
       val footer = new ByteArrayOutputStream()
       writeFooter(footer, relocated, schema.schema)
-      new EncodedParquetBatch(files, schema, offset, blocks.size, footer)
+      var offset = start
+      var index = 0
+      val byFile = files.iterator.map { case (path, group) =>
+        val first = index
+        val position = offset
+        index += group.size
+        offset += ParquetPartitionReader.computeOutputSize(blocks.slice(first, index), compressCfg)
+        path -> (position, relocated.slice(first, index))
+      }.toMap
+      new EncodedParquetBatch(files, schema, offset, blocks.size, footer, byFile)
     }
   }
 
@@ -1953,6 +1963,15 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       blocks: Seq[BlockMetaData],
       realStartOffset: Long,
       metrics: Map[String, GpuMetric]): Seq[BlockMetaData] = {
+    copyEncodedPages(filePath, out, blocks, metrics)
+    computeBlockMetaData(blocks, realStartOffset)
+  }
+
+  protected def copyEncodedPages(
+      filePath: Path,
+      out: HostMemoryOutputStream,
+      blocks: Seq[BlockMetaData],
+      metrics: Map[String, GpuMetric]): Unit = {
     val startPos = out.getPos
     val inputFile = fileIO.newInputFile(filePath)
     val remoteItems = new ArrayBuffer[CopyRange](blocks.length)
@@ -1980,7 +1999,6 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
     copyRemoteBlocksData(remoteItems.toSeq, filePath, inputFile, out, metrics)
     // fixup output pos after blocks were copied possibly out of order
     out.seek(startPos + totalBytesToCopy)
-    computeBlockMetaData(blocks, realStartOffset)
   }
 
   private class BufferedFileInput(
@@ -2593,7 +2611,11 @@ private[parquet] final class EncodedParquetBatch(
     clippedSchema: ParquetSchemaWrapper,
     footerOffset: Long,
     blockCount: Int,
-    footer: ByteArrayOutputStream) extends BatchContext(files, clippedSchema) {
+    footer: ByteArrayOutputStream,
+    relocated: Map[Path, (Long, Seq[BlockMetaData])]) extends BatchContext(files, clippedSchema) {
+  def blocksFor(file: Path, offset: Long): Option[Seq[BlockMetaData]] =
+    relocated.get(file).collect { case (`offset`, blocks) => blocks }
+
   // Include the footer length and trailing magic.
   val outputSize: Long = footerOffset + footer.size() + 8
 
@@ -2666,7 +2688,8 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
       outhmb: HostMemoryBuffer,
       blocks: ArrayBuffer[DataBlockBase],
       offset: Long,
-      compressCfg: CpuCompressionConfig)
+      compressCfg: CpuCompressionConfig,
+      prepared: Option[Seq[BlockMetaData]])
     extends UnboundedAsyncRunner[(Seq[DataBlockBase], Long)] {
 
     override def callImpl(): (Seq[DataBlockBase], Long) = {
@@ -2677,10 +2700,14 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
         val startBytesRead = fileSystemBytesRead()
         val outputBlocks = withResource(outhmb) { _ =>
           withResource(new HostMemoryOutputStream(outhmb)) { out =>
-            if (compressCfg.shouldDecompress(blocks.toSeq)) {
-              copyAndUncompressBlocksData(file, out, blocks.toSeq, offset, metrics, compressCfg)
-            } else {
-              copyBlocksData(file, out, blocks.toSeq, offset, metrics)
+            val original: Seq[BlockMetaData] = blocks.toSeq
+            prepared match {
+              case Some(updated) =>
+                copyEncodedPages(file, out, original, metrics)
+                updated
+              case None if compressCfg.shouldDecompress(original) =>
+                copyAndUncompressBlocksData(file, out, original, offset, metrics, compressCfg)
+              case None => copyBlocksData(file, out, original, offset, metrics)
             }
           }
         }
@@ -2757,7 +2784,11 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
       }
     }
 
-    new ParquetCopyBlocksRunner(taskContext, file, outhmb, blocks, offset, compressCfg)
+    val prepared = batchContext match {
+      case encoded: EncodedParquetBatch => encoded.blocksFor(file, offset)
+      case _ => None
+    }
+    new ParquetCopyBlocksRunner(taskContext, file, outhmb, blocks, offset, compressCfg, prepared)
   }
 
   override final def getFileFormatShortName: String = "Parquet"

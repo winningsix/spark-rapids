@@ -92,6 +92,15 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(batch.footerFor(end, 2).get.toByteArray.sameElements(expected.toByteArray))
     assert(batch.outputSize == end + expected.size() + 8)
     assert(batch.footerFor(end, 1).isEmpty)
+    // If the first file is skipped, the second still starts after its reserved space.
+    val remaining = batch.blocksFor(new Path("a"), 84L).get
+    assert(remaining.size == 1)
+    assert(remaining.head.getColumns.get(0).getStartingPos == 84L)
+    assert(batch.blocksFor(new Path("a"), 4L).isEmpty)
+    assert(batch.blocksFor(new Path("missing"), 84L).isEmpty)
+    val dict = batch.blocksFor(new Path("z"), 4L).get.head.getColumns.get(0)
+    assert(dict.getDictionaryPageOffset == 4L)
+    assert(first.getColumns.get(0).getStartingPos == 100L)
     assert(batch.footerFor(end + 1, 2).isEmpty)
 
     val compressed = mock(classOf[ColumnChunkMetaData])
