@@ -321,6 +321,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       keys: Seq[Attribute],
       ordinals: Seq[Int],
       measures: Aggregate,
+      base: LogicalPlan,
       having: Option[Expression] = None)
 
   // Require a connecting equality at every level of the common join tree.
@@ -356,7 +357,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val ordinals = keys.map(k => base.output.indexWhere(_.semanticEquals(k)))
           val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
           Branch(keys, ordinals, a.copy(groupingExpressions = Nil,
-            aggregateExpressions = cols :+ count))
+            aggregateExpressions = cols :+ count), base)
         }
       } else None
     case _ => None
@@ -512,27 +513,39 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // A global summary emits one row even on empty input. Only HAVING
         // can suppress that row, so it needs no extra presence aggregate.
         val measures = a.copy(aggregateExpressions = cols)
-        Option.when(eligible(measures) && cols.forall {
+        input(a.child).filter(_ => eligible(measures) && cols.forall {
           case Alias(ae: AggregateExpression, _) => !ae.isDistinct
           case _ => false
-        })(Branch(Nil, Nil, measures))
+        }).map(i => Branch(Nil, Nil, measures, i.base))
       } else {
         branch(a.copy(aggregateExpressions = keys ++ cols))
       }
     }
     branches.headOption.flatMap { first =>
       val offsets = branches.scanLeft(0)(_ + _.measures.output.size)
+      // Equal key positions do not imply a common input. Split at source changes
+      // without reordering the union. For grouped semi joins, shareLookups can
+      // represent different lookup filters as masks. merge still checks each run.
+      val sources = branches.map { b =>
+        b.base match {
+          case j @ Join(_, right, LeftSemi, _, _) if !global =>
+            input(right).map(r => j.copy(right = r.base)).getOrElse(j)
+          case other => other
+        }
+      }
       if (branches.size != union.children.size ||
           !labels.forall(_.keySet == labels.head.keySet) ||
           branches.exists(_.ordinals.contains(-1))) {
         None
       } else if (offsets.last > maxMeasures || branches.size > maxBranches ||
-          !branches.forall(_.ordinals == first.ordinals)) {
+          !branches.forall(_.ordinals == first.ordinals) ||
+          !sources.tail.forall(_.sameResult(sources.head))) {
         // Bound each shared aggregate independently. Count the presence measures
         // too, and keep the branch limit even for key-only projections.
         var start = 0
         val starts = branches.indices.filter { i =>
           val split = branches(i).ordinals != branches(start).ordinals ||
+            !sources(i).sameResult(sources(start)) ||
             i - start >= maxBranches || offsets(i + 1) - offsets(start) > maxMeasures
           if (split) {
             start = i

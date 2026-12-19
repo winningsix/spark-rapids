@@ -277,6 +277,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
       check("SELECT count(*) FROM fact UNION ALL SELECT count(*) FROM other", scans = 2)
+      // Both tables have k in the same position. Share adjacent scans only
+      // within each table, even when a later branch returns to the first one.
+      val totals = Seq("fact", "fact", "other", "other", "fact").zipWithIndex.map {
+        case (table, i) => s"SELECT $i tag, count(*) n FROM $table WHERE k > $i"
+      }
+      check(totals.mkString(" UNION ALL "), scans = 3)
+      check(totals.map(_ + " GROUP BY k").mkString(" UNION ALL ") + " ORDER BY tag",
+        scans = 3)
       // The first branch has no residual predicate after factoring out a shared filter.
       check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
         |(SELECT sum(k) FROM fact WHERE v > 0 AND k < 10) s""".stripMargin)
