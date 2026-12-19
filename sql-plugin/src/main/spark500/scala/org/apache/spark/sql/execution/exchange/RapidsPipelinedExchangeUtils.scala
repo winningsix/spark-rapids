@@ -2583,6 +2583,19 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def completedBroadcast(
+      stage: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec)
+      : Option[GpuBroadcastExchangeExec] = {
+    val exchange = stage.plan match {
+      case ReusedExchangeExec(_, child) => child
+      case other => other
+    }
+    exchange match {
+      case b: GpuBroadcastExchangeExec if b.relationFuture.isDone => Some(b)
+      case _ => None
+    }
+  }
+
   private def extractBroadcastKeyDomain(
       bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec,
       colOrdinal: Int,
@@ -2590,21 +2603,14 @@ object RapidsPipelinedExchangeUtils {
     if (!bqs.isMaterialized || colOrdinal < 0 || !isIntegralOrDateType(dt)) {
       None
     } else {
-      val inner = bqs.plan match {
-        case ReusedExchangeExec(_, b) => b
-        case b => b
-      }
-      inner match {
-        case gpuBc: GpuBroadcastExchangeExec if gpuBc.relationFuture.isDone =>
-          completedBatch(gpuBc).flatMap { serBatch =>
-            val bcId = gpuBc.id
-            val cached = broadcastDomainCache.synchronized {
-              Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
-            }
-            cached.orElse(cacheDomains(serBatch, Seq(colOrdinal)).get(colOrdinal))
-              .map(bcId -> _)
+      completedBroadcast(bqs).flatMap { gpuBc =>
+        completedBatch(gpuBc).flatMap { serBatch =>
+          val cached = broadcastDomainCache.synchronized {
+            Option(broadcastDomainCache.get(serBatch)).flatMap(_.get(colOrdinal))
           }
-        case _ => None
+          cached.orElse(cacheDomains(serBatch, Seq(colOrdinal)).get(colOrdinal))
+            .map(gpuBc.id -> _)
+        }
       }
     }
   }
@@ -3168,6 +3174,88 @@ object RapidsPipelinedExchangeUtils {
       case ReusedExchangeExec(_, s: ShuffleExchangeExec) => s.pipelinedReuseKey
     }.toSet
 
+    // When the label is used only for grouping, a one-to-one dimension can
+    // be represented by its key offset. Use only enforced row predicates for
+    // the probe bounds, never sampled statistics or pushed scan predicates.
+    def packedFrequency(f: HashAggregateExec, s: ShuffleExchangeExec,
+        hp: HashPartitioning, project: SparkPlan): Option[SparkPlan] = {
+      import org.apache.spark.sql.catalyst.expressions.{Add, ShiftLeft, ShiftRight, Subtract}
+
+      def conjuncts(e: Expression): Seq[Expression] = e match {
+        case And(l, r) => conjuncts(l) ++ conjuncts(r)
+        case other => Seq(other)
+      }
+
+      // Domain pushdown can add a filter above the original predicates.
+      // They are fused later, after the private shuffle has been planned.
+      def predicates(node: SparkPlan): Seq[Expression] = node match {
+        case FilterExec(condition, child) => conjuncts(condition) ++ predicates(child)
+        case _ => Nil
+      }
+
+      project match {
+        case ProjectExec(_, j: BroadcastHashJoinExec) if j.leftKeys.size == 1 &&
+            j.rightKeys.size == 1 && j.left.outputSet.intersect(j.right.outputSet).isEmpty =>
+          for {
+            fk <- j.leftKeys.headOption.collect { case a: Attribute if a.dataType == LongType => a }
+            key <- j.rightKeys.headOption.collect {
+              case a: Attribute if a.dataType == LongType => a
+            }
+            probe <- project.output.find(j.left.outputSet.contains) if probe.dataType == LongType
+            label <- project.output.find(j.right.outputSet.contains)
+            if isIntegralOrDateType(label.dataType) &&
+              !f.resultExpressions.exists(_.references.contains(label))
+            stage <- unwrapMaterializedBroadcastStage(j.right)
+            // Treat reused and original stages alike so identical subqueries
+            // retain the same shuffle and can share the frequency counts.
+            exchange <- completedBroadcast(stage)
+            batch <- completedBatch(exchange)
+            index = stage.output.indexWhere(_.semanticEquals(key))
+            domain <- extractBroadcastKeyDomain(stage, index, LongType).map(_._2)
+            if domain.unique && domain.isDenseRange && domain.nonNullCount > 1 &&
+              domain.nonNullCount == batch.numRows
+            bits = Integer.SIZE - Integer.numberOfLeadingZeros(domain.nonNullCount - 1)
+            terms = predicates(j.left)
+            if terms.exists(_.semanticEquals(GreaterThanOrEqual(fk, Literal(domain.minLong)))) &&
+              terms.exists(_.semanticEquals(LessThanOrEqual(fk, Literal(domain.maxLong))))
+            if terms.exists {
+              case GreaterThanOrEqual(a, Literal(v: Long, LongType)) =>
+                a.semanticEquals(probe) && v >= 0
+              case _ => false
+            } && terms.exists {
+              case LessThanOrEqual(a, Literal(v: Long, LongType)) =>
+                a.semanticEquals(probe) && v <= (Int.MaxValue >> bits)
+              case _ => false
+            }
+            labels <- extractBroadcastKeyDomain(stage,
+              stage.output.indexWhere(_.semanticEquals(label)), label.dataType).map(_._2)
+            if labels.unique && labels.nonNullCount == domain.nonNullCount
+          } yield {
+            // The low bits distinguish labels. The remaining non-sign bits
+            // recover the original probe without carrying a second column.
+            val offset = Subtract(fk, Literal(domain.minLong))
+            val packed = Cast(Add(ShiftLeft(probe, Literal(bits)), offset), IntegerType)
+            val code = Alias(packed, "_frequency_pair")()
+            val grouped = Seq(code.toAttribute)
+            val shuffle = s.copy(outputPartitioning = hp.copy(expressions = grouped),
+              child = ProjectExec(Seq(code), j.left))
+            shuffle.copyTagsFrom(s)
+            shuffle.copyPipelinedTransportStateFrom(s)
+            val decoded = Cast(ShiftRight(code.toAttribute, Literal(bits)), LongType)
+            val output = f.resultExpressions.map {
+              case a: Attribute if a.semanticEquals(probe) =>
+                Alias(decoded, a.name)(a.exprId, a.qualifier, Some(a.metadata))
+              case e => e.transformDown {
+                case a: Attribute if a.semanticEquals(probe) => decoded
+              }.asInstanceOf[NamedExpression]
+            }
+            f.copy(groupingExpressions = grouped, requiredChildDistributionExpressions =
+              Some(grouped), resultExpressions = output, child = shuffle)
+          }
+        case _ => None
+      }
+    }
+
     // A frequency test over a probe key and a dimension value often sees
     // nearly unique pairs locally. Send just the keys, not a Long count for
     // every pair. The reducer still sees every occurrence, including nulls.
@@ -3200,8 +3288,9 @@ object RapidsPipelinedExchangeUtils {
                 case _ => false
               } && projectedPair(p) && !shared.contains(s.pipelinedReuseKey) =>
           val count = f.aggregateExpressions.head.copy(mode = Complete)
-          f.copy(aggregateExpressions = Seq(count), initialInputBufferOffset = 0,
+          val complete = f.copy(aggregateExpressions = Seq(count), initialInputBufferOffset = 0,
             child = s.withNewChildren(Seq(p.child)))
+          packedFrequency(complete, s, hp, p.child).getOrElse(complete)
         case _ => f
       }
     }

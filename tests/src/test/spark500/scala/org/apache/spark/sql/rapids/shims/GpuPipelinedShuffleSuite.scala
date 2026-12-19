@@ -770,6 +770,40 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(shuffles.size == 1 && shuffles.head.output.size == 2, plan)
           }
         }
+
+        // Three distinct labels reserve two low bits. Exercise both endpoints
+        // of the remaining positive Int range and repeated occurrences.
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        table("facts", """(-2L,0L),(-2L,0L),(-1L,0L),(-1L,0L),(0L,536870911L),
+          |(0L,536870911L),(0L,536870912L),(0L,536870912L),(0L,-1L),(0L,-1L),
+          |(1L,0L),(1L,0L),(NULL,1L),(0L,NULL) AS f(k,id)""".stripMargin)
+        def check(name: String, rows: String, packed: Boolean, upper: Long = 536870911L,
+            result: String = "id"): Unit = {
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          table(name, s"$rows AS d(dk,label)")
+          def pairs(): DataFrame = spark.sql(
+            s"""SELECT /*+ BROADCAST(d) */ $result, count(*) n FROM facts
+               |JOIN $name d ON k = dk WHERE id BETWEEN 0 AND $upper
+               |AND k BETWEEN -2 AND 0 GROUP BY id,label HAVING count(*) > 1""".stripMargin)
+          val cpu = pairs().collect().toList.sortBy(_.toString)
+          assert(cpu.nonEmpty)
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val df = pairs()
+          assert(df.collect().toList.sortBy(_.toString) == cpu, name)
+          val plan = df.queryExecution.executedPlan
+          val shuffles = collectPipelinedExchanges(plan)
+          assert(shuffles.size == 1, plan)
+          assert((shuffles.head.output.size == 1) == packed, plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        }
+        val dense = "(0L,11),(-2L,13),(-1L,12)"
+        check("dense", dense, packed = true)
+        check("overflow", dense, packed = false, upper = 536870912L)
+        check("returned", dense, packed = false, result = "id,label")
+        check("duplicate", dense + ",(-1L,14)", packed = false)
+        check("sameLabel", "(0L,11),(-2L,11),(-1L,12)", packed = false)
+        check("nullLabel", "(0L,11),(-2L,NULL),(-1L,12)", packed = false)
+        check("sparse", "(0L,11),(-2L,13)", packed = false)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
