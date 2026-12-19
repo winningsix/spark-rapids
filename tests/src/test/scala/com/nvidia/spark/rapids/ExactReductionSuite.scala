@@ -187,6 +187,27 @@ class ExactReductionSuite extends AnyFunSuite {
     }
   }
 
+  test("repeated probes preserve every key in a full dictionary") {
+    // Each warp encounters all 32 slots. Repeat across blocks and end with a partial warp.
+    val groups = 32
+    val rows = 2048 * 256 + 19 // One full grid and a second visit to the first block.
+    val keys = Array.tabulate(rows)(i => ('A' + i % groups).toChar.toString)
+    val values = Array.tabulate(rows)(i => i % groups - 15.5)
+    val result = reduce(keys, values).get.grouped(6).toList
+    assert(result.size == groups)
+    assert(result.map(row => (row(0) & 255).toChar.toString).toSet == keys.take(groups).toSet)
+    result.foreach { row =>
+      val index = (row(0) & 255).toInt - 'A'
+      val count = (rows + groups - 1 - index) / groups
+      val value = index - 15.5
+      assert(row(1) == count)
+      assert(row(2) == count * value.toLong)
+      assert(row(3) == count * Math.scalb(value - value.toLong, 30).toLong)
+      assert(row(4) == 0L)
+      assert(java.lang.Double.longBitsToDouble(row(5)) == count * value)
+    }
+  }
+
   test("unsupported groups and out-of-domain values request a full batch fallback") {
     val many = Array.tabulate(33)(i => (65 + i).toChar.toString)
     assert(reduce(many, Array.fill(many.length)(1.0)).isEmpty)

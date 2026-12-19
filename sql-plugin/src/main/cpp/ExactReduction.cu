@@ -15,6 +15,7 @@
  */
 
 #include <jni.h>
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -43,17 +44,17 @@ struct result {
 
 __global__ void reduce_terms(inputs in, int rows, result* out)
 {
-  // The floating fallback sum is hot for low-cardinality keys. Four partials
-  // per key cost 8 KiB per block. Mix in higher lane bits so keys repeating
-  // every four lanes also spread across counters. Keep exact digits shared.
-  constexpr int stripes = 4;
+  // Eight partials per key cost 16 KiB per block. Mix in higher lane bits so
+  // keys repeating every eight lanes also spread across counters.
+  constexpr int stripes = 8;
   int const stripe = (threadIdx.x ^ (threadIdx.x >> 3)) % stripes;
   __shared__ double sums[max_terms][slots][stripes];
   __shared__ word counts[slots];
+  __shared__ word tags[slots];
   __shared__ word digits[max_terms][3][slots];
   int const slot_in_block = threadIdx.x % slots;
   int const term = threadIdx.x / slots;
-  if (term == 0) counts[slot_in_block] = 0;
+  if (term == 0) counts[slot_in_block] = tags[slot_in_block] = 0;
   if (term < in.values) {
     for (int k = 0; k < 3; ++k) digits[term][k][slot_in_block] = 0;
     for (int k = 0; k < stripes; ++k) sums[term][slot_in_block][k] = 0;
@@ -81,7 +82,15 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
     unsigned slot = (key * 2654435769U >> 27) & (slots - 1);
     if (threadIdx.x % 32 == leader) {
       for (int tries = 0; tries < slots; ++tries) {
-        auto const tag = atomicCAS(&out->tag[slot], 0ULL, key);
+        // Global slots only transition from empty to a permanent key. Cache
+        // the winner even on collisions so repeated probes stay in the block.
+        // The tag itself is the only shared state published by this store.
+        cuda::atomic_ref<word, cuda::thread_scope_block> entry(tags[slot]);
+        auto tag = entry.load(cuda::memory_order_relaxed);
+        if (tag == 0) {
+          tag = atomicCAS(&out->tag[slot], 0ULL, key);
+          entry.store(tag ? tag : key, cuda::memory_order_relaxed);
+        }
         if (tag == 0 || tag == key) break;
         if (tries == slots - 1) atomicExch(&out->retry, 1ULL);
         slot = (slot + 1) & (slots - 1);
@@ -107,9 +116,9 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
       }
       // Signed base-2^30 digits fit in a signed 64-bit sum for an INT32 row count.
       // Unsigned atomic addition preserves the two's complement bit pattern.
-      atomicAdd(&digits[j][0][slot], static_cast<word>(high));
-      atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
-      atomicAdd(&digits[j][2][slot], static_cast<word>(low));
+      if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
+      if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
+      if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
       atomicAdd(&sums[j][slot][stripe], x);
     }
   }
