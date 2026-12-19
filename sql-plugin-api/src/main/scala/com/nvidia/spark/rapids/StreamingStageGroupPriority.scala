@@ -22,9 +22,9 @@ import org.apache.spark.TaskContext
 
 /** Task-local metadata, shared by the owning thread and its async runners. */
 object StreamingStageGroupPriority {
-  val StageCount = "spark.rapids.internal.streamingStageGroup.stageCount"
-  val UpstreamDepth = "spark.rapids.internal.streamingStageGroup.upstreamDepth"
-  val ScanBudget = "spark.rapids.internal.streamingStageGroup.scanBudget"
+  val StageCount = "spark.cudf.internal.streamingStageGroup.stageCount"
+  val UpstreamDepth = "spark.cudf.internal.streamingStageGroup.upstreamDepth"
+  val ScanBudget = "spark.cudf.internal.streamingStageGroup.scanBudget"
   private val Tier = 1L << 40
 
   // Older JNI builds only have FIFO lookup and taskDone. Keep the original FIFO value
