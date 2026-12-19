@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -250,7 +250,38 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Each global aggregate produces exactly one row, even for an empty selection.
+  // Expand only the final row so overlapping predicates and repeated branches
+  // preserve UNION ALL multiplicity without replicating the scan input.
+  private def mergeUnion(union: Union): Option[Expand] = {
+    def simpleBranch(plan: LogicalPlan): Boolean = plan match {
+      case a: Aggregate => a.aggregateExpressions.forall {
+        case Alias(ae: AggregateExpression, _) => !ae.isDistinct
+        case _ => false
+      }
+      case _ => false
+    }
+
+    // Each distinct predicate adds a mask to every input batch. Bound the
+    // number of live masks and aggregate buffers for very wide unions.
+    val maxMeasures = 32
+    val width = union.output.size
+    if (width > 0 && union.children.size <= maxMeasures / width &&
+        union.children.forall(simpleBranch)) {
+      merge(union.children).map { merged =>
+        // Keep the union's output IDs and nullability separate from its input.
+        val agg = merged.copy(aggregateExpressions =
+          merged.aggregateExpressions.map(_.newInstance()))
+        Expand(agg.output.grouped(width).toSeq, union.output, agg)
+      }
+    } else {
+      None
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case u: Union if !u.byName && u.resolved && !u.isStreaming =>
+      mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       merge(branches(j)).getOrElse(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&

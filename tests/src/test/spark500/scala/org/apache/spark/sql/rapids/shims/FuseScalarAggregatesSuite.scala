@@ -25,7 +25,7 @@ import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 import org.apache.spark.util.Utils
@@ -56,6 +56,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      // Overlapping branches may produce duplicate rows. An empty branch must
+      // still contribute one row, with zero for count and null for sum.
+      val summary = "SELECT count(*) n, sum(v) s FROM fact WHERE k < 20"
+      check(s"""$summary UNION ALL
+        |SELECT count(v), sum(k) FILTER (WHERE v IS NULL) FROM fact WHERE k >= 10
+        |UNION ALL $summary UNION ALL
+        |SELECT count(*), sum(v) FROM fact WHERE k > 100""".stripMargin)
+      val empty = """SELECT count(*) n, min(v) s FROM fact WHERE k < 0 UNION ALL
+        |SELECT count(*), max(k) FROM fact WHERE k > 200""".stripMargin
+      check(empty)
+      // Seventeen pairs of measures exceed the 32-measure fusion limit.
+      val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
+      val widePlan = spark.sql(wide).queryExecution.optimizedPlan
+      assert(widePlan.isInstanceOf[Union] && widePlan.children.size == 17, widePlan)
+      // A post-aggregate filter can remove the single row of a branch.
+      check(s"SELECT n, s FROM ($empty) t WHERE n = 0", scans = 2)
+      check("""SELECT count(DISTINCT v) FROM fact WHERE k < 5 UNION ALL
+        |SELECT count(*) FROM fact WHERE k > 10""".stripMargin, scans = 2)
+      check("""SELECT count(*) FROM fact WHERE k < 5 GROUP BY v UNION ALL
+        |SELECT count(*) FROM fact WHERE k > 10""".stripMargin, scans = 2)
+      check("""SELECT count(*) FROM fact WHERE k > 0 AND 10 DIV k > 1 UNION ALL
+        |SELECT count(*) FROM fact WHERE k < 3""".stripMargin, scans = 2)
       check("""SELECT (SELECT count(*) FROM fact WHERE k < 10) n,
         |(SELECT sum(v) FROM fact WHERE k > 100) s,
         |(SELECT avg(price) FROM fact WHERE k > 20) a""".stripMargin)
@@ -114,6 +136,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val other = dir.resolve("other").toString
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
+      check("SELECT count(*) FROM fact UNION ALL SELECT count(*) FROM other", scans = 2)
       // The first branch has no residual predicate after factoring out a shared filter.
       check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
         |(SELECT sum(k) FROM fact WHERE v > 0 AND k < 10) s""".stripMargin)
