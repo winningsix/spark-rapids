@@ -257,6 +257,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // count after a measure-specific FILTER) cannot establish absence.
   private case class Branch(keys: Seq[Attribute], ordinals: Seq[Int], measures: Aggregate)
 
+  // A common inner equijoin preserves the multiplicity of every matching pair.
+  // Use its full output for key positions, even when a branch projects away
+  // columns from one side. merge checks sameResult before aligning the masks.
+  private def groupedInput(base: LogicalPlan): Boolean = base match {
+    case _: LogicalRelation => true
+    case Join(l: LogicalRelation, r: LogicalRelation, Inner, Some(cond), JoinHint.NONE) =>
+      splitConjunctivePredicates(cond).exists {
+        case EqualTo(x: Attribute, y: Attribute) =>
+          (l.outputSet.contains(x) && r.outputSet.contains(y)) ||
+            (l.outputSet.contains(y) && r.outputSet.contains(x))
+        case _ => false
+      }
+    case _ => false
+  }
+
   private def branch(plan: LogicalPlan): Option[Branch] = plan match {
     case a: Aggregate if a.groupingExpressions.nonEmpty && a.hint.isEmpty =>
       val keys = a.groupingExpressions.collect {
@@ -268,8 +283,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
             case _ => false
           }) {
-        input(a.child).collect { case Input(scan: LogicalRelation, _) =>
-          val ordinals = keys.map(k => scan.output.indexWhere(_.semanticEquals(k)))
+        input(a.child).collect { case Input(base, _) if groupedInput(base) =>
+          val ordinals = keys.map(k => base.output.indexWhere(_.semanticEquals(k)))
           val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
           Branch(keys, ordinals, a.copy(groupingExpressions = Nil,
             aggregateExpressions = cols :+ count))

@@ -195,6 +195,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         | WHERE f.v > 0 AND d.k < 4) CROSS JOIN
         |(SELECT count(*) m FROM fact f JOIN other d ON f.k = d.k
         | WHERE f.v > 0 AND d.k >= 4)""".stripMargin, scans = 2)
+      // Both sides contribute grouping columns. Several dimension rows
+      // match each fact row, and the branch predicates overlap.
+      val joinedSummary = """SELECT f.v, d.flag, count(*) n FROM fact f JOIN other d
+        |ON f.v = d.flag WHERE d.k < 7 GROUP BY f.v, d.flag""".stripMargin
+      val flipped = """SELECT d.flag, f.v, sum(f.k) s FROM fact f JOIN other d
+        |ON f.v = d.flag WHERE d.k > 3 GROUP BY d.flag, f.v""".stripMargin
+      val combined = s"""SELECT * FROM ($joinedSummary) l JOIN ($flipped) r
+        |ON l.v = r.v AND l.flag = r.flag ORDER BY l.v""".stripMargin
+      check(combined, scans = 2)
+      check(combined.replace("d.k > 3", "f.k > 50"), scans = 2)
+      check(combined.replace("f.v = d.flag WHERE d.k >", "f.v = d.k WHERE d.k >"), scans = 4)
+      check(combined.replace("l.v = r.v AND l.flag = r.flag",
+        "l.v = r.flag AND l.flag = r.v"), scans = 4)
+      check(s"""$joinedSummary UNION ALL
+        |SELECT f.v, d.flag, count(*) n FROM fact f JOIN other d
+        |ON f.v = d.flag WHERE d.k > 8 GROUP BY f.v, d.flag ORDER BY 1, 2, 3""".stripMargin,
+        scans = 2)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
