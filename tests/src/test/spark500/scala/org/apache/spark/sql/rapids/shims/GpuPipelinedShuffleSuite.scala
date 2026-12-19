@@ -813,6 +813,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(plan.toString.contains("GpuHashAggregate"), plan)
           assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
         }
+        // When grouping by build attributes, the probe-side partial is
+        // pushed below the join. A window after the final aggregate can
+        // share the single reducer, including for null and repeated labels.
+        def windowQuery(keys: String): DataFrame = spark.sql(
+          s"""SELECT /*+ BROADCAST(labels) */ $keys, count(amount) AS total,
+             |sum(count(amount)) OVER (PARTITION BY label) AS overall FROM sales
+             |JOIN labels ON k = dk GROUP BY $keys
+             |ORDER BY total DESC, $keys LIMIT 10""".stripMargin)
+        val windowKeys = Seq("label,dk", "label,amount")
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        val windowRows = windowKeys.map(k => windowQuery(k).collect().toList)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for (enabled <- Seq(true, false); (keys, rows) <- windowKeys.zip(windowRows)) {
+          spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", enabled)
+          val df = windowQuery(keys)
+          assert(df.collect().toList == rows)
+          val plan = df.queryExecution.executedPlan
+          val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
+          val expectedWidths = if (enabled && keys == "label,dk") Seq(1) else Seq(2, 1)
+          assert(widths == expectedWidths, plan)
+          assert(plan.toString.contains("GpuWindow"), plan)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

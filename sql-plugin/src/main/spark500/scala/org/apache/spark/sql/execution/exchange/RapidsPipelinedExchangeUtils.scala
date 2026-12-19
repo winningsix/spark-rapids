@@ -3310,8 +3310,10 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+    import org.apache.spark.sql.execution.window.WindowExec
 
-    def smallLookup(child: SparkPlan, keys: Seq[Expression]): Boolean = child match {
+    def smallLookup(child: SparkPlan, keys: Seq[Expression],
+        limit: BigInt = TINY_BCAST_JOIN_SORT_MAX_BYTES): Boolean = child match {
       case ProjectExec(cols, join: BroadcastHashJoinExec)
           if join.joinType == Inner && !join.isSkewJoin &&
             join.left.outputSet.intersect(join.right.outputSet).isEmpty =>
@@ -3325,12 +3327,70 @@ object RapidsPipelinedExchangeUtils {
           case _ => false
         } && unwrapMaterializedBroadcastStage(build).exists { stage =>
           val bytes = stage.getRuntimeStatistics.sizeInBytes
-          bytes > 0 && bytes <= TINY_BCAST_JOIN_SORT_MAX_BYTES
+          bytes > 0 && bytes <= limit
         }
       case _ => false
     }
 
+    def partialProbe(join: BroadcastHashJoinExec): Boolean = {
+      val probe = if (join.buildSide == BuildLeft) join.right else join.left
+      probe match {
+        case a: HashAggregateExec => !a.isStreaming && a.aggregateExpressions.nonEmpty &&
+          a.aggregateExpressions.forall(_.mode == Partial)
+        case _ => false
+      }
+    }
+
+    def reused(s: ShuffleExchangeExec): Boolean = plan.exists {
+      case ReusedExchangeExec(_, r: ShuffleExchangeExec) =>
+        r.pipelinedReuseKey == s.pipelinedReuseKey
+      case _ => false
+    }
+
+    def singleReducer(s: ShuffleExchangeExec): SparkPlan = {
+      val single = s.copy(outputPartitioning = SinglePartition)
+      single.copyTagsFrom(s)
+      single.copyPipelinedTransportStateFrom(s)
+      single
+    }
+
+    // Pushing a partial aggregate through a broadcast leaves the projection
+    // immediately below the shuffle. The build tuple still bounds the number
+    // of final groups when the projection preserves those keys.
+    def finishLookup(f: HashAggregateExec): Option[SparkPlan] = f.child match {
+      case s @ ShuffleExchangeExec(h: HashPartitioning,
+          p @ ProjectExec(_, j: BroadcastHashJoinExec), ENSURE_REQUIREMENTS, _, true)
+          if h.numPartitions > 1 && !f.isStreaming && h.expressions == f.groupingExpressions &&
+            f.aggregateExpressions.forall(_.mode == Final) &&
+            f.expressions.forall(_.deterministic) && partialProbe(j) &&
+            smallLookup(p, h.expressions, SMALL_BCAST_AGG_SCAN_MAX_BYTES) &&
+            !reused(s) =>
+        Some(f.withNewChildren(Seq(singleReducer(s))))
+      case _ => None
+    }
+
     plan match {
+      // A single reducer already contains every window partition. Keep the
+      // local sort but remove the second, now redundant, distribution step.
+      case top @ TakeOrderedAndProjectExec(_, _, _, p @ ProjectExec(_, w: WindowExec), _)
+          if top.subqueriesAll.isEmpty && p.expressions.forall(_.deterministic) &&
+            w.expressions.forall(_.deterministic) =>
+        w.child match {
+          case sort @ SortExec(_, false, outer @ ShuffleExchangeExec(
+              _: HashPartitioning, f: HashAggregateExec, ENSURE_REQUIREMENTS, _, true), _)
+              if !reused(outer) =>
+            finishLookup(f).map { grouped =>
+              val window = w.withNewChildren(Seq(sort.copy(child = grouped)))
+              top.withNewChildren(Seq(p.copy(child = window)))
+            }.getOrElse(top)
+          case _ => top
+        }
+      // AQE may already be materializing the outer exchange. Its distribution
+      // is visible to other stages and must stay unchanged.
+      case outer @ ShuffleExchangeExec(_: HashPartitioning, f: HashAggregateExec,
+          ENSURE_REQUIREMENTS, _, false) =>
+        finishLookup(f).map(g => outer.withNewChildren(Seq(g))).getOrElse(outer)
+
       case top @ TakeOrderedAndProjectExec(_, _, _, f: HashAggregateExec, _)
           if !f.isStreaming && top.subqueriesAll.isEmpty =>
         f.child match {
@@ -3341,16 +3401,9 @@ object RapidsPipelinedExchangeUtils {
                 f.aggregateExpressions.forall(_.mode == Final) &&
                 p.aggregateExpressions.forall(_.mode == Partial) &&
                 smallLookup(p.child, h.expressions) &&
-                !plan.exists {
-                  case ReusedExchangeExec(_, r: ShuffleExchangeExec) =>
-                    r.pipelinedReuseKey == s.pipelinedReuseKey
-                  case _ => false
-                } =>
-            val single = s.copy(outputPartitioning = SinglePartition)
-            single.copyTagsFrom(s)
-            single.copyPipelinedTransportStateFrom(s)
-            top.withNewChildren(Seq(f.withNewChildren(Seq(single))))
-          case _ => top
+                !reused(s) =>
+            top.withNewChildren(Seq(f.withNewChildren(Seq(singleReducer(s)))))
+          case _ => finishLookup(f).map(g => top.withNewChildren(Seq(g))).getOrElse(top)
         }
       case _ => plan
     }
