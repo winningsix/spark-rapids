@@ -80,6 +80,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |SELECT k, count(*) FROM fact GROUP BY k ORDER BY 1, 2""".stripMargin, scans = 2)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
         |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+      // Only keys present on all sides survive. Checking the filtered
+      // measures for null or zero instead would lose matching groups.
+      val left = "(SELECT v, count(*) n FROM fact WHERE k < 9 GROUP BY v) l"
+      val right = """(SELECT v, sum(k) FILTER (WHERE k > 50) s
+        |FROM fact WHERE k < 12 GROUP BY v) r""".stripMargin
+      check(s"""SELECT r.v, l.n, r.s, t.v, t.c FROM $left JOIN $right ON l.v = r.v
+        |JOIN (SELECT v, count(*) FILTER (WHERE k < 0) c FROM fact WHERE k > 5 GROUP BY v) t
+        |ON t.v = r.v ORDER BY r.v""".stripMargin)
+      check(s"SELECT * FROM $left JOIN $right ON l.v = r.v ORDER BY l.v")
+      check(s"SELECT * FROM $left JOIN $right ON l.v <=> r.v ORDER BY l.v", scans = 2)
+      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v", scans = 2)
+      check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
+        |ON l.v = r.k ORDER BY l.v""".stripMargin, scans = 2)
       // Seventeen pairs of measures exceed the 32-measure fusion limit.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
       val widePlan = spark.sql(wide).queryExecution.optimizedPlan
