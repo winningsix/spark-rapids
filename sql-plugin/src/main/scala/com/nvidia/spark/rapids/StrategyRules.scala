@@ -31,7 +31,7 @@ import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
  */
 class StrategyRules extends SparkStrategy {
 
-  private def earlyMembership(plan: LogicalPlan, conf: RapidsConf): Seq[SparkPlan] = {
+  private def earlyMembership(plan: LogicalPlan, conf: => RapidsConf): Seq[SparkPlan] = {
     def equiKeys(e: Expression, join: Join): Boolean = e match {
       case And(l, r) => equiKeys(l, join) && equiKeys(r, join)
       case EqualTo(a: Attribute, b: Attribute) =>
@@ -64,8 +64,11 @@ class StrategyRules extends SparkStrategy {
   }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
-    val rapidsConf = new RapidsConf(plan.conf)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU) {
+    // Spark tries this strategy on every logical node. Only the UCX checks on
+    // matching joins need a snapshot of the full session configuration.
+    val sqlConf = plan.conf
+    if (RapidsConf.SQL_ENABLED.get(sqlConf) && RapidsConf.SQL_MODE.get(sqlConf) == "executeongpu") {
+      lazy val rapidsConf = new RapidsConf(sqlConf)
       // Using view since the strategies are first fit.
       strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse {
         PipelinedShuffleShims.compressSumJoin(plan, rapidsConf) match {

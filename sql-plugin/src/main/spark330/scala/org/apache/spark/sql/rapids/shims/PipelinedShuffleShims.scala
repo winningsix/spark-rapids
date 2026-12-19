@@ -41,7 +41,7 @@ object PipelinedShuffleShims {
 
   def isUcxPipelinedShuffleAvailable(conf: RapidsConf): Boolean = false
 
-  def compressSumJoin(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = None
+  def compressSumJoin(plan: LogicalPlan, conf: => RapidsConf): Option[LogicalPlan] = None
 
   def isPipelinedShuffleDependency(dep: ShuffleDependency[_, _, _]): Boolean = false
 

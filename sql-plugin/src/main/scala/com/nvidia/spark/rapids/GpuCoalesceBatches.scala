@@ -929,9 +929,12 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
   import GpuMetric._
 
   private[this] val (codecConfigs, maxDecompressBatchMemory) = {
-    val rapidsConf = new RapidsConf(child.conf)
-    (TableCompressionCodec.makeCodecConfig(rapidsConf),
-     rapidsConf.shuffleCompressionMaxBatchMemory)
+    // AQE can copy this node many times. Resolve only the three codec settings.
+    val sqlConf = child.conf
+    val codec = TableCompressionCodecConfig(
+      RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.get(sqlConf))
+    (codec, RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf))
   }
 
   protected override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL

@@ -87,7 +87,7 @@ object PipelinedShuffleShims {
   // Compress an entire narrow lookup tuple, not just its join keys: different
   // payloads must still produce separate groups. Planning after DecimalAggregates
   // lets us restrict the transformation to Spark's wrapping Long accumulator.
-  def compressSumJoin(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = {
+  def compressSumJoin(plan: LogicalPlan, conf: => RapidsConf): Option[LogicalPlan] = {
     def scan(p: LogicalPlan): Boolean = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => scan(child)
       case Filter(cond, child) if cond.deterministic => scan(child)

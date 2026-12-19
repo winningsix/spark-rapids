@@ -1484,6 +1484,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val strategy = new StrategyRules
         assert(strategy(semi).isEmpty)
         spark.conf.set("spark.rapids.sql.enabled", "true")
+        spark.conf.set(RapidsConf.SQL_ENABLED.key, "false")
+        assert(strategy(semi).isEmpty)
+        spark.conf.unset(RapidsConf.SQL_ENABLED.key)
+        spark.conf.set(RapidsConf.SQL_MODE.key, "explainOnly")
+        assert(strategy(semi).isEmpty)
+        spark.conf.unset(RapidsConf.SQL_MODE.key)
         val Seq(PlanLater(filtered)) = strategy(semi)
         assert(filtered == project.copy(child = join.copy(left = semi.copy(left = left))))
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
