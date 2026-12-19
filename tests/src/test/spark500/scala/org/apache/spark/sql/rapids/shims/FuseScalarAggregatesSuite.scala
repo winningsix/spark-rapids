@@ -94,6 +94,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY v, n, s""".stripMargin)
       check("""SELECT v, k, max(k) FROM fact WHERE k < 12 GROUP BY v, k UNION ALL
         |SELECT v, k, min(k) FROM fact WHERE k > 5 GROUP BY v, k ORDER BY 1, 2, 3""".stripMargin)
+      // Hidden keys still control multiplicity. Branches can use different
+      // numbers of measures and reference them in HAVING after projection.
+      check("""SELECT count(*) n, v, v FROM fact WHERE k < 12 GROUP BY k, v UNION ALL
+        |SELECT sum(v) s, max(k), v FROM fact GROUP BY k, v HAVING s > 1 OR v IS NULL
+        |UNION ALL SELECT k, v, k FROM fact WHERE k < 4 GROUP BY k, v
+        |ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT count(*) n FROM fact WHERE k < 10 GROUP BY v UNION ALL
+        |SELECT count(v) FROM fact WHERE k > 100 GROUP BY v
+        |ORDER BY n""".stripMargin)
       check("""SELECT v, count(*) FROM fact GROUP BY v UNION ALL
         |SELECT k, count(*) FROM fact GROUP BY k ORDER BY 1, 2""".stripMargin, scans = 2)
       // Two runs share scans independently. Keep a trailing singleton and

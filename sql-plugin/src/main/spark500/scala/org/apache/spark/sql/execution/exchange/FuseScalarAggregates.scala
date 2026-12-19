@@ -494,15 +494,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val labels = groups.map(_.aggregateExpressions.zipWithIndex.collect {
       case (Alias(value: Literal, _), index) => index -> value
     }.toMap)
+    // Spark aliases repeated output columns to give each a separate ID.
+    def source(col: NamedExpression): NamedExpression = col match {
+      case Alias(key: Attribute, _) => key
+      case other => other
+    }
     val branches = groups.zip(labels).flatMap { case (a, constants) =>
+      // A SELECT may hide, repeat or reorder grouping keys. Keep all keys in
+      // the aggregate so distinct groups with identical outputs stay distinct.
+      val keys = a.groupingExpressions.collect { case k: Attribute => k }
       val cols = a.aggregateExpressions.zipWithIndex.collect {
-        case (col, index) if !constants.contains(index) => col
+        case (col, index) if !constants.contains(index) && !keys.contains(source(col)) => col
       }
-      branch(a.copy(aggregateExpressions = cols))
+      branch(a.copy(aggregateExpressions = keys ++ cols))
     }
     branches.headOption.flatMap { first =>
-      val width = first.measures.output.size
-      if (branches.size != union.children.size || branches.size > maxMeasures / width ||
+      val offsets = branches.scanLeft(0)(_ + _.measures.output.size)
+      if (branches.size != union.children.size || offsets.last > maxMeasures ||
           !labels.forall(_.keySet == labels.head.keySet) ||
           branches.exists(_.ordinals.contains(-1))) {
         None
@@ -526,9 +534,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case measure => measure.newInstance()
           })
           val (keys, measures) = agg.output.splitAt(first.keys.size)
-          val rows = measures.grouped(width).zipWithIndex.map { case (group, index) =>
-            val values = (keys ++ group.init).iterator
-            val row = union.output.indices.map(i => labels(index).getOrElse(i, values.next()))
+          val rows = branches.indices.map { index =>
+            val group = measures.slice(offsets(index), offsets(index + 1))
+            val keyMap = AttributeMap(branches(index).keys.zip(keys))
+            val values = group.init.iterator
+            val row = groups(index).aggregateExpressions.zipWithIndex.map { case (col, i) =>
+              labels(index).getOrElse(i, keyMap.getOrElse(source(col).toAttribute, values.next()))
+            }
             // Evaluate HAVING against this branch's results, including any literal
             // labels. A true predicate cannot revive a group with no input rows.
             val count = conditions(index).fold[Expression](group.last) { cond =>
@@ -537,7 +549,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               If(keep, group.last, Literal(0L))
             }
             row :+ count
-          }.toSeq
+          }
           val count = measures.last.newInstance()
           val expanded = Expand(rows, union.output :+ count, agg)
           Project(union.output, Filter(GreaterThan(count, Literal(0L)), expanded))
