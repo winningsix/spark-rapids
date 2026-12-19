@@ -645,6 +645,16 @@ class HMBInputFile(buffer: HostMemoryBuffer) extends InputFile {
 }
 
 private[parquet] object GpuParquetFileFilterHandler {
+  // A negative length tells the native reader to compute cumulative row indices
+  // without copying every row group's metadata into a range-filtered list.
+  def nativeSplitLength(file: PartitionedFile): Long = {
+    if (file.start == 0L && file.length > 0L && file.length == file.fileSize) {
+      -1L
+    } else {
+      file.length
+    }
+  }
+
   private def isRangeOrNullCheck(filter: Filter): Boolean = filter match {
     case _: IsNotNull | _: IsNull | _: LessThan | _: LessThanOrEqual |
          _: GreaterThan | _: GreaterThanOrEqual => true
@@ -800,11 +810,7 @@ protected case class GpuParquetFileFilterHandler(
     val footerBuffer = getFooterBuffer(inputFile, filePath, metrics)
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
-        // In the future, if we know we're going to read the entire file,
-        // i.e.: having file length from file stat == amount to read,
-        // then sending -1 as length to the native footer parser allows it to
-        // skip the row group filtering.
-        val len = file.length
+        val len = GpuParquetFileFilterHandler.nativeSplitLength(file)
 
         ParquetFooter.readAndFilter(footerBuffer, file.start, len,
           footerSchema, !isCaseSensitive)

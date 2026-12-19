@@ -26,6 +26,7 @@ import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{DataBlockBase, GpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.ParquetFooter
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
@@ -201,6 +202,36 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     val next = GpuParquetUtilsShims.readUnfilteredFooter(file).getBlocks.asScala
     assert(next.map(_.getRowCount) == blocks.map(_.getRowCount))
     assert(next.map(_.getColumns.get(0).getStatistics.genericGetMin) == Seq(4L, 44L))
+  }
+
+  test("native whole-file and split reads preserve file-global row indices") {
+    val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
+    val metadata = new FileMetaData(schema, Collections.emptyMap[String, String](), "test")
+    val bytes = new ByteArrayOutputStream()
+    val blocks = Seq(4L, 44L).map(pos => block(column("a", pos, 0L, 40L)))
+    GpuParquetUtils.writeFooter(bytes, metadata, blocks)
+    val size = 84L + bytes.size() + 8L
+    val readSchema = ParquetFooter.StructElement.builder()
+      .addChild("a", new ParquetFooter.ValueElement()).build()
+    withResource(HostMemoryBuffer.allocate(bytes.size())) { buffer =>
+      buffer.setBytes(0, bytes.toByteArray, 0, bytes.size())
+      def check(start: Long, length: Long, listed: Long, offsets: Seq[Long]): Unit = {
+        val file = PartitionedFileUtilsShim.newPartitionedFile(
+          InternalRow.empty, "file:///values", start, length).copy(fileSize = listed)
+        val len = GpuParquetFileFilterHandler.nativeSplitLength(file)
+        assert(len == (if (start == 0 && length == size && listed == size) -1L else length))
+        withResource(ParquetFooter.readAndFilter(buffer, start, len, readSchema, false)) { f =>
+          assert(f.getRowIndexOffsets.toSeq == offsets)
+          assert(f.getNumRows == offsets.size * 7L)
+        }
+      }
+      check(0L, size, size, Seq(0L, 7L))
+      check(0L, size, -1L, Seq(0L, 7L))
+      check(0L, 44L, size, Seq(0L))
+      check(44L, size - 44L, size, Seq(7L))
+      check(84L, size - 84L, size, Seq.empty)
+      check(0L, 0L, 0L, Seq.empty)
+    }
   }
 
   test("native footer frames preserve row group statistics and column offsets") {
