@@ -87,6 +87,16 @@ def test_array_item(data_gen, index_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: two_col_df(spark, data_gen, index_gen).selectExpr('a[b]'))
 
+@pytest.mark.parametrize('index_gen', array_index_gens, ids=idfn)
+@disable_ansi_mode
+def test_array_item_literal_array(index_gen):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(spark, index_gen).selectExpr(
+            "array('first', null, 'last')[a]",
+            "array(1, null, 3)[a]",
+            "array(array(1), null, array(2, 3))[a]",
+            "cast(array() as array<int>)[a]"))
+
 @pytest.mark.parametrize('data_gen', array_item_test_gens, ids=idfn)
 @disable_ansi_mode
 def test_array_item_lit_ordinal(data_gen):

@@ -861,17 +861,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.sql(sql).repartition(2).write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView(name)
         }
-        table("dims", """SELECT * FROM VALUES (1L, -128L, -32768L, 32768L, 'headABCtail'),
+        table("dims", """SELECT *, CASE k WHEN 1 THEN 'red' WHEN 2 THEN '桃'
+          |ELSE NULL END AS label FROM VALUES (1L, -128L, -32768L, 32768L, 'headABCtail'),
           |(2L, 127L, 32767L, -32769L, 'headZBCtail'), (3L, NULL, 128L, 1L, NULL),
           |(3L, 0L, -129L, 1L, 'headABXtail') AS d(k, small, medium, wide, code)""".stripMargin)
         table("facts", """SELECT id % 4 AS fk, 'x' AS cat, CAST(id AS DECIMAL(7,2)) p,
           |id AS qty FROM range(32)""".stripMargin)
         def query(dim: String = "dims"): DataFrame = spark.sql(
           s"""SELECT * FROM (SELECT *, rank() OVER (PARTITION BY cat ORDER BY total DESC) r
-             |FROM (SELECT /*+ BROADCAST(d) */ cat, small, medium, wide, code,
+             |FROM (SELECT /*+ BROADCAST(d) */ cat, small, medium, wide, label, code,
              |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN $dim d ON fk = k
-             |GROUP BY ROLLUP(cat,small,medium,wide,code))) WHERE r <= 100""".stripMargin)
-        table("mixed", """SELECT k, small, medium, wide,
+             |GROUP BY ROLLUP(cat,small,medium,wide,label,code))) WHERE r <= 100""".stripMargin)
+        table("mixed", """SELECT k, small, medium, wide, label,
           |IF(k = 2L, concat(code, 'x'), code) code FROM dims""".stripMargin)
         val cpu = query()
         val expected = cpu.collect().toList.sortBy(_.toString)
@@ -889,6 +890,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(keys.get("_compact_small").contains(org.apache.spark.sql.types.ByteType), plan)
         assert(keys.get("_compact_medium").contains(org.apache.spark.sql.types.ShortType), plan)
         assert(keys.get("wide").contains(LongType), plan)
+        assert(keys.get("_dict_label").contains(org.apache.spark.sql.types.ByteType), plan)
         assert(keys.get("_compact_code").contains(StringType), plan)
         assert(!plan.toString.contains("GpuCpuBridgeExpression"))
         val mixed = query("mixed")

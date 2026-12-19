@@ -2570,12 +2570,13 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private def completedBatch(
-      exchange: GpuBroadcastExchangeExec): Option[SerializeConcatHostBuffersDeserializeBatch] = {
+      exchange: GpuBroadcastExchangeExec,
+      maxRows: Int = MAX_BCAST_DOMAIN_ROWS): Option[SerializeConcatHostBuffersDeserializeBatch] = {
     try {
       val bc = exchange.relationFuture.get(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
       Option(bc).map(_.value).collect {
         case s: SerializeConcatHostBuffersDeserializeBatch
-            if s.numRows >= 0 && s.numRows <= MAX_BCAST_DOMAIN_ROWS => s
+            if s.numRows >= 0 && s.numRows <= maxRows => s
       }
     } catch {
       case scala.util.control.NonFatal(_) => None
@@ -3254,22 +3255,85 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    def encoding(node: SparkPlan, key: Attribute, out: Attribute): Option[Encoding] = node match {
+    // Retain one dictionary per repeated string key. Check the entire materialized
+    // broadcast, including duplicates, before using a hash as a grouping key.
+    def dictionary(exchange: SparkPlan, index: Int, source: Attribute,
+        out: Attribute): Option[Encoding] = {
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, GetArrayItem, If, Murmur3Hash}
+      import org.apache.spark.sql.catalyst.util.GenericArrayData
+      import org.apache.spark.sql.types.ArrayType
+      import org.apache.spark.unsafe.types.UTF8String
+
+      // Allow a larger row domain for repeated labels but bound driver work and literal size.
+      val maxBroadcastBytes = 32L << 20
+      val maxValueBytes = 128
+      val maxKeys = 128
+      val batch = exchange match {
+        case b: GpuBroadcastExchangeExec if b.relationFuture.isDone =>
+          completedBatch(b, 2 * MAX_BCAST_DOMAIN_ROWS)
+        case _ => None
+      }
+      batch.filter(_.dataLen <= maxBroadcastBytes).flatMap { data =>
+        val keys = mutable.HashSet.empty[UTF8String]
+        val complete = com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
+          val col = cb.column(index)
+          (0 until cb.numRows()).forall { i =>
+            col.isNullAt(i) || {
+              val value = col.getUTF8String(i)
+              if (value.numBytes() > maxValueBytes) {
+                false
+              } else {
+                if (!keys.contains(value)) keys.add(value.copy())
+                keys.size <= maxKeys
+              }
+            }
+          }
+        }
+        if (!complete || keys.isEmpty) {
+          None
+        } else {
+          // Try a bounded number of seeds. Oversize the lookup array so that the
+          // masked hashes can be injective while fitting in a signed byte or short.
+          val (size, dt) = if (keys.size <= 16) (128, ByteType) else (4096, ShortType)
+          val mask = size - 1
+          val candidates = (0 until 32).iterator.map { seed =>
+            val slots = keys.iterator.map { value =>
+              val hash = Murmur3Hash(Seq(Literal(value)), seed).eval().asInstanceOf[Int]
+              (hash & mask) -> value
+            }.toMap
+            seed -> slots
+          }
+          candidates.find(_._2.size == keys.size).map { case (seed, slots) =>
+            val entries = Array.tabulate[Any](size)(i => slots.getOrElse(i, null))
+            val key = AttributeReference("_dict_" + out.name, dt, out.nullable)()
+            val slot = BitwiseAnd(Murmur3Hash(Seq(source), seed), Literal(mask))
+            val code = If(IsNotNull(source), Cast(slot, dt), Literal.create(null, dt))
+            val values = Literal(new GenericArrayData(entries), ArrayType(StringType))
+            val decode = GetArrayItem(values, Cast(key, IntegerType), failOnError = false)
+            Encoding(key, Alias(code, key.name)(), decode)
+          }
+        }
+      }
+    }
+
+    def encoding(node: SparkPlan, key: Attribute, out: Attribute,
+        repeated: Boolean): Option[Encoding] = node match {
       case p: ProjectExec if p.outputSet.size == p.output.size && p.projectList.exists {
           case a: Attribute => a.semanticEquals(key)
           case _ => false
-        } => encoding(p.child, key, out)
+        } => encoding(p.child, key, out, repeated)
       case j: BroadcastHashJoinExec if j.joinType == Inner && j.buildSide == BuildRight &&
           !j.isSkewJoin && j.left.outputSet.intersect(j.right.outputSet).isEmpty =>
         if (j.left.outputSet.contains(key)) {
-          encoding(j.left, key, out)
+          encoding(j.left, key, out, repeated)
         } else {
           val index = j.right.output.indexWhere(_.semanticEquals(key))
           unwrapMaterializedBroadcastStage(j.right).flatMap { stage =>
             if (index < 0 || j.right.output(index).dataType != key.dataType) {
               None
             } else if (key.dataType == StringType) {
-              identifier(stage.plan, index, key, out)
+              if (repeated) dictionary(stage.plan, index, key, out)
+              else identifier(stage.plan, index, key, out)
             } else {
               extractBroadcastKeyDomain(stage, index, LongType).map(_._2).filter(d =>
                 d.nonNullCount > 0 && d.minLong >= Short.MinValue &&
@@ -3298,13 +3362,13 @@ object RapidsPipelinedExchangeUtils {
         }
         values.headOption.collect {
           case a: Attribute if a.dataType == out.dataType &&
-              (a.dataType == LongType || (a.dataType == StringType && values.size == 1)) &&
+              (a.dataType == LongType || a.dataType == StringType) &&
               values.forall {
                 case v: Attribute => v.semanticEquals(a)
                 case _ => false
               } && keys.exists(_.semanticEquals(out)) => a
         }.flatMap { a =>
-          encoding(expand.child, a, out).map(out.exprId -> _)
+          encoding(expand.child, a, out, values.size > 1).map(out.exprId -> _)
         }
       }.toMap
       def replace(a: NamedExpression): NamedExpression =

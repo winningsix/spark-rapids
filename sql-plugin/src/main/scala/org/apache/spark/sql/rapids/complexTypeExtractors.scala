@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import ai.rapids.cudf.{BinaryOp, ColumnVector, ColumnView, DType, Scalar}
+import ai.rapids.cudf.{BinaryOp, ColumnVector, ColumnView, DType, OutOfBoundsPolicy, Scalar, Table}
 import ai.rapids.cudf.ColumnView.FindOptions
 import com.nvidia.spark.rapids.{BinaryExprMeta, DataFromReplacementRule, GpuBinaryExpression, GpuColumnVector, GpuExpression, GpuExpressionsUtils, GpuListUtils, GpuMapUtils, GpuScalar, GpuUnaryExpression, RapidsConf, RapidsMeta, UnaryExprMeta}
 import com.nvidia.spark.rapids.Arm.{withResource, withResourceIfAllowed}
@@ -159,10 +159,42 @@ case class GpuGetArrayItem(child: Expression, ordinal: Expression, failOnError: 
     }
   }
 
-  override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector =
-    withResource(GpuColumnVector.from(lhs, rhs.getRowCount.toInt)) { expandedLhs =>
-      doColumnar(expandedLhs, rhs)
+  private def gatherPositions(ordinal: ColumnVector, size: Int): ColumnVector = {
+    // Spark truncates long ordinals to int. cuDF counts negative gather indices from the
+    // end, so map negative and null ordinals to the first out-of-bounds position.
+    withResource(ordinal.castTo(DType.INT32)) { indices =>
+      withResource(Scalar.fromInt(0)) { zero =>
+        withResource(indices.greaterOrEqualTo(zero)) { nonNegative =>
+          withResource(Scalar.fromInt(size)) { end =>
+            nonNegative.ifElse(indices, end)
+          }
+        }
+      }
     }
+  }
+
+  override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
+    if (failOnError) {
+      // Preserve the original index checks and exception ordering in ANSI mode.
+      withResource(GpuColumnVector.from(lhs, rhs.getRowCount.toInt)) { expandedLhs =>
+        doColumnar(expandedLhs, rhs)
+      }
+    } else if (!lhs.isValid) {
+      GpuColumnVector.columnVectorFromNull(rhs.getRowCount.toInt, dataType)
+    } else {
+      // Gather from one copy of the literal instead of replicating it for every row.
+      val elements = withResource(lhs.getBase.getListAsColumnView)(_.copyToColumnVector())
+      withResource(elements) { values =>
+        withResource(new Table(values)) { table =>
+          withResource(gatherPositions(rhs.getBase, values.getRowCount.toInt)) { positions =>
+            withResource(table.gather(positions, OutOfBoundsPolicy.NULLIFY)) { result =>
+              result.getColumn(0).incRefCount()
+            }
+          }
+        }
+      }
+    }
+  }
 
   override def doColumnar(lhs: GpuColumnVector, ordinalS: GpuScalar): ColumnVector = {
     if (!ordinalS.isValid || lhs.getRowCount == lhs.numNulls()) {
