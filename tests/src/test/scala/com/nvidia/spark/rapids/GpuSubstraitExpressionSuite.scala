@@ -1,0 +1,202 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.nvidia.spark.rapids
+
+import java.math.BigInteger
+
+import ai.rapids.cudf.ColumnVector
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.{ExceptionWithRowIndex, NativeSubstraitExpr}
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.rapids._
+import org.apache.spark.sql.types._
+
+class GpuSubstraitExpressionSuite extends AnyFunSuite {
+  private def compile(input: Seq[DataType], roots: Expression*): NativeSubstraitExpr = {
+    val attrs = input.zipWithIndex.map { case (t, i) => AttributeReference(s"c$i", t)() }
+    val bytes = GpuSubstraitExpressionSerializer.serialize(roots.toList, attrs).get
+    assert(NativeSubstraitExpr.checkSupported(bytes))
+    NativeSubstraitExpr.compile(bytes)
+  }
+
+  private val int =
+    GpuBoundReference(0, IntegerType, nullable = true)(NamedExpression.newExprId, "input")
+  private val one = GpuLiteral(1, IntegerType)
+
+  test("shared subexpression, legacy overflow and nonzero slice offset") {
+    val add = GpuAdd(int, one, failOnError = false)()
+    withResource(compile(Seq(IntegerType), add, GpuMultiply(add, add, false)())) { plan =>
+      withResource(ColumnVector.fromBoxedInts(99, 2, null, Int.MaxValue)) { values =>
+        withResource(values.splitAsViews(1)) { slices =>
+          withResource(plan.execute(slices(1))) { result =>
+            withResource(result.getColumn(0).copyToHost()) { out =>
+              assert(out.getInt(0) == 3 && out.isNull(1) && out.getInt(2) == Int.MinValue)
+            }
+            withResource(result.getColumn(1).copyToHost()) { out =>
+              assert(out.getInt(0) == 9 && out.isNull(1) && out.getInt(2) == 0)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("ANSI overflow reports the first row and TRY cast returns null") {
+    val add = GpuAdd(int, one, failOnError = true)()
+    withResource(ColumnVector.fromInts(0, Int.MaxValue, Int.MaxValue)) { values =>
+      withResource(compile(Seq(IntegerType), add)) { plan =>
+        val error = intercept[ExceptionWithRowIndex] {
+          withResource(plan.execute(values))(_ => fail("expected overflow"))
+        }
+        assert(error.getRowIndex == 1)
+      }
+      val attempt = CatalystSqlParser.parseExpression("TRY_CAST(2147483648L AS INT)")
+      withResource(compile(Seq(IntegerType), attempt)) { plan =>
+        withResource(plan.execute(values))(out => assert(out.getColumn(0).getNullCount == 3))
+      }
+    }
+  }
+
+  test("IF and CASE guard division by zero in ANSI mode") {
+    val a = GpuBoundReference(0, DoubleType, nullable = true)(NamedExpression.newExprId, "input")
+    val b = GpuBoundReference(1, DoubleType, nullable = true)(NamedExpression.newExprId, "input")
+    val zero = GpuLiteral(0.0, DoubleType)
+    val cond = GpuNot(GpuEqualTo(b, zero))
+    val div = GpuDivide(a, b, failOnError = true)()
+    withResource(compile(Seq(DoubleType, DoubleType), GpuIf(cond, div, zero),
+        GpuCaseWhen(Seq(cond -> div), Some(zero)))) { plan =>
+      withResource(ColumnVector.fromDoubles(10, 10, 10)) { x =>
+        withResource(ColumnVector.fromBoxedDoubles(0.0, null, 4.0)) { y =>
+          withResource(plan.execute(x, y)) { result =>
+            (0 to 1).foreach { i =>
+              withResource(result.getColumn(i).copyToHost()) { out =>
+                assert(out.getDouble(0) == 0 && out.getDouble(1) == 0 && out.getDouble(2) == 2.5)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("IN with null, conjunction and filter compaction") {
+    val cond = GpuAnd(GpuInSet(int, Seq(1, null, 3)), GpuGreaterThan(int, one))
+    withResource(compile(Seq(IntegerType), cond)) { plan =>
+      withResource(ColumnVector.fromBoxedInts(1, null, 2, 3)) { v =>
+        withResource(plan.execute(v)) { result =>
+          withResource(result.getColumn(0).copyToHost()) { out =>
+            assert(!out.getBoolean(0) && out.isNull(1) && out.isNull(2) && out.getBoolean(3))
+          }
+        }
+        withResource(plan.filter(v)) { result =>
+          assert(result.getRowCount == 1)
+          withResource(result.getColumn(0).copyToHost())(out => assert(out.getInt(0) == 3))
+        }
+      }
+    }
+  }
+
+  test("Decimal128 keeps scale and precision above 64 bits") {
+    val decimal = DecimalType(38, 2)
+    val value = GpuBoundReference(0, decimal, nullable = false)(NamedExpression.newExprId, "input")
+    val large = BigInteger.TEN.pow(30)
+    withResource(compile(Seq(decimal), GpuAdd(value, value, failOnError = true)())) { plan =>
+      withResource(ColumnVector.decimalFromBigInt(-2, large)) { data =>
+        withResource(plan.execute(data)) { result =>
+          withResource(result.getColumn(0).copyToHost()) { out =>
+            assert(out.getBigDecimal(0) == new java.math.BigDecimal(large.add(large), 2))
+          }
+        }
+      }
+    }
+  }
+
+  test("multiple JSON paths, string operations and coalesce share a projection") {
+    val s = GpuBoundReference(0, StringType, nullable = true)(NamedExpression.newExprId, "input")
+    val other =
+      GpuBoundReference(1, StringType, nullable = true)(NamedExpression.newExprId, "input")
+    def path(name: String): Expression =
+      GpuGetJsonObject(s, GpuLiteral.create(name, StringType))(None, 0)
+    withResource(compile(Seq(StringType, StringType), path("$.a"), path("$.b"),
+        GpuReverse(other), GpuCoalesce(Seq(s, other)))) { plan =>
+      withResource(ColumnVector.fromStrings("""{"a":1,"b":"two"}""", null)) { json =>
+        withResource(ColumnVector.fromStrings("abc", "fallback")) { text =>
+          withResource(plan.execute(json, text)) { result =>
+            Seq("1", "two", "cba", "fallback").zipWithIndex.foreach { case (expected, i) =>
+              withResource(result.getColumn(i).copyToHost()) { out =>
+                assert(out.getJavaString(if (i == 3) 1 else 0) == expected)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("Catalyst timestamp uses the session timezone for the local date") {
+    val ts = BoundReference(0, TimestampType, nullable = false)
+    val date = Cast(ts, DateType, Some("America/Los_Angeles"))
+    withResource(compile(Seq(TimestampType), date)) { plan =>
+      withResource(ColumnVector.timestampMicroSecondsFromLongs(0L)) { input =>
+        withResource(plan.execute(input)) { result =>
+          withResource(result.getColumn(0).copyToHost())(out => assert(out.getInt(0) == -1))
+        }
+      }
+    }
+  }
+
+  test("date and same-scale decimal comparisons accept signed literals") {
+    val d = BoundReference(0, DateType, nullable = false)
+    val x = BoundReference(1, DecimalType(15, 2), nullable = false)
+    val limit = Literal(Decimal("-0.25"), DecimalType(4, 2))
+    val pred = And(LessThan(d, Literal(0, DateType)), GreaterThan(x, limit))
+    withResource(compile(Seq(d.dataType, x.dataType), pred)) { plan =>
+      withResource(ColumnVector.timestampDaysFromBoxedInts(-1, -1, 1)) { dates =>
+        withResource(ColumnVector.decimalFromLongs(-2, -30, -20, -10)) { amounts =>
+          withResource(plan.execute(dates, amounts)) { result =>
+            withResource(result.getColumn(0).copyToHost()) { out =>
+              assert(!out.getBoolean(0) && out.getBoolean(1) && !out.getBoolean(2))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a decisive left operand suppresses an ANSI error on the right") {
+    val overflow = GpuGreaterThan(GpuAdd(int, one, failOnError = true)(), one)
+    val pred = GpuOr(GpuGreaterThan(int, one), overflow)
+    withResource(compile(Seq(IntegerType), pred)) { plan =>
+      withResource(ColumnVector.fromInts(Int.MaxValue, 0)) { input =>
+        withResource(plan.execute(input)) { result =>
+          withResource(result.getColumn(0).copyToHost()) { out =>
+            assert(out.getBoolean(0) && !out.getBoolean(1))
+          }
+        }
+      }
+    }
+  }
+
+  test("unsupported nodes and oversized input schemas decline the entire operator") {
+    val attr = AttributeReference("x", IntegerType)()
+    assert(GpuSubstraitExpressionSerializer.serialize(Seq(int, Rand(1L)), Seq(attr)).isEmpty)
+    assert(GpuSubstraitExpressionSerializer.serialize(Seq(int), Seq.fill(9)(attr)).isEmpty)
+  }
+}
