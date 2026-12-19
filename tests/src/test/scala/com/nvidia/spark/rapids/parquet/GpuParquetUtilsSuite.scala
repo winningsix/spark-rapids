@@ -33,6 +33,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.statistics.Statistics
+import org.apache.parquet.hadoop.ParquetInputFormat
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath, CompressionCodecName, FileMetaData}
 import org.apache.parquet.schema.{MessageTypeParser, PrimitiveType}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
@@ -40,9 +41,34 @@ import org.apache.parquet.schema.Type.Repetition
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.sources.{And, EqualTo, Filter, GreaterThan, IsNull, LessThan, Or}
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
 class GpuParquetUtilsSuite extends AnyFunSuite {
+  test("share the Hadoop configuration only for read-only footer filtering") {
+    val conf = new Configuration(false)
+    val ranges = Array[Filter](Or(IsNull("id"), And(GreaterThan("id", 4), LessThan("id", 9))))
+    assert(GpuParquetFileFilterHandler.filterConf(conf, Array.empty) eq conf)
+    assert(GpuParquetFileFilterHandler.filterConf(conf, ranges) eq conf)
+
+    val mixed = Array[Filter](And(ranges.head, EqualTo("other", 2)))
+    val worker = GpuParquetFileFilterHandler.filterConf(conf, mixed)
+    assert(worker ne conf)
+    assert(worker ne GpuParquetFileFilterHandler.filterConf(conf, mixed))
+
+    conf.setBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, false)
+    assert(GpuParquetFileFilterHandler.filterConf(conf, ranges) ne conf)
+    assert(GpuParquetFileFilterHandler.filterConf(conf, Array.empty) eq conf)
+
+    GpuParquetFileFilterHandler.PARQUET_ENCRYPTION_CONFS.foreach { key =>
+      val encrypted = new Configuration(false)
+      encrypted.set(key, "test")
+      val copy = GpuParquetFileFilterHandler.filterConf(encrypted, Array.empty)
+      copy.unset(key)
+      assert(encrypted.get(key) == "test")
+    }
+  }
+
   private class ScanReader(override val compressCfg: CpuCompressionConfig)
       extends ParquetPartitionReaderBase {
     override def fileIO: RapidsFileIO = throw new UnsupportedOperationException

@@ -653,6 +653,21 @@ private[parquet] object GpuParquetFileFilterHandler {
     case _ => false
   }
 
+  private def canFilterFromFooter(conf: Configuration, filters: Array[Filter]): Boolean =
+    filters.forall(isRangeOrNullCheck) &&
+      conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)
+
+  // Only share the broadcast configuration when filterBlocks cannot unset encryption
+  // options or install a predicate for ParquetFileReader. Otherwise each worker needs
+  // its own copy, which it can reuse across consecutive files.
+  def filterConf(conf: Configuration, filters: Array[Filter]): Configuration = {
+    if (!isDecryptionConfigured(conf) && (filters.isEmpty || canFilterFromFooter(conf, filters))) {
+      conf
+    } else {
+      new Configuration(conf)
+    }
+  }
+
   def canUseNativeFooterReader(schema: StructType): Boolean =
     !TrampolineUtil.dataTypeExistsRecursively(schema, t => GpuColumnVector.isVariantType(t))
 
@@ -898,8 +913,7 @@ protected case class GpuParquetFileFilterHandler(
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
           // Range and null tests can prune using the footer alone. Avoid opening the file
           // again and decoding dictionaries per row group; Spark retains the row predicate.
-          if (filters.forall(GpuParquetFileFilterHandler.isRangeOrNullCheck) &&
-              conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)) {
+          if (GpuParquetFileFilterHandler.canFilterFromFooter(conf, filters)) {
             RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
               footer.getBlocks, fileSchema)
           } else {
@@ -1372,10 +1386,8 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       files: Array[PartitionedFile],
       conf: Configuration): PartitionReader[ColumnarBatch] = {
     val filterFunc = (file: PartitionedFile) => {
-      // we need to copy the Hadoop Configuration because filter push down can mutate it,
-      // which can affect other threads.
-      filterHandler.filterBlocks(fileIO, footerReadType, file, new Configuration(conf),
-        filters, readDataSchema)
+      val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
+      filterHandler.filterBlocks(fileIO, footerReadType, file, filterConf, filters, readDataSchema)
     }
     val combineConf = CombineConf(combineThresholdSize, combineWaitTime)
     val poolConf = poolConfBuilder.build()
@@ -1467,20 +1479,14 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       val tc = TaskContext.get()
       val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
       files.grouped(numFilesFilterParallel).map { fileGroup =>
-        // we need to copy the Hadoop Configuration because filter push down can mutate it,
-        // which can affect other threads.
-        threadPool.submit(
-          new CoalescingFilterRunner(footerReadType, tc, fileGroup, new Configuration(conf),
-            filters, readDataSchema))
+        val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
+        threadPool.submit(new CoalescingFilterRunner(footerReadType, tc, fileGroup, filterConf,
+          filters, readDataSchema))
       }.toArray.flatMap { future =>
         future.get().data
       }
     } else {
-      // We need to copy the Hadoop Configuration because filter push down can mutate it. In
-      // this case we are serially iterating through the files so each one mutating it serially
-      // doesn't affect the filter of the other files. We just need to make sure it's copied
-      // once so other tasks don't modify the same conf.
-      val hadoopConf = new Configuration(conf)
+      val hadoopConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
       files.map { file =>
         filterBlocksForCoalescingReader(footerReadType, file,
           hadoopConf, filters, readDataSchema)
