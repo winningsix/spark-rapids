@@ -29,7 +29,7 @@ import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{RapidsConf, SparkQueryCompareTestSuite}
+import com.nvidia.spark.rapids.{BroadcastedFileIO, RapidsConf, SparkQueryCompareTestSuite}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile, RapidsOutputFile, SeekableInputStream}
@@ -45,6 +45,7 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.SerializableConfiguration
 
 /** Records which locations Spark opened and can serve a remote URI from a local test file. */
 class RecordingFileIO(val options: JMap[String, String]) extends RapidsFileIO {
@@ -245,6 +246,31 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val hdfsFile = new Path("hdfs", "test-nn", new File(root, "fallback").getAbsolutePath)
       withResource(io.newOutputFile(hdfsFile).create())(_.write(7))
       withResource(io.newInputFile(hdfsFile.toString).open())(in => assert(in.read() == 7))
+    }
+  }
+
+  test("scan FileIO survives task serialization and is reused within each task") {
+    withCpuSparkSession { spark =>
+      val sc = spark.sparkContext
+      val conf = sc.broadcast(new SerializableConfiguration(new Configuration(false)))
+      try {
+        for (impl <- Seq(classOf[HadoopFileIO].getName, "HadoopFileIO", recording)) {
+          val settings = Map(prefix + "impl" -> impl, prefix + "marker" -> "original")
+          val reader = BroadcastedFileIO(new RapidsConf(settings), conf)
+          val results = sc.parallelize(1 to 2, 2).map { _ =>
+            val io = reader.fileIO
+            val marker = io match {
+              case _: HadoopFileIO => "hadoop"
+              case custom: RecordingFileIO => custom.options.get("marker")
+            }
+            (marker, io eq reader.fileIO)
+          }.collect()
+          val expected = if (impl == recording) "original" else "hadoop"
+          assert(results.toSeq == Seq.fill(2)((expected, true)))
+        }
+      } finally {
+        conf.destroy()
+      }
     }
   }
 

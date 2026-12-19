@@ -442,9 +442,12 @@ object RapidsConf extends Logging with RapidsConfEntries {
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
   }
 
+  private[rapids] def isHadoopFileIO(impl: String): Boolean =
+    impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO"
+
   def fileIOConfig(conf: SQLConf): FileIOConfig = {
     val impl = FILE_IO_IMPL.get(conf)
-    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
+    if (isHadoopFileIO(impl)) {
       new FileIOConfig(impl, util.Collections.emptyIterator())
     } else {
       new FileIOConfig(impl,

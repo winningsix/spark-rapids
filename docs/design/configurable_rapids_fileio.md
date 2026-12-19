@@ -97,10 +97,11 @@ scheme.
    `FileIOConfig` and eagerly validates both the top-level custom class and any configured
    per-scheme custom classes, public/concrete modifiers, `Map` constructor signatures, and
    scheme-key casings. Later session changes apply to newly planned operations.
-2. Parquet and ORC reader factories and write jobs broadcast `FileIOConfig` (registered in
-   `GpuKryoRegistrator` for `spark.kryo.registrationRequired=true`), and construct their
-   `RapidsFileIO` lazily once per task on executors rather than serializing a driver-side instance;
-   each write task reuses one `RapidsFileIO` across its output files. `HadoopFileIO` uses the
+2. Parquet and ORC reader factories carry the small `FileIOConfig` for `HadoopFileIO` with
+   the task. Scans using custom implementations or scheme routing and all write jobs broadcast
+   `FileIOConfig`. `GpuKryoRegistrator` registers it for `spark.kryo.registrationRequired=true`.
+   Executors construct `RapidsFileIO` lazily once per task. Each write task reuses one
+   `RapidsFileIO` across its output files. `HadoopFileIO` uses the
    scan's broadcast Hadoop configuration or the writer's prepared job configuration. Hybrid Parquet
    scans keep both footer and column-chunk reads on the configured `RapidsFileIO` whenever a custom
    implementation serves the path. OSS Delta scans with deletion-vector pushdown open on-disk

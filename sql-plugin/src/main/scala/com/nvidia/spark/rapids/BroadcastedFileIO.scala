@@ -24,23 +24,35 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
-final class BroadcastedFileIO(
-    broadcastedFileIOConfig: Broadcast[FileIOConfig],
+final class BroadcastedFileIO private (
+    config: Either[FileIOConfig, Broadcast[FileIOConfig]],
     broadcastedConf: Broadcast[SerializableConfiguration]) extends Serializable {
 
+  def this(
+      broadcastedFileIOConfig: Broadcast[FileIOConfig],
+      broadcastedConf: Broadcast[SerializableConfiguration]) =
+    this(Right(broadcastedFileIOConfig), broadcastedConf)
+
   // Defer Hadoop configuration access and FileIO construction until a task needs them (#13353).
-  @transient lazy val fileIO: RapidsFileIO =
-    BroadcastedFileIO.registerForTaskCleanup(
-      broadcastedFileIOConfig.value.load(broadcastedConf.value.value))
+  @transient lazy val fileIO: RapidsFileIO = {
+    val fileIOConfig = config.fold(identity, _.value)
+    BroadcastedFileIO.registerForTaskCleanup(fileIOConfig.load(broadcastedConf.value.value))
+  }
 }
 
 object BroadcastedFileIO {
   def apply(
       rapidsConf: RapidsConf,
       broadcastedConf: Broadcast[SerializableConfiguration]): BroadcastedFileIO = {
-    new BroadcastedFileIO(
-      SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig),
-      broadcastedConf)
+    // HadoopFileIO has no FileIO options. Ship its small descriptor with the reader
+    // instead of fetching a second broadcast alongside the Hadoop configuration.
+    if (RapidsConf.isHadoopFileIO(rapidsConf.get(RapidsConf.FILE_IO_IMPL))) {
+      new BroadcastedFileIO(Left(rapidsConf.fileIOConfig), broadcastedConf)
+    } else {
+      new BroadcastedFileIO(
+        SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig),
+        broadcastedConf)
+    }
   }
 
   def registerForTaskCleanup(io: RapidsFileIO): RapidsFileIO = {
