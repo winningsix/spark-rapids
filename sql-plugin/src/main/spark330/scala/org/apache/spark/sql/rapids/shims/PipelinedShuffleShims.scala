@@ -26,6 +26,7 @@ import org.apache.spark.{Partitioner, ShuffleDependency, SparkEnv, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.ShuffleManagerShims
 import org.apache.spark.sql.types.DataType
@@ -39,6 +40,8 @@ object PipelinedShuffleShims {
   def isPipelinedShuffleManagerReady(): Boolean = true
 
   def isUcxPipelinedShuffleAvailable(conf: RapidsConf): Boolean = false
+
+  def compressSumJoin(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = None
 
   def isPipelinedShuffleDependency(dep: ShuffleDependency[_, _, _]): Boolean = false
 

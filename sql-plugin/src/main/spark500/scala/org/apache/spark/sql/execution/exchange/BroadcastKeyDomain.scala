@@ -34,7 +34,8 @@ private[sql] final case class BroadcastKeyDomain(
     exactSmallValues: Option[Seq[Long]],
     isDenseRange: Boolean,
     scanRanges: Seq[(Long, Long)],
-    runs: Seq[(Long, Long)] = Nil) {
+    runs: Seq[(Long, Long)] = Nil,
+    labels: Option[RapidsPipelinedExchangeUtils.LabelSplit] = None) {
   def unique: Boolean = if (isDenseRange) {
     maxLong - minLong == nonNullCount.toLong - 1L
   } else {
