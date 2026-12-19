@@ -282,42 +282,60 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // number of live masks and aggregate buffers for wide unions and joins.
   private val maxMeasures = 32
 
-  // An inner join of single-key summaries produces exactly one row per
-  // non-null key present in every branch. Keep each branch's row count
-  // independent of any FILTER on a measure.
+  // An inner join on every grouping column produces one row per non-null
+  // tuple present in all branches. Match by source ordinal, since key order,
+  // equality direction and the visible key IDs can differ between branches.
   private def mergeJoined(root: Join): Option[LogicalPlan] = {
+    def positions(branches: Seq[Branch]): AttributeMap[Int] =
+      AttributeMap(branches.flatMap(b => b.keys.zip(b.ordinals)))
+
+    def matches(condition: Expression, ls: Seq[Branch], rs: Seq[Branch]): Boolean = {
+      val left = positions(ls)
+      val right = positions(rs)
+      val expected = ls.head.ordinals.toSet
+      val terms = splitConjunctivePredicates(condition)
+      val matched = terms.flatMap {
+        case EqualTo(x: Attribute, y: Attribute) =>
+          left.get(x).filter(right.get(y).contains)
+            .orElse(left.get(y).filter(right.get(x).contains))
+        case _ => None
+      }
+      matched.size == terms.size && matched.toSet == expected &&
+        rs.head.ordinals.toSet == expected
+    }
+
     // Each branch needs at least one measure and a row count.
     val minWidth = 2
     def collect(node: LogicalPlan, budget: Int): Option[Seq[Branch]] = node match {
       case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
       // Join reordering can put another group of summaries on either side.
-      case Join(left, right, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)),
-          JoinHint.NONE) if budget >= 2 * minWidth =>
+      case Join(left, right, Inner, Some(condition), JoinHint.NONE)
+          if budget >= 2 * minWidth =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.map(_.measures.output.size).sum)
-          if ls.head.ordinals == rs.head.ordinals
-          if ls.exists(l => eq.references.contains(l.keys.head)) &&
-            rs.exists(r => eq.references.contains(r.keys.head))
+          if matches(condition, ls, rs)
         } yield ls ++ rs
-      case a: Aggregate if a.output.size <= budget =>
-        branch(a).filter(b => b.keys.size == 1 && b.ordinals.head >= 0).map(Seq(_))
+      case a: Aggregate =>
+        branch(a).filter(b => b.measures.output.size <= budget &&
+          b.ordinals.forall(_ >= 0)).map(Seq(_))
       case _ => None
     }
 
     collect(root, maxMeasures).flatMap { joined =>
-      val key = joined.head.keys.head
-      merge(joined.map(_.measures), Seq(key)).map { agg =>
+      val keys = joined.head.keys
+      merge(joined.map(_.measures), keys).map { agg =>
         val present = joined.map { b =>
           GreaterThan(b.measures.output.last, Literal(0L))
         }
-        val keep = present.foldLeft[Expression](IsNotNull(key))(And)
+        val keep = (keys.map(IsNotNull(_)) ++ present).reduceLeft[Expression](And)
         // Restore the original key IDs for projections and joins above us.
-        val otherKeys = AttributeSet(joined.tail.flatMap(_.keys))
+        val byOrdinal = joined.head.ordinals.zip(keys).toMap
+        val otherKeys = positions(joined.tail)
         val cols = root.output.map {
           case k if otherKeys.contains(k) =>
-            Alias(key, k.name)(k.exprId, k.qualifier, Some(k.metadata))
+            Alias(byOrdinal(otherKeys(k)), k.name)(k.exprId, k.qualifier, Some(k.metadata))
           case attr => attr
         }
         Project(cols, Filter(keep, agg))
@@ -384,7 +402,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
-    case j @ Join(_, _, Inner, Some(_: EqualTo), JoinHint.NONE)
+    case j @ Join(_, _, Inner, Some(_: EqualTo | _: And), JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
       mergeJoined(j).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>

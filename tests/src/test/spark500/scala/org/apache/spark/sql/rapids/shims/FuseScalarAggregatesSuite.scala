@@ -93,6 +93,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v", scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
         |ON l.v = r.k ORDER BY l.v""".stripMargin, scans = 2)
+      // Join all components, including a nullable one. The keys are in
+      // different orders and the third branch uses IDs from both earlier inputs.
+      val byPair = "(SELECT k, v, count(*) n FROM fact WHERE k < 30 GROUP BY k, v) l"
+      val reversed = """(SELECT v, k, sum(k) FILTER (WHERE k > 50) s
+        |FROM fact WHERE k >= 5 GROUP BY v, k) r""".stripMargin
+      val pairs = s"SELECT * FROM $byPair JOIN $reversed ON "
+      check(pairs + "l.k = r.k AND r.v = l.v ORDER BY l.k")
+      check(pairs + """r.v = l.v AND l.k = r.k
+        |JOIN (SELECT k, v, max(v) m FROM fact WHERE k < 10 GROUP BY k, v) t
+        |ON t.k = r.k AND l.v = t.v ORDER BY t.k""".stripMargin)
+      check(pairs + "l.k = r.k ORDER BY l.k", scans = 2)
+      check(pairs + "l.k = r.v AND l.v = r.k ORDER BY l.k", scans = 2)
+      check(pairs + "l.k = r.k AND l.v <=> r.v ORDER BY l.k", scans = 2)
+      check(pairs + "l.k = r.k AND l.v = r.v AND l.n > r.s ORDER BY l.k", scans = 2)
       // Seventeen pairs of measures exceed the 32-measure fusion limit.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
       val widePlan = spark.sql(wide).queryExecution.optimizedPlan
