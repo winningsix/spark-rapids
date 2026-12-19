@@ -83,6 +83,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Only keys present on all sides survive. Checking the filtered
       // measures for null or zero instead would lose matching groups.
       val left = "(SELECT v, count(*) n FROM fact WHERE k < 9 GROUP BY v) l"
+      // Key-only branches still need a presence test per filter. UNION ALL
+      // retains shared keys (including null) once for each matching branch.
+      val distinct = "SELECT DISTINCT v FROM fact WHERE k < 5"
+      check(s"""$distinct UNION ALL SELECT DISTINCT v FROM fact WHERE k >= 3
+        |UNION ALL SELECT DISTINCT v FROM fact WHERE k < 0 ORDER BY v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN ($distinct) r ON l.v = r.v
+        |ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM ($distinct) l JOIN (SELECT DISTINCT v FROM fact WHERE k > 1) r
+        |ON l.v <=> r.v ORDER BY l.v""".stripMargin)
       val right = """(SELECT v, sum(k) FILTER (WHERE k > 50) s
         |FROM fact WHERE k < 12 GROUP BY v) r""".stripMargin
       check(s"""SELECT r.v, l.n, r.s, t.v, t.c FROM $left JOIN $right ON l.v = r.v

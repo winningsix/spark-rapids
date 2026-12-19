@@ -310,7 +310,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
       val cols = a.aggregateExpressions.drop(keys.size)
       if (keys.size == a.groupingExpressions.size && keys.distinct.size == keys.size &&
-          a.aggregateExpressions.take(keys.size) == keys && cols.nonEmpty && cols.forall {
+          a.aggregateExpressions.take(keys.size) == keys && cols.forall {
             case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
             case _ => false
           }) {
@@ -366,8 +366,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else None
     }
 
-    // Each branch needs at least one measure and a row count.
-    val minWidth = 2
+    // DISTINCT keys need only the row count to distinguish an absent group.
+    val minWidth = 1
     def collect(node: LogicalPlan, budget: Int): Option[Joined] = node match {
       case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
