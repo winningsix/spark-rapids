@@ -1465,6 +1465,46 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Unmatched rows use an anti join only for a required right equality key") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+    import org.apache.spark.sql.internal.SQLConf
+
+    val x = AttributeReference("x", LongType)()
+    val y = AttributeReference("y", LongType)()
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val eq = EqualTo(x, a)
+    val other = EqualTo(b, y)
+    val join = Join(LocalRelation(x, y), LocalRelation(a, b), LeftOuter,
+      Some(And(eq, other)), JoinHint.NONE)
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.simplifyUnmatchedRows(p)
+
+    Seq(a, b).foreach { key =>
+      val original = Project(Seq(y, x), Filter(IsNull(key), join))
+      val rewritten = rewrite(original)
+      assertResult(Project(Seq(y, x), join.copy(joinType = LeftAnti)))(rewritten)
+      assertResult(original.output)(rewritten.output)
+      assertResult(rewritten)(rewrite(rewritten))
+    }
+    val single = join.copy(condition = Some(eq))
+    val probe = Project(Seq(x), Filter(IsNull(a), single))
+    val disabled = new SQLConf
+    disabled.setConfString("spark.sql.autoBroadcastJoinThreshold", "-1")
+    SQLConf.withExistingConf(disabled) {
+      assertResult(probe)(rewrite(probe))
+    }
+    Seq(probe.copy(projectList = Seq(x, b)), probe.copy(child = Filter(IsNull(b), single)),
+      probe.copy(child = Filter(IsNull(x), single)),
+      probe.copy(child = Filter(IsNull(a), join.copy(joinType = Inner))),
+      probe.copy(child = Filter(IsNull(a), join.copy(condition = Some(Or(eq, other))))),
+      probe.copy(child = Filter(IsNull(a), join.copy(condition = Some(EqualNullSafe(x, a)))))
+    ).foreach { p =>
+      assertResult(p)(rewrite(p))
+    }
+  }
+
   test("Late membership on a composite join key filters only the matching probe") {
     val dir = Files.createTempDirectory(tmpRoot, "early-membership")
     val conf = baseGpuConf("local[2]")

@@ -1798,6 +1798,31 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.IsNull
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
+
+    // A matched row cannot have a null key under ordinary equality. When only
+    // probe columns survive, avoid materializing matches just to discard them.
+    // Keep large builds on the asymmetric outer join path. A shuffled anti
+    // join would instead have to build the right side in every partition.
+    def equiKeys(e: Expression, left: AttributeSet, right: AttributeSet): Boolean = e match {
+      case And(l, r) => equiKeys(l, left, right) && equiKeys(r, left, right)
+      case EqualTo(l: Attribute, r: Attribute) =>
+        (left.contains(l) && right.contains(r)) || (left.contains(r) && right.contains(l))
+      case _ => false
+    }
+    plan.transformUp {
+      case p @ Project(_, Filter(IsNull(key: Attribute),
+          j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
+          if p.references.subsetOf(left.outputSet) && right.outputSet.contains(key) &&
+            j.duplicateResolved && cond.references.contains(key) &&
+            equiKeys(cond, left.outputSet, right.outputSet) &&
+            right.stats.sizeInBytes <= j.conf.autoBroadcastJoinThreshold =>
+        p.copy(child = j.copy(joinType = LeftAnti))
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1820,7 +1845,7 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val merged = FuseScalarAggregates(deferWideLookup(constrained))
+        val merged = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(constrained)))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
