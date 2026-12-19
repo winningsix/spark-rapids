@@ -1918,7 +1918,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
         val position = offset
         index += group.size
         offset += ParquetPartitionReader.computeOutputSize(blocks.slice(first, index), compressCfg)
-        path -> (position, relocated.slice(first, index))
+        path -> ((position, relocated.slice(first, index)))
       }.toMap
       new EncodedParquetBatch(files, schema, offset, blocks.size, footer, byFile)
     }
