@@ -487,7 +487,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def mergeGrouped(union: Union): Option[LogicalPlan] = {
     // A literal identifying a branch belongs in Expand, after aggregation.
     // Strip only literal aliases, never fold or reevaluate other expressions.
-    val groups = union.children.collect { case a: Aggregate => a }
+    val (groups, conditions) = union.children.collect {
+      case a: Aggregate => a -> None
+      case Filter(cond, a: Aggregate) if safe(cond) => a -> Some(cond)
+    }.unzip
     val labels = groups.map(_.aggregateExpressions.zipWithIndex.collect {
       case (Alias(value: Literal, _), index) => index -> value
     }.toMap)
@@ -511,9 +514,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case measure => measure.newInstance()
           })
           val (keys, measures) = agg.output.splitAt(first.keys.size)
-          val rows = measures.grouped(width).zip(labels.iterator).map { case (group, constants) =>
+          val rows = measures.grouped(width).zipWithIndex.map { case (group, index) =>
             val values = (keys ++ group.init).iterator
-            union.output.indices.map(i => constants.getOrElse(i, values.next())) :+ group.last
+            val row = union.output.indices.map(i => labels(index).getOrElse(i, values.next()))
+            // Evaluate HAVING against this branch's results, including any literal
+            // labels. A true predicate cannot revive a group with no input rows.
+            val count = conditions(index).fold[Expression](group.last) { cond =>
+              val mapping = AttributeMap(groups(index).output.zip(row))
+              val keep = cond.transformUp { case a: Attribute => mapping(a) }
+              If(keep, group.last, Literal(0L))
+            }
+            row :+ count
           }.toSeq
           val count = measures.last.newInstance()
           val expanded = Expand(rows, union.output :+ count, agg)
@@ -539,6 +550,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (union.children.size >= 2 && union.children.size <= maxMeasures / 2 &&
         union.children.headOption.exists {
           case a: Aggregate => a.groupingExpressions.nonEmpty
+          case Filter(_, a: Aggregate) => a.groupingExpressions.nonEmpty
           case _ => false
         }) {
       mergeGrouped(union)

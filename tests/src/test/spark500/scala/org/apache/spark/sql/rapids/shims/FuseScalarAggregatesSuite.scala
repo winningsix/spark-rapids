@@ -79,6 +79,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT v, 1L FROM fact WHERE k < 5 GROUP BY v UNION ALL
         |SELECT 2L, v FROM fact WHERE k > 3 GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
       val grouped = "SELECT v, count(v) n, sum(k) s FROM fact WHERE k < 12 GROUP BY v"
+      val frequentGroups = s"$grouped HAVING n >= 2 OR v IS NULL"
+      check(s"""$frequentGroups UNION ALL $grouped UNION ALL $frequentGroups
+        |UNION ALL SELECT v, count(v), sum(k) s FROM fact WHERE k > 100 GROUP BY v
+        |HAVING s IS NULL ORDER BY v, n, s""".stripMargin)
+      check(s"""$tagged UNION ALL SELECT 'late', v, 2, sum(k) s FROM fact
+        |WHERE k > 5 GROUP BY v HAVING s > 400 ORDER BY tag, v, bucket, s""".stripMargin)
+      check(s"""$grouped HAVING 100 DIV s > 1 UNION ALL $grouped
+        |ORDER BY v, n, s""".stripMargin, scans = 2)
       check(s"""$grouped UNION ALL
         |SELECT v, count(*) FILTER (WHERE k > 50), sum(k) FILTER (WHERE k > 50)
         |FROM fact WHERE k < 3 GROUP BY v UNION ALL $grouped UNION ALL
