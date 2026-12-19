@@ -135,22 +135,25 @@ class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  test("standard Parquet respects custom file providers and checksum sidecars") {
+  test("standard Parquet respects custom file providers, redirects and checksum sidecars") {
     withLocalFile { path =>
       val metrics = newMetrics()
       val custom = new Configuration(false)
       custom.set("fs.file.impl", classOf[CustomParquetLocalFileSystem].getName)
       custom.setBoolean("fs.file.impl.disable.cache", true)
-      def checkHadoop(conf: Configuration): Unit = {
+      def checkHadoop(conf: Configuration, scanPath: Path = path): Unit = {
         val input = new HadoopFileIO(conf).newInputFile(path)
         withResource(HostMemoryBuffer.allocate(10)) { buffer =>
           val range = new CopyRange(100L, 10L, 0L)
-          assert(GpuParquetScan.readColumnChunks(path, input, buffer, Seq(range), metrics) == 10)
+          val bytes = GpuParquetScan.readColumnChunks(scanPath, input, buffer, Seq(range), metrics)
+          assert(bytes == 10)
           assert(buffer.getByte(0) == fileByte(100))
           assert(metrics(GpuMetric.HYBRID_SCAN_NATIVE_HOST_BYTES_READ).value == 0)
         }
       }
       checkHadoop(custom)
+      // The provider resolved the missing scan path to the existing local input.
+      checkHadoop(new Configuration(), missingFile)
       val crc = NativeFileRangeReader.checksumFile(path.toUri.getPath).toPath
       Files.write(crc, Array[Byte](0))
       try {

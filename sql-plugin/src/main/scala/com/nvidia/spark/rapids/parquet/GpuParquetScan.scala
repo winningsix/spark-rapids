@@ -387,10 +387,10 @@ object GpuParquetScan {
       output: HostMemoryBuffer,
       ranges: Seq[CopyRange],
       metrics: Map[String, GpuMetric]): Long = inputFile match {
-    // Read directly into the scan buffer. Leave checksum verification, custom filesystems
-    // and non-Hadoop readers on their own vectored IO path.
-    case local: HadoopInputFile if local.usesStandardLocalFileSystem() &&
-        NativeFileRangeReader.canRead(filePath) && ranges.nonEmpty =>
+    // A custom FileIO can return a standard Hadoop input for a different path.
+    // Only reopen the scan path directly when it still identifies the selected input.
+    case local: HadoopInputFile if ranges.nonEmpty && local.usesStandardLocalFileSystem() &&
+        local.path() == filePath.toString && NativeFileRangeReader.canRead(filePath) =>
       withResource(new NativeFileRangeReader(filePath, metrics)) { reader =>
         reader.readToHost(inputFile, output, ranges)
       }
