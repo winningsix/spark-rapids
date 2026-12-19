@@ -504,8 +504,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val width = first.measures.output.size
       if (branches.size != union.children.size || branches.size > maxMeasures / width ||
           !labels.forall(_.keySet == labels.head.keySet) ||
-          first.ordinals.contains(-1) || !branches.forall(_.ordinals == first.ordinals)) {
+          branches.exists(_.ordinals.contains(-1))) {
         None
+      } else if (!branches.forall(_.ordinals == first.ordinals)) {
+        // Different grouping keys need separate aggregates. Keep adjacent branches
+        // together so each run can share its scan without reordering the union.
+        val starts = branches.indices.filter { i =>
+          i == 0 || branches(i).ordinals != branches(i - 1).ordinals
+        }
+        val children = starts.zip(starts.tail :+ branches.size).flatMap { case (from, until) =>
+          val run = union.children.slice(from, until)
+          if (run.size == 1) run
+          else mergeGrouped(union.copy(children = run)).map(Seq(_)).getOrElse(run)
+        }
+        Option.when(children.size < branches.size)(union.copy(children = children))
       } else {
         merge(branches.map(_.measures), first.keys).map { merged =>
           // Give Expand fresh inputs even when a key also names a union output.

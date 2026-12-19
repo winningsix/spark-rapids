@@ -96,6 +96,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |SELECT v, k, min(k) FROM fact WHERE k > 5 GROUP BY v, k ORDER BY 1, 2, 3""".stripMargin)
       check("""SELECT v, count(*) FROM fact GROUP BY v UNION ALL
         |SELECT k, count(*) FROM fact GROUP BY k ORDER BY 1, 2""".stripMargin, scans = 2)
+      // Two runs share scans independently. Keep a trailing singleton and
+      // duplicate branches, including their null groups and HAVING filters.
+      val byKey = "SELECT k, count(v) n FROM fact WHERE k < 10 GROUP BY k"
+      val byValue = "SELECT v, count(*) n FROM fact GROUP BY v HAVING n > 1"
+      check(s"""$byValue UNION ALL $byValue UNION ALL $byKey UNION ALL
+        |SELECT k, count(*) FROM fact WHERE k > 6 GROUP BY k UNION ALL $byValue
+        |ORDER BY 1, 2""".stripMargin, scans = 3)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
         |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
       // Only keys present on all sides survive. Checking the filtered
