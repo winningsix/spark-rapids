@@ -223,13 +223,34 @@ object ParquetFooterStatsRule extends Logging {
           // its one-based row index. A losing writer must compare against the winner
           // before probing the next slot, even when both files contain the same key.
           val offsets = entries.scanLeft(0)((start, file) => start + file._2.toInt)
-          val keysHi = new Array[Long](totalRows.toInt)
-          val keysLo = new Array[Long](totalRows.toInt)
+          // Large dimensions can require hundreds of MiB. Allocate and zero the table
+          // in parallel before publishing any rows. Keep both words of a key together
+          // in pages of at most 256 KiB. Probing still spans the entire table.
+          val pageBits = 14
+          val pageSize = 1 << pageBits
+          val pageMask = pageSize - 1
+          def pageCount(n: Int): Int = (n + pageMask) >>> pageBits
+          val keys = new Array[Array[Long]](pageCount(totalRows.toInt))
+          val slots = new Array[java.util.concurrent.atomic.AtomicIntegerArray](pageCount(cap))
+          def allocatePage(i: Int): Unit = {
+            val start = i << pageBits
+            slots(i) = new java.util.concurrent.atomic.AtomicIntegerArray(
+              math.min(pageSize, cap - start))
+            if (i < keys.length) {
+              keys(i) = new Array[Long](2 * math.min(pageSize, totalRows.toInt - start))
+            }
+          }
+          if (slots.length == 1) {
+            allocatePage(0)
+          } else {
+            java.util.stream.IntStream.range(0, slots.length).parallel().forEach { i =>
+              allocatePage(i)
+            }
+          }
           // The row limit fits in 24 bits. Store a hash byte in the remaining bits to
           // avoid two random key loads on most collisions. Always compare matching tags.
           val rowMask = 0x00ffffff
           require(totalRows <= rowMask)
-          val slots = new java.util.concurrent.atomic.AtomicIntegerArray(cap)
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
 
@@ -244,19 +265,25 @@ object ParquetFooterStatsRule extends Logging {
                   validData.set(false)
                   return
                 }
-                keysHi(row) = hi
-                keysLo(row) = lo
+                val page = keys(row >>> pageBits)
+                val index = 2 * (row & pageMask)
+                page(index) = hi
+                page(index + 1) = lo
                 var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
                 mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
                 var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
                 val tag = (mix >>> 32).toInt & ~rowMask
                 val entry = tag | (row + 1)
-                while (!slots.compareAndSet(slot, 0, entry)) {
-                  val found = slots.get(slot)
-                  val other = (found & rowMask) - 1
-                  if ((found & ~rowMask) == tag && keysHi(other) == hi && keysLo(other) == lo) {
-                    validData.set(false)
-                    return
+                while (!slots(slot >>> pageBits).compareAndSet(slot & pageMask, 0, entry)) {
+                  val found = slots(slot >>> pageBits).get(slot & pageMask)
+                  if ((found & ~rowMask) == tag) {
+                    val other = (found & rowMask) - 1
+                    val otherPage = keys(other >>> pageBits)
+                    val otherIndex = 2 * (other & pageMask)
+                    if (otherPage(otherIndex) == hi && otherPage(otherIndex + 1) == lo) {
+                      validData.set(false)
+                      return
+                    }
                   }
                   slot = (slot + 1) & mask
                 }

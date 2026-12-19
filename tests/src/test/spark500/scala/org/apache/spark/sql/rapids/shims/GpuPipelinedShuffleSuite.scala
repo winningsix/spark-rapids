@@ -1618,12 +1618,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     try {
       withCustomSession(conf) { spark =>
         val path = dir.resolve("keys").toString
-        // The duplicate in the last file repeats the very first row. Other columns
-        // vary only one half of a key and force collisions in the open-addressed table.
-        spark.range(0, 32768, 1, 8).selectExpr(
+        // Leave one row in the final key page. The two distinct strings below hash
+        // to the last slot with the same tag, forcing a probe across the wraparound.
+        spark.range(0, 32769, 1, 8).selectExpr(
           "format_string('%016x', id) as suffix",
           "format_string('%08x00000000', id) as prefix",
-          "format_string('%016x', id % 32767) as repeated",
+          "case id when 0 then '01095230xxx0xxxx' when 32768 then '01095232xxx4xxxx' " +
+            "else format_string('%016x', id) end as collision",
+          "format_string('%016x', id % 32768) as repeated",
           "if(id = 0, 'x', format_string('%016x', id)) as mixed",
           "if(id = 0, null, format_string('%016x', id)) as missing").write.parquet(path)
         val fs = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
@@ -1634,6 +1636,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, column)
         assert(unique("suffix"))
         assert(unique("prefix"))
+        assert(unique("collision"))
         assert(!unique("repeated"))
         assert(!unique("mixed"))
         assert(!unique("missing"))
