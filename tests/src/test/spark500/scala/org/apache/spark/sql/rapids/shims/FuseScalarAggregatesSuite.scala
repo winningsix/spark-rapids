@@ -68,6 +68,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(empty)
       // Missing groups must disappear, while null keys and groups with only
       // null measures survive. Order the multiset because group order is arbitrary.
+      // Restore branch labels at their original positions, including null
+      // labels and repeated groups. The empty branch contributes no label.
+      val tagged = "SELECT 'early' tag, v, 1 bucket, sum(k) s FROM fact WHERE k < 9 GROUP BY v"
+      check(s"""$tagged UNION ALL
+        |SELECT 'late', v, cast(null AS INT), sum(k) FROM fact WHERE k >= 6 GROUP BY v
+        |UNION ALL $tagged UNION ALL
+        |SELECT 'none', v, 3, sum(k) FROM fact WHERE k > 100 GROUP BY v
+        |ORDER BY tag, v, bucket, s""".stripMargin)
+      check("""SELECT v, 1L FROM fact WHERE k < 5 GROUP BY v UNION ALL
+        |SELECT 2L, v FROM fact WHERE k > 3 GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
       val grouped = "SELECT v, count(v) n, sum(k) s FROM fact WHERE k < 12 GROUP BY v"
       check(s"""$grouped UNION ALL
         |SELECT v, count(*) FILTER (WHERE k > 50), sum(k) FILTER (WHERE k > 50)

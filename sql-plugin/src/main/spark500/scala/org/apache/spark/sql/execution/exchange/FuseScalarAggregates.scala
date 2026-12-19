@@ -447,10 +447,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def mergeGrouped(union: Union): Option[LogicalPlan] = {
-    val branches = union.children.flatMap(branch)
+    // A literal identifying a branch belongs in Expand, after aggregation.
+    // Strip only literal aliases, never fold or reevaluate other expressions.
+    val groups = union.children.collect { case a: Aggregate => a }
+    val labels = groups.map(_.aggregateExpressions.zipWithIndex.collect {
+      case (Alias(value: Literal, _), index) => index -> value
+    }.toMap)
+    val branches = groups.zip(labels).flatMap { case (a, constants) =>
+      val cols = a.aggregateExpressions.zipWithIndex.collect {
+        case (col, index) if !constants.contains(index) => col
+      }
+      branch(a.copy(aggregateExpressions = cols))
+    }
     branches.headOption.flatMap { first =>
       val width = first.measures.output.size
       if (branches.size != union.children.size || branches.size > maxMeasures / width ||
+          !labels.forall(_.keySet == labels.head.keySet) ||
           first.ordinals.contains(-1) || !branches.forall(_.ordinals == first.ordinals)) {
         None
       } else {
@@ -461,7 +473,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case measure => measure.newInstance()
           })
           val (keys, measures) = agg.output.splitAt(first.keys.size)
-          val rows = measures.grouped(width).map(keys ++ _).toSeq
+          val rows = measures.grouped(width).zip(labels.iterator).map { case (group, constants) =>
+            val values = (keys ++ group.init).iterator
+            union.output.indices.map(i => constants.getOrElse(i, values.next())) :+ group.last
+          }.toSeq
           val count = measures.last.newInstance()
           val expanded = Expand(rows, union.output :+ count, agg)
           Project(union.output, Filter(GreaterThan(count, Literal(0L)), expanded))
