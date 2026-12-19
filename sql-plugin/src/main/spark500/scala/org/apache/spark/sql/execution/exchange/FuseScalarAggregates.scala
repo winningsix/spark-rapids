@@ -123,6 +123,40 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall(supported)
 
+  // Differently filtered semi joins can share a lookup if their unfiltered
+  // inputs and equality keys agree. Accumulate one bit per branch per key so
+  // duplicate lookup rows never multiply the probe rows, even across filters.
+  private def shareLookups(inputs: Seq[Input]): Option[(LogicalPlan, Seq[Expression])] = {
+    val lookups = inputs.flatMap {
+      case Input(j @ Join(_, right, LeftSemi, _, _), _) =>
+        input(right).filter(r => j.left.outputSet.intersect(r.base.outputSet).isEmpty)
+          .map(r => (j.copy(right = r.base), r.predicate))
+      case _ => None
+    }
+    lookups.headOption.flatMap { case (first, _) =>
+      val build = first.right
+      val keys = first.condition.toSeq.flatMap(_.references).filter(build.outputSet.contains)
+      if (lookups.size != inputs.size || lookups.size > Integer.SIZE ||
+          keys.size != 1 || !keys.head.dataType.isInstanceOf[IntegralType] ||
+          !lookups.tail.forall(_._1.sameResult(first))) {
+        None
+      } else {
+        val bits = lookups.indices.map(i => Literal(1 << i))
+        val flags = lookups.zip(bits).map { case ((join, predicate), bit) =>
+          val mapping = AttributeMap(join.right.output.zip(build.output))
+          val aligned = predicate.transformUp { case a: Attribute => mapping(a) }
+          If(aligned, bit, Literal(0))
+        }
+        val value = flags.reduceLeft[Expression](BitwiseOr)
+        val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_lookup_mask")()
+        val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
+          Aggregate(keys, keys :+ mask, build))
+        val matches = bits.map(bit => EqualTo(BitwiseAnd(mask.toAttribute, bit), bit))
+        Some(first.copy(right = lookup, joinType = Inner) -> matches)
+      }
+    }
+  }
+
   private def merge(
       branches: Seq[LogicalPlan],
       keys: Seq[Attribute] = Nil): Option[Aggregate] = {
@@ -132,17 +166,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     } else {
       val inputs = aggs.flatMap(a => input(a.child))
       val outputs = aggs.flatMap(_.output)
-      if (inputs.size != aggs.size || outputs.map(_.exprId).distinct.size != outputs.size ||
-          !inputs.tail.forall(_.base.sameResult(inputs.head.base))) {
+      val shared = if (inputs.size != aggs.size ||
+          outputs.map(_.exprId).distinct.size != outputs.size) {
         None
-      } else {
-        val base = inputs.head.base
-        val aligned = aggs.zip(inputs).flatMap { case (a, i) =>
-          val mapping = AttributeMap(i.base.output.zip(base.output))
+      } else if (inputs.tail.forall(_.base.sameResult(inputs.head.base))) {
+        Some(inputs.head.base -> inputs.map(_ => Literal.TrueLiteral))
+      } else if (keys.nonEmpty) {
+        shareLookups(inputs)
+      } else None
+      shared.map { case (base, matches) =>
+        val aligned = aggs.zip(inputs).zip(matches).flatMap { case ((a, i), matched) =>
+          val mapping = AttributeMap(i.base.output.zip(inputs.head.base.output))
           def align(e: Expression): Expression = e.transformUp {
             case attr: Attribute => mapping(attr)
           }
-          val terms = splitConjunctivePredicates(align(i.predicate))
+          val terms = (splitConjunctivePredicates(align(i.predicate)) :+ matched)
             .filterNot(_ == Literal.TrueLiteral)
           // Each supported output wraps one aggregate. Its FILTER narrows only
           // that measure, even when several outputs share the same WHERE clause.
@@ -205,7 +243,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
           }.asInstanceOf[NamedExpression]
         }
-        Some(Aggregate(keys, keys ++ outputs, projected))
+        Aggregate(keys, keys ++ outputs, projected)
       }
     }
   }

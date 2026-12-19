@@ -283,6 +283,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(membership, scans = 3)
       check(membership.replaceFirst("k < 6", "k < 1"), scans = 6)
       check(membership.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)
+      // For a direct semi join, different filters may select different rows
+      // of a duplicate key. A probe row still counts once per matching segment.
+      def segment(id: Int, pred: String): String =
+        s"""SELECT $id tag, f.v, count(*) n FROM fact f LEFT SEMI JOIN
+          |(SELECT flag FROM other WHERE $pred) e ON f.v = e.flag
+          |WHERE f.k > $id GROUP BY f.v""".stripMargin
+      val segments = Seq(segment(0, "k < 1"), segment(1, "k > 4"),
+        segment(2, "k > 20"), segment(3, "k = 3"))
+      check(segments.mkString(" UNION ALL ") + " ORDER BY tag, v", scans = 2)
+      check(segments.take(2).mkString(" UNION ALL ")
+        .replaceFirst("f.v = e.flag", "f.k = e.flag") + " ORDER BY tag, v", scans = 4)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
