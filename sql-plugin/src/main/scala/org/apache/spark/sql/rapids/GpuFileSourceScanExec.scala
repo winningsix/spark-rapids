@@ -599,16 +599,32 @@ case class GpuFileSourceScanExec(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
       fsRelation: HadoopFsRelation): RDD[InternalRow] = {
     val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
-      val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
+      val settings = fsRelation.sparkSession.sessionState.conf
+      val openCostInBytes = settings.filesOpenCostInBytes
       // The broadcast already runs in one task. Splitting for minimum parallelism
       // here only repeats footer reads, often for splits with no row groups.
       val maxSplitBytes = if (getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isDefined &&
           !queryUsesInputFile && historyKey.isEmpty) {
-        fsRelation.sparkSession.sessionState.conf.filesMaxPartitionBytes
+        settings.filesMaxPartitionBytes
       } else {
-        ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
-          dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
-          FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
+        lazy val listedBytes = dynamicallySelectedPartitions.iterator.map { partition =>
+          partition.files.iterator.map(_.getLen).sum
+        }.sum
+        val learned = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
+          listedBytes, FilePartition.maxSplitBytes(fsRelation.sparkSession,
+            dynamicallySelectedPartitions))
+        if (learned < settings.filesMaxPartitionBytes && historyKey.isEmpty &&
+            !queryUsesInputFile && !isPerFileReadEnabled &&
+            gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+            fsRelation.partitionSchema.isEmpty &&
+            fsRelation.location.rootPaths.forall(_.toUri.getScheme == "file") &&
+            PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)) {
+          GpuFileSourceScanExec.localScanBudget(learned, listedBytes,
+            dynamicallySelectedPartitions.iterator.map(_.files.size).sum, openCostInBytes,
+            settings.filesMaxPartitionBytes)
+        } else {
+          learned
+        }
       }
       val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
         maxSplitBytes)
@@ -799,6 +815,24 @@ object GpuFileSourceScanExec {
           handle
         }
       }
+    }
+  }
+
+  // Minimum parallelism can give every tiny local file its own GPU task. For scans
+  // under 32 MiB, target 8 MiB per task and allow for up to 32 files' open costs.
+  private[rapids] def localScanBudget(learned: Long, bytes: Long, files: => Int,
+      openCost: Long, limit: Long): Long = {
+    val smallScan = 32L * 1024 * 1024
+    val target = smallScan / 4
+    if (bytes <= 0 || bytes >= smallScan || bytes > limit) {
+      learned
+    } else {
+      val tasks = 1 + (bytes - 1) / target
+      val perTask = math.min(32L, (files + tasks - 1) / tasks)
+      val payload = (bytes + tasks - 1) / tasks
+      // Spark charges the open cost only for files already in the partition.
+      val budget = payload + BigInt(openCost) * math.max(0L, perTask - 1)
+      math.max(learned, budget.min(limit).toLong)
     }
   }
 

@@ -45,6 +45,23 @@ import org.apache.spark.util.Utils
  * A lot of this testing code is based off of similar Spark tests.
  */
 class ParquetFormatScanSuite extends SparkQueryCompareTestSuite with Eventually {
+  test("local scan packing budgets for open costs within the split limit") {
+    import GpuFileSourceScanExec.localScanBudget
+
+    val mib = 1024L * 1024
+    val limit = 128 * mib
+    assert(localScanBudget(mib, 4 * mib, 1, 4 * mib, limit) == 4 * mib)
+    assert(localScanBudget(mib, 4 * mib, 5, 4 * mib, limit) == 20 * mib)
+    assert(localScanBudget(mib, 16 * mib, 9, mib, limit) == 12 * mib)
+    assert(localScanBudget(mib, 4 * mib, 256, mib, limit) == 35 * mib)
+    assert(localScanBudget(mib, 4 * mib, 256, Long.MaxValue, limit) == limit)
+    assert(localScanBudget(8 * mib, 4 * mib, 5, 0, limit) == 8 * mib)
+    Seq(0L, 32 * mib, limit).foreach { bytes =>
+      assert(localScanBudget(mib, bytes, fail("unexpected listing"), mib, limit) == mib)
+    }
+    assert(localScanBudget(mib, 4 * mib, 10, mib, 2 * mib) == mib)
+  }
+
   test("reuse identical scan broadcasts within a session and preserve live readers") {
     withCpuSparkSession { spark =>
       def read(session: SparkSession, value: String) = {
