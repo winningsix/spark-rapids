@@ -1463,8 +1463,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         val probe = input("probe", "(1,1), (1,1), (2,1), (NULL,1), (1,3) AS t(id,i)")
         val build = input("build", "(1,1,5), (1,1,6), (2,1,7), (NULL,1,9) AS t(k,j,v)")
-        // Leave a gap so the dense-domain shortcut cannot remove the semi join.
-        val dim = input("dim", "(1), (1), (3), (NULL) AS t(d)")
+        // Exceed both the 32-value IN limit and the three-run limit. Otherwise AQE
+        // can replace the pushed semi join with an exact predicate on the probe.
+        val oddKeys = (1 to 65 by 2).map(i => s"($i)").mkString(", ")
+        val dim = input("dim", s"(1), (NULL), $oddKeys AS t(d)")
         val expected = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j")).select("id", "v")
           .join(dim, probe("id") === dim("d"), "left_semi").collect().toList.sortBy(_.toString)
