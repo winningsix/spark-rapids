@@ -105,6 +105,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |LEFT JOIN $counted ON t.v <=> l.v ORDER BY l.v""".stripMargin)
       check(s"""SELECT * FROM $left LEFT JOIN $right ON l.v <=> r.v
         |LEFT JOIN $counted ON t.v = l.v ORDER BY l.v""".stripMargin)
+      // HAVING can eliminate a group even when it has input rows. A rejected
+      // optional group must null-extend the keys as well as all its measures.
+      val frequent = """(SELECT v, count(*) n FROM fact WHERE k < 30
+        |GROUP BY v HAVING n >= 3) f""".stripMargin
+      val amounts = """(SELECT v, count(*) c, sum(k) FILTER (WHERE k > 4) s
+        |FROM fact WHERE k < 10 GROUP BY v HAVING s > 6 OR v IS NULL) a""".stripMargin
+      check(s"SELECT * FROM $frequent JOIN $amounts ON f.v <=> a.v ORDER BY f.v")
+      check(s"""SELECT * FROM $frequent LEFT JOIN $amounts ON f.v <=> a.v
+        |LEFT JOIN $counted ON f.v = t.v ORDER BY f.v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN (SELECT v, count(*) c FROM fact
+        |WHERE k > 50 GROUP BY v HAVING 100 DIV c > 1) r ON l.v = r.v
+        |ORDER BY l.v""".stripMargin, scans = 2)
       // A reference to the optional side cannot be replaced by a reference
       // to the preserved key when the previous join missed.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v

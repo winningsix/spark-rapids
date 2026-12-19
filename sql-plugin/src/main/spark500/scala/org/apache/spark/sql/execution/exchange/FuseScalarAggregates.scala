@@ -255,7 +255,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // For grouped summaries, a branch contributes a row only if its WHERE
   // predicate matched some input in that group. A null measure (or even a zero
   // count after a measure-specific FILTER) cannot establish absence.
-  private case class Branch(keys: Seq[Attribute], ordinals: Seq[Int], measures: Aggregate)
+  private case class Branch(
+      keys: Seq[Attribute],
+      ordinals: Seq[Int],
+      measures: Aggregate,
+      having: Option[Expression] = None)
 
   // A common inner equijoin preserves the multiplicity of every matching pair.
   // Use its full output for key positions, even when a branch projects away
@@ -342,13 +346,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         collect(child, budget)
       // Join reordering can put another group of summaries on either side.
       case Join(left, right, kind, Some(condition), JoinHint.NONE)
-          if kind == root.joinType && budget >= 2 * minWidth &&
-            (kind == Inner || right.isInstanceOf[Aggregate]) =>
+          if kind == root.joinType && budget >= 2 * minWidth =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.branches.map(_.measures.output.size).sum)
+          if kind == Inner || rs.branches.size == 1
           result <- combine(condition, ls, rs)
         } yield result
+      case Filter(cond, a: Aggregate) if safe(cond) =>
+        collect(a, budget).map { leaf =>
+          Joined(Seq(leaf.branches.head.copy(having = Some(cond))), Set.empty)
+        }
       case a: Aggregate =>
         branch(a).filter(b => b.measures.output.size <= budget &&
           b.ordinals.forall(_ >= 0)).map(b => Joined(Seq(b), Set.empty))
@@ -358,9 +366,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls, optional) =>
       val keys = joined.head.keys
       val byOrdinal = joined.head.ordinals.zip(keys).toMap
-      def present(b: Branch, required: Set[Int]): Expression = {
-        val matched = GreaterThan(b.measures.output.last, Literal(0L))
-        joined.head.ordinals.filter(required).foldLeft[Expression](matched) {
+      def present(
+          b: Branch,
+          required: Set[Int],
+          measures: Seq[Attribute]): Expression = {
+        val exists = GreaterThan(b.measures.output.last, Literal(0L))
+        // HAVING rejects whole groups after aggregation. Bind it to the shared
+        // keys and the pre-extension measures, including fresh optional IDs.
+        val matched = b.having.fold[Expression](exists) { cond =>
+          val mapping = AttributeMap(b.keys.zip(b.ordinals.map(byOrdinal)) ++
+            b.measures.output.init.zip(measures))
+          And(exists, cond.transformUp { case a: Attribute => mapping(a) })
+        }
+        joined.head.ordinals.filter(required).foldLeft(matched) {
           case (cond, index) => And(cond, IsNotNull(byOrdinal(index)))
         }
       }
@@ -371,7 +389,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val measures = b.measures.aggregateExpressions
         val fresh = measures.init.map(_.newInstance())
         val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
-        val matched = present(b, required)
+        val matched = present(b, required, fresh.map(_.toAttribute))
         val cols = (b.keys ++ b.measures.output.init).zip(values).map { case (attr, value) =>
           attr -> If(matched, value, Literal.create(null, value.dataType))
         }
@@ -380,11 +398,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val inputs = if (sides.isEmpty) joined.map(_.measures)
         else joined.head.measures +: sides.map(_._1)
       merge(inputs, keys).map { agg =>
+        val first = present(joined.head, rejectNulls, joined.head.measures.output.init)
         val keep = if (sides.isEmpty) {
-          joined.tail.foldLeft(present(joined.head, rejectNulls)) { (cond, b) =>
-            And(cond, present(b, Set.empty))
+          joined.tail.foldLeft(first) { (cond, b) =>
+            And(cond, present(b, Set.empty, b.measures.output.init))
           }
-        } else present(joined.head, Set.empty)
+        } else first
         // Restore the original key IDs for projections and joins above us.
         val replacements = if (sides.isEmpty) {
           positions(joined.tail).iterator.map { case (k, index) => k -> byOrdinal(index) }.toSeq
