@@ -3125,11 +3125,12 @@ object RapidsPipelinedExchangeUtils {
     // For a rollup below a partial rank, carry small dimension values through
     // the private aggregate shuffle at their proven width. Never use sampled
     // scan statistics here: the exact broadcast supplying the key is required.
-    case class Encoding(key: Attribute, encode: Expression => Expression, decode: Expression)
+    case class Encoding(key: Attribute, encoded: Alias, decode: Expression)
 
     // For fixed-width identifiers keep only the varying middle. Verify every
     // byte: substring indexes characters, and the grouping must remain binary.
-    def identifier(exchange: SparkPlan, index: Int, out: Attribute): Option[Encoding] = {
+    def identifier(exchange: SparkPlan, index: Int, source: Attribute,
+        out: Attribute): Option[Encoding] = {
       val batch = exchange match {
         case b: GpuBroadcastExchangeExec if b.relationFuture.isDone => completedBatch(b)
         case _ => None
@@ -3160,8 +3161,8 @@ object RapidsPipelinedExchangeUtils {
               val key = AttributeReference("_compact_" + out.name, StringType, out.nullable)()
               val prefix = Literal(base.toString.substring(0, start))
               val suffix = Literal(base.toString.substring(end))
-              Some(Encoding(key, e => Substring(e, Literal(start + 1), Literal(end - start)),
-                Concat(Seq(prefix, key, suffix))))
+              val middle = Substring(source, Literal(start + 1), Literal(end - start))
+              Some(Encoding(key, Alias(middle, key.name)(), Concat(Seq(prefix, key, suffix))))
             } else {
               None
             }
@@ -3185,7 +3186,7 @@ object RapidsPipelinedExchangeUtils {
             if (index < 0 || j.right.output(index).dataType != key.dataType) {
               None
             } else if (key.dataType == StringType) {
-              identifier(stage.plan, index, out)
+              identifier(stage.plan, index, key, out)
             } else {
               extractBroadcastKeyDomain(stage, index, LongType).map(_._2).filter(d =>
                 d.nonNullCount > 0 && d.minLong >= Short.MinValue &&
@@ -3196,7 +3197,7 @@ object RapidsPipelinedExchangeUtils {
                   ShortType
                 }
                 val attr = AttributeReference("_compact_" + out.name, dt, out.nullable)()
-                Encoding(attr, e => Cast(e, dt), Cast(attr, LongType))
+                Encoding(attr, Alias(Cast(key, dt), attr.name)(), Cast(attr, LongType))
               }
             }
           }
@@ -3228,14 +3229,19 @@ object RapidsPipelinedExchangeUtils {
       if (replacements.isEmpty) {
         fin
       } else {
+        // Encode each verified key once. Keeping the detail keys in projection order
+        // lets the GPU reduce successively shorter prefixes before expanding the rows.
         val projections = expand.projections.map(_.zip(expand.output).map { case (e, attr) =>
           replacements.get(attr.exprId).map { code =>
             if (e.isInstanceOf[Literal]) Literal.create(null, code.key.dataType)
-            else code.encode(e)
+            else code.encoded.toAttribute
           }.getOrElse(e)
         })
+        val aliases = replacements.values.map(_.encoded).map(a => a.exprId -> a).toMap
+        val required = projections.flatten.flatMap(_.references).distinctBy(_.exprId)
+        val project = ProjectExec(required.map(a => aliases.getOrElse(a.exprId, a)), expand.child)
         val input = expand.copy(projections = projections, output = expand.output.map(a =>
-          replacements.get(a.exprId).map(_.key).getOrElse(a)))
+          replacements.get(a.exprId).map(_.key).getOrElse(a)), child = project)
         val grouped = keys.map(replace)
         val next = partial.copy(groupingExpressions = grouped,
           resultExpressions = partial.resultExpressions.map(replace), child = input)

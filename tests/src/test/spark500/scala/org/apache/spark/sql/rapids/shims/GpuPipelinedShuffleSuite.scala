@@ -830,6 +830,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
       .set("spark.sql.adaptive.enabled", "true")
       .set("spark.sql.ansi.enabled", "true")
+      .set("spark.cudf.sql.expand.prefixSum.enabled", "true")
       .set("spark.rapids.sql.enabled", "false")
     try {
       withCustomSession(conf) { spark =>
@@ -861,6 +862,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val plan = gpu.queryExecution.executedPlan
         val expanded = collect(plan) { case e: com.nvidia.spark.rapids.GpuExpandExec => e }
         assert(expanded.size == 1, plan)
+        assert(expanded.head.reducePrefixes, plan)
         val keys = expanded.head.output.map(a => a.name -> a.dataType).toMap
         assert(keys.get("_compact_small").contains(org.apache.spark.sql.types.ByteType), plan)
         assert(keys.get("_compact_medium").contains(org.apache.spark.sql.types.ShortType), plan)

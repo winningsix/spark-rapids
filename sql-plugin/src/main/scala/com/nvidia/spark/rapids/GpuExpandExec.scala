@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartit
 import org.apache.spark.sql.execution.{ExpandExec, SparkPlan}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, Sum}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{ByteType, DecimalType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuExpandExecMeta(
@@ -62,7 +62,7 @@ class GpuExpandExecMeta(
         levels.size != keys.size + 1 || expand.output.size != cols.size + 1 ||
         expand.outputSet.size != expand.output.size ||
         !keys.forall(a => Set[org.apache.spark.sql.types.DataType](
-          IntegerType, LongType, StringType).contains(a.dataType))) {
+          ByteType, ShortType, IntegerType, LongType, StringType).contains(a.dataType))) {
       return false
     }
     val exact = cols.last.dataType match {
