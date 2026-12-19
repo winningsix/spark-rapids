@@ -27,6 +27,7 @@ import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{DataBlockBase, GpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
+import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -41,6 +42,7 @@ import org.apache.parquet.schema.Type.Repetition
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.sources.{And, EqualTo, Filter, GreaterThan, IsNull, LessThan, Or}
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
@@ -67,6 +69,25 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
       copy.unset(key)
       assert(encrypted.get(key) == "test")
     }
+  }
+
+  test("share equality filter configuration only for small local files with stats enabled") {
+    val conf = new Configuration(false)
+    val filters = Array[Filter](EqualTo("id", 42))
+    val limit = 1024L * 1024
+    def split(path: String, size: Long) =
+      PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, path, 0, 16)
+        .copy(fileSize = size)
+
+    val local = split("file:///small", limit)
+    val small = Array(local, split("file:///other", 128))
+    assert(GpuParquetFileFilterHandler.filterConf(conf, filters, small) eq conf)
+    Seq(split("file:///large", limit + 1), split("file:///unknown", -1),
+        split("file:///empty", 0), split("hdfs://host/path", 128)).foreach { other =>
+      assert(GpuParquetFileFilterHandler.filterConf(conf, filters, Array(local, other)) ne conf)
+    }
+    conf.setBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, false)
+    assert(GpuParquetFileFilterHandler.filterConf(conf, filters, small) ne conf)
   }
 
   private class ScanReader(override val compressCfg: CpuCompressionConfig)

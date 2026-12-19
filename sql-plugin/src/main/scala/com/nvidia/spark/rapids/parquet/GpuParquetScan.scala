@@ -653,15 +653,31 @@ private[parquet] object GpuParquetFileFilterHandler {
     case _ => false
   }
 
-  private def canFilterFromFooter(conf: Configuration, filters: Array[Filter]): Boolean =
-    filters.forall(isRangeOrNullCheck) &&
+  // Bound the cost of forgoing dictionary and bloom pruning to one typical Parquet
+  // page per local file. Use the whole file size, since a tiny split can own a large
+  // row group. Spark still evaluates the row predicate after the scan.
+  private val SMALL_LOCAL_FILE_BYTES = 1024L * 1024
+
+  def isSmallLocalFile(file: PartitionedFile): Boolean =
+    file.fileSize > 0 && file.fileSize <= SMALL_LOCAL_FILE_BYTES &&
+      file.filePath.toString.startsWith("file:")
+
+  private def canFilterFromFooter(
+      conf: Configuration,
+      filters: Array[Filter],
+      smallLocalFiles: => Boolean): Boolean =
+    (filters.forall(isRangeOrNullCheck) || smallLocalFiles) &&
       conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)
 
   // Only share the broadcast configuration when filterBlocks cannot unset encryption
   // options or install a predicate for ParquetFileReader. Otherwise each worker needs
   // its own copy, which it can reuse across consecutive files.
-  def filterConf(conf: Configuration, filters: Array[Filter]): Configuration = {
-    if (!isDecryptionConfigured(conf) && (filters.isEmpty || canFilterFromFooter(conf, filters))) {
+  def filterConf(
+      conf: Configuration,
+      filters: Array[Filter],
+      files: Array[PartitionedFile] = Array.empty): Configuration = {
+    if (!isDecryptionConfigured(conf) && (filters.isEmpty ||
+        canFilterFromFooter(conf, filters, files.nonEmpty && files.forall(isSmallLocalFile)))) {
       conf
     } else {
       new Configuration(conf)
@@ -907,9 +923,9 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Range and null tests can prune using the footer alone. Avoid opening the file
-          // again and decoding dictionaries per row group; Spark retains the row predicate.
-          if (GpuParquetFileFilterHandler.canFilterFromFooter(conf, filters)) {
+          // Avoid reopening the file and decoding dictionaries per row group.
+          if (GpuParquetFileFilterHandler.canFilterFromFooter(conf, filters,
+              GpuParquetFileFilterHandler.isSmallLocalFile(file))) {
             RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
               footer.getBlocks, fileSchema)
           } else {
@@ -1382,7 +1398,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       files: Array[PartitionedFile],
       conf: Configuration): PartitionReader[ColumnarBatch] = {
     val filterFunc = (file: PartitionedFile) => {
-      val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
+      val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters, Array(file))
       filterHandler.filterBlocks(fileIO, footerReadType, file, filterConf, filters, readDataSchema)
     }
     val combineConf = CombineConf(combineThresholdSize, combineWaitTime)
@@ -1475,14 +1491,14 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       val tc = TaskContext.get()
       val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
       files.grouped(numFilesFilterParallel).map { fileGroup =>
-        val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
+        val filterConf = GpuParquetFileFilterHandler.filterConf(conf, filters, fileGroup)
         threadPool.submit(new CoalescingFilterRunner(footerReadType, tc, fileGroup, filterConf,
           filters, readDataSchema))
       }.toArray.flatMap { future =>
         future.get().data
       }
     } else {
-      val hadoopConf = GpuParquetFileFilterHandler.filterConf(conf, filters)
+      val hadoopConf = GpuParquetFileFilterHandler.filterConf(conf, filters, files)
       files.map { file =>
         filterBlocksForCoalescingReader(footerReadType, file,
           hadoopConf, filters, readDataSchema)
