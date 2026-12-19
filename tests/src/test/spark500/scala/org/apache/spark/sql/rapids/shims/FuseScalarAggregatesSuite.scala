@@ -66,6 +66,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val empty = """SELECT count(*) n, min(v) s FROM fact WHERE k < 0 UNION ALL
         |SELECT count(*), max(k) FROM fact WHERE k > 200""".stripMargin
       check(empty)
+      // Global branches emit a row even for empty inputs. Restore labels
+      // between measures and apply HAVING to the individual summary.
+      val labeled = "SELECT count(*) n, 'early' tag, sum(v) s FROM fact WHERE k < 9"
+      check(s"""$labeled UNION ALL $labeled UNION ALL
+        |SELECT count(*), cast(null AS STRING), sum(v) FROM fact WHERE k > 100""".stripMargin)
+      check(s"""$labeled HAVING n > 0 UNION ALL $labeled HAVING s IS NULL UNION ALL
+        |SELECT count(*), 'empty', sum(v) s FROM fact WHERE k > 100 HAVING s IS NULL
+        |UNION ALL $labeled HAVING n > 100""".stripMargin)
+      check((1 to 17).map(i => s"$labeled AND k > $i HAVING n >= $i")
+        .mkString(" UNION ALL "), scans = 2)
+      check(s"$labeled HAVING 100 DIV s > 1 UNION ALL $labeled AND k > 2", scans = 2)
       // Missing groups must disappear, while null keys and groups with only
       // null measures survive. Order the multiset because group order is arbitrary.
       // Restore branch labels at their original positions, including null
@@ -194,12 +205,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairs + "r.v <=> l.v AND l.k <=> r.k ORDER BY l.k")
       check(pairs + "l.k <=> r.v AND l.v <=> r.k ORDER BY l.k", scans = 2)
       check(pairs + "l.k = r.k AND l.v = r.v AND l.n > r.s ORDER BY l.k", scans = 2)
-      // Seventeen pairs of measures exceed the 32-measure fusion limit.
+      // Sixteen pairs fill the measure budget. Keep the last summary separate.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
       val widePlan = spark.sql(wide).queryExecution.optimizedPlan
-      assert(widePlan.isInstanceOf[Union] && widePlan.children.size == 17, widePlan)
+      assert(widePlan.isInstanceOf[Union] && widePlan.children.size == 2, widePlan)
+      assert(spark.sql(wide).collect().length == 17)
       // A post-aggregate filter can remove the single row of a branch.
-      check(s"SELECT n, s FROM ($empty) t WHERE n = 0", scans = 2)
+      check(s"SELECT n, s FROM ($empty) t WHERE n = 0")
       check("""SELECT count(DISTINCT v) FROM fact WHERE k < 5 UNION ALL
         |SELECT count(*) FROM fact WHERE k > 10""".stripMargin, scans = 2)
       check("""SELECT count(*) FROM fact WHERE k < 5 GROUP BY v UNION ALL
