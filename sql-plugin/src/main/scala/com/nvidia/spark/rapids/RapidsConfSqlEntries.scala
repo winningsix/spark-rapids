@@ -350,6 +350,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_NATIVE_EXPRESSIONS = conf("spark.cudf.sql.expression.native.enabled")
+      .doc("Enable native expression validation. DecimalMultiplyNativeOp and RoundNativeOp " +
+        "exercise cudf_spark_lib kernels. MultiplyNativeOp delegates to GpuMultiply's " +
+        "existing Arithmetic.multiply path.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   // FILE FORMATS
   val MULTITHREAD_READ_NUM_THREADS = conf("spark.cudf.sql.multiThreadedRead.numThreads")
       .doc("The maximum number of threads on each executor to use for reading small " +
