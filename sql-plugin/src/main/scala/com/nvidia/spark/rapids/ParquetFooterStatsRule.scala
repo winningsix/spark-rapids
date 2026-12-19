@@ -225,6 +225,10 @@ object ParquetFooterStatsRule extends Logging {
           val offsets = entries.scanLeft(0)((start, file) => start + file._2.toInt)
           val keysHi = new Array[Long](totalRows.toInt)
           val keysLo = new Array[Long](totalRows.toInt)
+          // The row limit fits in 24 bits. Store a hash byte in the remaining bits to
+          // avoid two random key loads on most collisions. Always compare matching tags.
+          val rowMask = 0x00ffffff
+          require(totalRows <= rowMask)
           val slots = new java.util.concurrent.atomic.AtomicIntegerArray(cap)
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
@@ -245,9 +249,12 @@ object ParquetFooterStatsRule extends Logging {
                 var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
                 mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
                 var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
-                while (!slots.compareAndSet(slot, 0, row + 1)) {
-                  val other = slots.get(slot) - 1
-                  if (keysHi(other) == hi && keysLo(other) == lo) {
+                val tag = (mix >>> 32).toInt & ~rowMask
+                val entry = tag | (row + 1)
+                while (!slots.compareAndSet(slot, 0, entry)) {
+                  val found = slots.get(slot)
+                  val other = (found & rowMask) - 1
+                  if ((found & ~rowMask) == tag && keysHi(other) == hi && keysLo(other) == lo) {
                     validData.set(false)
                     return
                   }
@@ -280,8 +287,7 @@ object ParquetFooterStatsRule extends Logging {
                       var bad = false
                       val conv = new PrimitiveConverter {
                         override def addBinary(value: Binary): Unit = {
-                          val bytes = value.getBytes
-                          val blen = if (bytes == null) -1 else bytes.length
+                          val blen = value.length()
                           if (blen < 1 || blen > 16) {
                             bad = true
                           } else {
@@ -294,18 +300,24 @@ object ParquetFooterStatsRule extends Logging {
                             if (!lenOk) {
                               bad = true
                             } else {
-                              var hi = 0L
-                              var lo = 0L
-                              var bi = 0
-                              while (bi < blen && bi < 8) {
-                                hi = (hi << 8) | (bytes(bi) & 0xffL)
-                                bi += 1
+                              val bytes = value.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN)
+                              val start = bytes.position()
+                              if (blen == java.lang.Long.BYTES) {
+                                insert(bytes.getLong(start), 0L)
+                              } else if (blen > java.lang.Long.BYTES) {
+                                // At a fixed width of 8 to 16 bytes, the first and last
+                                // words cover every byte, even when they overlap.
+                                insert(bytes.getLong(start),
+                                  bytes.getLong(start + blen - java.lang.Long.BYTES))
+                              } else {
+                                var hi = 0L
+                                var bi = 0
+                                while (bi < blen) {
+                                  hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
+                                  bi += 1
+                                }
+                                insert(hi, 0L)
                               }
-                              while (bi < blen) {
-                                lo = (lo << 8) | (bytes(bi) & 0xffL)
-                                bi += 1
-                              }
-                              insert(hi, lo)
                             }
                           }
                         }

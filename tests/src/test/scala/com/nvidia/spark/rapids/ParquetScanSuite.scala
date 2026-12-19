@@ -87,6 +87,30 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("key verification compares every byte of short and overlapping fixed-width keys") {
+    withTempPath { dir =>
+      withCpuSparkSession({ spark =>
+        val path = dir.getCanonicalPath
+        val widths = Seq(1, 7, 8, 9, 12, 15, 16)
+        // Vary one byte at a time, including the bytes shared by both words.
+        val columns = widths.flatMap { n =>
+          val key = s"concat(repeat('a', int(id % $n)), 'b', " +
+            s"repeat('a', $n - 1 - int(id % $n)))"
+          Seq(s"if(id < $n, $key, lpad(hex(id), $n, '0')) as k$n",
+            s"lpad(hex(id % 15), $n, '0') as d$n")
+        }
+        spark.range(0, 16, 1, 4).selectExpr(columns: _*).write.parquet(path)
+        val fs = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case lr: LogicalRelation => lr.relation.asInstanceOf[HadoopFsRelation]
+        }.get
+        widths.foreach { n =>
+          assert(ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, s"k$n"))
+          assert(!ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, s"d$n"))
+        }
+      }, new SparkConf().set("spark.sql.sources.useV1SourceList", "parquet"))
+    }
+  }
+
   test("early close of a combining multithreaded Parquet reader releases deferred files") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
