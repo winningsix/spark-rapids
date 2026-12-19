@@ -15,7 +15,7 @@
  */
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{ColumnVector, Table}
+import ai.rapids.cudf.{ColumnVector, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import java.math.BigInteger
 import org.scalatest.funsuite.AnyFunSuite
@@ -58,6 +58,44 @@ class GpuRollupPrefixSuite extends AnyFunSuite {
     val max = BigInteger.TEN.pow(20).subtract(BigInteger.ONE)
     withResource(batch(max, BigInteger.ONE, null, null)) { cb =>
       assert(GpuRollupPrefix.reduce(cb, 2).isEmpty)
+    }
+  }
+
+  private def detailBatch(rows: Int, distinct: Int): ColumnarBatch = {
+    val types = Array[DataType](StringType, IntegerType, DecimalType(20, 2))
+    val keys = withResource(Scalar.fromString("key"))(ColumnVector.fromScalar(_, rows))
+    withResource(keys) { key =>
+      val cents = withResource(Scalar.fromDecimal(-2, BigInteger.ONE)) { one =>
+        ColumnVector.fromScalar(one, rows)
+      }
+      withResource(cents) { amount =>
+        withResource(ColumnVector.fromInts(Array.tabulate(rows)(_ % distinct): _*)) { detail =>
+          withResource(new Table(key, detail, amount))(GpuColumnVector.from(_, types))
+        }
+      }
+    }
+  }
+
+  test("sparse detail keys keep duplicates for the next prefix, dense keys still reduce") {
+    val rows = 1 << 18
+    // A single duplicate cannot cross the threshold even if both rows are sampled.
+    Seq(rows - 1, 16).foreach { distinct =>
+      withResource(detailBatch(rows, distinct)) { cb =>
+        withResource(GpuRollupPrefix.reduce(cb, 2)) { result =>
+          if (distinct == 16) {
+            assert(result.get.numRows() == distinct)
+          } else {
+            assert(result.isEmpty)
+          }
+          withResource(GpuRollupPrefix.reduce(result.getOrElse(cb), 1).get) { subtotal =>
+            assert(subtotal.numRows() == 1)
+            val sum = subtotal.column(2).asInstanceOf[GpuColumnVector].getBase
+            withResource(sum.getScalarElement(0)) { value =>
+              assert(value.getBigDecimal == java.math.BigDecimal.valueOf(rows, 2))
+            }
+          }
+        }
+      }
     }
   }
 }

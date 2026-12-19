@@ -248,10 +248,31 @@ case class GpuExpandExec(
 }
 
 private[rapids] object GpuRollupPrefix {
+  // A wide detail level can cost more to group locally than it saves in shuffle.
+  // Sample one row in sixteen without replacement on large batches with string
+  // keys. For sparse, uniform collisions, 0.5% duplicates suggests about 8% in
+  // the batch. Require at least 16K samples to amortize the extra GPU work.
+  // This is only a cost estimate. Keep every row when skipping, just as for an
+  // overflowing subtotal. Shorter prefixes still aggregate the original input.
+  private def skipDetail(cb: ColumnarBatch, keyCount: Int): Boolean = {
+    val sampleRows = cb.numRows() / 16
+    keyCount == cb.numCols() - 1 && sampleRows >= 16384 &&
+      (0 until keyCount).exists(i => cb.column(i).dataType() == StringType) &&
+      withResource(new cudf.Table(GpuColumnVector.extractBases(cb).init: _*)) { keys =>
+        withResource(keys.sample(sampleRows, false, 0L)) { sample =>
+          sampleRows - sample.distinctCount() <= sampleRows / 200
+        }
+      }
+  }
+
+  def reduce(cb: ColumnarBatch, keyCount: Int): Option[ColumnarBatch] = {
+    if (skipDetail(cb, keyCount)) None else sumPrefix(cb, keyCount)
+  }
+
   // One batch has fewer than 10^10 rows. Summing at most 28 digits per input
   // therefore fits DECIMAL128, including after regrouping the same rows. Fall
   // back when a subtotal would exceed the original measure's declared precision.
-  def reduce(cb: ColumnarBatch, keyCount: Int): Option[ColumnarBatch] = {
+  private def sumPrefix(cb: ColumnarBatch, keyCount: Int): Option[ColumnarBatch] = {
     val measure = cb.numCols() - 1
     val types = GpuColumnVector.extractTypes(cb)
     val opts = cudf.GroupByOptions.builder().withIgnoreNullKeys(false).build()
