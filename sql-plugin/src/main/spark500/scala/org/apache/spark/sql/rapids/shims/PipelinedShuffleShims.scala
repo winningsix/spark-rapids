@@ -28,9 +28,14 @@ import org.apache.spark.{Partitioner, PipelinedShuffleDependency, ShuffleDepende
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object PipelinedShuffleShims {
@@ -76,6 +81,69 @@ object PipelinedShuffleShims {
         !GpuShuffleEnv.isExternalShuffleEnabled &&
         !GpuShuffleEnv.isSparkAuthenticateEnabled &&
         conf.isSqlExecuteOnGPU
+    }
+  }
+
+  // Compress an entire narrow lookup tuple, not just its join keys: different
+  // payloads must still produce separate groups. Planning after DecimalAggregates
+  // lets us restrict the transformation to Spark's wrapping Long accumulator.
+  def compressSumJoin(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = {
+    def scan(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => scan(child)
+      case Filter(cond, child) if cond.deterministic => scan(child)
+      case _: LogicalRelation => true
+      case _ => false
+    }
+
+    def key(e: Expression): Boolean = e match {
+      case _: Attribute | Upper(_: Attribute) => true
+      case _ => false
+    }
+
+    def equality(e: Expression, dim: LogicalPlan): Boolean = e match {
+      case EqualTo(a, b) if key(a) && key(b) =>
+        a.references.subsetOf(dim.outputSet) != b.references.subsetOf(dim.outputSet)
+      case _ => false
+    }
+
+    def lookup(agg: Aggregate, dim: LogicalPlan, x: Expression, y: Expression): Boolean = {
+      val keys = (x.references ++ y.references).intersect(dim.outputSet)
+      val payload = dim.outputSet -- keys
+      // Only target binary string tuples with two lookup keys and one grouping
+      // column. Group by the raw keys even when the join compares upper-case values.
+      keys.size == 2 && payload.size == 1 && dim.output.size == dim.outputSet.size &&
+        dim.output.forall(_.dataType == StringType) && equality(x, dim) && equality(y, dim) &&
+        agg.groupingExpressions.exists(_.references == payload) && scan(dim)
+    }
+
+    plan match {
+      case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
+        agg.child match {
+          case p @ Project(cols, j @ Join(left, dim, Inner, Some(And(x, y)), JoinHint.NONE))
+              if cols.forall(_.isInstanceOf[Attribute]) && !plan.isStreaming &&
+                plan.conf.adaptiveExecutionEnabled && isUcxPipelinedShuffleAvailable(conf) &&
+                lookup(agg, dim, x, y) =>
+            agg.aggregateExpressions.flatMap(_.collect { case a: AggregateExpression => a }) match {
+              case Seq(a @ AggregateExpression(s @ Sum(u @ UnscaledValue(v: Attribute), ctx),
+                  Complete, false, None, _)) if ctx.evalMode == EvalMode.LEGACY &&
+                    left.outputSet.contains(v) =>
+                // Long multiplication and repeated addition agree modulo 2^64.
+                // Leave MakeDecimal, the final overflow check and all-null sums intact.
+                val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_copies")()
+                val compressed = Aggregate(dim.output, dim.output :+ count, dim)
+                val child = p.copy(projectList = cols :+ count.toAttribute,
+                  child = j.copy(right = compressed))
+                val weighted = a.copy(aggregateFunction =
+                  s.copy(child = Multiply(u, count.toAttribute, ctx)))
+                val result = agg.copy(child = child).transformExpressionsDown {
+                  case e: AggregateExpression if e == a => weighted
+                }
+                Some(result)
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
     }
   }
 
