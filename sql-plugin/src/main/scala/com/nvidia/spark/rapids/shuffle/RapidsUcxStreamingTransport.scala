@@ -28,6 +28,7 @@ import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuff
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.format.TableMeta
+import com.nvidia.spark.rapids.io.async.{HostMemoryThrottle, Task, TrafficController}
 import com.nvidia.spark.rapids.jni.RmmSpark
 
 import org.apache.spark.TaskContext
@@ -292,6 +293,9 @@ final class RapidsUcxDestinationQueue {
   private var noMoreData = false
   private val waiters = new ArrayBuffer[(Boolean, Int, RapidsBatchCallback)]()
 
+  private[shuffle] def residentBytes: Long =
+    if (retainHistoryMode) retainedPrefixBytes.lastOption.getOrElse(0L) else singleUseUnreadBytes
+
   private def switchToRetainModeIfNeeded(): Unit = {
     if (!retainHistoryMode) {
       retainHistoryMode = true
@@ -399,7 +403,8 @@ final class RapidsUcxDestinationQueue {
           None
         }
       } else {
-        val out = new ArrayBuffer[RapidsUcxPacket](math.min(singleUseQueue.size(), MAX_BATCH_CHUNKS))
+        val out = new ArrayBuffer[RapidsUcxPacket](
+          math.min(singleUseQueue.size(), MAX_BATCH_CHUNKS))
         var batchDevBytes = 0L
         var batchAlignedBytes = 0L
         var batchMetaBytes = 0
@@ -505,6 +510,25 @@ final class RapidsUcxOutputQueue(
   private var expectedPartitions: Int = math.max(1, initialPartitions)
   private val connectedPartitions = new java.util.BitSet(math.max(1, initialPartitions))
   @volatile private var queuedBytes: Long = 0L
+  private var pendingDeviceBytes = 0L
+  private var pendingHostBytes = 0L
+  private var leafTraffic: TrafficController = _
+
+  // Reserve before constructing the scan iterator, not after it has submitted prefetch.
+  // A separate share per leaf lets both sides of a join make progress.
+  def admitStreamingStageGroupLeaf(context: TaskContext, batch: Long, budget: Long): Unit = {
+    val controller = lock.synchronized {
+      if (leafTraffic == null) {
+        leafTraffic = new TrafficController(new HostMemoryThrottle(budget))
+      }
+      leafTraffic
+    }
+    val reservation = new Task[Unit](batch, () => ())
+    controller.blockUntilRunnable(reservation)
+    ScalableTaskCompletion.onTaskCompletion(context) {
+      controller.taskCompleted(reservation)
+    }
+  }
   private var retainForReplay: Boolean = false
   private var activeLocalWriters: Int = 0
   private var globalAllMappersDone: Boolean = false
@@ -563,33 +587,18 @@ final class RapidsUcxOutputQueue(
     }
   }
 
-  def acquirePureProducerPermit(context: TaskContext): Boolean = {
+  def acquirePureProducerPermit(context: TaskContext, beforeWait: () => Unit): Boolean = {
     if (closed) {
       false
     } else {
       if (!tryAcquireAdaptiveProducer()) {
-        val heldSemaphore = GpuSemaphore.isHoldingSemaphore(context)
-        if (heldSemaphore) {
-          GpuSemaphore.releaseIfNecessary(context)
-        }
-        try {
-          var acquired = false
-          while (!acquired) {
-            producerGateLock.synchronized {
-              if (tryAcquireAdaptiveProducer()) {
-                acquired = true
-              } else {
-                if (closed || (context != null && context.isInterrupted())) {
-                  throw new InterruptedException(
-                    "Interrupted while waiting for Rapids producer gate")
-                }
-                producerGateLock.wait(25L)
-              }
+        beforeWait()
+        producerGateLock.synchronized {
+          while (!tryAcquireAdaptiveProducer()) {
+            if (closed || (context != null && context.isInterrupted())) {
+              throw new InterruptedException("Interrupted while waiting for Rapids producer gate")
             }
-          }
-        } finally {
-          if (heldSemaphore && context != null && !context.isInterrupted()) {
-            GpuSemaphore.acquireIfNecessary(context)
+            TaskRegistryTracker.withRmmPoolWait { producerGateLock.wait(25L) }
           }
         }
       }
@@ -641,14 +650,17 @@ final class RapidsUcxOutputQueue(
   def enqueueBatch(
       partIds: Array[Int],
       packets: Array[RapidsUcxPacket],
-      isSingleUse: Boolean): Unit = {
+      isSingleUse: Boolean,
+      hostBudget: Long = Long.MaxValue): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
+    var deviceReservation = 0L
+    var hostReservation = 0L
     lock.synchronized {
       if (!closed) {
         if (!isSingleUse) {
           retainForReplay = true
         }
-        var projected = queuedBytes
+        var projected = queuedBytes + pendingDeviceBytes
         var sIdx = 0
         while (sIdx < packets.length) {
           val pkt = packets(sIdx)
@@ -657,19 +669,40 @@ final class RapidsUcxOutputQueue(
           if (pkt.deviceDataSize > 0L &&
               (projected + pkt.deviceDataSize) > maxOutputBufferBytes) {
             toSpill += pkt
+            hostReservation += pkt.deviceDataSize
           } else {
             projected += pkt.deviceDataSize
+            deviceReservation += pkt.deviceDataSize
           }
           sIdx += 1
         }
+        if (hostReservation > 0) {
+          val resident = queues.iterator.map(_.residentBytes).sum - queuedBytes
+          if (hostReservation > hostBudget - resident - pendingHostBytes) {
+            throw new PipelinedGroupLostException(shuffleId, "host staging budget exhausted")
+          }
+        }
+        pendingDeviceBytes += deviceReservation
+        pendingHostBytes += hostReservation
       }
     }
-    if (toSpill.nonEmpty) {
-      RapidsUcxPacket.spillBatchToHost(toSpill)
+    try {
+      if (toSpill.nonEmpty) {
+        RapidsUcxPacket.spillBatchToHost(toSpill)
+      }
+    } catch {
+      case t: Throwable =>
+        lock.synchronized {
+          pendingDeviceBytes -= deviceReservation
+          pendingHostBytes -= hostReservation
+        }
+        throw t
     }
 
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
+      pendingDeviceBytes -= deviceReservation
+      pendingHostBytes -= hostReservation
       if (closed) {
         packets.foreach(_.close())
       } else {
@@ -693,47 +726,29 @@ final class RapidsUcxOutputQueue(
     fireCallbacks(toFire)
   }
 
-  def awaitCapacityIfOverloaded(context: TaskContext): Unit = {
-    var releasedSemaphore = false
-    try {
-      lock.synchronized {
-        if (!closed && !retainForReplay &&
-            allPartitionsConnectedLocked &&
-            RapidsUcxOutputQueueManager.allActiveOutputsConnected &&
-            queuedBytes >= backpressureBytes) {
-          var drainedEnough = false
-          while (!closed && !retainForReplay &&
-              allPartitionsConnectedLocked &&
-              RapidsUcxOutputQueueManager.allActiveOutputsConnected &&
-              !drainedEnough) {
-            if (!releasedSemaphore) {
-              GpuSemaphore.releaseIfNecessary(context)
-              releasedSemaphore = true
-            }
-            if (context != null && context.isInterrupted()) {
-              throw new InterruptedException(
-                "Interrupted while waiting on Rapids UCX output queue")
-            }
-            RmmSpark.currentThreadStartRetryBlock()
-            try {
-              lock.wait(25L)
-            } finally {
-              RmmSpark.currentThreadEndRetryBlock()
-            }
-            if (queuedBytes <= continueBytes) {
-              drainedEnough = true
-            }
+  def awaitCapacityIfOverloaded(context: TaskContext, beforeWait: () => Unit): Unit = {
+    lock.synchronized {
+      def canDrain: Boolean = !closed && !retainForReplay && allPartitionsConnectedLocked &&
+        RapidsUcxOutputQueueManager.allActiveOutputsConnected
+      if (queuedBytes >= backpressureBytes && canDrain) {
+        beforeWait()
+        while (queuedBytes > continueBytes && canDrain) {
+          if (context != null && context.isInterrupted()) {
+            throw new InterruptedException("Interrupted while waiting on Rapids UCX output queue")
+          }
+          RmmSpark.currentThreadStartRetryBlock()
+          try {
+            lock.wait(25L)
+          } finally {
+            RmmSpark.currentThreadEndRetryBlock()
           }
         }
-      }
-    } finally {
-      if (releasedSemaphore && context != null) {
-        GpuSemaphore.acquireIfNecessary(context)
       }
     }
   }
 
-  def requestBatch(reduceId: Int, singleUse: Boolean, cursor: Int, cb: RapidsBatchCallback): Unit = {
+  def requestBatch(reduceId: Int, singleUse: Boolean, cursor: Int,
+      cb: RapidsBatchCallback): Unit = {
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
       if (closed) {
@@ -856,6 +871,7 @@ object RapidsUcxOutputQueueManager extends Logging {
       new RapidsUcxOutputQueue(shuffleId, math.max(1, numPartitions), maxOutputBytes)
     })
     if (removedShuffles.contains(shuffleId)) {
+      queues.remove(shuffleId, q)
       q.closeAndRelease()
     } else {
       val doneParts = completedShuffles.get(shuffleId)
@@ -908,15 +924,18 @@ trait RapidsExchangeSourceHandle extends AutoCloseable {
 }
 
 /**
- * Consumer-side bounded prefetch queue per reduce task, mirroring Rapids `UcxExchangeQueue`
- * (`maxInFlightBytes = 64 MiB` per task, with atomic `pausedSources` registration under `lock`
- * so consumer wakeups can never race with source backpressure).
+ * Consumer-side bounded prefetch queue per reduce task. Register paused sources under
+ * the queue lock so consumer wakeups cannot race with source backpressure.
  */
+object RapidsUcxExchangeQueue {
+  val DefaultCreditBytes: Long = 104L * 1024L * 1024L
+}
+
 final class RapidsUcxExchangeQueue(
     val shuffleId: Int = -1,
     val highWaterMark: Int = 256,
     val lowWaterMark: Int = 128,
-    val maxInFlightBytes: Long = 104L * 1024L * 1024L) extends AutoCloseable {
+    val maxInFlightBytes: Long = RapidsUcxExchangeQueue.DefaultCreditBytes) extends AutoCloseable {
 
   private val resumeBytesThreshold: Long = (maxInFlightBytes * 3L) / 4L
   private val lock = new Object()
@@ -1019,7 +1038,8 @@ final class RapidsUcxExchangeQueue(
     lock.notifyAll()
   }
 
-  def pollNext(context: TaskContext, timeoutMs: Long): (Option[RapidsUcxPacket], Long) = {
+  def pollNext(context: TaskContext, timeoutMs: Long,
+      beforeWait: () => Unit = () => ()): (Option[RapidsUcxPacket], Long) = {
     var waitedMs = 0L
     var result: Option[RapidsUcxPacket] = None
     var toResume: Array[RapidsExchangeSourceHandle] = null
@@ -1029,7 +1049,7 @@ final class RapidsUcxExchangeQueue(
       var needWait = false
       lock.synchronized {
         if (errorMsg != null) {
-          throw new RuntimeException(s"Rapids UCX exchange stream failed: $errorMsg")
+          throw new PipelinedGroupLostException(shuffleId, errorMsg)
         } else if (closed) {
           result = None
           done = true
@@ -1062,7 +1082,7 @@ final class RapidsUcxExchangeQueue(
       }
 
       if (needWait) {
-        GpuSemaphore.releaseIfNecessary(context)
+        beforeWait()
         val start = System.currentTimeMillis()
         def waitStep(): Unit = lock.synchronized {
           if (errorMsg == null && !closed && queue.isEmpty &&
@@ -1086,7 +1106,7 @@ final class RapidsUcxExchangeQueue(
           throw new InterruptedException("Task interrupted waiting on Rapids UCX exchange queue")
         }
         if (waitedMs > timeoutMs) {
-          throw new RuntimeException(
+          throw new PipelinedGroupLostException(shuffleId,
             s"Rapids UCX exchange timed out after ${waitedMs}ms " +
               s"(completedSources=$completedSources/$expectedSources)")
         }
@@ -1097,12 +1117,13 @@ final class RapidsUcxExchangeQueue(
 
   /**
    * Drain all currently queued packets (up to `maxPackets`) in a single lock acquisition without
-   * artificial delay, releasing `GpuSemaphore` only when waiting on an empty queue.
+   * artificial delay, notifying the reader only when waiting on an empty queue.
    */
   def pollAvailable(
       context: TaskContext,
       maxPackets: Int,
-      timeoutMs: Long): (Array[RapidsUcxPacket], Long) = {
+      timeoutMs: Long,
+      beforeWait: () => Unit = () => ()): (Array[RapidsUcxPacket], Long) = {
     var waitedMs = 0L
     val out = new ArrayBuffer[RapidsUcxPacket](16)
     var done = false
@@ -1114,7 +1135,7 @@ final class RapidsUcxExchangeQueue(
 
         lock.synchronized {
           if (errorMsg != null) {
-            throw new RuntimeException(s"Rapids UCX exchange stream failed: $errorMsg")
+          throw new PipelinedGroupLostException(shuffleId, errorMsg)
           } else if (closed) {
             done = true
           } else if (!queue.isEmpty) {
@@ -1146,7 +1167,7 @@ final class RapidsUcxExchangeQueue(
         }
 
         if (needEmptyWait) {
-          GpuSemaphore.releaseIfNecessary(context)
+          beforeWait()
           val start = System.currentTimeMillis()
           def waitStep(): Unit = lock.synchronized {
             if (errorMsg == null && !closed && queue.isEmpty &&
@@ -1170,7 +1191,7 @@ final class RapidsUcxExchangeQueue(
             throw new InterruptedException("Task interrupted waiting on Rapids UCX exchange queue")
           }
           if (waitedMs > timeoutMs) {
-            throw new RuntimeException(
+            throw new PipelinedGroupLostException(shuffleId,
               s"Rapids UCX exchange timed out after ${waitedMs}ms " +
                 s"(completedSources=$completedSources/$expectedSources)")
           }

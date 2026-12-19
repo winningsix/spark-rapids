@@ -31,12 +31,12 @@ import ai.rapids.cudf._
 import com.nvidia.spark.rapids.{GpuColumnVector, GpuColumnVectorFromBuffer,
   GpuCompressedColumnVector, GpuDeviceManager, GpuSemaphore, HashedPriorityQueue, HostAlloc,
   HostMemoryOutputStream, MemoryBufferToHostByteBufferIterator, NvtxId, NvtxRegistry,
-  RapidsConf, RapidsExecutorPlugin, RapidsHostColumnVector, SpillPriorities, TaskRegistryTracker}
+  RapidsConf, RapidsExecutorPlugin, RapidsHostColumnVector, SpillPriorities,
+  StreamingStageGroupPriority, TaskRegistryTracker}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableSeq
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.internal.HostByteBufferIterator
-import com.nvidia.spark.rapids.jni.TaskPriority
 import org.apache.commons.io.IOUtils
 
 import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
@@ -167,13 +167,14 @@ trait StoreHandle extends AutoCloseable {
    */
   private[spill] var closed: Boolean = false
 
-  lazy val taskId: Option[Long] = Option(TaskContext.get()).map(tc => tc.taskAttemptId())
+  val taskId: Option[Long] = Option(TaskContext.get()).map(tc => tc.taskAttemptId())
 
   /**
    * Be very careful that you set this before it is added into the Store, or that
    * the store knows to update the priority internally after this is set.
    */
-  var taskPriority: Long = taskId.map(TaskPriority.getTaskPriority).getOrElse(Long.MaxValue)
+  var taskPriority: Long =
+    Option(TaskContext.get()).map(StreamingStageGroupPriority.get).getOrElse(Long.MaxValue)
 }
 
 trait SpillableHandle extends StoreHandle with Logging {

@@ -21,13 +21,13 @@ package org.apache.spark.sql.rapids.shims
 
 import java.nio.file.Files
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, RapidsConf}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, StrategyRules, StreamingStageGroupPriority}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.{ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, StrategyRules}
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxPacket}
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, J
 import org.apache.spark.sql.execution.{ExpandExec, FilterExec, PlanLater, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
-import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec}
+import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
@@ -49,6 +49,15 @@ import org.apache.spark.util.Utils
 class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper {
 
   private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
+
+  test("streaming stage group admission checks both memory pools at the exact boundary") {
+    val budget = StreamingStageGroupBudget(700, 300, 100, 1)
+    assert(budget.fits(2, 1, 0, 100))
+    assert(!budget.copy(device = 699).fits(2, 1, 0, 100))
+    assert(!budget.copy(host = 299).fits(2, 1, 0, 100))
+    assert(!budget.fits(2, 1, 0, 100, observedDevice = 201))
+    assert(!budget.fits(2, 1, 0, 100, observedHost = 101))
+  }
 
   test("Scalar aggregate products retain output IDs and leave conditional joins intact") {
     import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, GetStructField,
@@ -2505,7 +2514,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("RapidsUcxStreamingCommunicator remote loopback, host spill overflow, and chained multi-join parity") {
+  test("RapidsUcxStreamingCommunicator remote loopback, host spill overflow, " +
+      "and chained multi-join parity") {
     val parquetDir = Files.createTempDirectory("ucx-rtm-multijoin")
     try {
       // Use `local[16]` with 4 partitions (`3 * 4 = 12 < 16`) so 3 chained consumer stages
@@ -2525,8 +2535,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       withCustomSession(conf) { spark =>
         import spark.implicits._
 
-        // 1. Direct loopback test of RapidsUcxStreamingCommunicator + RapidsUcxOutputQueue host spill +
-        //    RapidsUcxExchangeQueue backpressure pause/resume across two bridge endpoints.
+        // 1. Test host spill and credit pause/resume across two bridge endpoints.
         val rConf = new RapidsConf(spark.sparkContext.conf)
         val shuffleId = 990001
         val outQ = com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager.getOrCreate(
@@ -2556,6 +2565,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                       withResource(ai.rapids.cudf.ColumnVector.fromStrings(strs: _*)) { c1 =>
                         withResource(new ai.rapids.cudf.Table(c0, c1)) { tbl =>
                           withResource(tbl.contiguousSplit()) { splits =>
+                            if (batchIdx == 0) {
+                              withResource(RapidsUcxPacket.fromContiguousTable(splits.head)) { p =>
+                                val loss = intercept[PipelinedGroupLostException] {
+                                  outQ.enqueueBatch(Array(0), Array(p), isSingleUse = true,
+                                    hostBudget = 0L)
+                                }
+                                assert(loss.shuffleId == shuffleId)
+                              }
+                            }
                             val pkt = com.nvidia.spark.rapids.shuffle.RapidsUcxPacket
                               .fromContiguousTable(splits.head)
                             outQ.enqueueBatch(Array(0), Array(pkt), isSingleUse = true)
@@ -2650,6 +2668,58 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collectPipelinedExchanges(multiDf.queryExecution.executedPlan).size >= 3,
           s"Expected chained pipelined exchanges in multi-join:\n" +
             multiDf.queryExecution.executedPlan)
+        val streams = collectPipelinedExchanges(multiDf.queryExecution.executedPlan)
+        assert(streams.flatMap(_.streamingStageGroup.map(_.upstreamDepth)).max >= 2)
+        val hostLimit = RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key
+        val previous = spark.conf.getOption(hostLimit)
+        try {
+          spark.conf.set(hostLimit, "32k")
+          val bounded = runMultiJoin()
+          assert(bounded.collect().sameElements(expMulti))
+          assert(collectPipelinedExchanges(bounded.queryExecution.executedPlan).isEmpty)
+        } finally {
+          previous.fold(spark.conf.unset(hostLimit))(spark.conf.set(hostLimit, _))
+        }
+        val leaf = streams.find(g => g.streamingStageGroup.exists(_.leafBatchBytes > 0)).get
+        def isolated() = {
+          val copy = leaf.copy()(leaf.outputPartitioning)
+          StreamingStageGroupPlanning.annotate(copy)
+          copy
+        }
+        val sibling = isolated()
+        val failed = isolated()
+        val manager = SparkEnv.get.pipelinedShuffleManager
+        val siblingId = sibling.shuffleId
+        val failedId = failed.shuffleId
+        try {
+          assert(manager.holdsShuffle(siblingId) && manager.holdsShuffle(failedId))
+          val counts = StreamingStageGroupRecovery.run(failed) { p =>
+            val g = p.asInstanceOf[GpuShuffleExchangeExec]
+            if (g.pipelined) {
+              g.executeColumnar().mapPartitions[Int] { _ =>
+                val tc = TaskContext.get()
+                assert(tc.getLocalProperty(StreamingStageGroupPriority.StageCount) == "2")
+                throw new PipelinedGroupLostException(failedId, "lost peer")
+              }.collect()
+              fail("Lost group returned a result")
+            }
+            assert(!manager.holdsShuffle(failedId) && manager.holdsShuffle(siblingId))
+            assert(g.shuffleId != failedId)
+            g.executeColumnar().mapPartitions { batches =>
+              val tc = TaskContext.get()
+              assert(tc.getLocalProperty(StreamingStageGroupPriority.StageCount) == null)
+              batches.map(b => withResource(b)(_.numRows()))
+            }.collect()
+          }
+          assert(counts.sum > 0)
+          val unrelated = new IllegalArgumentException("not a group loss")
+          assert(intercept[IllegalArgumentException] {
+            StreamingStageGroupRecovery.run(sibling)(_ => throw unrelated)
+          } eq unrelated)
+        } finally {
+          manager.unregisterShuffle(siblingId)
+          manager.unregisterShuffle(failedId)
+        }
       }
     } finally {
       Utils.deleteRecursively(parquetDir.toFile)
