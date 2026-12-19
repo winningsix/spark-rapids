@@ -167,6 +167,10 @@ case class GpuParquetScan(
 }
 
 object GpuParquetScan {
+  def canShareReaderConf(conf: RapidsConf, hadoop: Configuration): Boolean =
+    RapidsConf.isHadoopFileIO(conf.get(RapidsConf.FILE_IO_IMPL)) &&
+      !GpuParquetFileFilterHandler.isDecryptionConfigured(hadoop)
+
   private[parquet] final val EOF_PREFIX = "Reached the end of stream with "
   private[parquet] final val EOF_SUFFIX = " bytes left to read"
   private[parquet] final val DEPRECATED_HONORED_SUFFIX =

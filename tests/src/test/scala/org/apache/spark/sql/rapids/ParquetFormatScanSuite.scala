@@ -45,6 +45,31 @@ import org.apache.spark.util.Utils
  * A lot of this testing code is based off of similar Spark tests.
  */
 class ParquetFormatScanSuite extends SparkQueryCompareTestSuite with Eventually {
+  test("reuse identical scan broadcasts within a session and preserve live readers") {
+    withCpuSparkSession { spark =>
+      def read(session: SparkSession, value: String) = {
+        val settings = new Configuration(false)
+        settings.set("scan.option", value)
+        GpuFileSourceScanExec.readerBroadcast(session, settings)
+      }
+      try {
+        val first = read(spark, "original")
+        assert(read(spark, "original") eq first)
+        assert(read(spark, "changed").id != first.id)
+        assert(read(spark.newSession(), "original").id != first.id)
+        val second = read(spark, "original")
+        second.destroy()
+        assert(read(spark, "original").id != second.id)
+        val retained = read(spark, "original")
+        GpuFileSourceScanExec.clearReaderConfs()
+        assert(read(spark, "original").id != retained.id)
+        assert(retained.value.value.get("scan.option") == "original")
+      } finally {
+        GpuFileSourceScanExec.clearReaderConfs()
+      }
+    }
+  }
+
   implicit class RecordConsumerDSL(consumer: RecordConsumer) {
     def message(f: => Unit): Unit = {
       consumer.startMessage()

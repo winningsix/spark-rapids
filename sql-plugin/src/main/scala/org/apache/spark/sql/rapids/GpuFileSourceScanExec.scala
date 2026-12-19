@@ -16,18 +16,25 @@
 
 package org.apache.spark.sql.rapids
 
+import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.collection.mutable.HashMap
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.filecache.FileCacheLocalityManager
+import com.nvidia.spark.rapids.parquet.GpuParquetScan
 import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitObservingReaderFactory,
   SplitTotals}
 import com.nvidia.spark.rapids.shims.{GpuDataSourceRDD, PartitionedFileUtilsShim, SparkShimImpl, StaticPartitionShims}
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.hadoop.io.DataOutputBuffer
 
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.{InputFileBlockHolder, RDD}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, BoundReference, DynamicPruningExpression, Expression, Literal, PlanExpression, Predicate, SortOrder}
@@ -716,8 +723,15 @@ case class GpuFileSourceScanExec(
     if (prefetchEagerly) {
       hadoopConf.setBoolean("rapids.sql.scan.prefetch", prefetchEagerly)
     }
-    val broadcastedHadoopConf =
-      relation.sparkSession.sparkContext.broadcast(new SerializableConfiguration(hadoopConf))
+    val session = relation.sparkSession
+    val broadcastedHadoopConf = if (gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+        !session.sparkContext.isLocal && relation.location.rootPaths.forall(
+          _.toUri.getScheme == "file") &&
+        GpuParquetScan.canShareReaderConf(rapidsConf, hadoopConf)) {
+      GpuFileSourceScanExec.readerBroadcast(session, hadoopConf)
+    } else {
+      session.sparkContext.broadcast(new SerializableConfiguration(hadoopConf))
+    }
     gpuFormat.createMultiFileReaderFactory(
       broadcastedHadoopConf,
       pushedDownFilters.toArray,
@@ -747,6 +761,47 @@ case class GpuFileSourceScanExec(
 }
 
 object GpuFileSourceScanExec {
+  // Many scans ship identical Hadoop settings. Compare the complete Writable payload,
+  // including per-relation options, before reusing a Spark-owned broadcast. Eviction
+  // drops only our reference since running tasks may still need the handle.
+  private val MaxReaderConfs = 16
+  private val MaxReaderConfBytes = 512 * 1024
+  private val readerConfs = new java.util.LinkedHashMap[ByteBuffer,
+    Broadcast[SerializableConfiguration]](MaxReaderConfs, 0.75f, true)
+  private var owner = new WeakReference[SparkSession](null)
+
+  def clearReaderConfs(): Unit = readerConfs.synchronized {
+    readerConfs.clear()
+    owner.clear()
+  }
+
+  private[rapids] def readerBroadcast(
+      session: SparkSession,
+      hadoop: Configuration): Broadcast[SerializableConfiguration] = {
+    def publish() = session.sparkContext.broadcast(new SerializableConfiguration(hadoop))
+    val bytes = new DataOutputBuffer()
+    hadoop.write(bytes)
+    if (bytes.getLength > MaxReaderConfBytes) {
+      publish()
+    } else {
+      val key = ByteBuffer.wrap(bytes.getData, 0, bytes.getLength)
+      readerConfs.synchronized {
+        if (owner.get() ne session) {
+          readerConfs.clear()
+          owner = new WeakReference(session)
+        }
+        Option(readerConfs.get(key)).filter(_.isValid).getOrElse {
+          val handle = publish()
+          readerConfs.put(key, handle)
+          if (readerConfs.size() > MaxReaderConfs) {
+            readerConfs.remove(readerConfs.keySet().iterator().next())
+          }
+          handle
+        }
+      }
+    }
+  }
+
   private[sql] val singleTaskBroadcast =
     org.apache.spark.sql.catalyst.trees.TreeNodeTag[Unit]("rapids.singleTaskBroadcast")
 
