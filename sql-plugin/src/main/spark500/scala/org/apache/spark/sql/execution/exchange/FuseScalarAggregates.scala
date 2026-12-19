@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.{BooleanType, IntegralType}
 
-/** Share one scan and one global aggregation across differently filtered scalar branches. */
+/** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
   private case class Input(base: LogicalPlan, predicate: Expression)
 
@@ -111,7 +111,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall(supported)
 
-  private def merge(branches: Seq[LogicalPlan]): Option[Aggregate] = {
+  private def merge(
+      branches: Seq[LogicalPlan],
+      keys: Seq[Attribute] = Nil): Option[Aggregate] = {
     val aggs = branches.collect { case a: Aggregate if eligible(a) => a }
     if (aggs.length < 2 || aggs.length != branches.length) {
       None
@@ -157,12 +159,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           Alias(pred, s"_branch_filter_$i")()
         }
         val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
-        val measures = AttributeSet(aligned.flatMap { case (_, col) =>
+        val requiredInputs = AttributeSet(keys ++ aligned.flatMap { case (_, col) =>
           col.collect { case ae: AggregateExpression => ae.aggregateFunction.references }.flatten
         })
         // Compute dimension-only masks before the join replicates each matching row.
         val maskInputs = AttributeSet(masks.flatMap(_.references))
-        val values = base.output.filter(measures.contains)
+        val values = base.output.filter(requiredInputs.contains)
         val projected = filtered match {
           case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.right.outputSet) &&
               j.right.stats.sizeInBytes < j.left.stats.sizeInBytes =>
@@ -179,7 +181,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
           }.asInstanceOf[NamedExpression]
         }
-        Some(Aggregate(Nil, outputs, projected))
+        Some(Aggregate(keys, keys ++ outputs, projected))
       }
     }
   }
@@ -250,10 +252,60 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // For grouped summaries, a branch contributes a row only if its WHERE
+  // predicate matched some input in that group. A null measure (or even a zero
+  // count after a measure-specific FILTER) cannot establish absence.
+  private def mergeGrouped(union: Union, maxMeasures: Int): Option[LogicalPlan] = {
+    case class Branch(keys: Seq[Attribute], ordinals: Seq[Int], measures: Aggregate)
+
+    def branch(plan: LogicalPlan): Option[Branch] = plan match {
+      case a: Aggregate if a.groupingExpressions.nonEmpty && a.hint.isEmpty =>
+        val keys = a.groupingExpressions.collect {
+          case k: Attribute if k.dataType.isInstanceOf[IntegralType] => k
+        }
+        val cols = a.aggregateExpressions.drop(keys.size)
+        if (keys.size == a.groupingExpressions.size && keys.distinct.size == keys.size &&
+            a.aggregateExpressions.take(keys.size) == keys && cols.nonEmpty && cols.forall {
+              case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
+              case _ => false
+            }) {
+          input(a.child).collect { case Input(scan: LogicalRelation, _) =>
+            val ordinals = keys.map(k => scan.output.indexWhere(_.semanticEquals(k)))
+            val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
+            Branch(keys, ordinals, a.copy(groupingExpressions = Nil,
+              aggregateExpressions = cols :+ count))
+          }
+        } else None
+      case _ => None
+    }
+
+    val branches = union.children.flatMap(branch)
+    branches.headOption.flatMap { first =>
+      val width = first.measures.output.size
+      if (branches.size != union.children.size || branches.size > maxMeasures / width ||
+          first.ordinals.contains(-1) || !branches.forall(_.ordinals == first.ordinals)) {
+        None
+      } else {
+        merge(branches.map(_.measures), first.keys).map { merged =>
+          // Give Expand fresh inputs even when a key also names a union output.
+          val agg = merged.copy(aggregateExpressions = merged.aggregateExpressions.map {
+            case k: Attribute => Alias(k, k.name)()
+            case measure => measure.newInstance()
+          })
+          val (keys, measures) = agg.output.splitAt(first.keys.size)
+          val rows = measures.grouped(width).map(keys ++ _).toSeq
+          val count = measures.last.newInstance()
+          val expanded = Expand(rows, union.output :+ count, agg)
+          Project(union.output, Filter(GreaterThan(count, Literal(0L)), expanded))
+        }
+      }
+    }
+  }
+
   // Each global aggregate produces exactly one row, even for an empty selection.
   // Expand only the final row so overlapping predicates and repeated branches
   // preserve UNION ALL multiplicity without replicating the scan input.
-  private def mergeUnion(union: Union): Option[Expand] = {
+  private def mergeUnion(union: Union): Option[LogicalPlan] = {
     def simpleBranch(plan: LogicalPlan): Boolean = plan match {
       case a: Aggregate => a.aggregateExpressions.forall {
         case Alias(ae: AggregateExpression, _) => !ae.isDistinct
@@ -266,7 +318,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // number of live masks and aggregate buffers for very wide unions.
     val maxMeasures = 32
     val width = union.output.size
-    if (width > 0 && union.children.size <= maxMeasures / width &&
+    if (union.children.size >= 2 && union.children.size <= maxMeasures / 2 &&
+        union.children.headOption.exists {
+          case a: Aggregate => a.groupingExpressions.nonEmpty
+          case _ => false
+        }) {
+      mergeGrouped(union, maxMeasures)
+    } else if (width > 0 && union.children.size <= maxMeasures / width &&
         union.children.forall(simpleBranch)) {
       merge(union.children).map { merged =>
         // Keep the union's output IDs and nullability separate from its input.

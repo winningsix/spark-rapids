@@ -66,6 +66,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val empty = """SELECT count(*) n, min(v) s FROM fact WHERE k < 0 UNION ALL
         |SELECT count(*), max(k) FROM fact WHERE k > 200""".stripMargin
       check(empty)
+      // Missing groups must disappear, while null keys and groups with only
+      // null measures survive. Order the multiset because group order is arbitrary.
+      val grouped = "SELECT v, count(v) n, sum(k) s FROM fact WHERE k < 12 GROUP BY v"
+      check(s"""$grouped UNION ALL
+        |SELECT v, count(*) FILTER (WHERE k > 50), sum(k) FILTER (WHERE k > 50)
+        |FROM fact WHERE k < 3 GROUP BY v UNION ALL $grouped UNION ALL
+        |SELECT v, count(*), sum(k) FROM fact WHERE k > 100 GROUP BY v
+        |ORDER BY v, n, s""".stripMargin)
+      check("""SELECT v, k, max(k) FROM fact WHERE k < 12 GROUP BY v, k UNION ALL
+        |SELECT v, k, min(k) FROM fact WHERE k > 5 GROUP BY v, k ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT v, count(*) FROM fact GROUP BY v UNION ALL
+        |SELECT k, count(*) FROM fact GROUP BY k ORDER BY 1, 2""".stripMargin, scans = 2)
+      check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
+        |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
       // Seventeen pairs of measures exceed the 32-measure fusion limit.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
       val widePlan = spark.sql(wide).queryExecution.optimizedPlan
