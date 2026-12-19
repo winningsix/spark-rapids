@@ -1465,6 +1465,42 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Disjoint union scans preserve duplicate rows and require matching keys and outputs") {
+    val dir = Files.createTempDirectory(tmpRoot, "disjoint-scans")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.sql("SELECT * FROM VALUES (1,2), (1,2), (2,1), (3,NULL), (NULL,2) AS t(k,v)")
+          .write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        val first = "SELECT v FROM facts WHERE k = 1"
+        val second = "SELECT v FROM facts WHERE k = 2"
+        val cases = Seq(
+          (Seq(first, second, "SELECT v FROM facts WHERE k = 3"), 1),
+          (Seq(first, second, first), 3),
+          (Seq(first, "SELECT v FROM facts WHERE v = 2"), 2),
+          (Seq(first, "SELECT k FROM facts WHERE k = 2"), 2),
+          (Seq(first, "SELECT v FROM facts WHERE k >= 1"), 2),
+          (Seq(first, "SELECT v FROM facts WHERE k = 2 AND v > 1"), 2))
+        cases.foreach { case (branches, scans) =>
+          def query = spark.sql(branches.mkString(" UNION ALL "))
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val cpu = query
+          val expected = cpu.collect().toList.sortBy(_.toString)
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val gpu = query
+          assert(gpu.schema == cpu.schema)
+          assert(gpu.collect().toList.sortBy(_.toString) == expected)
+          val plan = gpu.queryExecution.executedPlan
+          assert(collect(plan) { case f: GpuFileSourceScanExec => f }.size == scans, plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Unmatched rows use an anti join only for a required right equality key") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.plans.LeftAnti

@@ -1823,6 +1823,63 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // An equality on each of several distinct integral values selects disjoint bags of
+  // rows. Read the common columns once, preserving duplicates within each bag.
+  private def mergeDisjointScans(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.In
+    import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
+
+    case class Branch(project: Project, scan: LogicalRelation, key: Attribute, value: Literal) {
+      // Filters can retain a table qualifier that the relation output lacks.
+      def keyOrdinal: Int = scan.output.indexWhere(_.exprId == key.exprId)
+    }
+
+    def equality(condition: Expression): Option[(Attribute, Literal)] = condition match {
+      case EqualTo(k: Attribute, v: Literal) => Some(k -> v)
+      case EqualTo(v: Literal, k: Attribute) => Some(k -> v)
+      case And(IsNotNull(k: Attribute), eq: EqualTo) =>
+        equality(eq).filter(_._1.semanticEquals(k))
+      case _ => None
+    }
+
+    def branch(child: LogicalPlan): Option[Branch] = child match {
+      case p @ Project(cols, Filter(cond, scan: LogicalRelation))
+          if cols.forall(_.isInstanceOf[Attribute]) =>
+        scan.relation match {
+          case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat] =>
+            equality(cond).collect {
+              case (k, v) if v.value != null && k.dataType == v.dataType &&
+                  (k.dataType == IntegerType || k.dataType == LongType) =>
+                Branch(p.copy(child = scan), scan, k, v)
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+
+    plan.transformUpWithPruning(_.containsPattern(UNION)) {
+      case u: Union if !u.byName && u.children.size > 1 =>
+        val branches = u.children.flatMap(branch)
+        val values = branches.map(_.value)
+        if (branches.size == u.children.size && values.distinct.size == values.size) {
+          val first = branches.head
+          val ordinal = first.keyOrdinal
+          // Require the very same file listing and reader options. Attribute IDs can
+          // differ between references, so compare the key and projections by position.
+          if (ordinal >= 0 && branches.tail.forall { b =>
+              (b.scan.relation eq first.scan.relation) &&
+                b.keyOrdinal == ordinal && b.project.sameResult(first.project)
+            }) {
+            first.project.copy(child = Filter(In(first.key, values), first.scan))
+          } else {
+            u
+          }
+        } else {
+          u
+        }
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1845,7 +1902,8 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val merged = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(constrained)))
+        val shared = mergeDisjointScans(constrained)
+        val merged = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
