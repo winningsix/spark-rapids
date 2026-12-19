@@ -910,6 +910,9 @@ case class GpuProjectExec(
       enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
       enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
     val nativePlan = GpuSubstraitPlan.prepare(projectList, child.output, conf, filter = false)
+    val referencesOnly = RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(conf) &&
+      boundProjectList.exprTiers.size == 1 &&
+      boundProjectList.exprTiers.head.forall(_.isInstanceOf[GpuBoundReference])
     val localEnablePreSplit = enablePreSplit
 
     val rdd = child.executeColumnar()
@@ -927,10 +930,20 @@ case class GpuProjectExec(
       } else {
         iter
       }
-      // The streaming entry owns `sb` and may emit multiple pieces per input
-      // only when this project is allowed to change batch boundaries.
-      // Wrap next() so lazy projection work is counted in the project metric.
-      maybeSplitIter.flatMap { split =>
+      def recordOutput(batch: ColumnarBatch): ColumnarBatch = {
+        numOutputBatches += 1
+        numOutputRows += batch.numRows()
+        batch
+      }
+      // Bound references only retain existing columns. Keep pre-splitting, but avoid
+      // registering a spillable and retry callbacks when there is no GPU allocation.
+      if (referencesOnly) {
+        maybeSplitIter.map { split =>
+          recordOutput(NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+            withResource(split)(projection.project)
+          })
+        }
+      } else maybeSplitIter.flatMap { split =>
         val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
           val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           projection.projectAndCloseStreamingWithSplitRetry(
@@ -942,9 +955,7 @@ case class GpuProjectExec(
             val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
               pieces.next()
             }
-            numOutputBatches += 1
-            numOutputRows += ret.numRows()
-            ret
+            recordOutput(ret)
           }
         }
       }

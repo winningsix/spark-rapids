@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.math.BigInteger
 
-import ai.rapids.cudf.ColumnVector
+import ai.rapids.cudf.{ColumnVector, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.{ExceptionWithRowIndex, NativeSubstraitExpr}
 import org.scalatest.funsuite.AnyFunSuite
@@ -149,6 +149,55 @@ class GpuSubstraitExpressionSuite extends AnyFunSuite {
             assert(result.getRowCount == 2)
             withResource(result.getColumn(0).copyToHost()) { out =>
               assert(out.getInt(0) == 3 && out.getInt(1) == 4)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("single nullable join key compacts sliced payloads across mask words") {
+    val second = GpuBoundReference(1, LongType, nullable = false)(
+      NamedExpression.newExprId, "second")
+    val pred = GpuAnd(GpuIsNotNull(int), GpuIsNotNull(second))
+    val indices = 0 until 549
+    val keys = indices.map(i => if (i % 7 == 0) null else Int.box(i))
+    val values = indices.map(i => if (i % 3 == 0) null else Long.box(i.toLong << 34))
+    def verify(result: Table, expected: Seq[Int]): Unit = {
+      assert(result.getRowCount == expected.size)
+      assert(result.getColumn(0).getNullCount == 0)
+      assert(result.getColumn(2).getNullCount == expected.count(i => values(i) == null))
+      withResource(result.getColumn(0).copyToHost()) { out =>
+        expected.indices.foreach(i => assert(out.getInt(i) == expected(i)))
+      }
+      withResource(result.getColumn(1).copyToHost()) { out =>
+        expected.indices.foreach(i => assert(out.getLong(i) == expected(i)))
+      }
+      withResource(result.getColumn(2).copyToHost()) { out =>
+        expected.indices.foreach { i =>
+          val x = values(expected(i))
+          if (x == null) assert(out.isNull(i)) else assert(out.getLong(i) == x)
+        }
+      }
+    }
+
+    val input = new Table.TestBuilder().column(keys: _*)
+      .column(indices.map(i => Long.box(i)): _*).column(values: _*)
+    withResource(compile(Seq(IntegerType, LongType, LongType), pred)) { plan =>
+      withResource(input.build()) { table =>
+        // Exercise both the unaligned cuDF fallback and the word-aligned scan.
+        for (offset <- Seq(1, 32)) {
+          val expected = indices.drop(offset).filter(i => keys(i) != null)
+          withResource(table.getColumn(0).splitAsViews(offset)) { k =>
+            withResource(table.getColumn(1).splitAsViews(offset)) { d =>
+              withResource(table.getColumn(2).splitAsViews(offset)) { v =>
+                withResource(plan.filter(k(1), d(1), v(1)))(verify(_, expected))
+                // Without a nullable payload there is no null count to publish.
+                withResource(plan.filter(k(1), d(1), d(1))) { result =>
+                  assert(result.getRowCount == expected.size)
+                  assert(result.getColumn(2).getNullCount == 0)
+                }
+              }
             }
           }
         }
