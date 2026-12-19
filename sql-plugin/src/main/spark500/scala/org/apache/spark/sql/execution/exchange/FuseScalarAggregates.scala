@@ -510,15 +510,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
     branches.headOption.flatMap { first =>
       val offsets = branches.scanLeft(0)(_ + _.measures.output.size)
-      if (branches.size != union.children.size || offsets.last > maxMeasures ||
+      if (branches.size != union.children.size ||
           !labels.forall(_.keySet == labels.head.keySet) ||
           branches.exists(_.ordinals.contains(-1))) {
         None
-      } else if (!branches.forall(_.ordinals == first.ordinals)) {
-        // Different grouping keys need separate aggregates. Keep adjacent branches
-        // together so each run can share its scan without reordering the union.
+      } else if (offsets.last > maxMeasures || branches.size > maxMeasures / 2 ||
+          !branches.forall(_.ordinals == first.ordinals)) {
+        // Bound each shared aggregate independently. Count the presence measures
+        // too, and keep the branch limit even for key-only projections.
+        var start = 0
         val starts = branches.indices.filter { i =>
-          i == 0 || branches(i).ordinals != branches(i - 1).ordinals
+          val split = branches(i).ordinals != branches(start).ordinals ||
+            i - start >= maxMeasures / 2 || offsets(i + 1) - offsets(start) > maxMeasures
+          if (split) {
+            start = i
+          }
+          i == start
         }
         val children = starts.zip(starts.tail :+ branches.size).flatMap { case (from, until) =>
           val run = union.children.slice(from, until)
@@ -571,7 +578,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
 
     val width = union.output.size
-    if (union.children.size >= 2 && union.children.size <= maxMeasures / 2 &&
+    if (union.children.size >= 2 &&
         union.children.headOption.exists {
           case a: Aggregate => a.groupingExpressions.nonEmpty
           case Filter(_, a: Aggregate) => a.groupingExpressions.nonEmpty

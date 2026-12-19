@@ -109,6 +109,11 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // duplicate branches, including their null groups and HAVING filters.
       val byKey = "SELECT k, count(v) n FROM fact WHERE k < 10 GROUP BY k"
       val byValue = "SELECT v, count(*) n FROM fact GROUP BY v HAVING n > 1"
+      // Three measures including presence fit ten branches per aggregate.
+      // Check the buffer limit independently of the branch limit.
+      check(Seq.fill(12)(grouped).mkString(" UNION ALL ") + " ORDER BY v, n, s", scans = 2)
+      val wideGroups = Seq.fill(33)(byValue) ++ Seq(byKey, byKey)
+      check(wideGroups.mkString(" UNION ALL ") + " ORDER BY 1, 2", scans = 4)
       check(s"""$byValue UNION ALL $byValue UNION ALL $byKey UNION ALL
         |SELECT k, count(*) FROM fact WHERE k > 6 GROUP BY k UNION ALL $byValue
         |ORDER BY 1, 2""".stripMargin, scans = 3)
