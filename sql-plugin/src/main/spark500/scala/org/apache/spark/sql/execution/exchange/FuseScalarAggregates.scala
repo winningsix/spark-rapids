@@ -23,7 +23,7 @@ package org.apache.spark.sql.execution.exchange
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
@@ -297,16 +297,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // number of live masks and aggregate buffers for wide unions and joins.
   private val maxMeasures = 32
 
-  // Each grouping column must match across every join. GROUP BY treats nulls
-  // as equal, but any ordinary equality in the tree excludes that null key.
+  // GROUP BY treats nulls as equal. Ordinary equality rejects a null key
+  // globally for inner joins, but only for the affected side of a left join.
   private def mergeJoined(root: Join): Option[LogicalPlan] = {
-    case class Joined(branches: Seq[Branch], rejectNulls: Set[Int])
+    case class Joined(
+        branches: Seq[Branch],
+        rejectNulls: Set[Int],
+        optional: Seq[Set[Int]] = Nil)
 
     def positions(branches: Seq[Branch]): AttributeMap[Int] =
       AttributeMap(branches.flatMap(b => b.keys.zip(b.ordinals)))
 
     def combine(condition: Expression, ls: Joined, rs: Joined): Option[Joined] = {
-      val left = positions(ls.branches)
+      // An optional key may already be null-extended. Only match later
+      // summaries directly against the preserved branch.
+      val left = positions(if (root.joinType == LeftOuter) ls.branches.take(1) else ls.branches)
       val right = positions(rs.branches)
       val expected = ls.branches.head.ordinals.toSet
       def ordinal(x: Attribute, y: Attribute): Option[Int] =
@@ -322,7 +327,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if (matched.size == terms.size && matched.map(_._1).toSet == expected &&
           rs.branches.head.ordinals.toSet == expected) {
         val required = matched.collect { case (index, true) => index }
-        Some(Joined(ls.branches ++ rs.branches, ls.rejectNulls ++ rs.rejectNulls ++ required))
+        if (root.joinType == LeftOuter) {
+          Some(Joined(ls.branches ++ rs.branches, Set.empty, ls.optional :+ required.toSet))
+        } else {
+          Some(Joined(ls.branches ++ rs.branches, ls.rejectNulls ++ rs.rejectNulls ++ required))
+        }
       } else None
     }
 
@@ -332,8 +341,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
       // Join reordering can put another group of summaries on either side.
-      case Join(left, right, Inner, Some(condition), JoinHint.NONE)
-          if budget >= 2 * minWidth =>
+      case Join(left, right, kind, Some(condition), JoinHint.NONE)
+          if kind == root.joinType && budget >= 2 * minWidth &&
+            (kind == Inner || right.isInstanceOf[Aggregate]) =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.branches.map(_.measures.output.size).sum)
@@ -345,22 +355,44 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => None
     }
 
-    collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls) =>
+    collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls, optional) =>
       val keys = joined.head.keys
-      merge(joined.map(_.measures), keys).map { agg =>
-        val present = joined.map { b =>
-          GreaterThan(b.measures.output.last, Literal(0L))
+      val byOrdinal = joined.head.ordinals.zip(keys).toMap
+      def present(b: Branch, required: Set[Int]): Expression = {
+        val matched = GreaterThan(b.measures.output.last, Literal(0L))
+        joined.head.ordinals.filter(required).foldLeft[Expression](matched) {
+          case (cond, index) => And(cond, IsNotNull(byOrdinal(index)))
         }
-        val nonNull = keys.zip(joined.head.ordinals).collect {
-          case (key, index) if rejectNulls(index) => IsNotNull(key)
+      }
+      // Optional measures need fresh IDs below the null-extending projection.
+      // Even COUNT must return null for an absent group and zero for a present
+      // group with no rows satisfying its aggregate FILTER.
+      val sides = joined.tail.zip(optional).map { case (b, required) =>
+        val measures = b.measures.aggregateExpressions
+        val fresh = measures.init.map(_.newInstance())
+        val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
+        val matched = present(b, required)
+        val cols = (b.keys ++ b.measures.output.init).zip(values).map { case (attr, value) =>
+          attr -> If(matched, value, Literal.create(null, value.dataType))
         }
-        val keep = (nonNull ++ present).reduceLeft[Expression](And)
+        (b.measures.copy(aggregateExpressions = fresh :+ measures.last), cols)
+      }
+      val inputs = if (sides.isEmpty) joined.map(_.measures)
+        else joined.head.measures +: sides.map(_._1)
+      merge(inputs, keys).map { agg =>
+        val keep = if (sides.isEmpty) {
+          joined.tail.foldLeft(present(joined.head, rejectNulls)) { (cond, b) =>
+            And(cond, present(b, Set.empty))
+          }
+        } else present(joined.head, Set.empty)
         // Restore the original key IDs for projections and joins above us.
-        val byOrdinal = joined.head.ordinals.zip(keys).toMap
-        val otherKeys = positions(joined.tail)
+        val replacements = if (sides.isEmpty) {
+          positions(joined.tail).iterator.map { case (k, index) => k -> byOrdinal(index) }.toSeq
+        } else sides.flatMap(_._2)
+        val values = AttributeMap[Expression](replacements)
         val cols = root.output.map {
-          case k if otherKeys.contains(k) =>
-            Alias(byOrdinal(otherKeys(k)), k.name)(k.exprId, k.qualifier, Some(k.metadata))
+          case k if values.contains(k) =>
+            Alias(values(k), k.name)(k.exprId, k.qualifier, Some(k.metadata))
           case attr => attr
         }
         Project(cols, Filter(keep, agg))
@@ -427,7 +459,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
-    case j @ Join(_, _, Inner, Some(_: EqualTo | _: EqualNullSafe | _: And), JoinHint.NONE)
+    case j @ Join(_, _, Inner | LeftOuter, Some(_: EqualTo | _: EqualNullSafe | _: And),
+        JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
       mergeJoined(j).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>

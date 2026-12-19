@@ -96,7 +96,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM $left JOIN $right ON l.v <=> r.v
         |JOIN (SELECT v, max(k) m FROM fact WHERE v IS NOT NULL GROUP BY v) t
         |ON t.v <=> l.v ORDER BY l.v""".stripMargin)
-      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v", scans = 2)
+      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v")
+      // Missing groups null-extend even a non-nullable count. A matched
+      // group with an empty measure filter still has count zero.
+      val counted = """(SELECT v, count(*) FILTER (WHERE k < 0) c
+        |FROM fact WHERE k < 4 GROUP BY v) t""".stripMargin
+      check(s"""SELECT * FROM $left LEFT JOIN $right ON l.v = r.v
+        |LEFT JOIN $counted ON t.v <=> l.v ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN $right ON l.v <=> r.v
+        |LEFT JOIN $counted ON t.v = l.v ORDER BY l.v""".stripMargin)
+      // A reference to the optional side cannot be replaced by a reference
+      // to the preserved key when the previous join missed.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v <=> t.v ORDER BY l.v""".stripMargin, scans = 2)
+      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v AND l.n > r.s ORDER BY l.v",
+        scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
         |ON l.v = r.k ORDER BY l.v""".stripMargin, scans = 2)
       // Join all components, including a nullable one. The keys are in
@@ -105,6 +119,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val reversed = """(SELECT v, k, sum(k) FILTER (WHERE k > 50) s
         |FROM fact WHERE k >= 5 GROUP BY v, k) r""".stripMargin
       val pairs = s"SELECT * FROM $byPair JOIN $reversed ON "
+      check(s"""SELECT * FROM $byPair LEFT JOIN $reversed
+        |ON l.k = r.k AND r.v <=> l.v ORDER BY l.k""".stripMargin)
+      check(s"SELECT * FROM $byPair LEFT JOIN $reversed ON l.v = r.v ORDER BY l.k, r.k",
+        scans = 2)
       check(pairs + "l.k = r.k AND r.v = l.v ORDER BY l.k")
       check(pairs + """r.v = l.v AND l.k = r.k
         |JOIN (SELECT k, v, max(v) m FROM fact WHERE k < 10 GROUP BY k, v) t
