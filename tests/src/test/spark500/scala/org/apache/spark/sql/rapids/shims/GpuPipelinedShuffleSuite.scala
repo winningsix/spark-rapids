@@ -507,8 +507,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
              | GROUP BY k) r ON l.lk = r.rk""".stripMargin)
-        def nested(on: String): DataFrame = spark.sql(
-          s"""SELECT f.k, f.d, l.lk, l.lv, r.rk, r.rv FROM facts f
+        def nested(on: String, columns: String = "f.k, f.d, l.lk, l.lv, r.rk, r.rv"): DataFrame =
+          spark.sql(s"""SELECT $columns FROM facts f
              |JOIN (SELECT k AS lk, sum(v) AS lv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
              | GROUP BY k HAVING sum(v) IS NOT NULL) l ON l.lk = f.k
@@ -517,6 +517,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              | GROUP BY k) r ON $on ORDER BY f.k, f.d""".stripMargin)
         val conditions = Seq("f.k = r.rk", "r.rk = f.k AND (l.lv > r.rv OR r.rv IS NULL)")
         val reference = conditions.map(on => nested(on).collect().toList)
+        val pruned = "r.rv, f.k, l.lv, f.d"
+        val projected = conditions.map(on => nested(on, pruned).collect().toList)
         assert(reference.head.size == 7 && reference.last.size == 6)
         val original = query()
         val expected = original.collect().sortBy(_.getLong(0)).toList
@@ -547,6 +549,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(paired.collect().toList == rows)
           assert(paired.queryExecution.optimizedPlan.toString.contains("_set_mask"))
         }
+        // Column pruning removes the first summary key before the second join.
+        conditions.zip(projected).foreach { case (on, rows) =>
+          val paired = nested(on, pruned)
+          assert(paired.collect().toList == rows)
+          assert(paired.queryExecution.optimizedPlan.toString.contains("_set_mask"))
+          assert(collect(paired.queryExecution.executedPlan) {
+            case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
+          }.size == 1)
+        }
+        assert(!nested("f.d = r.rk", pruned).queryExecution.optimizedPlan.toString
+          .contains("_set_mask"))
         assert(!nested("f.d = r.rk").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         // Same decimal precision and references, but a different measure.
         assert(!query("-v").queryExecution.optimizedPlan.toString.contains("_set_mask"))

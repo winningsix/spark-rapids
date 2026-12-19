@@ -1803,24 +1803,38 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    def nested(input: LogicalPlan, b: Aggregate, cond: Expression): Option[LogicalPlan] =
+      input match {
+        case left @ Join(base, Filter(pred, a: Aggregate), Inner,
+            Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+            if pred.deterministic && !SubqueryExpression.hasSubquery(pred) &&
+              left.outputSet.intersect(b.outputSet).isEmpty =>
+            val merged = pair(a, b, pred) { (l, r) =>
+              eq.references.exists(x => base.outputSet.contains(x) &&
+                connects(eq, x, l) && connects(cond, x, r))
+            }
+            merged.map { sums =>
+              val joined = left.copy(right = sums)
+              if (cond.isInstanceOf[EqualTo]) joined else Filter(cond, joined)
+            }
+        case _ => None
+      }
+
     plan.transformUp {
       case j @ Join(Filter(pred, a: Aggregate), b: Aggregate, Inner,
           Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming &&
             pred.deterministic && !SubqueryExpression.hasSubquery(pred) =>
         pair(a, b, pred)((l, r) => connects(eq, l, r)).getOrElse(j)
-      case j @ Join(left @ Join(base, Filter(pred, a: Aggregate), Inner,
-          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE),
-          b: Aggregate, Inner, Some(cond), JoinHint.NONE) if enabled && !j.isStreaming &&
-            pred.deterministic && !SubqueryExpression.hasSubquery(pred) &&
-            cond.deterministic && !SubqueryExpression.hasSubquery(cond) =>
-        val merged = pair(a, b, pred) { (l, r) =>
-          eq.references.exists(x => base.outputSet.contains(x) &&
-            connects(eq, x, l) && connects(cond, x, r))
+      case j @ Join(input, b: Aggregate, Inner, Some(cond), JoinHint.NONE)
+          if enabled && !j.isStreaming && cond.deterministic &&
+            !SubqueryExpression.hasSubquery(cond) =>
+        input match {
+          // Column pruning often drops the first summary's join key. Restore
+          // the original output order after evaluating all join predicates.
+          case Project(cols, left: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
+            nested(left, b, cond).map(Project(j.output, _)).getOrElse(j)
+          case _ => nested(input, b, cond).getOrElse(j)
         }
-        merged.map { sums =>
-          val joined = left.copy(right = sums)
-          if (cond.isInstanceOf[EqualTo]) joined else Filter(cond, joined)
-        }.getOrElse(j)
     }
   }
 
