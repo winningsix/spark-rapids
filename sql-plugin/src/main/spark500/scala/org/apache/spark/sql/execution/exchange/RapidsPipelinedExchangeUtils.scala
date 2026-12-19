@@ -1776,25 +1776,51 @@ object RapidsPipelinedExchangeUtils {
       Project(sums.output.dropRight(1), Filter(pred, Filter(keep, sums)))
     }
 
+    def pair(a: Aggregate, b: Aggregate, pred: Expression)(
+        connected: (Attribute, Attribute) => Boolean): Option[LogicalPlan] = {
+      for {
+        l <- branch(a)
+        r <- branch(b)
+        if connected(l.key.toAttribute, r.key.toAttribute)
+        if l.fact.sameResult(r.fact) && l.fact.output.size == r.fact.output.size
+        if l.fact.outputSet.size == l.fact.output.size &&
+          r.fact.outputSet.size == r.fact.output.size
+        mapping = r.fact.output.zip(l.fact.output).map { case (x, y) => x.exprId -> y }.toMap
+        if mapping.get(r.group.exprId).exists(_.semanticEquals(l.group)) &&
+          mapping.get(r.probe.exprId).exists(_.semanticEquals(l.probe))
+        if r.sum.transformUp { case x: Attribute => mapping(x.exprId) }.semanticEquals(l.sum)
+        size = l.keys.stats.sizeInBytes + r.keys.stats.sizeInBytes
+        if size <= plan.conf.autoBroadcastJoinThreshold
+      } yield merge(l, r, pred)
+    }
+
+    // In (base JOIN a ON x = a.key) JOIN b ON x = b.key the two group keys
+    // must be equal and non-null. Merge only the summaries, retaining all
+    // duplicates from base and any additional predicates on the second join.
+    def connects(cond: Expression, x: Attribute, key: Attribute): Boolean = cond match {
+      case And(l, r) => connects(l, x, key) || connects(r, x, key)
+      case eq @ EqualTo(_: Attribute, _: Attribute) => eq.references == AttributeSet(Seq(x, key))
+      case _ => false
+    }
+
     plan.transformUp {
       case j @ Join(Filter(pred, a: Aggregate), b: Aggregate, Inner,
           Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming &&
             pred.deterministic && !SubqueryExpression.hasSubquery(pred) =>
-        val merged = for {
-          l <- branch(a)
-          r <- branch(b)
-          if eq.references == AttributeSet(Seq(l.key.toAttribute, r.key.toAttribute))
-          if l.fact.sameResult(r.fact) && l.fact.output.size == r.fact.output.size
-          if l.fact.outputSet.size == l.fact.output.size &&
-            r.fact.outputSet.size == r.fact.output.size
-          mapping = r.fact.output.zip(l.fact.output).map { case (x, y) => x.exprId -> y }.toMap
-          if mapping.get(r.group.exprId).exists(_.semanticEquals(l.group)) &&
-            mapping.get(r.probe.exprId).exists(_.semanticEquals(l.probe))
-          if r.sum.transformUp { case x: Attribute => mapping(x.exprId) }.semanticEquals(l.sum)
-          size = l.keys.stats.sizeInBytes + r.keys.stats.sizeInBytes
-          if size <= j.conf.autoBroadcastJoinThreshold
-        } yield merge(l, r, pred)
-        merged.getOrElse(j)
+        pair(a, b, pred)((l, r) => connects(eq, l, r)).getOrElse(j)
+      case j @ Join(left @ Join(base, Filter(pred, a: Aggregate), Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE),
+          b: Aggregate, Inner, Some(cond), JoinHint.NONE) if enabled && !j.isStreaming &&
+            pred.deterministic && !SubqueryExpression.hasSubquery(pred) &&
+            cond.deterministic && !SubqueryExpression.hasSubquery(cond) =>
+        val merged = pair(a, b, pred) { (l, r) =>
+          eq.references.exists(x => base.outputSet.contains(x) &&
+            connects(eq, x, l) && connects(cond, x, r))
+        }
+        merged.map { sums =>
+          val joined = left.copy(right = sums)
+          if (cond.isInstanceOf[EqualTo]) joined else Filter(cond, joined)
+        }.getOrElse(j)
     }
   }
 

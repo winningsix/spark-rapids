@@ -507,6 +507,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
              | GROUP BY k) r ON l.lk = r.rk""".stripMargin)
+        def nested(on: String): DataFrame = spark.sql(
+          s"""SELECT f.k, f.d, l.lk, l.lv, r.rk, r.rv FROM facts f
+             |JOIN (SELECT k AS lk, sum(v) AS lv FROM facts
+             | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
+             | GROUP BY k HAVING sum(v) IS NOT NULL) l ON l.lk = f.k
+             |JOIN (SELECT k AS rk, sum(v) AS rv FROM facts
+             | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
+             | GROUP BY k) r ON $on ORDER BY f.k, f.d""".stripMargin)
+        val conditions = Seq("f.k = r.rk", "r.rk = f.k AND (l.lv > r.rv OR r.rv IS NULL)")
+        val reference = conditions.map(on => nested(on).collect().toList)
+        assert(reference.head.size == 7 && reference.last.size == 6)
         val original = query()
         val expected = original.collect().sortBy(_.getLong(0)).toList
         // Reproduce the result ID shared by two separate inlined CTE usages.
@@ -530,6 +541,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               if a.output.exists(_.name == "_seen_sets") => a
         }.nonEmpty, plan)
         assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        // Preserve duplicates from the third input and residual join predicates.
+        conditions.zip(reference).foreach { case (on, rows) =>
+          val paired = nested(on)
+          assert(paired.collect().toList == rows)
+          assert(paired.queryExecution.optimizedPlan.toString.contains("_set_mask"))
+        }
+        assert(!nested("f.d = r.rk").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         // Same decimal precision and references, but a different measure.
         assert(!query("-v").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         assert(!query("v + 1").queryExecution.optimizedPlan.toString.contains("_set_mask"))
