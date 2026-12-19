@@ -1625,6 +1625,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "format_string('%08x00000000', id) as prefix",
           "case id when 0 then '01095230xxx0xxxx' when 32768 then '01095232xxx4xxxx' " +
             "else format_string('%016x', id) end as collision",
+          // Same wraparound with a shared first word and two different suffixes.
+          "case id when 0 then '123456780006209e' when 32768 then '123456780018765e' " +
+            "else format_string('12345678%08x', id) end as shared_prefix",
+          // Each file has a constant prefix, but the suffix repeats across files.
+          "format_string('%08x%08x', spark_partition_id(), id % 4097) as per_file",
           "format_string('%016x', id % 32768) as repeated",
           "if(id = 0, 'x', format_string('%016x', id)) as mixed",
           "if(id = 0, null, format_string('%016x', id)) as missing").write.parquet(path)
@@ -1637,6 +1642,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(unique("suffix"))
         assert(unique("prefix"))
         assert(unique("collision"))
+        assert(unique("shared_prefix"))
+        assert(unique("per_file"))
         assert(!unique("repeated"))
         assert(!unique("mixed"))
         assert(!unique("missing"))

@@ -184,7 +184,15 @@ object ParquetFooterStatsRule extends Logging {
     } else {
       try {
         val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-        val pathsQueue = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long)]()
+        // Footer bounds only predict whether we can omit a common first word. Check
+        // every decoded key against that word before trusting the uniqueness proof.
+        def firstWord(value: Any): Option[Long] = value match {
+          case b: Binary if b.length() >= java.lang.Long.BYTES =>
+            Some(b.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN).getLong())
+          case _ => None
+        }
+        val pathsQueue =
+          new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, Option[Long])]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
         java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
@@ -193,8 +201,8 @@ object ParquetFooterStatsRule extends Logging {
             val inFile = HadoopInputFile.fromPath(p, hadoopConf)
             val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
             var fRows = 0L
+            var prefix = Option.empty[Long]
             meta.getBlocks.asScala.foreach { blk =>
-              fRows += blk.getRowCount
               val colOpt = blk.getColumns.asScala.find { c =>
                 val pa = c.getPath.toArray
                 pa.length == 1 && pa(0) == colName
@@ -202,12 +210,19 @@ object ParquetFooterStatsRule extends Logging {
               colOpt match {
                 case Some(cm) =>
                   val st = cm.getStatistics
-                  if (st == null || st.getNumNulls != 0L) okFooters.set(false)
+                  if (st == null || st.getNumNulls != 0L) {
+                    okFooters.set(false)
+                  } else if (blk.getRowCount > 0L) {
+                    val lower = firstWord(st.genericGetMin)
+                    if (fRows == 0L) prefix = lower
+                    if (prefix != lower || prefix != firstWord(st.genericGetMax)) prefix = None
+                  }
                 case None =>
                   okFooters.set(false)
               }
+              fRows += blk.getRowCount
             }
-            if (fRows > 0L) pathsQueue.add((p, fRows))
+            if (fRows > 0L) pathsQueue.add((p, fRows, prefix))
           }
         }
 
@@ -216,16 +231,20 @@ object ParquetFooterStatsRule extends Logging {
         if (!okFooters.get() || totalRows <= 0L || totalRows > MAX_STRING_UNIQUE_ROWS) {
           false
         } else {
+          val prefix = entries.head._3
+          val compact = prefix.isDefined && entries.forall(_._3 == prefix)
+          val first = prefix.getOrElse(0L)
+          val words = if (compact) 1 else 2
           val rawCap = java.lang.Integer.highestOneBit((totalRows * 2L).toInt) << 1
           val cap = math.max(1024, rawCap)
           val mask = cap - 1
-          // Each file owns a disjoint slice. Publish the initialized pair by CAS on
+          // Each file owns a disjoint slice. Publish the initialized key by CAS on
           // its one-based row index. A losing writer must compare against the winner
           // before probing the next slot, even when both files contain the same key.
           val offsets = entries.scanLeft(0)((start, file) => start + file._2.toInt)
           // Large dimensions can require hundreds of MiB. Allocate and zero the table
-          // in parallel before publishing any rows. Keep both words of a key together
-          // in pages of at most 256 KiB. Probing still spans the entire table.
+          // in parallel before publishing any rows. Pages hold up to 256 KiB of keys.
+          // Probing still spans the entire table.
           val pageBits = 14
           val pageSize = 1 << pageBits
           val pageMask = pageSize - 1
@@ -237,7 +256,7 @@ object ParquetFooterStatsRule extends Logging {
             slots(i) = new java.util.concurrent.atomic.AtomicIntegerArray(
               math.min(pageSize, cap - start))
             if (i < keys.length) {
-              keys(i) = new Array[Long](2 * math.min(pageSize, totalRows.toInt - start))
+              keys(i) = new Array[Long](words * math.min(pageSize, totalRows.toInt - start))
             }
           }
           if (slots.length == 1) {
@@ -248,7 +267,7 @@ object ParquetFooterStatsRule extends Logging {
             }
           }
           // The row limit fits in 24 bits. Store a hash byte in the remaining bits to
-          // avoid two random key loads on most collisions. Always compare matching tags.
+          // avoid random key loads on most collisions. Always compare matching tags.
           val rowMask = 0x00ffffff
           require(totalRows <= rowMask)
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
@@ -261,14 +280,14 @@ object ParquetFooterStatsRule extends Logging {
               var row = offsets(file)
               val end = offsets(file + 1)
               def insert(hi: Long, lo: Long): Unit = {
-                if (row >= end) {
+                if (row >= end || (compact && hi != first)) {
                   validData.set(false)
                   return
                 }
                 val page = keys(row >>> pageBits)
-                val index = 2 * (row & pageMask)
-                page(index) = hi
-                page(index + 1) = lo
+                val index = words * (row & pageMask)
+                page(index) = lo
+                if (!compact) page(index + 1) = hi
                 var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
                 mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
                 var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
@@ -279,8 +298,9 @@ object ParquetFooterStatsRule extends Logging {
                   if ((found & ~rowMask) == tag) {
                     val other = (found & rowMask) - 1
                     val otherPage = keys(other >>> pageBits)
-                    val otherIndex = 2 * (other & pageMask)
-                    if (otherPage(otherIndex) == hi && otherPage(otherIndex + 1) == lo) {
+                    val otherIndex = words * (other & pageMask)
+                    if (otherPage(otherIndex) == lo &&
+                        (compact || otherPage(otherIndex + 1) == hi)) {
                       validData.set(false)
                       return
                     }
