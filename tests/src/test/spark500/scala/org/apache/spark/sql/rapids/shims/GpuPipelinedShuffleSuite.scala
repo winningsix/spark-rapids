@@ -874,6 +874,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |GROUP BY ROLLUP(cat,small,medium,wide,label,code))) WHERE r <= 100""".stripMargin)
         table("mixed", """SELECT k, small, medium, wide, label,
           |IF(k = 2L, concat(code, 'x'), code) code FROM dims""".stripMargin)
+        // Verify a bounded dictionary, a unique lookup and three fallback cases.
+        val dimensions = Seq("bounded", "uniqueLabels", "sameLabel", "sameId", "largeId")
+        dimensions.foreach { name =>
+          val key = name match {
+            case "sameId" => "IF(id = 2047, 2L, id)"
+            case "largeId" => "IF(id = 2047, 2147483648L, id)"
+            case _ => "id"
+          }
+          val value = name match {
+            case "bounded" => "id % 1024"
+            case "sameLabel" => "IF(id = 2047, 2L, id)"
+            case _ => "id"
+          }
+          table(name, s"""SELECT $key k, 1L small, 2L medium, 3L wide,
+            |IF(id < 2, NULL, concat('桃', cast($value AS STRING))) label,
+            |'headABCtail' code FROM range(2048)""".stripMargin)
+        }
+        val reference = dimensions.map(name => query(name).collect().toList.sortBy(_.toString))
         val cpu = query()
         val expected = cpu.collect().toList.sortBy(_.toString)
         val mixedRows = query("mixed").collect().toList.sortBy(_.toString)
@@ -898,6 +916,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val mixedPlan = mixed.queryExecution.executedPlan
         assert(!mixedPlan.toString.contains("_compact_code"), mixedPlan)
         assert(mixedPlan.toString.contains("_compact_small"), mixedPlan)
+        dimensions.zip(reference).foreach { case (name, rows) =>
+          val result = query(name)
+          assert(result.collect().toList.sortBy(_.toString) == rows, name)
+          val executed = result.queryExecution.executedPlan
+          val limits = collect(executed) {
+            case w: com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec => w
+          }
+          assert(limits.exists(_.output.exists(_.name == "_lookup_label")) ==
+            (name == "uniqueLabels"), executed)
+          assert(limits.exists(_.output.exists(_.name == "_dict_label")) ==
+            (name == "bounded"), executed)
+          assert(!executed.toString.contains("GpuCpuBridgeExpression"), executed)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
