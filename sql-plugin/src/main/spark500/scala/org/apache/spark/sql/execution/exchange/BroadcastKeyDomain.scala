@@ -61,7 +61,7 @@ private[sql] final case class BroadcastKeyDomain(
 
 private[sql] object BroadcastKeyDomain {
   private val MaxExactValues = 32
-  private val MaxDistinctValues = 4096
+  private[exchange] val MaxDistinctValues = 4096
   private val MaxScanRanges = 8
   private val PrefixBits = 8
 

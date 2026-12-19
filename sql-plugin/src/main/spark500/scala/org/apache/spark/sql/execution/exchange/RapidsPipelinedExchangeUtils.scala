@@ -3134,7 +3134,7 @@ object RapidsPipelinedExchangeUtils {
         case b: GpuBroadcastExchangeExec if b.relationFuture.isDone => completedBatch(b)
         case _ => None
       }
-      batch.filter(_.numRows <= MAX_DENSE_DOMAIN_VALUES).flatMap { data =>
+      batch.filter(_.numRows <= BroadcastKeyDomain.MaxDistinctValues).flatMap { data =>
         com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
           val col = cb.column(index)
           val values = (0 until cb.numRows()).filterNot(col.isNullAt)
