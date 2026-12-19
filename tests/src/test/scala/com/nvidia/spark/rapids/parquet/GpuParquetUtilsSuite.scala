@@ -158,6 +158,30 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(scan == cache)
   }
 
+  test("unfiltered footer reads keep all row groups and independent statistics") {
+    val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
+    val metadata = new FileMetaData(schema, Collections.emptyMap[String, String](), "test")
+    val blocks = Seq(4L, 44L).map { pos =>
+      val b = block(column("a", pos, 0L, 40L))
+      b.getColumns.get(0).getStatistics.updateStats(pos)
+      b
+    }
+    val out = new ByteArrayOutputStream()
+    val magic = "PAR1".getBytes(StandardCharsets.US_ASCII)
+    out.write(magic)
+    out.write(new Array[Byte](80))
+    val start = out.size()
+    GpuParquetUtils.writeFooter(out, metadata, blocks)
+    BytesUtils.writeIntLittleEndian(out, out.size() - start)
+    out.write(magic)
+    val file = ParquetCachedBatchFiles.inputFile(ParquetCachedBatchFiles.fromBytes(out.toByteArray))
+    val first = GpuParquetUtilsShims.readUnfilteredFooter(file)
+    first.getBlocks.get(0).setRowCount(0L)
+    val next = GpuParquetUtilsShims.readUnfilteredFooter(file).getBlocks.asScala
+    assert(next.map(_.getRowCount) == blocks.map(_.getRowCount))
+    assert(next.map(_.getColumns.get(0).getStatistics.genericGetMin) == Seq(4L, 44L))
+  }
+
   test("native footer frames preserve row group statistics and column offsets") {
     val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
     val metadata = new FileMetaData(schema, Collections.singletonMap("key", "value"), "test")

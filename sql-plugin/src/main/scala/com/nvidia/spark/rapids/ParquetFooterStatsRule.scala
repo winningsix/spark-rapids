@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.language.existentials
 import scala.util.control.NonFatal
 
+import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
@@ -190,7 +191,7 @@ object ParquetFooterStatsRule extends Logging {
           if (okFooters.get()) {
             val p = new Path(fileStr)
             val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
             var fRows = 0L
             meta.getBlocks.asScala.foreach { blk =>
               fRows += blk.getRowCount
@@ -374,7 +375,7 @@ object ParquetFooterStatsRule extends Logging {
           if (okFooters.get()) {
             val p = new Path(fileStr)
             val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
             var fRows = 0L
             var fMin = Long.MaxValue
             var fMax = Long.MinValue
@@ -643,9 +644,7 @@ object ParquetFooterStatsRule extends Logging {
             try {
               val p = new Path(uri)
               val inputFile = HadoopInputFile.fromPath(p, hadoopConf)
-              Arm.withResource(ParquetFileReader.open(inputFile)) { r =>
-                footerList.add((p, r.getFooter))
-              }
+              footerList.add((p, GpuParquetUtilsShims.readUnfilteredFooter(inputFile)))
             } catch {
               case NonFatal(_) =>
             }

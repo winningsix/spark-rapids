@@ -23,12 +23,15 @@ import com.nvidia.spark.rapids.parquet.HMBInputFile
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ParquetMetadata}
+import org.apache.parquet.io.InputFile
 
 object GpuParquetUtilsShims {
   // Parquet 1.12.2 does not expose the overload that accepts prebuilt read options.
   @scala.annotation.nowarn
-  def readFilteredFooter(file: HMBInputFile): ParquetMetadata =
+  def readUnfilteredFooter(file: InputFile): ParquetMetadata =
     ParquetFileReader.readFooter(file, ParquetMetadataConverter.NO_FILTER)
+
+  def readFilteredFooter(file: HMBInputFile): ParquetMetadata = readUnfilteredFooter(file)
 
   /**
    * Sets the given row index offset on the BlockMetaData. No-op for Spark 3.3.x.

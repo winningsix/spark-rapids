@@ -33,12 +33,19 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ParquetMetadata}
+import org.apache.parquet.io.InputFile
 
 object GpuParquetUtilsShims {
-  // Native filtering has already selected the row groups. Rebuilding these default
-  // options for every in-memory footer reloads Hadoop XML resources on newer Parquet.
-  private lazy val filteredFooterOptions = ParquetReadOptions.builder()
+  // Building default options reloads Hadoop XML resources on newer Parquet. Share them
+  // only for metadata reads. Page readers need their own codec factory and lifecycle.
+  private lazy val footerOptions = ParquetReadOptions.builder()
     .withMetadataFilter(ParquetMetadataConverter.NO_FILTER).build()
+
+  @scala.annotation.nowarn
+  def readUnfilteredFooter(file: InputFile): ParquetMetadata =
+    withResource(file.newStream()) { stream =>
+      ParquetFileReader.readFooter(file, footerOptions, stream)
+    }
 
   @scala.annotation.nowarn
   def readFilteredFooter(file: HMBInputFile): ParquetMetadata =
@@ -47,7 +54,7 @@ object GpuParquetUtilsShims {
       // parquet-mr otherwise hashes every row group (including column statistics)
       // to reconstruct offsets that the native reader replaces with file-global ones.
       def readFile(): ParquetMetadata =
-        ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
+        ParquetFileReader.readFooter(file, footerOptions, stream)
 
       val trailer = file.getLength - Integer.BYTES - MAGIC.length
       val length = trailer - MAGIC.length
@@ -68,7 +75,7 @@ object GpuParquetUtilsShims {
         if (metadata.isSetEncryption_algorithm) {
           readFile()
         } else {
-          new ParquetMetadataConverter(filteredFooterOptions).fromParquetMetadata(metadata)
+          new ParquetMetadataConverter(footerOptions).fromParquetMetadata(metadata)
         }
       }
     }
