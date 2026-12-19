@@ -485,31 +485,43 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  private def mergeUnion(union: Union): Option[LogicalPlan] = {
-    // A literal identifying a branch belongs in Expand, after aggregation.
-    // Strip only literal aliases, never fold or reevaluate other expressions.
-    val (groups, conditions) = union.children.collect {
-      case a: Aggregate => a -> None
-      case Filter(cond, a: Aggregate) if safe(cond) => a -> Some(cond)
-    }.unzip
-    val global = groups.forall(_.groupingExpressions.isEmpty)
-    val maxBranches = if (global) maxMeasures else maxMeasures / 2
-    val labels = groups.map(_.aggregateExpressions.zipWithIndex.collect {
-      case (Alias(value: Literal, _), index) => index -> value
-    }.toMap)
-    // Spark aliases repeated output columns to give each a separate ID.
-    def source(col: NamedExpression): NamedExpression = col match {
-      case Alias(key: Attribute, _) => key
+  private case class Summary(
+      group: Aggregate,
+      condition: Option[Expression],
+      labels: Map[Int, Literal],
+      branch: Branch) {
+    // Grouped semi joins can use different lookup filters as masks.
+    val source: LogicalPlan = branch.base match {
+      case j @ Join(_, right, LeftSemi, _, _) if branch.keys.nonEmpty =>
+        input(right).map(r => j.copy(right = r.base)).getOrElse(j)
       case other => other
     }
-    val branches = groups.zip(labels).flatMap { case (a, constants) =>
+  }
+
+  // Spark aliases repeated output columns to give each a separate ID.
+  private def source(col: NamedExpression): NamedExpression = col match {
+    case Alias(key: Attribute, _) => key
+    case other => other
+  }
+
+  private def summary(plan: LogicalPlan): Option[Summary] = {
+    val aggregate = plan match {
+      case a: Aggregate => Some(a -> None)
+      case Filter(cond, a: Aggregate) if safe(cond) => Some(a -> Some(cond))
+      case _ => None
+    }
+    aggregate.flatMap { case (a, condition) =>
+      // Restore literal labels in Expand, after aggregation.
+      val constants = a.aggregateExpressions.zipWithIndex.collect {
+        case (Alias(value: Literal, _), index) => index -> value
+      }.toMap
       // A SELECT may hide, repeat or reorder grouping keys. Keep all keys in
       // the aggregate so distinct groups with identical outputs stay distinct.
       val keys = a.groupingExpressions.collect { case k: Attribute => k }
       val cols = a.aggregateExpressions.zipWithIndex.collect {
         case (col, index) if !constants.contains(index) && !keys.contains(source(col)) => col
       }
-      if (global) {
+      val candidate = if (a.groupingExpressions.isEmpty) {
         // A global summary emits one row even on empty input. Only HAVING
         // can suppress that row, so it needs no extra presence aggregate.
         val measures = a.copy(aggregateExpressions = cols)
@@ -520,80 +532,84 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else {
         branch(a.copy(aggregateExpressions = keys ++ cols))
       }
+      candidate.filterNot(_.ordinals.contains(-1)).map(Summary(a, condition, constants, _))
     }
-    branches.headOption.flatMap { first =>
-      val offsets = branches.scanLeft(0)(_ + _.measures.output.size)
-      // Equal key positions do not imply a common input. Split at source changes
-      // without reordering the union. For grouped semi joins, shareLookups can
-      // represent different lookup filters as masks. merge still checks each run.
-      val sources = branches.map { b =>
-        b.base match {
-          case j @ Join(_, right, LeftSemi, _, _) if !global =>
-            input(right).map(r => j.copy(right = r.base)).getOrElse(j)
-          case other => other
-        }
+  }
+
+  private def mergeUnion(union: Union): Option[LogicalPlan] = {
+    // A grand total emits one row even on empty input. Never batch it with
+    // grouped summaries, or let an unrelated child prevent sharing on either side.
+    val summaries = union.children.map(summary)
+    var measures = 0
+    var start = 0
+    val starts = summaries.indices.filter { i =>
+      val width = summaries(i).fold(0)(_.branch.measures.output.size)
+      val compatible = (summaries(start), summaries(i)) match {
+        case (Some(first), Some(next)) =>
+          val limit = if (first.branch.keys.isEmpty) maxMeasures else maxMeasures / 2
+          i - start < limit && measures + width <= maxMeasures &&
+            first.branch.ordinals == next.branch.ordinals &&
+            first.labels.keySet == next.labels.keySet && first.source.sameResult(next.source)
+        case _ => false
       }
-      if (branches.size != union.children.size ||
-          !labels.forall(_.keySet == labels.head.keySet) ||
-          branches.exists(_.ordinals.contains(-1))) {
-        None
-      } else if (offsets.last > maxMeasures || branches.size > maxBranches ||
-          !branches.forall(_.ordinals == first.ordinals) ||
-          !sources.tail.forall(_.sameResult(sources.head))) {
-        // Bound each shared aggregate independently. Count the presence measures
-        // too, and keep the branch limit even for key-only projections.
-        var start = 0
-        val starts = branches.indices.filter { i =>
-          val split = branches(i).ordinals != branches(start).ordinals ||
-            !sources(i).sameResult(sources(start)) ||
-            i - start >= maxBranches || offsets(i + 1) - offsets(start) > maxMeasures
-          if (split) {
-            start = i
+      if (!compatible) {
+        start = i
+        measures = 0
+      }
+      measures += width
+      i == start
+    }
+    val children = starts.zip(starts.tail :+ summaries.size).flatMap { case (from, until) =>
+      val run = union.children.slice(from, until)
+      if (run.size == 1) run
+      else mergeSummaries(union.copy(children = run), summaries.slice(from, until).flatten)
+        .map(Seq(_)).getOrElse(run)
+    }
+    if (children.size == 1) Some(children.head)
+    else Option.when(children.size < union.children.size)(union.copy(children = children))
+  }
+
+  private def mergeSummaries(union: Union, summaries: Seq[Summary]): Option[LogicalPlan] = {
+    val branches = summaries.map(_.branch)
+    val first = branches.head
+    val global = first.keys.isEmpty
+    val offsets = branches.scanLeft(0)(_ + _.measures.output.size)
+    val groups = summaries.map(_.group)
+    val labels = summaries.map(_.labels)
+    val conditions = summaries.map(_.condition)
+    merge(branches.map(_.measures), first.keys).map { merged =>
+      // Give Expand fresh inputs even when a key also names a union output.
+      val agg = merged.copy(aggregateExpressions = merged.aggregateExpressions.map {
+        case k: Attribute => Alias(k, k.name)()
+        case measure => measure.newInstance()
+      })
+      val (keys, measures) = agg.output.splitAt(first.keys.size)
+      val needsFilter = !global || conditions.exists(_.isDefined)
+      val rows = branches.indices.map { index =>
+        val group = measures.slice(offsets(index), offsets(index + 1))
+        val keyMap = AttributeMap(branches(index).keys.zip(keys))
+        val values = group.iterator
+        val row = groups(index).aggregateExpressions.zipWithIndex.map { case (col, i) =>
+          labels(index).getOrElse(i, keyMap.getOrElse(source(col).toAttribute, values.next()))
+        }
+        if (needsFilter) {
+          // Bind HAVING to this branch's labels and measures. For grouped
+          // summaries a true condition cannot revive an absent group.
+          val present = if (global) Literal(1L) else group.last
+          val count = conditions(index).fold[Expression](present) { cond =>
+            val mapping = AttributeMap(groups(index).output.zip(row))
+            val keep = cond.transformUp { case a: Attribute => mapping(a) }
+            If(keep, present, Literal(0L))
           }
-          i == start
-        }
-        val children = starts.zip(starts.tail :+ branches.size).flatMap { case (from, until) =>
-          val run = union.children.slice(from, until)
-          if (run.size == 1) run
-          else mergeUnion(union.copy(children = run)).map(Seq(_)).getOrElse(run)
-        }
-        Option.when(children.size < branches.size)(union.copy(children = children))
+          row :+ count
+        } else row
+      }
+      if (needsFilter) {
+        val count = AttributeReference("_group_rows", LongType, nullable = false)()
+        val expanded = Expand(rows, union.output :+ count, agg)
+        Project(union.output, Filter(GreaterThan(count, Literal(0L)), expanded))
       } else {
-        merge(branches.map(_.measures), first.keys).map { merged =>
-          // Give Expand fresh inputs even when a key also names a union output.
-          val agg = merged.copy(aggregateExpressions = merged.aggregateExpressions.map {
-            case k: Attribute => Alias(k, k.name)()
-            case measure => measure.newInstance()
-          })
-          val (keys, measures) = agg.output.splitAt(first.keys.size)
-          val needsFilter = !global || conditions.exists(_.isDefined)
-          val rows = branches.indices.map { index =>
-            val group = measures.slice(offsets(index), offsets(index + 1))
-            val keyMap = AttributeMap(branches(index).keys.zip(keys))
-            val values = group.iterator
-            val row = groups(index).aggregateExpressions.zipWithIndex.map { case (col, i) =>
-              labels(index).getOrElse(i, keyMap.getOrElse(source(col).toAttribute, values.next()))
-            }
-            if (needsFilter) {
-              // Bind HAVING to this branch's labels and measures. For grouped
-              // summaries a true condition cannot revive an absent group.
-              val present = if (global) Literal(1L) else group.last
-              val count = conditions(index).fold[Expression](present) { cond =>
-                val mapping = AttributeMap(groups(index).output.zip(row))
-                val keep = cond.transformUp { case a: Attribute => mapping(a) }
-                If(keep, present, Literal(0L))
-              }
-              row :+ count
-            } else row
-          }
-          if (needsFilter) {
-            val count = AttributeReference("_group_rows", LongType, nullable = false)()
-            val expanded = Expand(rows, union.output :+ count, agg)
-            Project(union.output, Filter(GreaterThan(count, Literal(0L)), expanded))
-          } else {
-            Expand(rows, union.output, agg)
-          }
-        }
+        Expand(rows, union.output, agg)
       }
     }
   }

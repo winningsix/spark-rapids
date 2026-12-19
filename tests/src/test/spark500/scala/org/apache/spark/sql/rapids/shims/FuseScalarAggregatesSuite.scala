@@ -130,6 +130,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY 1, 2""".stripMargin, scans = 3)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
         |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+      // Totals survive empty input. An unsupported branch between runs
+      // must retain its own scan and must not prevent either run from sharing.
+      val total = "SELECT cast(null AS BIGINT) v, count(*) n FROM fact WHERE k > 100"
+      val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
+      check(s"""$byValue UNION ALL $byValue UNION ALL $total UNION ALL $total
+        |ORDER BY v, n""".stripMargin, scans = 2)
+      check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
+        |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 3)
+      val late = "SELECT count(*) n, sum(v) s FROM fact WHERE k >= 20"
+      check(s"""$summary UNION ALL $summary AND k > 5 UNION ALL SELECT 1L, 2L UNION ALL
+        |$late UNION ALL $late AND k < 60""".stripMargin, scans = 2)
       // Only keys present on all sides survive. Checking the filtered
       // measures for null or zero instead would lose matching groups.
       val left = "(SELECT v, count(*) n FROM fact WHERE k < 9 GROUP BY v) l"
