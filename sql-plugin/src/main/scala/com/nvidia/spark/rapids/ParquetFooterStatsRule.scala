@@ -31,7 +31,7 @@ import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetKeyRe
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
-import org.apache.parquet.bytes.BytesUtils
+import org.apache.parquet.bytes.{BytesInput, BytesUtils}
 import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.impl.ColumnReaderImpl
 import org.apache.parquet.column.page.{DataPage, DataPageV1, DictionaryPage, PageReader}
@@ -203,20 +203,24 @@ object ParquetFooterStatsRule extends Logging {
     def plainValues(rows: Long, maxDef: Int): Option[ByteBuffer] = first match {
       case p: DataPageV1 if dictionary == null && rows > 0 && rows == getTotalValueCount() &&
           rows == p.getValueCount && p.getValueEncoding == Encoding.PLAIN =>
-        val in = p.getBytes.toInputStream
+        val page = p.getBytes.toInputStream.slice(Math.toIntExact(p.getBytes.size()))
+        val in = page.duplicate().order(ByteOrder.LITTLE_ENDIAN)
         val allPresent = maxDef == 0 || (maxDef == 1 && p.getDlEncoding == Encoding.RLE && {
           // Compare the exact expected header instead of decoding an unbounded varint.
           // The low bit distinguishes an RLE run from a bit-packed group.
           val run = new ByteArrayOutputStream()
           BytesUtils.writeUnsignedVarInt(rows.toInt << 1, run)
           run.write(1)
-          BytesUtils.readIntLittleEndian(in) == run.size() &&
-            run.toByteArray.forall(b => in.read() == (b & 0xff))
+          in.getInt() == run.size() && run.toByteArray.forall(b => in.get() == b)
         })
         if (allPresent) {
-          val remaining = Math.toIntExact(p.getBytes.size() - in.position())
-          Some(in.slice(remaining).order(ByteOrder.BIG_ENDIAN))
+          Some(in.slice().order(ByteOrder.BIG_ENDIAN))
         } else {
+          // Decompressed BytesInput may be a one-shot stream. Replay the entire
+          // page when the general reader needs to decode bit-packed levels.
+          first = new DataPageV1(BytesInput.from(page), p.getValueCount,
+            p.getUncompressedSize, p.getStatistics, p.getRlEncoding, p.getDlEncoding,
+            p.getValueEncoding)
           None
         }
       case _ => None
@@ -1261,6 +1265,22 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
                  !cOuter.references.exists(l2.outputSet.contains) =>
             val snowflaked = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
             Project(jOuter.output, Join(snowflaked, l2, Inner, Some(cInner), hInner))
+          // Each side of a composite fact join can have a different selective
+          // lookup. An earlier lookup on one fact must not prevent filtering
+          // another before its shuffle. Keep the join to preserve duplicate keys.
+          case Some((l1, l2, cInner: And, hInner))
+              if smallDim.output.size == 1 && isSelectiveSmallParquetDim(smallDim) &&
+                 cOuter.isInstanceOf[EqualTo] && cOuter.references.size == 2 &&
+                 cOuter.references.exists(smallDim.outputSet.contains) &&
+                 smallDim.outputSet.intersect(l1.outputSet ++ l2.outputSet).isEmpty &&
+                 countLargeFactScans(l1) >= 1 && countLargeFactScans(l2) >= 1 &&
+                 jOuter.deterministic =>
+            val (left, right) = if (cOuter.references.exists(l1.outputSet.contains)) {
+              (Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE), l2)
+            } else {
+              (l1, Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE))
+            }
+            Project(jOuter.output, Join(left, right, Inner, Some(cInner), hInner))
           case Some((l1, l2, cInner, hInner))
               if isSelectiveSmallParquetDim(smallDim) &&
                  ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||

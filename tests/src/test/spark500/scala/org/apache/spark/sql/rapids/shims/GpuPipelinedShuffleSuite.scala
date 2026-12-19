@@ -1805,6 +1805,69 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  private def scanWithSize(
+      spark: SparkSession, path: String, bytes: Long): LogicalRelation = {
+    val lr = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+      case rel: LogicalRelation => rel
+    }.get
+    val fs = lr.relation.asInstanceOf[HadoopFsRelation]
+    // Exercise the planner's size thresholds without a multi-GiB test dataset.
+    val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+      override def sizeInBytes: Long = bytes
+    }
+    lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
+  }
+
+  test("Composite fact joins filter each input independently and preserve duplicate lookups") {
+    val dir = Files.createTempDirectory(tmpRoot, "fact-lookups")
+    try {
+      withCustomSession(baseGpuConf("local[2]")) { spark =>
+        def input(name: String, rows: String, size: Long): LogicalRelation = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          scanWithSize(spark, path, size)
+        }
+        val a = input("a", "(1,2,3), (1,3,0), (2,1,4) AS t(i,j,v)", 3L << 30)
+        val b = input("b", "(1,2,7), (1,3,7), (2,1,NULL), (2,1,8) AS t(k,l,d)", 3L << 30)
+        val dim = input("dim", "(7,1), (7,1), (8,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val Seq(i, j, v) = a.output
+        val Seq(k, l, d) = b.output
+        val Seq(id, flag) = dim.output
+        val filtered = Filter(GreaterThan(v, Literal(0)), a)
+        val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
+        val pair = And(EqualTo(i, k), EqualTo(j, l))
+        val facts = Join(filtered, b, Inner, Some(pair), JoinHint.NONE)
+        val lookup = Join(Project(Seq(v, d), facts), keys, Inner,
+          Some(EqualTo(d, id)), JoinHint.NONE)
+        val rule = PushSelectiveDimJoinBelowFactJoinRule
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expected = frame(lookup).collect().toList
+        assert(expected == List.fill(2)(Row(3, 7, 7)))
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        val result = rule(lookup)
+        assert(result == Project(lookup.output, facts.copy(right = lookup.copy(left = b))))
+        assert(rule(result) == result)
+        val swapped = facts.copy(left = b, right = filtered)
+        val reversed = lookup.copy(left = Project(Seq(v, d), swapped))
+        assert(rule(reversed) == Project(lookup.output, swapped.copy(left = lookup.copy(left = b))))
+        val df = frame(result)
+        assert(df.collect().toList == expected)
+        assert(collect(df.queryExecution.executedPlan) {
+          case j: org.apache.spark.sql.rapids.execution.GpuHashJoin => j
+        }.nonEmpty)
+        val outer = lookup.copy(left = Project(Seq(v, d), facts.copy(joinType = LeftOuter)))
+        assert(rule(outer) == outer)
+        val residual = facts.copy(condition = Some(And(EqualTo(i, k), GreaterThan(j, l))))
+        val guarded = lookup.copy(left = Project(Seq(v, d), residual))
+        assert(rule(guarded) == guarded)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("A selective join precedes a wide dimension projected to a single key") {
     val dir = Files.createTempDirectory(tmpRoot, "early-dimension")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
@@ -1812,17 +1875,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       withCustomSession(conf) { spark =>
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def path(name: String): String = dir.resolve(name).toString
-        def scan(name: String, bytes: Long): LogicalRelation = {
-          val lr = spark.read.parquet(path(name)).queryExecution.analyzed.collectFirst {
-            case rel: LogicalRelation => rel
-          }.get
-          val fs = lr.relation.asInstanceOf[HadoopFsRelation]
-          // Exercise the planner's size thresholds without a multi-GiB test dataset.
-          val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
-            override def sizeInBytes: Long = bytes
-          }
-          lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
-        }
+        def scan(name: String, bytes: Long): LogicalRelation =
+          scanWithSize(spark, path(name), bytes)
         spark.range(200).selectExpr("id % 11 AS fk", "id % 5 AS day", "id AS v")
           .write.parquet(path("fact"))
         spark.range(5).selectExpr("id AS d").write.parquet(path("dates"))
