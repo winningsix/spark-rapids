@@ -68,8 +68,15 @@ class GpuSubstraitExpressionSuite extends AnyFunSuite {
         assert(error.getRowIndex == 1)
       }
       val attempt = CatalystSqlParser.parseExpression("TRY_CAST(2147483648L AS INT)")
-      withResource(compile(Seq(IntegerType), attempt)) { plan =>
-        withResource(plan.execute(values))(out => assert(out.getColumn(0).getNullCount == 3))
+      attempt match {
+        case _: Cast =>
+          withResource(compile(Seq(IntegerType), attempt)) { plan =>
+            withResource(plan.execute(values))(out => assert(out.getColumn(0).getNullCount == 3))
+          }
+        case other =>
+          // Spark 3.3 has a separate TryCast node. Keep it on the original path.
+          val input = Seq(AttributeReference("x", IntegerType)())
+          assert(GpuSubstraitExpressionSerializer.serialize(Seq(other), input).isEmpty)
       }
     }
   }
@@ -108,6 +115,24 @@ class GpuSubstraitExpressionSuite extends AnyFunSuite {
         withResource(plan.filter(v)) { result =>
           assert(result.getRowCount == 1)
           withResource(result.getColumn(0).copyToHost())(out => assert(out.getInt(0) == 3))
+        }
+      }
+    }
+  }
+
+  test("filter a conjunction of null checks using input validity masks") {
+    val second = GpuBoundReference(1, IntegerType, nullable = true)(
+      NamedExpression.newExprId, "second")
+    val pred = GpuAnd(GpuIsNotNull(int), GpuIsNotNull(second))
+    withResource(compile(Seq(IntegerType, IntegerType), pred)) { plan =>
+      withResource(ColumnVector.fromBoxedInts(1, null, 3, 4)) { x =>
+        withResource(ColumnVector.fromBoxedInts(null, 2, 3, 4)) { y =>
+          withResource(plan.filter(x, y)) { result =>
+            assert(result.getRowCount == 2)
+            withResource(result.getColumn(0).copyToHost()) { out =>
+              assert(out.getInt(0) == 3 && out.getInt(1) == 4)
+            }
+          }
         }
       }
     }

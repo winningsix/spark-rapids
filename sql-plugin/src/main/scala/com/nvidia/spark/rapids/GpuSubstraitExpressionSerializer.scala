@@ -192,7 +192,9 @@ private[rapids] object GpuSubstraitExpressionSerializer {
     private def inSet(child: Expression, values: Seq[Any]): Bytes = {
       // Leave empty-set and floating NaN compatibility rules to Spark.
       if (values.isEmpty || values.size > 8 ||
-          child.dataType == FloatType || child.dataType == DoubleType) throw Unsupported
+          child.dataType == FloatType || child.dataType == DoubleType) {
+        throw Unsupported
+      }
       val key = expression(child)
       values.map { v =>
         call("equal", BooleanType, Seq(key, literal(v, child.dataType)))
