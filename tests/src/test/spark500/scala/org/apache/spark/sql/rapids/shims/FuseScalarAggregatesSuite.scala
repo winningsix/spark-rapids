@@ -242,6 +242,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |SELECT f.v, d.flag, count(*) n FROM fact f JOIN other d
         |ON f.v = d.flag WHERE d.k > 8 GROUP BY f.v, d.flag ORDER BY 1, 2, 3""".stripMargin,
         scans = 2)
+      // Both lookups can duplicate fact rows. The branch filters use the
+      // first lookup, so compute their masks below the second join.
+      val lookups = combined.replace("d.flag WHERE",
+        "d.flag JOIN other e ON f.v = e.flag WHERE")
+      check(lookups, scans = 3)
+      val nested = spark.sql(lookups).queryExecution.optimizedPlan
+      assert(nested.exists {
+        case j: Join => j.right.output.count(_.name.startsWith("_branch_filter_")) == 2
+        case _ => false
+      }, nested)
+      check(lookups.replace(") l JOIN", ") l LEFT JOIN"), scans = 3)
+      check(lookups.replace("e.flag WHERE d.k >", "e.k WHERE d.k >"), scans = 6)
+      check(lookups.replace("f.v = e.flag", "f.v < e.k"), scans = 6)
+      check(lookups.replace("d.k > 3", "e.k > 3"), scans = 3)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

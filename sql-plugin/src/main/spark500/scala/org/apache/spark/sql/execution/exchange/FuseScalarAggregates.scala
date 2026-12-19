@@ -165,16 +165,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Compute dimension-only masks before the join replicates each matching row.
         val maskInputs = AttributeSet(masks.flatMap(_.references))
         val values = base.output.filter(requiredInputs.contains)
-        val projected = filtered match {
-          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.right.outputSet) &&
-              j.right.stats.sizeInBytes < j.left.stats.sizeInBytes =>
-            val build = Project(j.right.output ++ masks, j.right)
-            Project(values ++ masks.map(_.toAttribute), j.copy(right = build))
-          case j: Join if maskInputs.nonEmpty && maskInputs.subsetOf(j.left.outputSet) &&
-              j.left.stats.sizeInBytes < j.right.stats.sizeInBytes =>
-            val build = Project(j.left.output ++ masks, j.left)
-            Project(values ++ masks.map(_.toAttribute), j.copy(left = build))
-          case _ => Project(values ++ masks, filtered)
+        // A dimension can be buried under later joins. Descend only through
+        // inner joins and keep the masks together on a single smaller input.
+        def pushMasks(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+          case j @ Join(l, r, Inner, _, _) if maskInputs.subsetOf(r.outputSet) =>
+            onInput(r, l).map(build => j.copy(right = build))
+          case j @ Join(l, r, Inner, _, _) if maskInputs.subsetOf(l.outputSet) =>
+            onInput(l, r).map(build => j.copy(left = build))
+          case _ => None
+        }
+        def onInput(side: LogicalPlan, other: LogicalPlan): Option[LogicalPlan] =
+          pushMasks(side).orElse {
+            Option.when(side.stats.sizeInBytes < other.stats.sizeInBytes) {
+              Project(side.output ++ masks, side)
+            }
+          }
+
+        val projected = if (maskInputs.isEmpty) {
+          Project(values ++ masks, filtered)
+        } else {
+          pushMasks(filtered).map { joined =>
+            Project(values ++ masks.map(_.toAttribute), joined)
+          }.getOrElse(Project(values ++ masks, filtered))
         }
         val outputs = aligned.zip(predicates).map { case ((_, col), pred) =>
           col.transformUp {
@@ -261,12 +273,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       measures: Aggregate,
       having: Option[Expression] = None)
 
-  // A common inner equijoin preserves the multiplicity of every matching pair.
+  // Require a connecting equality at every level of the common join tree.
   // Use its full output for key positions, even when a branch projects away
   // columns from one side. merge checks sameResult before aligning the masks.
   private def groupedInput(base: LogicalPlan): Boolean = base match {
     case _: LogicalRelation => true
-    case Join(l: LogicalRelation, r: LogicalRelation, Inner, Some(cond), JoinHint.NONE) =>
+    case Join(l, r, Inner, Some(cond), JoinHint.NONE)
+        if groupedInput(l) && groupedInput(r) =>
       splitConjunctivePredicates(cond).exists {
         case EqualTo(x: Attribute, y: Attribute) =>
           (l.outputSet.contains(x) && r.outputSet.contains(y)) ||
