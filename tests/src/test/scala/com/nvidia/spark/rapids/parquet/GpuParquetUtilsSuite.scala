@@ -171,6 +171,49 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(!cpu.prepareCoalescedFooter(files, schema).isInstanceOf[EncodedParquetBatch])
   }
 
+  test("coalesced offsets span multiple chunks, row groups and large files") {
+    val schema = ParquetSchemaWrapper(MessageTypeParser.parseMessageType(
+      "message root { required int64 a; required int64 b; }"))
+    val large = 1L << 30
+    val first = block(column("a", 20L, 0L, large), column("b", large + 40L, large + 20L, 80L))
+    val next = block(column("a", 200L, 0L, 30L), column("b", 260L, 240L, 60L))
+    def file(groups: BlockMetaData*): ArrayBuffer[DataBlockBase] =
+      ArrayBuffer(groups.map(b => ParquetDataBlock(b, ScanMetadata.compressCfg)): _*)
+    val files = LinkedHashMap(new Path("z") -> file(first, first), new Path("a") -> file(next))
+    val batch = ScanMetadata.prepareCoalescedFooter(files, schema)
+      .asInstanceOf[EncodedParquetBatch]
+    val start = 4L + 2 * (large + 80L)
+    val end = start + 90L
+    assert(batch.blocksFor(new Path("z"), 4L).get.last.getColumns.get(1)
+      .getDictionaryPageOffset == start - 80L)
+    assert(batch.blocksFor(new Path("a"), start).get.head.getColumns.get(1)
+      .getStartingPos == start + 30L)
+    assert(batch.footerFor(end, 3).isDefined)
+    assert(ParquetPartitionReader.computeOutputSize(Seq(first, first, next),
+      ScanMetadata.compressCfg) == end - 4L)
+    assert(ScanMetadata.relocate(Seq(block(), next), 17L).last.getStartingPos == 17L)
+    intercept[ArithmeticException] {
+      ScanMetadata.relocate(Seq(next), Long.MaxValue - 50L)
+    }
+  }
+
+  test("output sizing retains per-codec bounds on the CPU decompression path") {
+    val codecs = Seq(CompressionCodecName.SNAPPY, CompressionCodecName.LZ4,
+      CompressionCodecName.ZSTD)
+    val columns = codecs.map { codec =>
+      val c = mock(classOf[ColumnChunkMetaData])
+      when(c.getCodec).thenReturn(codec)
+      when(c.getTotalSize).thenReturn(100L)
+      when(c.getTotalUncompressedSize).thenReturn(200L)
+      c
+    }
+    val cfg = CpuCompressionConfig(true, false, true)
+    // Snappy allows one header adjustment, LZ4 reserves the entire encoded size.
+    assert(ParquetPartitionReader.computeOutputSize(block(columns: _*), cfg) ==
+      (200L + 8L) + (200L + 100L) + 100L)
+    assert(ParquetPartitionReader.computeOutputSize(block(), cfg) == 0L)
+  }
+
   test("coalesced footer writes every segment in order on repeated copies") {
     val name = "long_column_name_" * 12
     val schema = ParquetSchemaWrapper(MessageTypeParser.parseMessageType(

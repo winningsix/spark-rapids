@@ -43,15 +43,15 @@ object GpuParquetUtils extends Logging {
    * copied, so column/offset indexes and bloom filters from the original file are not retained.
    */
   def relocateBlock(block: BlockMetaData, outputStart: Long): BlockMetaData =
-    relocateBlock(block, outputStart, keepStatistics = true)
+    relocateBlockWithEnd(block, outputStart, keepStatistics = true)._1
 
   // Scan buffers are decoded after row-group pruning. Avoid converting and serializing
   // statistics for every chunk, but retain them when constructing reusable cache files.
   @scala.annotation.nowarn("msg=method getPath in class ColumnChunkMetaData is deprecated")
-  private[parquet] def relocateBlock(
+  private[parquet] def relocateBlockWithEnd(
       block: BlockMetaData,
       outputStart: Long,
-      keepStatistics: Boolean): BlockMetaData = {
+      keepStatistics: Boolean): (BlockMetaData, Long) = {
     var position = outputStart
     val columns = block.getColumns.asScala.map { column =>
       val adjustment = Math.subtractExact(position, column.getStartingPos)
@@ -77,7 +77,7 @@ object GpuParquetUtils extends Logging {
       position = Math.addExact(position, column.getTotalSize)
       rewritten
     }
-    newBlockMeta(block, columns.toSeq)
+    (newBlockMeta(block, columns.toSeq), position)
   }
 
   // The native reader already projects the footer. Reuse its task-local blocks when

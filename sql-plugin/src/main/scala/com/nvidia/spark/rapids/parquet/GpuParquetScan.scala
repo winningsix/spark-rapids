@@ -1810,7 +1810,11 @@ case class CpuCompressionConfig(
   }
 
   def shouldDecompress(blocks: Seq[BlockMetaData]): Boolean = {
-    blocks.exists(_.getColumns.asScala.exists(c => shouldDecompress(c.getCodec)))
+    blocks.exists(block => shouldDecompressBlock(block))
+  }
+
+  private[parquet] def shouldDecompressBlock(block: BlockMetaData): Boolean = {
+    block.getColumns.asScala.exists(c => shouldDecompress(c.getCodec))
   }
 }
 
@@ -1932,31 +1936,40 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
   private[parquet] def prepareCoalescedFooter(
       files: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
       schema: ParquetSchemaWrapper): BatchContext = {
-    val blocks = files.valuesIterator.flatten.map(b => toBlockMetaData(b)).toVector
-    if (compressCfg.shouldDecompress(blocks)) {
+    val blocks = files.valuesIterator.flatten.map(b => toBlockMetaData(b))
+    if (blocks.exists(compressCfg.shouldDecompressBlock)) {
       new BatchContext(files, schema)
     } else {
       // Retain the relocated blocks per file. Copy workers need these same offsets
       // when a missing or corrupt file leaves a hole in the output buffer.
-      val start = ParquetPartitionReader.PARQUET_MAGIC.length.toLong
-      val relocated = computeBlockMetaData(blocks, start)
+      val relocator = new ScanBlockRelocator(ParquetPartitionReader.PARQUET_MAGIC.length.toLong)
+      val allBlocks = Vector.newBuilder[BlockMetaData]
+      val byFile = files.iterator.map { case (path, group) =>
+        val start = relocator.position
+        val blocks = group.iterator.map(b => relocator.relocate(toBlockMetaData(b))).toVector
+        allBlocks ++= blocks
+        path -> ((start, blocks))
+      }.toMap
+      val relocated = allBlocks.result()
       // Only this task writes the footer, before any copy workers start. Avoid locking
       // for each Thrift field. Allow about 64 bytes per chunk for offsets, encodings
       // and paths. Start with 1 to 256 KiB and let longer footers grow in segments.
-      val columns = blocks.headOption.fold(0)(_.getColumns.size())
-      val chunks = math.min(4096L, blocks.size.toLong * columns)
+      val columns = relocated.headOption.fold(0)(_.getColumns.size())
+      val chunks = math.min(4096L, relocated.size.toLong * columns)
       val footer = new UnsynchronizedByteArrayOutputStream(math.max(1024, chunks.toInt * 64))
       writeFooter(footer, relocated, schema.schema)
-      var offset = start
-      var index = 0
-      val byFile = files.iterator.map { case (path, group) =>
-        val first = index
-        val position = offset
-        index += group.size
-        offset += ParquetPartitionReader.computeOutputSize(blocks.slice(first, index), compressCfg)
-        path -> ((position, relocated.slice(first, index)))
-      }.toMap
-      new EncodedParquetBatch(files, schema, offset, blocks.size, footer, byFile)
+      new EncodedParquetBatch(files, schema, relocator.position, relocated.size, footer, byFile)
+    }
+  }
+
+  // Relocation already advances past every encoded chunk with checked arithmetic.
+  // Carry that offset across row groups and files, including empty projections.
+  private final class ScanBlockRelocator(var position: Long) {
+    def relocate(block: BlockMetaData): BlockMetaData = {
+      val (relocated, end) =
+        GpuParquetUtils.relocateBlockWithEnd(block, position, keepStatistics = false)
+      position = end
+      relocated
     }
   }
 
@@ -1971,14 +1984,8 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
   protected def computeBlockMetaData(
       blocks: Seq[BlockMetaData],
       realStartOffset: Long): Seq[BlockMetaData] = {
-    var position = realStartOffset
-    blocks.map { block =>
-      val relocated = GpuParquetUtils.relocateBlock(block, position, keepStatistics = false)
-      block.getColumns.asScala.foreach { column =>
-        position = Math.addExact(position, column.getTotalSize)
-      }
-      relocated
-    }
+    val relocator = new ScanBlockRelocator(realStartOffset)
+    blocks.map(relocator.relocate)
   }
 
   /**
@@ -4180,16 +4187,17 @@ object ParquetPartitionReader {
   private[parquet] def computeOutputSize(
       blocks: Seq[BlockMetaData],
       compressCfg: CpuCompressionConfig): Long = {
-    blocks.map { block =>
-      computeOutputSize(block, compressCfg)
-    }.sum
+    blocks.foldLeft(0L)((size, block) => size + computeOutputSize(block, compressCfg))
   }
 
   private[parquet] def computeOutputSize(
       block: BlockMetaData,
       compressCfg: CpuCompressionConfig): Long = {
-    block.getColumns.asScala.map { c =>
-      if (c.getCodec == CompressionCodecName.LZ4 && compressCfg.decompressLz4Cpu) {
+    val columns = block.getColumns.iterator()
+    var size = 0L
+    while (columns.hasNext) {
+      val c = columns.next()
+      val bytes = if (c.getCodec == CompressionCodecName.LZ4 && compressCfg.decompressLz4Cpu) {
         // Legacy LZ4 pages can be much smaller than the default Parquet page size, so a
         // page-count estimate based on uncompressed bytes can underallocate. Rewriting can
         // grow a page header by at most four bytes for compressed_page_size plus one byte
@@ -4208,6 +4216,8 @@ object ParquetPartitionReader {
       } else {
         c.getTotalSize
       }
-    }.sum
+      size += bytes
+    }
+    size
   }
 }
