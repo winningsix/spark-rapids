@@ -171,6 +171,29 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     assert(!cpu.prepareCoalescedFooter(files, schema).isInstanceOf[EncodedParquetBatch])
   }
 
+  test("coalesced footer writes every segment in order on repeated copies") {
+    val name = "long_column_name_" * 12
+    val schema = ParquetSchemaWrapper(MessageTypeParser.parseMessageType(
+      s"message root { required int64 $name; }"))
+    val blocks = (0 until 128).map(i => block(column(name, 4L + i * 40L, 0L, 40L)))
+    val data = ArrayBuffer.empty[DataBlockBase]
+    blocks.foreach(b => data += ParquetDataBlock(b, ScanMetadata.compressCfg))
+    val batch = ScanMetadata.prepareCoalescedFooter(LinkedHashMap(new Path("a") -> data), schema)
+      .asInstanceOf[EncodedParquetBatch]
+    val expected = new ByteArrayOutputStream()
+    val metadata = new FileMetaData(schema.schema, Collections.emptyMap[String, String](),
+      ParquetPartitionReader.PARQUET_CREATOR)
+    GpuParquetUtils.writeFooter(expected, metadata, ScanMetadata.relocate(blocks, 4L))
+    val end = 4L + blocks.size * 40L
+    assert(batch.outputSize == end + expected.size() + 8)
+    val footer = batch.footerFor(end, blocks.size).get
+    for (_ <- 1 to 2) {
+      val copy = new ByteArrayOutputStream()
+      footer.writeTo(copy)
+      assert(copy.toByteArray.sameElements(expected.toByteArray))
+    }
+  }
+
   test("only the temporary scan footer omits column statistics after pruning") {
     val schema = MessageTypeParser.parseMessageType("message root { required int64 a; }")
     val input = block(column("a", 120L, 100L, 80L))

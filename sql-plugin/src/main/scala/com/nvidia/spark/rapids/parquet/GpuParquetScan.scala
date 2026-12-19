@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.{ByteArrayOutputStream, Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
+import java.io.{Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
@@ -48,7 +48,7 @@ import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuParquetCrypto, GpuTypeShims,
   ParquetMissingStructShims, ParquetVariantShims, ShimFilePartitionReaderFactory, SparkShimImpl}
 import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetLegacyNanoAsLongShims, ParquetSchemaClipShims, ParquetStringPredShims}
-import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream}
+import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream, UnsynchronizedByteArrayOutputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
@@ -1926,6 +1926,9 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
 
   // Workers copy encoded pages in file order. Without CPU decompression the relocated
   // metadata used for sizing is already final, unless a worker skips a file.
+  @scala.annotation.nowarn(
+    "msg=constructor UnsynchronizedByteArrayOutputStream in class .* is deprecated"
+  )
   private[parquet] def prepareCoalescedFooter(
       files: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
       schema: ParquetSchemaWrapper): BatchContext = {
@@ -1937,7 +1940,12 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       // when a missing or corrupt file leaves a hole in the output buffer.
       val start = ParquetPartitionReader.PARQUET_MAGIC.length.toLong
       val relocated = computeBlockMetaData(blocks, start)
-      val footer = new ByteArrayOutputStream()
+      // Only this task writes the footer, before any copy workers start. Avoid locking
+      // for each Thrift field. Allow about 64 bytes per chunk for offsets, encodings
+      // and paths. Start with 1 to 256 KiB and let longer footers grow in segments.
+      val columns = blocks.headOption.fold(0)(_.getColumns.size())
+      val chunks = math.min(4096L, blocks.size.toLong * columns)
+      val footer = new UnsynchronizedByteArrayOutputStream(math.max(1024, chunks.toInt * 64))
       writeFooter(footer, relocated, schema.schema)
       var offset = start
       var index = 0
@@ -2639,7 +2647,7 @@ private[parquet] final class EncodedParquetBatch(
     clippedSchema: ParquetSchemaWrapper,
     footerOffset: Long,
     blockCount: Int,
-    footer: ByteArrayOutputStream,
+    footer: UnsynchronizedByteArrayOutputStream,
     relocated: Map[Path, (Long, Seq[BlockMetaData])]) extends BatchContext(files, clippedSchema) {
   def blocksFor(file: Path, offset: Long): Option[Seq[BlockMetaData]] =
     relocated.get(file).collect { case (`offset`, blocks) => blocks }
@@ -2647,7 +2655,7 @@ private[parquet] final class EncodedParquetBatch(
   // Include the footer length and trailing magic.
   val outputSize: Long = footerOffset + footer.size() + 8
 
-  def footerFor(offset: Long, count: Int): Option[ByteArrayOutputStream] =
+  def footerFor(offset: Long, count: Int): Option[UnsynchronizedByteArrayOutputStream] =
     if (offset == footerOffset && count == blockCount) Some(footer) else None
 }
 
@@ -2791,7 +2799,7 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
   private def preparedFooter(
       context: BatchContext,
       offset: Long,
-      count: Int): Option[ByteArrayOutputStream] = context match {
+      count: Int): Option[UnsynchronizedByteArrayOutputStream] = context match {
     case encoded: EncodedParquetBatch => encoded.footerFor(offset, count)
     case _ => None
   }
