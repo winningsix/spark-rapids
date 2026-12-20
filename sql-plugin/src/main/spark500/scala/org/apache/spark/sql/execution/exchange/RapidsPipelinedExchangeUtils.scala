@@ -1906,34 +1906,60 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // An equality on each of several distinct integral values selects disjoint bags of
-  // rows. Read the common columns once, preserving duplicates within each bag.
+  // A single scan preserves UNION ALL multiplicity only if each input row
+  // qualifies for at most one branch. Keep duplicate rows within each branch.
   private def mergeDisjointScans(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.In
     import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 
-    case class Branch(project: Project, scan: LogicalRelation, key: Attribute, value: Literal) {
+    case class Interval(key: Attribute, lo: Literal, hi: Literal) {
+      def lower: Long = lo.value.asInstanceOf[Number].longValue()
+      def upper: Long = hi.value.asInstanceOf[Number].longValue()
+    }
+    case class Branch(project: Project, scan: LogicalRelation, interval: Interval) {
       // Filters can retain a table qualifier that the relation output lacks.
-      def keyOrdinal: Int = scan.output.indexWhere(_.exprId == key.exprId)
+      def keyOrdinal: Int = scan.output.indexWhere(_.exprId == interval.key.exprId)
+
+      // UNION aligns columns by position. Ignore aliases only for comparison,
+      // keeping the first project's names and expression IDs in the result.
+      def columns: Project = project.copy(projectList = project.projectList.map {
+        case Alias(a: Attribute, _) => a
+        case other => other
+      })
     }
 
-    def equality(condition: Expression): Option[(Attribute, Literal)] = condition match {
-      case EqualTo(k: Attribute, v: Literal) => Some(k -> v)
-      case EqualTo(v: Literal, k: Attribute) => Some(k -> v)
-      case And(IsNotNull(k: Attribute), eq: EqualTo) =>
-        equality(eq).filter(_._1.semanticEquals(k))
+    def interval(condition: Expression): Option[Interval] = condition match {
+      case And(IsNotNull(k: Attribute), rest) =>
+        interval(rest).filter(_.key.semanticEquals(k))
+      case EqualTo(k: Attribute, v: Literal) => Some(Interval(k, v, v))
+      case EqualTo(v: Literal, k: Attribute) => Some(Interval(k, v, v))
+      case And(GreaterThanOrEqual(k: Attribute, lo: Literal),
+          LessThanOrEqual(a: Attribute, hi: Literal)) if k.semanticEquals(a) =>
+        Some(Interval(k, lo, hi))
+      case And(GreaterThanOrEqual(k: Attribute, lo: Literal),
+          LessThan(a: Attribute, hi: Literal)) if k.semanticEquals(a) &&
+          isIntegralOrDateType(k.dataType) && lo.dataType == k.dataType &&
+          hi.dataType == k.dataType && lo.value != null && hi.value != null =>
+        // Check for an empty interval before subtracting at the type minimum.
+        val span = Interval(k, lo, hi)
+        Option.when(span.lower < span.upper) {
+          span.copy(hi = toIntegralOrDateLiteral(span.upper - 1, k.dataType))
+        }
       case _ => None
     }
 
     def branch(child: LogicalPlan): Option[Branch] = child match {
-      case p @ Project(cols, Filter(cond, scan: LogicalRelation))
-          if cols.forall(_.isInstanceOf[Attribute]) =>
+      case p @ Project(cols, Filter(cond, scan: LogicalRelation)) if cols.forall {
+          case _: Attribute | Alias(_: Attribute, _) => true
+          case _ => false
+        } =>
         scan.relation match {
           case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat] =>
-            equality(cond).collect {
-              case (k, v) if v.value != null && k.dataType == v.dataType &&
-                  (k.dataType == IntegerType || k.dataType == LongType) =>
-                Branch(p.copy(child = scan), scan, k, v)
+            interval(cond).collect {
+              case i @ Interval(k, lo, hi) if isIntegralOrDateType(k.dataType) &&
+                  lo.dataType == k.dataType && hi.dataType == k.dataType &&
+                  lo.value != null && hi.value != null && i.lower <= i.upper =>
+                Branch(p.copy(child = scan), scan, i)
             }
           case _ => None
         }
@@ -1943,17 +1969,31 @@ object RapidsPipelinedExchangeUtils {
     plan.transformUpWithPruning(_.containsPattern(UNION)) {
       case u: Union if !u.byName && u.children.size > 1 =>
         val branches = u.children.flatMap(branch)
-        val values = branches.map(_.value)
-        if (branches.size == u.children.size && values.distinct.size == values.size) {
+        if (branches.size == u.children.size) {
           val first = branches.head
           val ordinal = first.keyOrdinal
+          val columns = first.columns
           // Require the very same file listing and reader options. Attribute IDs can
           // differ between references, so compare the key and projections by position.
           if (ordinal >= 0 && branches.tail.forall { b =>
               (b.scan.relation eq first.scan.relation) &&
-                b.keyOrdinal == ordinal && b.project.sameResult(first.project)
+                b.keyOrdinal == ordinal && b.columns.sameResult(columns)
             }) {
-            first.project.copy(child = Filter(In(first.key, values), first.scan))
+            val key = first.interval.key
+            val spans = branches.map(_.interval).sortBy(_.lower)
+            val pairs = spans.zip(spans.tail)
+            if (pairs.exists { case (a, b) => a.upper >= b.lower }) {
+              u
+            } else if (spans.forall(i => i.lower == i.upper)) {
+              first.project.copy(child = Filter(In(key, spans.map(_.lo)), first.scan))
+            } else if (pairs.forall { case (a, b) => a.upper + 1 == b.lower }) {
+              // Strict separation above ensures no left endpoint can overflow here.
+              val bounds = And(GreaterThanOrEqual(key, spans.head.lo),
+                LessThanOrEqual(key, spans.last.hi))
+              first.project.copy(child = Filter(bounds, first.scan))
+            } else {
+              u
+            }
           } else {
             u
           }

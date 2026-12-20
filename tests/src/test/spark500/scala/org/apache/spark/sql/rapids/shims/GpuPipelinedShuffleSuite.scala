@@ -2015,7 +2015,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.read.parquet(path).createOrReplaceTempView("facts")
         val first = "SELECT v FROM facts WHERE k = 1"
         val second = "SELECT v FROM facts WHERE k = 2"
+        val low = "SELECT v AS x FROM facts WHERE k >= 1 AND k < 3"
+        val high = "SELECT v AS y FROM facts WHERE k BETWEEN 3 AND 5"
         val cases = Seq(
+          (Seq(high, low), 1),
+          (Seq(low, "SELECT v FROM facts WHERE k = 3"), 1),
+          (Seq(low, "SELECT v FROM facts WHERE k BETWEEN 2 AND 3"), 2),
+          (Seq(low, "SELECT v FROM facts WHERE k BETWEEN 4 AND 5"), 2),
+          (Seq(low, "SELECT v FROM facts WHERE k >= 3 AND v < 5"), 2),
+          (Seq(low, high + " AND v = 1"), 2),
           (Seq(first, second, "SELECT v FROM facts WHERE k = 3"), 1),
           (Seq(first, second, first), 3),
           (Seq(first, "SELECT v FROM facts WHERE v = 2"), 2),
