@@ -89,6 +89,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // duplicate keys. Require an equijoin at each step to avoid a cross product.
   private def lookupBuild(base: LogicalPlan): Boolean = base match {
     case _: LogicalRelation => true
+    // input has already checked the nested equality and its build side.
+    case Join(l, _, LeftSemi | LeftAnti, _, _) => lookupBuild(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE) =>
       lookupKeys(cond, l, r) && lookupBuild(l) && lookupBuild(r)
     case _ => false
@@ -163,7 +165,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // For comparison only. Both join types expose the same probe columns.
   // The branch mask below accounts for the filter and membership test.
   private def lookupSource(join: Join, build: Input): Join =
-    join.copy(left = summarySource(join.left), right = build.base, joinType = LeftSemi)
+    join.copy(left = summarySource(join.left), right = summarySource(build.base),
+      joinType = LeftSemi)
 
   private def shareInputs(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     if (bases.tail.forall(_.sameResult(bases.head))) {
@@ -203,17 +206,24 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
-      } else {
+      } else for {
+        (probe, prior) <- shareInputs(lookups.map(_.join.left))
+        (rows, nested) <- shareInputs(lookups.map(_.right.base))
+      } yield {
+        // A build row must pass both its filter and its nested membership
+        // test in the same branch before we combine duplicate keys.
         val bits = lookups.indices.map(i => Literal(1 << i))
-        val flags = lookups.zip(bits).map { case (branch, bit) =>
-          val mapping = AttributeMap(branch.right.base.output.zip(build.output))
-          val aligned = branch.right.predicate.transformUp { case a: Attribute => mapping(a) }
-          If(aligned, bit, Literal(0))
+        val flags = lookups.zip(bits).zip(nested).map {
+          case ((branch, bit), matched) =>
+            val mapping = AttributeMap(branch.right.base.output.zip(build.output))
+            val aligned = branch.right.predicate.transformUp { case a: Attribute => mapping(a) }
+            val keep = if (matched == Literal.TrueLiteral) aligned else And(aligned, matched)
+            If(keep, bit, Literal(0))
         }
         val value = flags.reduceLeft[Expression](BitwiseOr)
         val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_lookup_mask")()
         val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
-          Aggregate(keys, keys :+ mask, build))
+          Aggregate(keys, keys :+ mask, rows))
         // Keep the build keys private so they cannot clash with attributes
         // introduced by a later join. Only the mask travels with probe rows.
         // Test the mask, since a matched build key may itself be null.
@@ -222,18 +232,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // A chain of semi and anti joins exposes the same probe columns at
         // every step. Carry earlier masks through each lookup and require
         // every test for the *same* branch to pass on the probe row.
-        shareInputs(lookups.map(_.join.left)).map { case (probe, prior) =>
-          val joined = first.copy(left = probe, right = lookup,
-            joinType = if (keepUnmatched) LeftOuter else Inner)
-          val flagsOut = joined.output.last
-          val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
-          val matches = lookups.zip(bits).zip(prior).map { case ((branch, bit), previous) =>
-            val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
-            val current = EqualTo(BitwiseAnd(found, bit), expected)
-            if (previous == Literal.TrueLiteral) current else And(previous, current)
-          }
-          head.replace(Project(probe.output :+ flagsOut, joined)) -> matches
+        val joined = first.copy(left = probe, right = lookup,
+          joinType = if (keepUnmatched) LeftOuter else Inner)
+        val flagsOut = joined.output.last
+        val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
+        val matches = lookups.zip(bits).zip(prior).map { case ((branch, bit), previous) =>
+          val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
+          val current = EqualTo(BitwiseAnd(found, bit), expected)
+          if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
+        head.replace(Project(probe.output :+ flagsOut, joined)) -> matches
       }
     }
   }

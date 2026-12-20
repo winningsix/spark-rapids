@@ -566,6 +566,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
       check(joinedPairs.replaceFirst("x = flag", "y = flag"), scans = 6)
       check(joinedPairs.replace("x = flag", "x > flag"), scans = 6)
+      // Different duplicates of a pair can pass the nested membership
+      // test and the score filter. Only a single row passing both qualifies.
+      def nestedPair(id: Int, outer: String, inner: String, lookup: String, pred: String): String =
+        s"""SELECT $id tag, f.v, count(*) n FROM fact f LEFT $outer JOIN
+          |(SELECT x, y FROM pairs p LEFT $inner JOIN
+          | (SELECT score FROM pairs WHERE $lookup) e ON p.score = e.score
+          | WHERE $pred) d ON f.k = d.x AND d.y <=> f.v GROUP BY f.v""".stripMargin
+      val nestedPairs = nestedPair(1, "SEMI", "SEMI", "x = 3", "score < 5") + " UNION ALL " +
+        nestedPair(2, "ANTI", "ANTI", "x = 1", "score > 6") + " ORDER BY tag, v"
+      check(nestedPairs, scans = 3)
+      check(nestedPairs.replace("x = 3", "x = 1 AND score = 8"), scans = 3)
+      check(nestedPairs.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
+        .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
+      check(nestedPairs.replaceFirst("p.score = e.score", "p.score <=> e.score"), scans = 6)
+      check(nestedPairs.replaceFirst("p.score = e.score", "p.score > e.score"), scans = 6)
       val positive = "SELECT count(*) n FROM fact f LEFT SEMI JOIN " +
         "(SELECT flag FROM other WHERE k < 1) d ON f.v = d.flag"
       val negative = positive.replace("LEFT SEMI", "LEFT ANTI").replace("k < 1", "k > 4")
