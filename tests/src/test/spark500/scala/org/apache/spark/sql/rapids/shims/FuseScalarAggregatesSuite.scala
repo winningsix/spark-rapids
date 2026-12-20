@@ -554,6 +554,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val negative = positive.replace("LEFT SEMI", "LEFT ANTI").replace("k < 1", "k > 4")
       check(s"SELECT ($positive), ($negative)", scans = 2)
       check(s"SELECT a.n, b.n FROM ($positive) a CROSS JOIN ($negative) b", scans = 2)
+      // Each probe must pass both tests in the same branch. A match from
+      // another branch cannot supply a missing key, even with duplicate pairs.
+      val chained = paired(1, "score < 5").replace("GROUP BY",
+        "LEFT SEMI JOIN (SELECT flag FROM other WHERE k < 3) e ON f.v = e.flag GROUP BY") +
+        " UNION ALL " + paired(2, "score > 6").replace("LEFT SEMI", "LEFT ANTI")
+          .replace("GROUP BY",
+            "LEFT ANTI JOIN (SELECT flag FROM other WHERE k > 4) e ON f.v = e.flag GROUP BY") +
+        " ORDER BY tag, v"
+      check(chained, scans = 3)
+      check(chained.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
+        .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
+      check(chained.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)
+      check(chained.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 6)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

@@ -148,27 +148,35 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // For comparison only. Both join types expose the same probe columns.
   // The branch mask below accounts for the filter and membership test.
   private def lookupSource(join: Join, build: Input): Join =
-    join.copy(right = build.base, joinType = LeftSemi)
+    join.copy(left = summarySource(join.left), right = build.base, joinType = LeftSemi)
+
+  private def shareInputs(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
+    if (bases.tail.forall(_.sameResult(bases.head))) {
+      Some(bases.head -> bases.map(_ => Literal.TrueLiteral))
+    } else {
+      shareLookups(bases)
+    }
+  }
 
   // Differently filtered semi or anti joins can share a lookup if their unfiltered
   // inputs and equality keys agree. Accumulate one bit per branch per key so
   // duplicate lookup rows never multiply the probe rows, even across filters.
-  private def shareLookups(inputs: Seq[Input]): Option[(LogicalPlan, Seq[Expression])] = {
+  private def shareLookups(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     // A membership test can sit below further inner joins. Compare the entire
-    // join tree with just that lookup's filter removed. Every other lookup,
-    // join condition and output position must still agree across branches.
+    // join tree with the lookup chain normalized. All other joins and
+    // output positions must still agree across branches.
     case class Lookup(root: LogicalPlan, join: Join, right: Input) {
       def replace(plan: LogicalPlan): LogicalPlan = root.transformDown {
         case j: Join if j eq join => plan
       }
       lazy val normalized: LogicalPlan = replace(lookupSource(join, right))
     }
-    val lookups = inputs.flatMap { i =>
-      i.base.collectFirst {
+    val lookups = bases.flatMap { root =>
+      root.collectFirst {
         case j @ Join(_, _, LeftSemi | LeftAnti, _, _) => j
       }.flatMap { j =>
         input(j.right).filter(r => j.left.outputSet.intersect(r.base.outputSet).isEmpty)
-          .map(r => Lookup(i.base, j, r))
+          .map(r => Lookup(root, j, r))
       }
     }
     lookups.headOption.flatMap { head =>
@@ -176,7 +184,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val build = head.right.base
       // Group once per complete build tuple, even when a key is used twice.
       val keys = build.output.filter(first.condition.get.references.contains)
-      if (lookups.size != inputs.size || lookups.size > Integer.SIZE ||
+      if (lookups.size != bases.size || lookups.size > Integer.SIZE ||
           keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
@@ -196,15 +204,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Anti joins retain probes with no build row, including null keys.
         // Use the outer join's nullable output and treat a missing mask as zero.
         val keepUnmatched = lookups.exists(_.join.joinType == LeftAnti)
-        val joined = first.copy(right = lookup,
-          joinType = if (keepUnmatched) LeftOuter else Inner)
-        val flagsOut = joined.output.last
-        val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
-        val matches = lookups.zip(bits).map { case (branch, bit) =>
-          val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
-          EqualTo(BitwiseAnd(found, bit), expected)
+        // A chain of semi and anti joins exposes the same probe columns at
+        // every step. Carry earlier masks through each lookup and require
+        // every test for the *same* branch to pass on the probe row.
+        shareInputs(lookups.map(_.join.left)).map { case (probe, prior) =>
+          val joined = first.copy(left = probe, right = lookup,
+            joinType = if (keepUnmatched) LeftOuter else Inner)
+          val flagsOut = joined.output.last
+          val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
+          val matches = lookups.zip(bits).zip(prior).map { case ((branch, bit), previous) =>
+            val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
+            val current = EqualTo(BitwiseAnd(found, bit), expected)
+            if (previous == Literal.TrueLiteral) current else And(previous, current)
+          }
+          head.replace(Project(probe.output :+ flagsOut, joined)) -> matches
         }
-        Some(head.replace(Project(first.left.output :+ flagsOut, joined)) -> matches)
       }
     }
   }
@@ -221,12 +235,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val shared = if (inputs.size != aggs.size ||
           outputs.map(_.exprId).distinct.size != outputs.size) {
         None
-      } else if (inputs.tail.forall(_.base.sameResult(inputs.head.base))) {
-        Some(inputs.head.base -> inputs.map(_ => Literal.TrueLiteral))
       } else {
         // A global aggregate still emits one row when no probe qualifies.
         // Its per-measure FILTER handles empty branches without a group count.
-        shareLookups(inputs)
+        shareInputs(inputs.map(_.base))
       }
       shared.map { case (base, matches) =>
         val aligned = aggs.zip(inputs).zip(matches).flatMap { case ((a, i), matched) =>
