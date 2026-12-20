@@ -213,6 +213,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM $renamed LEFT JOIN $reordered
         |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s > l.n AND l.id >= r.s
         |ORDER BY l.id""".stripMargin)
+      // Semi and anti joins test the same group without projecting it. A
+      // null comparison must preserve the left row for an anti join.
+      check(s"""SELECT * FROM $right LEFT ANTI JOIN $left
+        |ON r.v <=> l.v AND r.s > l.n ORDER BY r.v""".stripMargin)
+      check(s"""SELECT * FROM $frequent LEFT SEMI JOIN $amounts
+        |ON f.v <=> a.v AND a.c <= f.n LEFT ANTI JOIN $counted
+        |ON f.v = t.v AND t.c < f.n ORDER BY f.v""".stripMargin)
+      check(s"""SELECT * FROM $renamed LEFT ANTI JOIN $reordered
+        |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s > l.n ORDER BY l.id""".stripMargin)
+      check(s"""SELECT * FROM $renamed LEFT SEMI JOIN $reordered
+        |ON l.bucket = r.tag AND r.s > l.n ORDER BY l.id""".stripMargin, scans = 2)
+      check(s"""SELECT * FROM $left LEFT ANTI JOIN $counted
+        |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       // The later predicate needs the null-extended count from the earlier side.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
         |LEFT JOIN $right ON r.v = l.v AND t.c < r.s ORDER BY l.v""".stripMargin, scans = 2)
