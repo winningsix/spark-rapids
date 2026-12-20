@@ -527,6 +527,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairedUnion.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
       check(pairedUnion.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
       check(pairedUnion.replace("d.y = f.v", "d.y > f.v"), scans = 4)
+      // An absent pair (including a null probe key) survives every anti
+      // join. Duplicate matches only remove the branches whose filters pass.
+      val excluded = pairedUnion.replace("LEFT SEMI", "LEFT ANTI")
+      check(excluded, scans = 2)
+      check(excluded.replace("score > 6", "score > 20"), scans = 2)
+      check(excluded.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
+      check(excluded.replaceFirst("LEFT ANTI", "LEFT SEMI"), scans = 4)
+      check(segments.map(_.replace("LEFT SEMI", "LEFT ANTI"))
+        .mkString(" UNION ALL ") + " ORDER BY tag, v", scans = 2)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

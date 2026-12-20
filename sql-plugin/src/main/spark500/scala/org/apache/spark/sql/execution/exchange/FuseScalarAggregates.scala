@@ -85,10 +85,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => input(child)
     case Filter(cond, child) if safe(cond) =>
       input(child).map(i => i.copy(predicate = And(i.predicate, cond)))
-    // A semi join exposes only the probe columns. Keep the entire lookup
+    // A semi or anti join exposes only the probe columns. Keep the entire lookup
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
-    case j @ Join(left, right, LeftSemi, Some(cond), _) if lookupKeys(cond, left, right) =>
+    case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), _)
+        if lookupKeys(cond, left, right) =>
       for {
         l <- input(left)
         r <- input(right)
@@ -144,7 +145,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall(supported)
 
-  // Differently filtered semi joins can share a lookup if their unfiltered
+  // Differently filtered semi or anti joins can share a lookup if their unfiltered
   // inputs and equality keys agree. Accumulate one bit per branch per key so
   // duplicate lookup rows never multiply the probe rows, even across filters.
   private def shareLookups(inputs: Seq[Input]): Option[(LogicalPlan, Seq[Expression])] = {
@@ -158,7 +159,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       lazy val normalized: LogicalPlan = replace(join.copy(right = right.base))
     }
     val lookups = inputs.flatMap { i =>
-      i.base.collectFirst { case j: Join if j.joinType == LeftSemi => j }.flatMap { j =>
+      i.base.collectFirst {
+        case j @ Join(_, _, LeftSemi | LeftAnti, _, _) => j
+      }.flatMap { j =>
         input(j.right).filter(r => j.left.outputSet.intersect(r.base.outputSet).isEmpty)
           .map(r => Lookup(i.base, j, r))
       }
@@ -183,11 +186,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_lookup_mask")()
         val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
           Aggregate(keys, keys :+ mask, build))
-        val matches = bits.map(bit => EqualTo(BitwiseAnd(mask.toAttribute, bit), bit))
         // Keep the build keys private so they cannot clash with attributes
         // introduced by a later join. Only the mask travels with probe rows.
-        val joined = first.copy(right = lookup, joinType = Inner)
-        Some(head.replace(Project(first.left.output :+ mask.toAttribute, joined)) -> matches)
+        // Anti joins retain probes with no build row, including null keys.
+        // Use the outer join's nullable output and treat a missing mask as zero.
+        val anti = first.joinType == LeftAnti
+        val joined = first.copy(right = lookup, joinType = if (anti) LeftOuter else Inner)
+        val flagsOut = joined.output.last
+        val found = if (anti) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
+        val matches = bits.map { bit =>
+          EqualTo(BitwiseAnd(found, bit), if (anti) Literal(0) else bit)
+        }
+        Some(head.replace(Project(first.left.output :+ flagsOut, joined)) -> matches)
       }
     }
   }
@@ -369,7 +379,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def groupedInput(base: LogicalPlan): Boolean = base match {
     case _: LogicalRelation => true
     // input already verified the lookup and its connecting equality.
-    case Join(l, _, LeftSemi, _, _) => groupedInput(l)
+    case Join(l, _, LeftSemi | LeftAnti, _, _) => groupedInput(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE)
         if groupedInput(l) && groupedInput(r) =>
       splitConjunctivePredicates(cond).exists {
@@ -655,9 +665,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       condition: Option[Expression],
       labels: Map[Int, Literal],
       branch: Branch) {
-    // Grouped semi joins can use different lookup filters as masks.
+    // Grouped semi or anti joins can use different lookup filters as masks.
     val source: LogicalPlan = branch.base match {
-      case j @ Join(_, right, LeftSemi, _, _) if branch.keys.nonEmpty =>
+      case j @ Join(_, right, LeftSemi | LeftAnti, _, _) if branch.keys.nonEmpty =>
         input(right).map(r => j.copy(right = r.base)).getOrElse(j)
       case other => other
     }
