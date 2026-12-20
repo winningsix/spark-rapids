@@ -721,6 +721,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |LEFT JOIN ($absent) c ON a.v <=> c.v ORDER BY a.v""".stripMargin, scans = 2)
       check(s"SELECT * FROM (SELECT count(*) FROM other) a CROSS JOIN ($positive) b",
         scans = 3)
+      // Both summaries require the final membership test. Only the
+      // segment also checks the pairs table, which contains duplicate keys.
+      val commonTotals = "SELECT f.v, count(*) n FROM fact f " +
+        "LEFT SEMI JOIN other o ON f.v = o.flag GROUP BY f.v"
+      val filteredTotals = commonTotals.replace("LEFT SEMI JOIN other",
+        "LEFT SEMI JOIN pairs p ON f.k = p.x LEFT SEMI JOIN other")
+      check(s"""SELECT * FROM ($commonTotals) a LEFT JOIN ($filteredTotals) b
+        |ON a.v = b.v ORDER BY a.v""".stripMargin, scans = 3)
+      val excludedSegment = filteredTotals.replaceFirst("SEMI", "ANTI")
+      check(s"""SELECT * FROM ($excludedSegment) a LEFT JOIN ($commonTotals) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      val otherKey = commonTotals.replace("o.flag", "o.k")
+      check(s"""SELECT * FROM ($otherKey) a LEFT JOIN ($filteredTotals) b
+        |ON a.v = b.v ORDER BY a.v""".stripMargin, scans = 5)
       // Each probe must pass both tests in the same branch. A match from
       // another branch cannot supply a missing key, even with duplicate pairs.
       val chained = paired(1, "score < 5").replace("GROUP BY",

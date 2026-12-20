@@ -281,7 +281,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       def replace(plan: LogicalPlan): LogicalPlan = root.transformDown {
         case j: Join if j eq join => plan
       }
-      lazy val normalized: LogicalPlan = replace(lookupSource(join, right))
+      // Earlier membership tests preserve probe columns and can be absent
+      // from some branches. Compare the current keys and build independently.
+      // The recursive shareInputs call below validates the earlier tests and
+      // supplies their per-branch masks before we combine the results.
+      private def probeSource(plan: LogicalPlan): LogicalPlan = plan match {
+        case Join(left, _, LeftSemi | LeftAnti, _, _) => probeSource(left)
+        case other => other
+      }
+      lazy val normalized: LogicalPlan =
+        replace(lookupSource(join, right).copy(left = probeSource(join.left)))
       val conditions = lookupConditions(join)
       val comparisons = conditions.keys.toSeq.flatMap(splitConjunctivePredicates)
 
