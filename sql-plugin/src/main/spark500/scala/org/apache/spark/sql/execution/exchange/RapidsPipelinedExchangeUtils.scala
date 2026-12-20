@@ -1858,6 +1858,40 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Inferred bounds can make an unselective lookup look selective and induce a semi join
+  // below the aggregate. Remove only bounds already guaranteed by the other inner join key.
+  private def pruneImpliedLookupBounds(plan: LogicalPlan): LogicalPlan = {
+    lazy val enabled = {
+      val conf = new RapidsConf(SQLConf.get)
+      SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf)
+    }
+
+    plan.transformUp {
+      case j @ Join(left, p @ Project(cols, f @ Filter(cond: And, _: LogicalRelation)), Inner,
+          Some(EqualTo(key: Attribute, lookup: Attribute)), hint)
+          if hint.rightHint.exists(_.strategy.contains(SHUFFLE_HASH)) &&
+            cols.forall(_.isInstanceOf[Attribute]) && p.outputSet.contains(lookup) &&
+            left.outputSet.contains(key) && key.dataType == lookup.dataType &&
+            (key.dataType == IntegerType || key.dataType == LongType) && enabled &&
+            left.exists(_.isInstanceOf[Aggregate]) =>
+        def implied(e: Expression): Boolean = e match {
+          case And(a, b) => implied(a) && implied(b)
+          case IsNotNull(a: Attribute) => a.semanticEquals(lookup)
+          case GreaterThanOrEqual(a: Attribute, v: Literal) =>
+            a.semanticEquals(lookup) && left.constraints.contains(GreaterThanOrEqual(key, v))
+          case LessThanOrEqual(a: Attribute, v: Literal) =>
+            a.semanticEquals(lookup) && left.constraints.contains(LessThanOrEqual(key, v))
+          case _ => false
+        }
+        if (implied(cond)) {
+          j.copy(right = p.copy(child = f.copy(condition = IsNotNull(lookup))))
+        } else {
+          j
+        }
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1878,7 +1912,9 @@ object RapidsPipelinedExchangeUtils {
         combineMembershipSums(filterProbeBeforeOuterJoin(folded))
       } else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
-      groupUnionSums(constrainFactPairs(filterBeforeJoinChain(projectRollupMeasure(semiPlan))))
+      val grouped = groupUnionSums(
+        constrainFactPairs(filterBeforeJoinChain(projectRollupMeasure(semiPlan))))
+      pruneImpliedLookupBounds(grouped)
     } else {
       semiPlan
     }

@@ -33,7 +33,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, In, InSubquery, IsNotNull, IsNull, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, Project, SHUFFLE_HASH}
@@ -243,6 +243,70 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(!query("v + 1").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         spark.conf.set("spark.sql.ansi.enabled", "true")
         assert(!query().queryExecution.optimizedPlan.toString.contains("_set_mask"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Grouped lookup bounds require proof on the matching key and preserve duplicates") {
+    val dir = Files.createTempDirectory(tmpRoot, "lookup-bounds")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.constraintPropagation.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, rows: String): LogicalPlan = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          spark.read.parquet(path).queryExecution.analyzed
+        }
+        val fact = input("fact", "(0),(1),(1),(2),(3),(4),(NULL) AS t(k)")
+        val lookup = input("lookup", "(0,0),(1,7),(1,8),(3,6),(4,2),(NULL,1) AS d(id,v)")
+        val k = fact.output.head
+        val Seq(id, v) = lookup.output
+        val bounds = And(GreaterThanOrEqual(k, Literal(1)), LessThanOrEqual(k, Literal(3)))
+        val grouped = Aggregate(Seq(k), Seq(k), Filter(bounds, fact))
+        def dim(lo: Int, hi: Int) = Project(Seq(id, v), Filter(And(IsNotNull(id),
+          And(GreaterThanOrEqual(id, Literal(lo)), LessThanOrEqual(id, Literal(hi)))), lookup))
+        val hint = JoinHint(None, Some(HintInfo(strategy = Some(SHUFFLE_HASH))))
+        val original = Join(grouped, dim(1, 3), Inner, Some(EqualTo(k, id)), hint)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan): DataFrame =
+          org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p)
+        val expected = frame(original).collect().toList.sortBy(_.getInt(2))
+        assert(expected == List(Row(3, 3, 6), Row(1, 1, 7), Row(1, 1, 8)))
+        assert(rewrite(original) == original)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val actual = rewrite(original)
+        val unbounded = Project(Seq(id, v), Filter(IsNotNull(id), lookup))
+        assert(actual == original.copy(right = unbounded))
+        assert(rewrite(actual) == actual)
+        val residual = unbounded.copy(child = Filter(And(IsNotNull(id),
+          GreaterThan(v, Literal(6))), lookup))
+        Seq(original.copy(right = dim(2, 3)), original.copy(right = dim(1, 2)),
+          original.copy(condition = Some(EqualTo(k, v))), original.copy(hint = JoinHint.NONE),
+          original.copy(right = residual), original.copy(joinType = LeftOuter),
+          original.copy(left = grouped.copy(child = fact))).foreach { p =>
+          assert(rewrite(p) == p, p)
+        }
+        val df = frame(actual)
+        assert(df.collect().toList.sortBy(_.getInt(2)) == expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collect(plan) {
+          case j: com.nvidia.spark.rapids.GpuShuffledSymmetricHashJoinExec => j
+        }.size == 1, plan)
+        assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        spark.conf.set("spark.sql.adaptive.enabled", "false")
+        assert(rewrite(original) == original)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
