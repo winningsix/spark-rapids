@@ -534,10 +534,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(excluded, scans = 2)
       check(excluded.replace("score > 6", "score > 20"), scans = 2)
       check(excluded.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
+      // An anti join keeps a probe when its ON guard is false or unknown,
+      // including the (3, null) pair that matches the null-safe lookup.
+      val guardedPairs = excluded.replace("d.y = f.v", "d.y <=> f.v AND f.v > 0")
+        .replaceFirst("f.v > 0", "f.k > 1 AND f.k < 5")
+      check(guardedPairs, scans = 2)
+      check(guardedPairs.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
+        .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 2)
+      check(guardedPairs.replaceFirst("f.v > 0", "f.v > d.x"), scans = 4)
+      check(guardedPairs.replaceFirst("f.v > 0", "f.v + 1 > 0"), scans = 4)
       // A missing pair contributes only to anti branches, regardless of
       // which branch supplies the shared join. Keep different keys separate.
       val includedFirst = excluded.replaceFirst("LEFT ANTI", "LEFT SEMI")
       check(includedFirst, scans = 2)
+      check(includedFirst.replace("d.y = f.v", "d.y = f.v AND f.k < 3"), scans = 2)
       // The duplicate (3, null) tuple matches both filters only under <=>.
       // Distinguish its mask from an absent lookup, and never share branches
       // that disagree about null equality on even one key component.

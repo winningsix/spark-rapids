@@ -68,6 +68,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => membership(e).isDefined
   }
 
+  // In a left anti join, a probe-only ON condition determines whether to
+  // test membership. It cannot be pushed into a filter on the probe input.
+  private def lookupConditions(join: Join): (Option[Expression], Option[Expression]) = {
+    if (join.joinType == LeftAnti) {
+      val (guards, keys) = join.condition.toSeq.flatMap(splitConjunctivePredicates).partition {
+        e => e.references.subsetOf(join.left.outputSet) && safe(e)
+      }
+      (keys.reduceLeftOption(And), guards.reduceLeftOption(And))
+    } else {
+      (join.condition, None)
+    }
+  }
+
   // Each lookup key must be constrained by the probe. A residual predicate
   // could select different build rows for probes with the same key tuple.
   private def lookupKeys(cond: Expression, left: LogicalPlan, right: LogicalPlan): Boolean = {
@@ -106,8 +119,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // A semi or anti join exposes only the probe columns. Keep the entire lookup
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
-    case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), _)
-        if lookupKeys(cond, left, right) =>
+    case j @ Join(left, right, LeftSemi | LeftAnti, Some(_), _)
+        if lookupConditions(j)._1.exists(lookupKeys(_, left, right)) =>
       for {
         l <- input(left)
         r <- input(right)
@@ -166,7 +179,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // The branch mask below accounts for the filter and membership test.
   private def lookupSource(join: Join, build: Input): Join =
     join.copy(left = summarySource(join.left), right = summarySource(build.base),
-      joinType = LeftSemi)
+      joinType = LeftSemi, condition = lookupConditions(join)._1)
 
   private def shareInputs(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     if (bases.tail.forall(_.sameResult(bases.head))) {
@@ -233,12 +246,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // every step. Carry earlier masks through each lookup and require
         // every test for the *same* branch to pass on the probe row.
         val joined = first.copy(left = probe, right = lookup,
+          condition = lookupConditions(first)._1,
           joinType = if (keepUnmatched) LeftOuter else Inner)
         val flagsOut = joined.output.last
         val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
         val matches = lookups.zip(bits).zip(prior).map { case ((branch, bit), previous) =>
           val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
-          val current = EqualTo(BitwiseAnd(found, bit), expected)
+          val test = EqualTo(BitwiseAnd(found, bit), expected)
+          // FALSE and UNKNOWN both prevent a match, so an anti join keeps
+          // the probe in either case, even when the lookup contains its key.
+          val current = lookupConditions(branch.join)._2.fold[Expression](test) { guard =>
+            val mapping = AttributeMap(branch.join.left.output.zip(first.left.output))
+            If(guard.transformUp { case a: Attribute => mapping(a) }, test, Literal.TrueLiteral)
+          }
           if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
         head.replace(Project(probe.output :+ flagsOut, joined)) -> matches
