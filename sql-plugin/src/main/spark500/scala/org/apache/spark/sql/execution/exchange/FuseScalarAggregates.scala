@@ -411,7 +411,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         branches: Seq[Branch],
         rejectNulls: Set[Int],
         rights: Seq[RightSide] = Nil,
-        residuals: Seq[Expression] = Nil)
+        residuals: Seq[Expression] = Nil) {
+      // Inner joins form a required prefix. Only the trailing branches can
+      // be absent or null-extended by an outer join.
+      def preserved: Seq[Branch] = branches.dropRight(rights.size)
+    }
 
     def positions(branches: Seq[Branch]): AttributeMap[Int] =
       AttributeMap(branches.flatMap(b => b.keys.zip(b.ordinals)))
@@ -422,8 +426,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         ls: Joined,
         rs: Joined): Option[Joined] = {
       // An optional key may already be null-extended. Only match later
-      // summaries directly against the preserved branch.
-      val left = positions(if (kind == Inner) ls.branches else ls.branches.take(1))
+      // summaries against keys from the required inputs.
+      val left = positions(ls.preserved)
       val right = positions(rs.branches)
       val expected = ls.branches.head.ordinals.toSet
       def ordinal(x: Attribute, y: Attribute): Option[Int] =
@@ -444,11 +448,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if (kind != Inner) {
           // A complete key match gives at most one candidate. Extra ON terms
           // can reject it, but must not depend on a previously extended side.
-          val available = AttributeSet(Seq(ls.branches.head, rs.branches.head)
+          val available = AttributeSet((ls.preserved :+ rs.branches.head)
             .flatMap(b => b.keys ++ b.measures.output.init))
           if (residual.forall(e => safe(e) && e.references.subsetOf(available))) {
             val side = RightSide(kind, required.toSet, residual.reduceLeftOption(And))
-            Some(Joined(ls.branches ++ rs.branches, Set.empty, ls.rights :+ side))
+            Some(ls.copy(branches = ls.branches ++ rs.branches, rights = ls.rights :+ side))
           } else None
         } else if (residual.forall(safe)) {
           // Each complete key identifies at most one row per branch. Evaluate
@@ -472,11 +476,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Join reordering can put another group of summaries on either side.
       case Join(left, right, kind, Some(condition), JoinHint.NONE)
           if budget >= 2 * minWidth && (kind == root.joinType ||
+            (root.joinType == LeftOuter && kind == Inner) ||
             (membershipJoin && (kind == LeftSemi || kind == LeftAnti))) =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.branches.map(_.measures.output.size).sum)
-          if kind == Inner || rs.branches.size == 1
+          if ((kind == Inner && ls.rights.isEmpty && rs.rights.isEmpty) ||
+            (kind != Inner && rs.branches.size == 1))
           result <- combine(kind, condition, ls, rs)
         } yield result
       case Filter(cond, a: Aggregate) if safe(cond) =>
@@ -515,7 +521,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           input: Aggregate,
           columns: Seq[(Attribute, Expression)],
           keep: Option[Expression])
-      val sides = joined.tail.zip(rights).map { case (b, side) =>
+      val (preserved, optional) = joined.splitAt(joined.size - rights.size)
+      val keyBindings = positions(preserved).iterator.map { case (k, index) =>
+        k -> byOrdinal(index)
+      }.toSeq
+      val sides = optional.zip(rights).map { case (b, side) =>
         val measures = b.measures.aggregateExpressions
         val fresh = if (membershipJoin) measures.init else measures.init.map(_.newInstance())
         val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
@@ -524,7 +534,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Evaluate ON before null extension. The preserved measures retain
         // their IDs, while both sets of key aliases refer to the shared keys.
         val matched = side.condition.fold(exists) { cond =>
-          val mapping = AttributeMap(joined.head.keys.zip(keys) ++ bindings)
+          val mapping = AttributeMap(keyBindings ++ bindings)
           And(exists, cond.transformUp { case a: Attribute => mapping.getOrElse(a, a) })
         }
         if (membershipJoin) {
@@ -541,24 +551,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           MatchedSide(b.measures.copy(aggregateExpressions = fresh :+ measures.last), cols, None)
         }
       }
-      val inputs = if (sides.isEmpty) joined.map(_.measures)
-        else joined.head.measures +: sides.map(_.input)
+      val inputs = preserved.map(_.measures) ++ sides.map(_.input)
       merge(inputs, keys).map { agg =>
         val first = present(joined.head, rejectNulls, joined.head.measures.output.init)
-        val keep = if (sides.isEmpty) {
-          joined.tail.foldLeft(first) { (cond, b) =>
-            And(cond, present(b, Set.empty, b.measures.output.init))
-          }
-        } else sides.flatMap(_.keep).foldLeft(first)(And)
-        // Restore the original key IDs for projections and joins above us.
-        val replacements = if (sides.isEmpty) {
-          positions(joined.tail).iterator.map { case (k, index) => k -> byOrdinal(index) }.toSeq
-        } else sides.flatMap(_.columns)
-        // The preserved side can also expose an alias of the shared input.
-        val aliases = joined.head.keys.zip(keys).filterNot { case (k, input) =>
-          k.semanticEquals(input)
+        val required = preserved.tail.foldLeft(first) { (cond, b) =>
+          And(cond, present(b, Set.empty, b.measures.output.init))
         }
-        val values = AttributeMap[Expression](aliases ++ replacements)
+        val keep = sides.flatMap(_.keep).foldLeft(required)(And)
+        // Restore the original key IDs for projections and joins above us.
+        val aliases = keyBindings.filterNot { case (k, input) => k.semanticEquals(input) }
+        val values = AttributeMap[Expression](aliases ++ sides.flatMap(_.columns))
         val cols = root.output.map {
           case k if values.contains(k) =>
             Alias(values(k), k.name)(k.exprId, k.qualifier, Some(k.metadata))

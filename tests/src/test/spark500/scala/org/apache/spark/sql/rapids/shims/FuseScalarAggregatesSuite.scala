@@ -245,6 +245,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM $left LEFT JOIN (SELECT v, count(*) c FROM fact
         |WHERE k > 50 GROUP BY v HAVING 100 DIV c > 1) r ON l.v = r.v
         |ORDER BY l.v""".stripMargin, scans = 2)
+      // Required summaries can supply different keys and measures to later
+      // optional joins. Keep HAVING, residual comparisons and null rejection.
+      check(s"""SELECT * FROM $frequent JOIN $amounts
+        |ON f.v <=> a.v AND (a.c < f.n OR f.v IS NULL)
+        |LEFT JOIN $counted ON a.v <=> t.v AND a.c >= t.c
+        |LEFT JOIN $right ON f.v = r.v ORDER BY f.v""".stripMargin)
+      check(s"""SELECT l.v, r.s, t.c FROM $left JOIN $right ON l.v = r.v
+        |LEFT JOIN $counted ON r.v <=> t.v ORDER BY l.v""".stripMargin)
+      // A required match after null extension cannot be moved below it.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |JOIN $right ON t.v <=> r.v ORDER BY l.v""".stripMargin, scans = 2)
       // A reference to the optional side cannot be replaced by a reference
       // to the preserved key when the previous join missed.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
