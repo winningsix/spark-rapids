@@ -205,8 +205,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // to the preserved key when the previous join missed.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
         |LEFT JOIN $right ON r.v <=> t.v ORDER BY l.v""".stripMargin, scans = 2)
-      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v AND l.n > r.s ORDER BY l.v",
-        scans = 2)
+      // False and unknown ON terms null-extend the entire optional row.
+      check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v AND l.n > r.s ORDER BY l.v")
+      check(s"""SELECT * FROM $frequent LEFT JOIN $amounts
+        |ON a.c < f.n AND f.v <=> a.v AND (a.s IS NULL OR f.n < a.s)
+        |LEFT JOIN $counted ON t.v = f.v AND t.c < f.n ORDER BY f.v""".stripMargin)
+      check(s"""SELECT * FROM $renamed LEFT JOIN $reordered
+        |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s > l.n AND l.id >= r.s
+        |ORDER BY l.id""".stripMargin)
+      // The later predicate needs the null-extended count from the earlier side.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v = l.v AND t.c < r.s ORDER BY l.v""".stripMargin, scans = 2)
+      check(s"""SELECT * FROM $left LEFT JOIN $counted
+        |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
         |ON l.v = r.k ORDER BY l.v""".stripMargin, scans = 2)
       // Join all components, including a nullable one. The keys are in

@@ -373,10 +373,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // GROUP BY treats nulls as equal. Ordinary equality rejects a null key
   // globally for inner joins, but only for the affected side of a left join.
   private def mergeJoined(root: Join): Option[LogicalPlan] = {
+    case class OptionalSide(required: Set[Int], condition: Option[Expression])
     case class Joined(
         branches: Seq[Branch],
         rejectNulls: Set[Int],
-        optional: Seq[Set[Int]] = Nil)
+        optional: Seq[OptionalSide] = Nil)
 
     def positions(branches: Seq[Branch]): AttributeMap[Int] =
       AttributeMap(branches.flatMap(b => b.keys.zip(b.ordinals)))
@@ -391,20 +392,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         left.get(x).filter(right.get(y).contains)
           .orElse(left.get(y).filter(right.get(x).contains))
 
-      val terms = splitConjunctivePredicates(condition)
-      val matched = terms.flatMap {
+      def keyMatch(term: Expression): Option[(Int, Boolean)] = term match {
         case EqualTo(x: Attribute, y: Attribute) => ordinal(x, y).map(_ -> true)
         case EqualNullSafe(x: Attribute, y: Attribute) => ordinal(x, y).map(_ -> false)
         case _ => None
       }
-      if (matched.size == terms.size && matched.map(_._1).toSet == expected &&
+      val terms = splitConjunctivePredicates(condition)
+      val matched = terms.flatMap(keyMatch)
+      if (matched.map(_._1).toSet == expected &&
           rs.branches.head.ordinals.toSet == expected) {
         val required = matched.collect { case (index, true) => index }
         if (root.joinType == LeftOuter) {
-          Some(Joined(ls.branches ++ rs.branches, Set.empty, ls.optional :+ required.toSet))
-        } else {
+          // A complete key match gives at most one candidate. Extra ON terms
+          // can reject it, but must not depend on a previously extended side.
+          val residual = terms.filterNot(keyMatch(_).isDefined)
+          val available = AttributeSet(Seq(ls.branches.head, rs.branches.head)
+            .flatMap(b => b.keys ++ b.measures.output.init))
+          if (residual.forall(e => safe(e) && e.references.subsetOf(available))) {
+            val side = OptionalSide(required.toSet, residual.reduceLeftOption(And))
+            Some(Joined(ls.branches ++ rs.branches, Set.empty, ls.optional :+ side))
+          } else None
+        } else if (matched.size == terms.size) {
           Some(Joined(ls.branches ++ rs.branches, ls.rejectNulls ++ rs.rejectNulls ++ required))
-        }
+        } else None
       } else None
     }
 
@@ -454,12 +464,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Optional measures need fresh IDs below the null-extending projection.
       // Even COUNT must return null for an absent group and zero for a present
       // group with no rows satisfying its aggregate FILTER.
-      val sides = joined.tail.zip(optional).map { case (b, required) =>
+      val sides = joined.tail.zip(optional).map { case (b, side) =>
         val measures = b.measures.aggregateExpressions
         val fresh = measures.init.map(_.newInstance())
         val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
-        val matched = present(b, required, fresh.map(_.toAttribute))
-        val cols = (b.keys ++ b.measures.output.init).zip(values).map { case (attr, value) =>
+        val bindings = (b.keys ++ b.measures.output.init).zip(values)
+        val exists = present(b, side.required, fresh.map(_.toAttribute))
+        // Evaluate ON before null extension. The preserved measures retain
+        // their IDs, while both sets of key aliases refer to the shared keys.
+        val matched = side.condition.fold(exists) { cond =>
+          val mapping = AttributeMap(joined.head.keys.zip(keys) ++ bindings)
+          And(exists, cond.transformUp { case a: Attribute => mapping.getOrElse(a, a) })
+        }
+        val cols = bindings.map { case (attr, value) =>
           attr -> If(matched, value, Literal.create(null, value.dataType))
         }
         (b.measures.copy(aggregateExpressions = fresh :+ measures.last), cols)
