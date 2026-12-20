@@ -880,6 +880,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(intervals.replace("JOIN fact d", "LEFT JOIN fact d"), scans = 4)
       check(intervals.replaceFirst("f.v = d.v", "f.k = d.k"), scans = 4)
       check(intervals.replace("f.v = d.v", "f.k = d.v"), scans = 2)
+      // A null endpoint denotes an open interval. Both alternatives can
+      // also be true for a single matching pair of duplicate keys.
+      def period(condition: String): String =
+        s"""SELECT f.k, count(*) n, sum(d.score) s FROM fact f
+          |JOIN pairs d ON f.v = d.x AND ($condition) GROUP BY f.k""".stripMargin
+      val open = period("d.y IS NULL OR d.y <= f.k")
+      val overlap = period("d.y < f.k OR f.k > 10")
+      val openIntervals = s"""SELECT * FROM ($open) a LEFT JOIN ($overlap) b
+        |ON a.k = b.k ORDER BY a.k""".stripMargin
+      check(openIntervals, scans = 2)
+      check(openIntervals.replace("JOIN pairs d", "LEFT JOIN pairs d"), scans = 4)
+      check(openIntervals.replaceFirst("f.v = d.x", "f.k = d.x"), scans = 4)
+      check(openIntervals.replace("d.y <= f.k", "d.y + 1 <= f.k"), scans = 4)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

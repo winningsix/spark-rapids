@@ -221,8 +221,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Keep the connecting equality in the shared join. Test each branch's
         // range on the actual joined pair so duplicate keys and multiple bounds
         // use the same row. This is only valid for an inner join.
-        val (bounds, common) = splitConjunctivePredicates(cond).partition(
-          lookupBound(_, j).isDefined)
+        // An open-ended range can also match through IS NULL. Move the
+        // entire disjunction into the mask so overlapping alternatives
+        // still contribute the joined pair exactly once.
+        val (bounds, common) = splitConjunctivePredicates(cond).partition { term =>
+          splitDisjunctivePredicates(term).exists(lookupBound(_, j).isDefined)
+        }
         if (bounds.nonEmpty && common.exists(lookupKey(_, left, right).isDefined)) {
           Input(joined.copy(condition = Some(common.reduceLeft(And))),
             bounds.foldLeft[Expression](predicate)(And))
