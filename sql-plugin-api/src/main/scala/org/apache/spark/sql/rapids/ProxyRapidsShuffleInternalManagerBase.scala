@@ -156,7 +156,9 @@ final case class RegisterRapidsUcxExecutor(
     executorId: String,
     host: String,
     ucxPort: Int,
-    endpointRef: RpcEndpointRef) extends RapidsUcxCoordMessage
+    endpointRef: RpcEndpointRef,
+    deviceBytes: Long,
+    hostBytes: Long) extends RapidsUcxCoordMessage
 
 final case class RegisterRapidsUcxExecutorReply(
     assignedPeerIndex: Int,

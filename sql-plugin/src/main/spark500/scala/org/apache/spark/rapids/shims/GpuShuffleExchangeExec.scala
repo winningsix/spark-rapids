@@ -20,15 +20,19 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.rapids.shims
 
+import scala.concurrent.Future
+
 import com.nvidia.spark.rapids.GpuPartitioning
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{MapOutputStatistics, ShuffleDependency, SparkEnv}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin}
+import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBaseWithMetrics, ShuffledBatchRDD}
+import org.apache.spark.sql.rapids.shims.{GpuPipelinedShuffleDependency, StreamingStageGroup}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class GpuShuffleExchangeExec(
     gpuOutputPartitioning: GpuPartitioning,
@@ -51,8 +55,30 @@ case class GpuShuffleExchangeExec(
 
   override protected def pipelinedReplayCount: Int = pipelinedSequentialReplayCount
 
-  override protected def recordAllocatedShuffleId(idValue: Int): Unit = {
-    allocatedShuffleId = Some(idValue)
+  @transient private[spark] var streamingStageGroup: Option[StreamingStageGroup] = None
+  @transient @volatile private var replacement: Option[GpuShuffleExchangeExec] = None
+
+  override protected def submitMapStage(): Future[MapOutputStatistics] = {
+    if (StreamingStageGroupRecovery.containsGroup(child)) {
+      StreamingStageGroupRecovery.submit(this, recovered => replacement = Some(recovered))
+    } else {
+      super.submitMapStage()
+    }
+  }
+
+  override def shuffleDependencyColumnar: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] =
+    replacement match {
+      case Some(recovered) => recovered.shuffleDependencyColumnar
+      case None => super.shuffleDependencyColumnar
+    }
+
+  override protected def recordAllocatedShuffle(dependency: ShuffleDependency[_, _, _]): Unit = {
+    allocatedShuffleId = Some(dependency.shuffleId)
+    dependency match {
+      case d: GpuPipelinedShuffleDependency[_, _, _] =>
+        streamingStageGroup.foreach(d.setStreamingStageGroup)
+      case _ =>
+    }
   }
 
   private[spark] def initializedShuffleId: Option[Int] = allocatedShuffleId
@@ -74,6 +100,7 @@ case class GpuShuffleExchangeExec(
   }
 
   private[spark] def copyPipelinedStateFrom(other: GpuShuffleExchangeExec): Unit = {
+    streamingStageGroup = other.streamingStageGroup
     pipelinedReaderRouteMultiplicity = other.pipelinedReaderRouteMultiplicity
     pipelinedExchangeReuseKey = other.pipelinedExchangeReuseKey
     pipelinedSequentialReplayCount = other.pipelinedSequentialReplayCount
@@ -131,9 +158,9 @@ case class GpuShuffleExchangeExec(
   }
 
   override def runtimeStatistics: Statistics = {
-    Statistics(
+    replacement.map(_.runtimeStatistics).getOrElse(Statistics(
       sizeInBytes = metrics("dataSize").value,
       rowCount = Some(metrics("numOutputRows").value)
-    )
+    ))
   }
 }

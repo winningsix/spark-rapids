@@ -24,7 +24,7 @@ import java.util.function.LongUnaryOperator
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.jni.TaskPriority
+import com.nvidia.spark.rapids.StreamingStageGroupPriority
 
 import org.apache.spark.TaskContext
 
@@ -352,7 +352,7 @@ abstract class MemoryBoundedAsyncRunner[T] extends AsyncRunner[T] {
 
   override def priority: Long = {
     sparkTaskContext match {
-      case Some(ctx) => TaskPriority.getTaskPriority(ctx.taskAttemptId())
+      case Some(ctx) => StreamingStageGroupPriority.get(ctx)
       case None => 0L
     }
   }

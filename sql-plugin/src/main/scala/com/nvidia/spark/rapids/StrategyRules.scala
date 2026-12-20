@@ -70,7 +70,9 @@ class StrategyRules extends SparkStrategy {
       strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse {
         PipelinedShuffleShims.compressSumJoin(plan, rapidsConf) match {
           case Some(weighted) => Seq(planLater(weighted))
-          case None => earlyMembership(plan, rapidsConf)
+          case None =>
+            PipelinedShuffleShims.localGroups(plan, rapidsConf, child => planLater(child))
+              .map(Seq(_)).getOrElse(earlyMembership(plan, rapidsConf))
         }
       }
     } else {

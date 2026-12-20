@@ -21,6 +21,7 @@ package com.nvidia.spark.rapids
  * by submitTime.
  */
 private[rapids] trait CpuBridgeTaskPriority {
+  def upstreamDepth: Int = 0
   def priority: Long
   def submitTime: Long
 }

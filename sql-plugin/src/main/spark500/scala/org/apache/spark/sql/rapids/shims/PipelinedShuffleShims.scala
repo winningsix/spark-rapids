@@ -21,21 +21,32 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.{GpuMetric, RapidsConf}
+import com.nvidia.spark.rapids.{Arm, GpuMetric, RapidsConf}
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.column.statistics.LongStatistics
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.{Partitioner, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, Min, Sum}
+import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
-import org.apache.spark.sql.types.{DataType, StringType}
+import org.apache.spark.sql.types.{DataType, DoubleType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object PipelinedShuffleShims {
@@ -81,6 +92,94 @@ object PipelinedShuffleShims {
         !GpuShuffleEnv.isExternalShuffleEnabled &&
         !GpuShuffleEnv.isSparkAuthenticateEnabled &&
         conf.isSqlExecuteOnGPU
+    }
+  }
+
+  // Spark splits a Parquet scan only between row groups. Disjoint closed
+  // intervals for a non-null key therefore imply partition-local groups.
+  // Do not cache this proof by path or use sampled catalog statistics.
+  private def separateRanges(fs: HadoopFsRelation, key: Attribute): Boolean = {
+    val files = fs.location.inputFiles
+    val maxFooters = 128
+    if (files.isEmpty || files.length > maxFooters || !files.forall(_.startsWith("file:")) ||
+        files.distinct.length != files.length ||
+        fs.sparkSession.sessionState.conf.parquetFieldIdReadEnabled ||
+        fs.dataSchema.fields.count(_.name.equalsIgnoreCase(key.name)) != 1 ||
+        !fs.dataSchema.fields.exists(f => f.name == key.name && f.dataType == LongType)) {
+      false
+    } else {
+      val intervals = new java.util.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
+      val conf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+      try {
+        val complete = java.util.Arrays.stream(files).parallel().allMatch { file =>
+          val input = HadoopInputFile.fromPath(new Path(file), conf)
+          Arm.withResource(ParquetFileReader.open(input)) { reader =>
+            val footer = reader.getFooter
+            val schema = footer.getFileMetaData.getSchema
+            val field = schema.getType(schema.getFieldIndex(key.name)).asPrimitiveType()
+            schema.getFields.asScala.count(_.getName.equalsIgnoreCase(key.name)) == 1 &&
+              field.getLogicalTypeAnnotation == null &&
+              field.getPrimitiveTypeName == PrimitiveTypeName.INT64 &&
+              footer.getBlocks.asScala.forall { block =>
+                block.getColumns.asScala.find(_.getPath.toArray.sameElements(Array(key.name)))
+                  .exists { column =>
+                    column.getStatistics match {
+                      case stats: LongStatistics if stats.hasNonNullValue &&
+                          stats.isNumNullsSet && stats.getNumNulls == 0 &&
+                          column.getValueCount == block.getRowCount =>
+                        intervals.add((stats.getMin, stats.getMax))
+                      case _ => false
+                    }
+                  }
+              }
+          }
+        }
+        complete && intervals.size > 1 && intervals.asScala.toSeq.sortBy(_._1)
+          .sliding(2).forall { pair =>
+            val (lo, hi) = pair.head
+            val (nextLo, nextHi) = pair.last
+            lo <= hi && hi < nextLo && nextLo <= nextHi
+          }
+      } catch {
+        case NonFatal(_) => false
+      }
+    }
+  }
+
+  def localGroups(plan: LogicalPlan, conf: RapidsConf,
+      prepare: LogicalPlan => SparkPlan): Option[SparkPlan] = {
+    def source(node: LogicalPlan, key: Attribute): Option[HadoopFsRelation] = node match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) &&
+          cols.exists(_.semanticEquals(key)) => source(child, key)
+      case Filter(_, child) => source(child, key)
+      case lr: LogicalRelation if lr.output.exists(a =>
+          a.semanticEquals(key) && a.name == key.name) => lr.relation match {
+        case fs: HadoopFsRelation if fs.location.isInstanceOf[InMemoryFileIndex] &&
+            fs.fileFormat.getClass == classOf[ParquetFileFormat] &&
+            fs.partitionSchema.isEmpty => Some(fs)
+        case _ => None
+      }
+      case _ => None
+    }
+    plan match {
+      case PhysicalAggregation(Seq(key: Attribute), functions, output, child)
+          if key.dataType == LongType && !plan.isStreaming && plan.deterministic &&
+            plan.conf.adaptiveExecutionEnabled && plan.conf.pipelinedShuffleFullPlanAQEEnabled &&
+            functions.nonEmpty && functions.forall {
+              case AggregateExpression(_: Min | _: Max | _: Count, Complete, false, None, _) =>
+                true
+              case AggregateExpression(sum: Sum, Complete, false, None, _) =>
+                sum.dataType == LongType || sum.dataType == DoubleType
+              case _ => false
+            } && isUcxPipelinedShuffleAvailable(conf) &&
+            Aggregate.supportsHashAggregate(
+              functions.flatMap(_.aggregateFunction.aggBufferAttributes), Seq(key)) &&
+            source(child, key).exists(separateRanges(_, key)) =>
+        // Complete merges all batches within the task. Leave child distribution
+        // unspecified: downstream joins must still request their own partitioning.
+        Some(HashAggregateExec(None, false, None, Seq(key), functions,
+          functions.map(_.resultAttribute), 0, output, prepare(child)))
+      case _ => None
     }
   }
 
@@ -194,8 +293,15 @@ object PipelinedShuffleShims {
       metrics: Map[String, SQLMetric],
       multiplicity: Int,
       replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+    val input: RDD[_ <: Product2[Int, ColumnarBatch]] =
+      if (SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+        new StreamingStageGroupRDD[Product2[Int, ColumnarBatch]](
+          rdd.asInstanceOf[RDD[Product2[Int, ColumnarBatch]]])
+      } else {
+        rdd
+      }
     val dep = new GpuPipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
-      rdd,
+      input,
       partitioner,
       sparkTypes,
       serializer,

@@ -933,6 +933,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
         () => HybridScanPipeline.shutdown(),
+        () => MultiFileReaderThreadPool.shutdownStreamingStageGroupPool(),
         // Closed before the device teardown, so no reclaim starts during it, and the one in
         // flight stops at its next free, which close() waits for.
         () => Option(ucxReclaimEndpoint).foreach(_.close()),

@@ -30,6 +30,7 @@ import scala.util.control.NonFatal
 
 import ai.rapids.cudf.Cuda
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.shuffle._
 
@@ -217,6 +218,19 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   private val rapidsPeers = new ConcurrentHashMap[String, RapidsUcxPeerInfo]()
   private val waitingMetaQueries = new ArrayBuffer[PendingRapidsMetaQuery]()
   private val nextPeerIdx = new AtomicInteger(1)
+  private val capacities = mutable.HashMap.empty[String, (Long, Long)]
+
+  def streamingStageGroupCapacity: Option[(Long, Long)] = synchronized {
+    capacities.valuesIterator.reduceOption { (a, b) =>
+      (math.min(a._1, b._1), math.min(a._2, b._2))
+    }
+  }
+
+  def removeExecutor(id: String): Unit = synchronized {
+    capacities.remove(id)
+    executorEndpoints.remove(id)
+    rapidsPeers.remove(id)
+  }
 
   private def expectedExecutorPeerCount(): Int = {
     Option(SparkEnv.get)
@@ -229,7 +243,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   private def buildRapidsMetaReplyLocked(shuffleId: Int, jobEpoch: Int): RapidsShuffleMetaReply = {
     val st = shuffles.get(shuffleId)
     if (st == null) {
-      RapidsShuffleMetaReply(snapshotPeers(), 1, allMappersDone = true, singleUse = true)
+      throw new PipelinedGroupLostException(shuffleId, "missing coordinator state")
     } else {
       recordJobEpochLocked(st, jobEpoch)
       RapidsShuffleMetaReply(
@@ -346,6 +360,14 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
 
   def unregisterAndBroadcast(shuffleId: Int, localCleanup: Int => Unit): Boolean = {
     val existed = synchronized {
+      jobToShuffles.values().forEach(_.remove(shuffleId))
+      execToShuffles.values().forEach(_.remove(shuffleId))
+      waitingMetaQueries.filterInPlace { q =>
+        if (q.shuffleId == shuffleId) {
+          q.context.sendFailure(new PipelinedGroupLostException(shuffleId, "unregistered"))
+          false
+        } else true
+      }
       val removed = shuffles.remove(shuffleId)
       if (removed != null) {
         removed.waitingCpuPolls.foreach { p =>
@@ -479,7 +501,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   }
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
-    case RegisterRapidsUcxExecutor(execId, host, ucxPort, ref) =>
+    case RegisterRapidsUcxExecutor(execId, host, ucxPort, ref, deviceBytes, hostBytes) =>
       val existingPeers = new ArrayBuffer[RapidsUcxPeerInfo]()
       val existingRefs = new ArrayBuffer[(String, RpcEndpointRef)]()
       val peerInfo = synchronized {
@@ -501,6 +523,9 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
           }
         }
         rapidsPeers.put(execId, info)
+        if (deviceBytes > 0 && hostBytes > 0) {
+          capacities.put(execId, (deviceBytes, hostBytes))
+        }
         executorEndpoints.put(execId, ref)
         info
       }
@@ -694,6 +719,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     mapIndex: Int,
     isSingleUse: Boolean,
     isPureProducer: Boolean,
+    hostBudget: Long,
     context: TaskContext,
     metricsReporter: ShuffleWriteMetricsReporter,
     localBlockManagerId: BlockManagerId,
@@ -707,10 +733,27 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
   private val enforceBackpressure: Boolean = isSingleUse && liveMaskOpt.isEmpty
   private var finished = false
 
+  private var yielded = false
+  private def beforeWait(): Unit = {
+    if (!yielded && GpuSemaphore.isHoldingSemaphore(context)) {
+      GpuSemaphore.releaseIfNecessary(context)
+      yielded = true
+    }
+  }
+
+  private def resume(): Unit = {
+    if (yielded) {
+      context.killTaskIfInterrupted()
+      GpuSemaphore.acquireIfNecessary(context)
+      yielded = false
+    }
+  }
+
   override def write(records: Iterator[Product2[K, V]]): Unit = {
     val outputQueue = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, numPartitions)
-    var holdsPermit = isPureProducer && outputQueue.acquirePureProducerPermit(context)
+    var holdsPermit = isPureProducer && outputQueue.acquirePureProducerPermit(context, beforeWait)
     try {
+      resume()
       writeWithQueue(outputQueue, records, () => {
         if (holdsPermit) {
           holdsPermit = false
@@ -732,9 +775,9 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     var totalBytes = 0L
     var totalRows = 0L
 
+    val pendingPkts = new ArrayBuffer[RapidsUcxPacket](numPartitions)
     try {
       val pendingIds = new ArrayBuffer[Int](numPartitions)
-      val pendingPkts = new ArrayBuffer[RapidsUcxPacket](numPartitions)
       var prevPid = -1
 
       def flushPendingBatch(): Unit = {
@@ -742,11 +785,13 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
           // Ensure all partition slices in this batch are materialized in HBM before exposing
           // raw device addresses to the background `RapidsUcxStreamingCommunicator` thread.
           Cuda.DEFAULT_STREAM.sync()
-          outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse)
+          outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse,
+            hostBudget)
           pendingIds.clear()
           pendingPkts.clear()
           if (enforceBackpressure) {
-            outputQueue.awaitCapacityIfOverloaded(context)
+            outputQueue.awaitCapacityIfOverloaded(context, beforeWait)
+            resume()
           }
         }
       }
@@ -798,6 +843,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
       flushPendingBatch()
     } catch {
       case t: Throwable =>
+        pendingPkts.safeClose(t)
         outputQueue.endLocalWriter()
         throw t
     }
@@ -827,9 +873,9 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
 
 /**
  * Direct UCX streaming reduce reader (`UcxExchange` / `UcxExchangeClient`):
- * prefetches chunks into a bounded 64 MiB `RapidsUcxExchangeQueue` via `RapidsLocalIntraSource` (same
- * executor, zero-copy) and `RapidsUcxStreamingCommunicator` (`recvTaggedNonBlocking` directly into final
- * `DeviceMemoryBuffer`, zero bounce buffers).
+ * prefetches chunks into a credit-bounded `RapidsUcxExchangeQueue` via `RapidsLocalIntraSource`
+ * (same executor, zero-copy) and `RapidsUcxStreamingCommunicator` (`recvTaggedNonBlocking`
+ * directly into the final `DeviceMemoryBuffer`, zero bounce buffers).
  */
 private[shims] final class RapidsUcxShuffleReader[K, C](
     handle: RapidsPipelinedUcxHandle[K, _, C],
@@ -839,14 +885,26 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
     localExecutorId: String,
     sparkTypes: Array[DataType],
     rapidsBridgeOpt: Option[RapidsUcxTransportBridge],
-    fetchShuffleMeta: () => RapidsShuffleMetaReply,
+    fetchShuffleMeta: (() => Unit) => RapidsShuffleMetaReply,
     context: TaskContext,
     readMetrics: ShuffleReadMetricsReporter,
     timeoutMs: Long)
   extends ShuffleReader[K, C] with Logging {
 
   override def read(): Iterator[Product2[K, C]] = {
-    val meta = fetchShuffleMeta()
+    var yielded = false
+    def beforeWait(): Unit = {
+      if (!yielded && GpuSemaphore.isHoldingSemaphore(context) &&
+          TaskRegistryTracker.isCurrentThreadRegisteredAsDedicatedTaskThread) {
+        GpuSemaphore.releaseIfNecessary(context)
+        yielded = true
+      }
+    }
+    val meta = fetchShuffleMeta(beforeWait)
+    if (yielded) {
+      GpuSemaphore.acquireIfNecessary(context)
+      yielded = false
+    }
     if (meta.allMappersDone) {
       RapidsUcxOutputQueueManager.markAllMappersDone(handle.shuffleId, meta.numPartitions)
     }
@@ -900,25 +958,27 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
       }
 
       override def hasNext: Boolean = {
-        val wasHolding = GpuSemaphore.isHoldingSemaphore(context)
         while (nextBatch.isEmpty && !exhausted) {
-          val (pktOpt, waitedMs) = exchangeQueue.pollNext(context, timeoutMs)
+          val (pktOpt, waitedMs) = exchangeQueue.pollNext(context, timeoutMs, beforeWait)
           if (waitedMs > 0L) {
             readMetrics.incFetchWaitTime(waitedMs)
           }
           pktOpt match {
             case Some(pkt) =>
               val bytes = pkt.dataSize
-              GpuSemaphore.acquireIfNecessary(context)
-              val cb = pkt.toColumnarBatch(sparkTypes)
+              val cb = Arm.closeOnExcept(pkt) { packet =>
+                GpuSemaphore.acquireIfNecessary(context)
+                yielded = false
+                packet.toColumnarBatch(sparkTypes)
+              }
+              nextBatch = Some(cb)
               readMetrics.incRemoteBlocksFetched(1)
               readMetrics.incRemoteBytesRead(bytes)
               readMetrics.incRecordsRead(cb.numRows())
-              nextBatch = Some(cb)
             case None =>
               exhausted = true
               exchangeQueue.close()
-              if (wasHolding) {
+              if (yielded) {
                 GpuSemaphore.acquireIfNecessary(context)
               }
           }
@@ -1224,6 +1284,11 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       env.rpcEnv.setupEndpoint(RapidsUcxBlockId.COORDINATOR_ENDPOINT_NAME, ep)
       org.apache.spark.SparkContext.getActive.foreach { sc =>
         sc.addSparkListener(new org.apache.spark.scheduler.SparkListener {
+          override def onExecutorRemoved(
+              event: org.apache.spark.scheduler.SparkListenerExecutorRemoved): Unit = {
+            ep.removeExecutor(event.executorId)
+          }
+
           override def onOtherEvent(
               event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
             case e: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd =>
@@ -1244,9 +1309,11 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   private val shuffleMetaCache = new ConcurrentHashMap[
     (Int, Int), java.util.concurrent.CompletableFuture[RapidsShuffleMetaReply]]()
 
-  private def queryShuffleMeta(shuffleId: Int, jobEpoch: Int): RapidsShuffleMetaReply = {
+  private def queryShuffleMeta(shuffleId: Int, jobEpoch: Int,
+      beforeWait: () => Unit): RapidsShuffleMetaReply = {
     val cRef = coordinatorRef
     if (jobEpoch < 0) {
+      beforeWait()
       cRef.askSync[RapidsShuffleMetaReply](RapidsQueryShuffleMeta(shuffleId, jobEpoch))
     } else {
       val key = (shuffleId, jobEpoch)
@@ -1257,6 +1324,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       })
       if (created) {
         try {
+          beforeWait()
           fut.complete(
             cRef.askSync[RapidsShuffleMetaReply](RapidsQueryShuffleMeta(shuffleId, jobEpoch)))
         } catch {
@@ -1266,6 +1334,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             throw t
         }
       }
+      if (!fut.isDone) beforeWait()
       fut.join()
     }
   }
@@ -1309,7 +1378,8 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             ref
           }
           val reply = rawDriverCoordinatorRef.askSync[RegisterRapidsUcxExecutorReply](
-            RegisterRapidsUcxExecutor(env.executorId, bmId.host, execUcxPort, cleanupRef))
+            RegisterRapidsUcxExecutor(env.executorId, bmId.host, execUcxPort, cleanupRef,
+              GpuDeviceManager.getMemorySize, new RapidsConf(env.conf).multiThreadReadMemoryLimit))
           bridge.setLocalPeerIndex(reply.assignedPeerIndex)
           reply.existingPeers.foreach { peer =>
             if (peer.executorId != env.executorId) {
@@ -1452,6 +1522,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           mapIndex,
           isSingleUse,
           ucxHandle.isPureProducer,
+          dep.streamingStageGroup.fold(Long.MaxValue)(_.hostBytesPerExchange),
           context,
           metrics,
           bmId,
@@ -1493,7 +1564,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           env.executorId,
           ucxHandle.dependency.sparkTypes,
           rapidsBridge,
-          () => queryShuffleMeta(ucxHandle.shuffleId, jobEpoch),
+          beforeWait => queryShuffleMeta(ucxHandle.shuffleId, jobEpoch, beforeWait),
           context,
           metrics,
           timeoutMs)
@@ -1527,12 +1598,13 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   }
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
-    val localRemoved = RapidsUcxOutputQueueManager.unregisterShuffle(shuffleId) ||
-      RapidsCpuFallbackBlockStore.unregisterShuffle(shuffleId)
+    evictMetaCacheForShuffle(shuffleId)
+    val gpuRemoved = RapidsUcxOutputQueueManager.unregisterShuffle(shuffleId)
+    val cpuRemoved = RapidsCpuFallbackBlockStore.unregisterShuffle(shuffleId)
     val driverRemoved = driverCoordinatorEndpoint.exists { ep =>
       ep.unregisterAndBroadcast(shuffleId, sid => localCleanupShuffle(sid))
     }
-    localRemoved || driverRemoved
+    gpuRemoved || cpuRemoved || driverRemoved
   }
 
   override def stop(): Unit = synchronized {
@@ -1561,6 +1633,14 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
 }
 
 object RapidsPipelinedShuffleInternalManager {
+  def streamingStageGroupCapacity: Option[(Long, Long)] = {
+    Option(SparkEnv.get).map(_.pipelinedShuffleManager).collect {
+      case mgr: RapidsPipelinedShuffleManagerBase => mgr.getRealImpl
+    }.collect {
+      case internal: RapidsPipelinedShuffleInternalManager => internal
+    }.flatMap(_.driverCoordinatorEndpoint).flatMap(_.streamingStageGroupCapacity)
+  }
+
   def notifyReplayLeases(
       mgr: RapidsPipelinedShuffleManagerBase,
       shuffleId: Int,
