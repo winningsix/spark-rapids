@@ -1909,21 +1909,25 @@ object RapidsPipelinedExchangeUtils {
   // A single scan preserves UNION ALL multiplicity only if each input row
   // qualifies for at most one branch. Keep duplicate rows within each branch.
   private def mergeDisjointScans(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.In
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, In}
     import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 
     case class Interval(key: Attribute, lo: Literal, hi: Literal) {
       def lower: Long = lo.value.asInstanceOf[Number].longValue()
       def upper: Long = hi.value.asInstanceOf[Number].longValue()
     }
+    def relabel(a: Alias, value: Expression): Alias =
+      a.copy(child = value)(a.exprId, a.qualifier, a.explicitMetadata, a.nonInheritableMetadataKeys)
+
     case class Branch(project: Project, scan: LogicalRelation, interval: Interval) {
       // Filters can retain a table qualifier that the relation output lacks.
       def keyOrdinal: Int = scan.output.indexWhere(_.exprId == interval.key.exprId)
 
-      // UNION aligns columns by position. Ignore aliases only for comparison,
-      // keeping the first project's names and expression IDs in the result.
+      // UNION aligns columns by position. Compare label types and positions
+      // independently of the values, which are recovered from the scan key.
       def columns: Project = project.copy(projectList = project.projectList.map {
         case Alias(a: Attribute, _) => a
+        case a @ Alias(v: Literal, _) => relabel(a, Literal(null, v.dataType))
         case other => other
       })
     }
@@ -1951,6 +1955,8 @@ object RapidsPipelinedExchangeUtils {
     def branch(child: LogicalPlan): Option[Branch] = child match {
       case p @ Project(cols, Filter(cond, scan: LogicalRelation)) if cols.forall {
           case _: Attribute | Alias(_: Attribute, _) => true
+          case Alias(v: Literal, _) => v.value != null &&
+            (isIntegralOrDateType(v.dataType) || v.dataType == StringType)
           case _ => false
         } =>
         scan.relation match {
@@ -1980,17 +1986,33 @@ object RapidsPipelinedExchangeUtils {
                 b.keyOrdinal == ordinal && b.columns.sameResult(columns)
             }) {
             val key = first.interval.key
-            val spans = branches.map(_.interval).sortBy(_.lower)
+            val sorted = branches.sortBy(_.interval.lower)
+            val spans = sorted.map(_.interval)
             val pairs = spans.zip(spans.tail)
+            def shared(condition: Expression): Project = {
+              // Only matching, non-null keys survive the filter. For disjoint
+              // intervals the first matching upper bound identifies the branch,
+              // even for a sparse IN list. Keep the original output IDs.
+              val outputs = first.project.projectList.zipWithIndex.map {
+                case (a @ Alias(_: Literal, _), index) =>
+                  val labels = sorted.map(_.project.projectList(index).children.head)
+                  val cases = spans.init.zip(labels.init).map { case (span, label) =>
+                    (LessThanOrEqual(key, span.hi), label)
+                  }
+                  relabel(a, CaseWhen(cases, Some(labels.last)))
+                case (other, _) => other
+              }
+              Project(outputs, Filter(condition, first.scan))
+            }
             if (pairs.exists { case (a, b) => a.upper >= b.lower }) {
               u
             } else if (spans.forall(i => i.lower == i.upper)) {
-              first.project.copy(child = Filter(In(key, spans.map(_.lo)), first.scan))
+              shared(In(key, spans.map(_.lo)))
             } else if (pairs.forall { case (a, b) => a.upper + 1 == b.lower }) {
               // Strict separation above ensures no left endpoint can overflow here.
               val bounds = And(GreaterThanOrEqual(key, spans.head.lo),
                 LessThanOrEqual(key, spans.last.hi))
-              first.project.copy(child = Filter(bounds, first.scan))
+              shared(bounds)
             } else {
               u
             }

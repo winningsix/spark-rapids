@@ -2017,7 +2017,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val second = "SELECT v FROM facts WHERE k = 2"
         val low = "SELECT v AS x FROM facts WHERE k >= 1 AND k < 3"
         val high = "SELECT v AS y FROM facts WHERE k BETWEEN 3 AND 5"
+        val earlier = "SELECT 'early' AS period, v, 7 AS id FROM facts WHERE k BETWEEN 1 AND 2"
+        val later = "SELECT 'late' AS tag, v, 4 AS n FROM facts WHERE k = 3"
         val cases = Seq(
+          (Seq(later, earlier), 1),
+          (Seq(later, "SELECT 'first', v, 1 FROM facts WHERE k = 1"), 1),
+          (Seq(earlier, "SELECT 'other', v, 2 FROM facts WHERE k = 2"), 2),
+          (Seq(later, "SELECT 'first', 1, v FROM facts WHERE k = 1"), 2),
+          (Seq(later, "SELECT 'first', v, CAST(NULL AS INT) FROM facts WHERE k = 1"), 2),
           (Seq(high, low), 1),
           (Seq(low, "SELECT v FROM facts WHERE k = 3"), 1),
           (Seq(low, "SELECT v FROM facts WHERE k BETWEEN 2 AND 3"), 2),
