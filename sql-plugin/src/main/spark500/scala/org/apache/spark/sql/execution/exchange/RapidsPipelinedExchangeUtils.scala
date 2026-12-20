@@ -2059,17 +2059,19 @@ object RapidsPipelinedExchangeUtils {
             val branches = inputs.slice(start, end).flatten
             val ordered = branches.indices.sortBy(i => branches(i).interval.lower)
 
-            def shared(indices: Seq[Int], points: Boolean): Project = {
+            def shared(indices: Seq[Int], ranges: Seq[(Literal, Literal)]): Project = {
               // Sort by key for label selection, but take the output attributes
               // from the earliest original branch in this scan.
               val first = branches(indices.min)
               val key = first.interval.key
               val sorted = indices.map(branches)
               val spans = sorted.map(_.interval)
-              val condition = if (points) {
+              val condition = if (ranges.isEmpty) {
                 In(key, spans.map(_.lo))
               } else {
-                And(GreaterThanOrEqual(key, spans.head.lo), LessThanOrEqual(key, spans.last.hi))
+                ranges.map[Expression] { case (lo, hi) =>
+                  And(GreaterThanOrEqual(key, lo), LessThanOrEqual(key, hi))
+                }.reduceLeft(org.apache.spark.sql.catalyst.expressions.Or)
               }
               // Only matching, non-null keys survive the filter. For disjoint
               // intervals the first matching upper bound identifies the branch,
@@ -2088,7 +2090,7 @@ object RapidsPipelinedExchangeUtils {
             val spans = ordered.map(i => branches(i).interval)
             if (spans.forall(i => i.lower == i.upper) &&
                 spans.map(_.lower).distinct.size == spans.size) {
-              result += shared(ordered, points = true)
+              result += shared(ordered, Nil)
             } else {
               // Each chain covers a contiguous range exactly once. Overlapping
               // windows must use separate scans so their intersection contributes
@@ -2111,9 +2113,23 @@ object RapidsPipelinedExchangeUtils {
                   waiting(next) = chain :: waiting.getOrElse(next, Nil)
                 }
               }
-              chains.sortBy(_.min).foreach { indices =>
-                if (indices.size == 1) result += original(start + indices.head)
-                else result += shared(indices.toSeq, points = false)
+              // Chains start in key order. Share a scan across gaps only if no
+              // row can match two chains. Bound the per-row OR predicate and
+              // retain one pair of comparisons per contiguous run.
+              val maxScanRanges = 8
+              def bounds(chain: mutable.ArrayBuffer[Int]): (Literal, Literal) =
+                (branches(chain.head).interval.lo, branches(chain.last).interval.hi)
+
+              if (chains.size <= maxScanRanges && chains.indices.drop(1).forall { i =>
+                  branches(chains(i - 1).last).interval.upper <
+                    branches(chains(i).head).interval.lower
+                }) {
+                result += shared(ordered, chains.map(bounds).toSeq)
+              } else {
+                chains.sortBy(_.min).foreach { indices =>
+                  if (indices.size == 1) result += original(start + indices.head)
+                  else result += shared(indices.toSeq, Seq(bounds(indices)))
+                }
               }
             }
           }
