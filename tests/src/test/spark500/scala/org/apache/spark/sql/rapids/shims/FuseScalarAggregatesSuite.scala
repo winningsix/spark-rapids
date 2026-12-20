@@ -256,6 +256,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // A required match after null extension cannot be moved below it.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
         |JOIN $right ON t.v <=> r.v ORDER BY l.v""".stripMargin, scans = 2)
+      // A later summary may exist even when its immediate or transitive
+      // predecessor missed. Ordinary equality still rejects that match.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v = t.v LEFT JOIN $frequent ON r.v = f.v
+        |ORDER BY l.v""".stripMargin)
+      check(s"""SELECT l.v, a.s, t.c FROM $left LEFT JOIN $amounts
+        |ON l.v <=> a.v AND a.c > l.n LEFT JOIN $counted ON a.v = t.v
+        |ORDER BY l.v""".stripMargin)
+      // Two optional inputs can supply different parts of a composite key.
+      check(s"""SELECT l.id, r.s, a.n, b.n FROM $renamed LEFT JOIN $reordered
+        |ON l.id = r.ref AND l.bucket <=> r.tag
+        |LEFT JOIN (SELECT k, v, count(*) n FROM fact WHERE k < 8 GROUP BY k, v) a
+        |ON l.id = a.k AND l.bucket = a.v
+        |LEFT JOIN (SELECT k, v, count(*) n FROM fact GROUP BY k, v) b
+        |ON r.ref = b.k AND a.v = b.v ORDER BY l.id""".stripMargin)
       // A reference to the optional side cannot be replaced by a reference
       // to the preserved key when the previous join missed.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
