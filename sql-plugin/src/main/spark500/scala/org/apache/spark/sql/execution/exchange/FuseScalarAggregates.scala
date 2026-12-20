@@ -223,9 +223,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         None
       } else if (inputs.tail.forall(_.base.sameResult(inputs.head.base))) {
         Some(inputs.head.base -> inputs.map(_ => Literal.TrueLiteral))
-      } else if (keys.nonEmpty) {
+      } else {
+        // A global aggregate still emits one row when no probe qualifies.
+        // Its per-measure FILTER handles empty branches without a group count.
         shareLookups(inputs)
-      } else None
+      }
       shared.map { case (base, matches) =>
         val aligned = aggs.zip(inputs).zip(matches).flatMap { case ((a, i), matched) =>
           val mapping = AttributeMap(i.base.output.zip(inputs.head.base.output))
@@ -672,12 +674,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       condition: Option[Expression],
       labels: Map[Int, Literal],
       branch: Branch) {
-    // Grouped semi or anti joins can use different lookup filters as masks.
-    val source: LogicalPlan = branch.base match {
-      case j @ Join(_, right, LeftSemi | LeftAnti, _, _) if branch.keys.nonEmpty =>
-        input(right).map(r => lookupSource(j, r)).getOrElse(j)
-      case other => other
-    }
+    val source: LogicalPlan = summarySource(branch.base)
+  }
+
+  // Match global and grouped summaries on the same unfiltered lookup.
+  // shareLookups validates the keys before building the branch masks.
+  private def summarySource(base: LogicalPlan): LogicalPlan = base match {
+    case j @ Join(_, right, LeftSemi | LeftAnti, _, _) =>
+      input(right).map(r => lookupSource(j, r)).getOrElse(j)
+    case other => other
   }
 
   // Spark aliases repeated output columns to give each a separate ID.
@@ -816,7 +821,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // sharing other scans. Group by the same canonical input used by sameResult.
       val groups = subs.flatMap { sub =>
         sub.plan match {
-          case a: Aggregate if eligible(a) => input(a.child).map(_.base.canonicalized -> sub)
+          case a: Aggregate if eligible(a) =>
+            input(a.child).map(i => summarySource(i.base).canonicalized -> sub)
           case _ => None
         }
       }.groupMap(_._1)(_._2).values.filter(_.size > 1).toSeq.sortBy(_.head.exprId.id)

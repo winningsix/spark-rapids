@@ -542,6 +542,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(includedFirst.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
       check(segments.map(_.replace("LEFT SEMI", "LEFT ANTI"))
         .mkString(" UNION ALL ") + " ORDER BY tag, v", scans = 2)
+      // Empty global branches still emit a count of zero and a null sum.
+      // The anti branch also sees null probes and keys absent from the lookup.
+      val lookupTotals = includedFirst.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
+        .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag")
+      check(lookupTotals, scans = 2)
+      check(lookupTotals.replace("score < 5", "score < 0"), scans = 2)
+      check(lookupTotals.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
+      val positive = "SELECT count(*) n FROM fact f LEFT SEMI JOIN " +
+        "(SELECT flag FROM other WHERE k < 1) d ON f.v = d.flag"
+      val negative = positive.replace("LEFT SEMI", "LEFT ANTI").replace("k < 1", "k > 4")
+      check(s"SELECT ($positive), ($negative)", scans = 2)
+      check(s"SELECT a.n, b.n FROM ($positive) a CROSS JOIN ($negative) b", scans = 2)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)
