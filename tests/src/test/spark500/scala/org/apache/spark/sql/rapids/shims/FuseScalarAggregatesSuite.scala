@@ -138,6 +138,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(Seq.fill(9)(netSpread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
       val nestedDistinct = netSpread.replace("max(price)", "sum(DISTINCT price)")
       check(s"$nestedDistinct UNION ALL $netSpread ORDER BY v, s", scans = 2)
+      // The first matching measure wins. Retain the literal for groups
+      // with neither measure, and null the entire missing side of a join.
+      val preferred = """SELECT v, coalesce(sum(price) FILTER (WHERE k < 4),
+        |sum(price) FILTER (WHERE k > 17), 0.00) s FROM fact WHERE k < 20 GROUP BY v""".stripMargin
+      val sparse = preferred.replace("k < 20", "k >= 98")
+      check(s"$preferred UNION ALL $sparse ORDER BY v, s")
+      check(s"""SELECT * FROM ($preferred) a LEFT JOIN ($sparse) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      val adjustedTotal = preferred.replace(") s FROM", ") - max(price) s FROM")
+      check(s"$adjustedTotal UNION ALL $adjustedTotal ORDER BY v, s")
+      check(Seq.fill(11)(preferred).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
+      val distinctBackup = preferred.replace("sum(price) FILTER (WHERE k >",
+        "sum(DISTINCT price) FILTER (WHERE k >")
+      check(s"$preferred UNION ALL $distinctBackup ORDER BY v, s", scans = 2)
       // A hidden HAVING count adds a projection above each union child.
       val hiddenCount = bounds.replace(" + ", " * ")
       check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s")
