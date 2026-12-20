@@ -549,10 +549,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(includedFirst, scans = 2)
       check(includedFirst.replace("d.y = f.v", "d.y = f.v AND f.k < 3"), scans = 2)
       // The duplicate (3, null) tuple matches both filters only under <=>.
-      // Distinguish its mask from an absent lookup, and never share branches
-      // that disagree about null equality on even one key component.
+      // Only null-safe branches can see its bit, regardless of branch order.
       check(includedFirst.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
-      check(includedFirst.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 4)
+      check(includedFirst.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
+      // Exercise the branch masks without inferred IS NOT NULL filters.
+      val propagation = "spark.sql.constraintPropagation.enabled"
+      val previous = spark.conf.get(propagation)
+      spark.conf.set(propagation, false)
+      try {
+        check(includedFirst.replace("d.y = f.v", "d.y <=> f.v")
+          .replaceFirst("d.y <=> f.v", "f.v = d.y"), scans = 2)
+        check(excluded.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
+        check(pairedUnion.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
+      } finally {
+        spark.conf.set(propagation, previous)
+      }
       check(pairedUnion.replaceFirst("LEFT SEMI", "LEFT ANTI"), scans = 2)
       check(includedFirst.replace("score > 6", "score > 20"), scans = 2)
       check(includedFirst.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
@@ -563,6 +574,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val lookupTotals = includedFirst.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag")
       check(lookupTotals, scans = 2)
+      check(lookupTotals.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
       check(lookupTotals.replace("score < 5", "score < 0"), scans = 2)
       check(lookupTotals.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
       // Several dimension rows can match a single pair. Apply both filters
@@ -589,7 +601,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(nestedPairs.replace("x = 3", "x = 1 AND score = 8"), scans = 3)
       check(nestedPairs.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
-      check(nestedPairs.replaceFirst("p.score = e.score", "p.score <=> e.score"), scans = 6)
+      check(nestedPairs.replaceFirst("p.score = e.score", "p.score <=> e.score"), scans = 3)
       check(nestedPairs.replaceFirst("p.score = e.score", "p.score > e.score"), scans = 6)
       val positive = "SELECT count(*) n FROM fact f LEFT SEMI JOIN " +
         "(SELECT flag FROM other WHERE k < 1) d ON f.v = d.flag"

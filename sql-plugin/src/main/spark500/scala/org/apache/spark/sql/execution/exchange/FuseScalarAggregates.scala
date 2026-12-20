@@ -88,8 +88,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
         (left.outputSet.contains(y) && right.outputSet.contains(x))
 
-    // Grouping the build keys coalesces nulls. Keep each original comparison
-    // on the shared join so only null-safe key components can match a null.
+    // Only direct attribute comparisons can be aligned by build key.
     splitConjunctivePredicates(cond).forall {
       case EqualTo(x: Attribute, y: Attribute) => connects(x, y)
       case EqualNullSafe(x: Attribute, y: Attribute) => connects(x, y)
@@ -179,7 +178,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // The branch mask below accounts for the filter and membership test.
   private def lookupSource(join: Join, build: Input): Join =
     join.copy(left = summarySource(join.left), right = summarySource(build.base),
-      joinType = LeftSemi, condition = lookupConditions(join)._1)
+      joinType = LeftSemi, condition = lookupConditions(join)._1.map(_.transformUp {
+        case EqualTo(x, y) => EqualNullSafe(x, y)
+      }))
 
   private def shareInputs(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     if (bases.tail.forall(_.sameResult(bases.head))) {
@@ -201,6 +202,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case j: Join if j eq join => plan
       }
       lazy val normalized: LogicalPlan = replace(lookupSource(join, right))
+      val comparisons = lookupConditions(join)._1.toSeq.flatMap(splitConjunctivePredicates)
+
+      def buildKeys(build: LogicalPlan, nullSafe: Boolean): AttributeSet = {
+        val mapping = AttributeMap(right.base.output.zip(build.output))
+        val refs = comparisons.filter(_.isInstanceOf[EqualNullSafe] == nullSafe)
+          .flatMap(_.references).filter(right.base.outputSet.contains)
+        AttributeSet(refs.map(mapping(_)))
+      }
     }
     val lookups = bases.flatMap { root =>
       root.collectFirst {
@@ -225,13 +234,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } yield {
         // A build row must pass both its filter and its nested membership
         // test in the same branch before we combine duplicate keys.
+        // Match nulls on a key if any branch needs them. For ordinary
+        // equality a null build key must never set that branch's bit. This
+        // also preserves unmatched null probes in anti joins.
+        val nullableKeys = AttributeSet(lookups.flatMap(_.buildKeys(build, nullSafe = true)))
+        val condition = lookupConditions(first)._1.map(_.transformUp {
+          case eq: EqualTo if eq.references.exists(nullableKeys.contains) =>
+            EqualNullSafe(eq.left, eq.right)
+        })
         val bits = lookups.indices.map(i => Literal(1 << i))
         val flags = lookups.zip(bits).zip(nested).map {
           case ((branch, bit), matched) =>
             val mapping = AttributeMap(branch.right.base.output.zip(build.output))
             val aligned = branch.right.predicate.transformUp { case a: Attribute => mapping(a) }
             val keep = if (matched == Literal.TrueLiteral) aligned else And(aligned, matched)
-            If(keep, bit, Literal(0))
+            val rejectNulls = branch.buildKeys(build, nullSafe = false).intersect(nullableKeys)
+            val valid = rejectNulls.foldLeft(keep)((pred, key) => And(pred, IsNotNull(key)))
+            If(valid, bit, Literal(0))
         }
         val value = flags.reduceLeft[Expression](BitwiseOr)
         val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_lookup_mask")()
@@ -246,7 +265,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // every step. Carry earlier masks through each lookup and require
         // every test for the *same* branch to pass on the probe row.
         val joined = first.copy(left = probe, right = lookup,
-          condition = lookupConditions(first)._1,
+          condition = condition,
           joinType = if (keepUnmatched) LeftOuter else Inner)
         val flagsOut = joined.output.last
         val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
