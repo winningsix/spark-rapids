@@ -868,6 +868,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
       check(chained.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)
       check(chained.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 6)
+      // Each matching pair contributes independently. A null bound rejects
+      // the pair and a strict comparison excludes the equality boundary.
+      val bounded = """SELECT f.k, count(*) n, sum(d.k) s FROM fact f
+        |JOIN fact d ON f.v = d.v AND f.v <= d.k AND d.k < f.k
+        |GROUP BY f.k""".stripMargin
+      val atOrAfter = bounded.replace("f.v <= d.k AND d.k < f.k", "d.k >= f.k")
+      val intervals = s"""SELECT * FROM ($atOrAfter) a LEFT JOIN ($bounded) b
+        |ON a.k = b.k ORDER BY a.k""".stripMargin
+      check(intervals, scans = 2)
+      check(intervals.replace("JOIN fact d", "LEFT JOIN fact d"), scans = 4)
+      check(intervals.replaceFirst("f.v = d.v", "f.k = d.k"), scans = 4)
+      check(intervals.replace("f.v = d.v", "f.k = d.v"), scans = 2)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

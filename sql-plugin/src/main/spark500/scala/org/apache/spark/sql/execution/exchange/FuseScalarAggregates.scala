@@ -215,7 +215,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         l <- input(left)
         r <- input(right)
         if l.base.outputSet.intersect(r.base.outputSet).isEmpty
-      } yield Input(j.copy(left = l.base, right = r.base), And(l.predicate, r.predicate))
+      } yield {
+        val joined = j.copy(left = l.base, right = r.base)
+        val predicate = And(l.predicate, r.predicate)
+        // Keep the connecting equality in the shared join. Test each branch's
+        // range on the actual joined pair so duplicate keys and multiple bounds
+        // use the same row. This is only valid for an inner join.
+        val (bounds, common) = splitConjunctivePredicates(cond).partition(
+          lookupBound(_, j).isDefined)
+        if (bounds.nonEmpty && common.exists(lookupKey(_, left, right).isDefined)) {
+          Input(joined.copy(condition = Some(common.reduceLeft(And))),
+            bounds.foldLeft[Expression](predicate)(And))
+        } else {
+          Input(joined, predicate)
+        }
+      }
     case _ => None
   }
 
