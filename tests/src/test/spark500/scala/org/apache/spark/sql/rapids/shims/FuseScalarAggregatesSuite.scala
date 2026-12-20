@@ -307,7 +307,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       // The later predicate needs the null-extended count from the earlier side.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
-        |LEFT JOIN $right ON r.v = l.v AND t.c < r.s ORDER BY l.v""".stripMargin, scans = 2)
+        |LEFT JOIN $right ON r.v = l.v AND t.c < r.s ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v <=> l.v AND r.s > t.c
+        |LEFT JOIN $frequent ON f.v <=> l.v AND f.n <= r.s ORDER BY l.v""".stripMargin)
+      // A missing count can still match through a default or null-safe equality.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v = l.v AND coalesce(t.c, 0L) < r.s
+        |ORDER BY l.v""".stripMargin, scans = 2)
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT JOIN $right ON r.v = l.v AND t.c <=> r.s ORDER BY l.v""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left LEFT JOIN $counted
         |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r

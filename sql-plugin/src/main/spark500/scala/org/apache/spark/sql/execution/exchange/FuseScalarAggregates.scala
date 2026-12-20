@@ -614,8 +614,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val left = positions(ls.branches)
       // Ordinary equality on a null-extended key cannot match. Null-safe
       // equality could instead select a different group with a null key.
-      val optionalKeys = AttributeMap(ls.branches.drop(ls.preserved.size).zipWithIndex.flatMap {
-        case (b, index) => b.keys.map(_ -> index)
+      val optionalOutputs = AttributeMap(ls.branches.drop(ls.preserved.size).zipWithIndex.flatMap {
+        case (b, index) => (b.keys ++ b.measures.output.init).map(_ -> index)
       })
       val right = positions(rs.branches)
       val expected = ls.branches.head.ordinals.toSet
@@ -626,7 +626,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       def keyMatch(term: Expression): Option[(Int, Boolean)] = term match {
         case EqualTo(x: Attribute, y: Attribute) => ordinal(x, y).map(_ -> true)
         case EqualNullSafe(x: Attribute, y: Attribute)
-            if !optionalKeys.contains(x) && !optionalKeys.contains(y) =>
+            if !optionalOutputs.contains(x) && !optionalOutputs.contains(y) =>
           ordinal(x, y).map(_ -> false)
         case _ => None
       }
@@ -638,13 +638,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val residual = terms.filterNot(keyMatch(_).isDefined)
         if (kind != Inner) {
           // A complete key match gives at most one candidate. Extra ON terms
-          // can reject it, but must not depend on a previously extended side.
+          // can compare an earlier optional measure before null extension only
+          // if a missing side necessarily rejects the comparison. Requiring
+          // direct operands excludes null defaults and other wrappers.
           val available = AttributeSet((ls.preserved :+ rs.branches.head)
             .flatMap(b => b.keys ++ b.measures.output.init))
-          if (residual.forall(e => safe(e) && e.references.subsetOf(available))) {
+          def valid(term: Expression): Boolean = term match {
+            case c: BinaryComparison if c.nullIntolerant &&
+                c.children.forall(_.isInstanceOf[Attribute]) =>
+              c.references.forall(a => available.contains(a) || optionalOutputs.contains(a))
+            case _ => safe(term) && term.references.subsetOf(available)
+          }
+          if (residual.forall(valid)) {
             // Include indirect dependencies once, even if several key
             // components refer to the same earlier summary.
-            val dependencies = condition.references.flatMap(optionalKeys.get).flatMap { i =>
+            val dependencies = condition.references.flatMap(optionalOutputs.get).flatMap { i =>
               ls.rights(i).dependencies + i
             }.toSet
             val side = RightSide(kind, required.toSet, residual.reduceLeftOption(And),
@@ -723,29 +731,31 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val keyBindings = positions(preserved).iterator.map { case (k, index) =>
         k -> byOrdinal(index)
       }.toSeq
-      val sides = optional.zip(rights).map { case (b, side) =>
-        val measures = b.measures.aggregateExpressions
-        val fresh = if (membershipJoin) measures.init else measures.init.map(_.newInstance())
-        val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
-        val bindings = (b.keys ++ b.measures.output.init).zip(values)
-        val exists = present(b, side.required, fresh.map(_.toAttribute))
-        // Evaluate ON before null extension. The preserved measures retain
-        // their IDs, while both sets of key aliases refer to the shared keys.
-        val matched = side.condition.fold(exists) { cond =>
-          val mapping = AttributeMap(keyBindings ++ bindings)
-          And(exists, cond.transformUp { case a: Attribute => mapping.getOrElse(a, a) })
-        }
-        if (membershipJoin) {
-          // Only TRUE is a match. An anti join also keeps groups when HAVING
-          // or the ON condition evaluates to UNKNOWN.
-          val keep = if (side.kind == LeftAnti) {
-            Not(Coalesce(Seq(matched, Literal.FalseLiteral)))
-          } else matched
-          MatchedSide(b.measures, Nil, matched, Some(keep))
-        } else {
-          MatchedSide(b.measures.copy(aggregateExpressions = fresh :+ measures.last),
-            bindings, matched, None)
-        }
+      val sides = optional.zip(rights).foldLeft(Vector.empty[MatchedSide]) {
+        case (previous, (b, side)) =>
+          val measures = b.measures.aggregateExpressions
+          val fresh = if (membershipJoin) measures.init else measures.init.map(_.newInstance())
+          val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
+          val bindings = (b.keys ++ b.measures.output.init).zip(values)
+          val exists = present(b, side.required, fresh.map(_.toAttribute))
+          // Evaluate ON before null extension. The preserved measures retain
+          // their IDs, while both sets of key aliases refer to the shared keys.
+          val matched = side.condition.fold(exists) { cond =>
+            val prior = side.dependencies.toSeq.flatMap(i => previous(i).bindings)
+            val mapping = AttributeMap(keyBindings ++ prior ++ bindings)
+            And(exists, cond.transformUp { case a: Attribute => mapping.getOrElse(a, a) })
+          }
+          previous :+ (if (membershipJoin) {
+            // Only TRUE is a match. An anti join also keeps groups when HAVING
+            // or the ON condition evaluates to UNKNOWN.
+            val keep = if (side.kind == LeftAnti) {
+              Not(Coalesce(Seq(matched, Literal.FalseLiteral)))
+            } else matched
+            MatchedSide(b.measures, Nil, matched, Some(keep))
+          } else {
+            MatchedSide(b.measures.copy(aggregateExpressions = fresh :+ measures.last),
+              bindings, matched, None)
+          })
       }
       val inputs = preserved.map(_.measures) ++ sides.map(_.input)
       merge(inputs, keys).map { agg =>
