@@ -893,6 +893,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(openIntervals.replace("JOIN pairs d", "LEFT JOIN pairs d"), scans = 4)
       check(openIntervals.replaceFirst("f.v = d.x", "f.k = d.x"), scans = 4)
       check(openIntervals.replace("d.y <= f.k", "d.y + 1 <= f.k"), scans = 4)
+      // Three dimension rows have a null key. Count each matching pair,
+      // including duplicates, before joining the summaries on the null group.
+      val nullable = """SELECT f.v, count(*) n, sum(d.score) s FROM fact f
+        |JOIN pairs d ON f.v <=> d.y WHERE f.k < 50 GROUP BY f.v""".stripMargin
+      val lateNullable = nullable.replace("f.k < 50", "f.k >= 30")
+      val comparisons = s"""SELECT * FROM ($nullable) a LEFT JOIN ($lateNullable) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+      check(comparisons, scans = 2)
+      check(comparisons.replace("a.v <=> b.v", "a.v = b.v"), scans = 2)
+      check(comparisons.replaceFirst("f.v <=> d.y", "f.v = d.y"), scans = 4)
+      check(s"$nullable UNION ALL $lateNullable ORDER BY v, n, s", scans = 2)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

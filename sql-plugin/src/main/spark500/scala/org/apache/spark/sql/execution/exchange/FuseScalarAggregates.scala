@@ -713,12 +713,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Join(l, _, LeftOuter, _, _) => groupedInput(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE)
         if groupedInput(l) && groupedInput(r) =>
-      splitConjunctivePredicates(cond).exists {
-        case EqualTo(x: Attribute, y: Attribute) =>
-          (l.outputSet.contains(x) && r.outputSet.contains(y)) ||
-            (l.outputSet.contains(y) && r.outputSet.contains(x))
-        case _ => false
-      }
+      // Both = and <=> connect the inputs. Keep the original comparison
+      // in the shared join so null pairs match only under null-safe equality.
+      splitConjunctivePredicates(cond).exists(lookupKey(_, l, r).isDefined)
     case _ => false
   }
 
