@@ -303,16 +303,34 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => false
     })
 
+  // A grouped condition can depend on filtered measures, but never on a
+  // raw input column. Check both arms even when a condition looks constant.
+  private def groupedCondition(e: Expression): Boolean = e match {
+    case _: And | _: Or => e.children.forall(groupedCondition)
+    case _: BinaryComparison | _: IsNull | _: IsNotNull => e.children.forall(groupedValue)
+    case _ => groupedValue(e)
+  }
+
+  private def groupedValue(e: Expression): Boolean = e match {
+    case _: Literal => true
+    // Spark widens MIN/MAX when the other arm is a decimal SUM.
+    case c: Cast if c.child.dataType.isInstanceOf[DecimalType] &&
+        c.dataType.isInstanceOf[DecimalType] && Cast.canUpCast(c.child.dataType, c.dataType) =>
+      groupedMeasure(c.child)
+    case _ => groupedMeasure(e)
+  }
+
   // Compute the result after aggregation. A group admitted only by another
   // branch still evaluates this expression before the missing side is nulled.
   private def groupedMeasure(e: Expression): Boolean = e match {
     case op: BinaryArithmetic => exactDecimal(op, groupedMeasure)
     // Each alternative has its own FILTER. A literal default applies to
     // an existing group with no matching measures, never to a missing group.
-    case Coalesce(values) => values.forall {
-      case _: Literal => true
-      case value => groupedMeasure(value)
-    }
+    case Coalesce(values) => values.forall(groupedValue)
+    case If(cond, yes, no) => groupedCondition(cond) && groupedValue(yes) && groupedValue(no)
+    case CaseWhen(branches, otherwise) =>
+      branches.forall { case (cond, value) => groupedCondition(cond) && groupedValue(value) } &&
+        otherwise.forall(groupedValue)
     case ae: AggregateExpression => !ae.isDistinct && supported(ae)
     case _ => false
   }
@@ -537,7 +555,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
       shared.map { case (base, matches) =>
         def isCompound(col: Expression): Boolean = col match {
-          case Alias(_: BinaryArithmetic | _: Coalesce, _) => keys.nonEmpty
+          case Alias(_: BinaryArithmetic | _: Coalesce | _: If | _: CaseWhen, _) => keys.nonEmpty
           case _ => false
         }
 

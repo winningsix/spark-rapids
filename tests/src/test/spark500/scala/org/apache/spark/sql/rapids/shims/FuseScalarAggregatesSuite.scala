@@ -152,6 +152,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val distinctBackup = preferred.replace("sum(price) FILTER (WHERE k >",
         "sum(DISTINCT price) FILTER (WHERE k >")
       check(s"$preferred UNION ALL $distinctBackup ORDER BY v, s", scans = 2)
+      // The test and the selected arm can aggregate disjoint rows.
+      val tiered = """SELECT v, CASE WHEN count(*) FILTER (WHERE k < 4) > 0
+        |THEN max(price) FILTER (WHERE k > 5) WHEN min(k) > 3 THEN min(price) END s
+        |FROM fact WHERE k < 20 GROUP BY v""".stripMargin
+      val rebate = """SELECT v, if(min(k) FILTER (WHERE k > 97) > 98,
+        |max(price), min(price) FILTER (WHERE k < 99)) s FROM fact WHERE k > 96
+        |GROUP BY v""".stripMargin
+      check(s"$tiered UNION ALL $rebate ORDER BY v, s")
+      val widened = tiered.replace("max(price)", "sum(price)")
+      check(s"$widened UNION ALL $widened ORDER BY v, s")
+      val narrowed = tiered.replace("min(price)", "cast(min(price) as decimal(6,2))")
+      check(s"$narrowed UNION ALL $tiered ORDER BY v, s", scans = 2)
+      check(s"""SELECT * FROM ($tiered) a LEFT JOIN ($rebate) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      check(Seq.fill(7)(tiered).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
+      val distinctTest = tiered.replace("count(*)", "count(DISTINCT k)")
+      check(s"$tiered UNION ALL $distinctTest ORDER BY v, s", scans = 2)
+      val riskyTest = tiered.replace("min(k) > 3", "min(k) + 1 > 3")
+      check(s"$tiered UNION ALL $riskyTest ORDER BY v, s", scans = 2)
       // A hidden HAVING count adds a projection above each union child.
       val hiddenCount = bounds.replace(" + ", " * ")
       check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s")
