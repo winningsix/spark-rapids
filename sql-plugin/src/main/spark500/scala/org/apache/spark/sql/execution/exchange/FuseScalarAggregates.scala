@@ -201,7 +201,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // could throw on those extra rows, such as ANSI arithmetic or casts.
   private def safeValue(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    // Spark can widen operands to a common decimal type before choosing a value.
+    case c: Cast if c.dataType.isInstanceOf[DecimalType] =>
+      (c.child.dataType.isInstanceOf[IntegralType] || c.child.dataType.isInstanceOf[DecimalType]) &&
+        Cast.canUpCast(c.child.dataType, c.dataType) && safeValue(c.child)
     case op: BinaryArithmetic => exactDecimal(op)
+    // A fallback can become reachable on a row selected only by another branch.
+    case Coalesce(values) => values.forall(safeValue)
     case If(cond, yes, no) => safe(cond) && safeValue(yes) && safeValue(no)
     case CaseWhen(branches, otherwise) =>
       branches.forall { case (cond, value) => safe(cond) && safeValue(value) } &&
@@ -212,10 +218,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // A shared scan can evaluate a measure outside its original WHERE clause.
   // Check every intermediate result before Spark caps its precision. Otherwise
   // an extra row could trigger an ANSI overflow even if the final value fits.
-  private def exactDecimal(e: Expression): Boolean = e match {
-    case _: Attribute => true
-    case c: Cast if c.child.isInstanceOf[Attribute] =>
-      c.child.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType)
+  private def exactDecimal(e: BinaryArithmetic): Boolean = e match {
     case op @ (_: Add | _: Subtract | _: Multiply) =>
       val x = op.children.head
       val y = op.children.last
@@ -227,7 +230,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case _ => math.max(l.precision - l.scale, r.precision - r.scale) +
               math.max(l.scale, r.scale) + 1
           }
-          precision <= DecimalType.MAX_PRECISION && exactDecimal(x) && exactDecimal(y)
+          precision <= DecimalType.MAX_PRECISION && safeValue(x) && safeValue(y)
         case _ => false
       }
     case _ => false

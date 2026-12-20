@@ -100,6 +100,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val nestedAmount = """SELECT max(if(v > 2, price + price,
         |CASE WHEN v IS NULL THEN price - price ELSE price + price END)) FROM fact""".stripMargin
       check(s"$nestedAmount WHERE k < 5 UNION ALL $nestedAmount WHERE k > 95 ORDER BY 1")
+      val discounted = """SELECT v, sum(price - coalesce(if(v > 2, price, null), 0.50)) s
+        |FROM fact WHERE k < 13 GROUP BY v""".stripMargin
+      val fallback = """SELECT v, max(coalesce(price * v, price + 1.00, 0.00)) m
+        |FROM fact WHERE k >= 9 GROUP BY v""".stripMargin
+      check(s"""SELECT * FROM ($discounted) a LEFT JOIN ($fallback) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      // A default that fits on this branch can overflow on the other scan's rows.
+      check("""SELECT max(price - coalesce(price * v,
+        |cast(k AS DECIMAL(1,0)))) FROM fact WHERE k < 5 UNION ALL
+        |SELECT max(price + price) FROM fact""".stripMargin, scans = 2)
       // A narrowing cast inside an arm can throw on the other branch's rows.
       val narrow = "SELECT max(if(v > 0, cast(k AS DECIMAL(1,0)) + price, null)) FROM fact"
       check(s"$narrow WHERE k < 5 UNION ALL SELECT max(price + price) FROM fact", scans = 2)
