@@ -171,6 +171,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$tiered UNION ALL $distinctTest ORDER BY v, s", scans = 2)
       val riskyTest = tiered.replace("min(k) > 3", "min(k) + 1 > 3")
       check(s"$tiered UNION ALL $riskyTest ORDER BY v, s", scans = 2)
+      // Global branches emit one row even when their mask (or the whole
+      // scan) is empty. Each aggregate keeps its own FILTER inside the CASE.
+      val grandTotal = """SELECT 'early' tag, CASE WHEN count(*) FILTER (WHERE k < 4) > 0
+        |THEN max(price) FILTER (WHERE k > 5) - min(price) FILTER (WHERE k < 3)
+        |ELSE coalesce(max(price), 0.00) END s FROM fact WHERE k < 20""".stripMargin
+      val emptyTotal = grandTotal.replace("early", "empty").replace("k < 20", "k > 100")
+      check(s"$grandTotal UNION ALL $emptyTotal ORDER BY tag")
+      check(s"$emptyTotal UNION ALL $emptyTotal ORDER BY tag")
+      check(s"""$grandTotal HAVING count(*) > 0 UNION ALL $emptyTotal HAVING count(*) = 0
+        |ORDER BY tag""".stripMargin)
+      check(s"$grandTotal UNION ALL $emptyTotal HAVING count(*) > 0 ORDER BY tag")
+      check(s"$emptyTotal HAVING count(*) = 0 UNION ALL $grandTotal ORDER BY tag")
+      // Four aggregates per branch, with no extra group presence count.
+      check((1 to 9).map(i => s"$grandTotal AND k > $i").mkString(" UNION ALL ") +
+        " ORDER BY tag, s", scans = 2)
+      val distinctTotal = grandTotal.replace("count(*)", "count(DISTINCT k)")
+      check(s"$grandTotal UNION ALL $distinctTotal ORDER BY tag", scans = 2)
+      val riskyTotal = grandTotal.replace("k < 4", "10 DIV k < 4").replace("k < 20", "k > 0")
+      check(s"$grandTotal UNION ALL $riskyTotal ORDER BY tag", scans = 2)
       // A hidden HAVING count adds a projection above each union child.
       val hiddenCount = bounds.replace(" + ", " * ")
       check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s")

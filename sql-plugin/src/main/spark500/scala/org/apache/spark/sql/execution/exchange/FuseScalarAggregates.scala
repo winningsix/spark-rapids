@@ -335,11 +335,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
-  private def eligible(a: Aggregate, grouped: Boolean = false): Boolean =
+  private def eligible(a: Aggregate, summary: Boolean = false): Boolean =
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall {
-        case Alias(_: Literal, _) => grouped
-        case Alias(value, _) if grouped => groupedMeasure(value)
+        case Alias(_: Literal, _) => summary
+        case Alias(value, _) if summary => groupedMeasure(value)
         case col => supported(col)
       }
 
@@ -536,10 +536,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // None denotes scalar subqueries or cross joins. A UNION summary has
+  // explicit grouping keys, including the empty key list for a grand total.
   private def merge(
       branches: Seq[LogicalPlan],
-      keys: Seq[Attribute] = Nil): Option[Aggregate] = {
-    val aggs = branches.collect { case a: Aggregate if eligible(a, keys.nonEmpty) => a }
+      summaryKeys: Option[Seq[Attribute]] = None): Option[Aggregate] = {
+    val keys = summaryKeys.getOrElse(Nil)
+    val aggs = branches.collect { case a: Aggregate if eligible(a, summaryKeys.isDefined) => a }
     if (aggs.length < 2 || aggs.length != branches.length) {
       None
     } else {
@@ -555,7 +558,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
       shared.map { case (base, matches) =>
         def isCompound(col: Expression): Boolean = col match {
-          case Alias(_: BinaryArithmetic | _: Coalesce | _: If | _: CaseWhen, _) => keys.nonEmpty
+          case Alias(_: BinaryArithmetic | _: Coalesce | _: If | _: CaseWhen, _) =>
+            summaryKeys.isDefined
           case _ => false
         }
 
@@ -940,7 +944,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       }
       val inputs = preserved.map(_.measures) ++ sides.map(_.input)
-      merge(inputs, keys).map { agg =>
+      merge(inputs, Some(keys)).map { agg =>
         val first = present(joined.head, rejectNulls, joined.head.measures.output.init)
         val required = preserved.tail.foldLeft(first) { (cond, b) =>
           And(cond, present(b, Set.empty, b.measures.output.init))
@@ -1068,6 +1072,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       branch: Branch,
       projection: Option[Seq[Expression]]) {
     val source: LogicalPlan = summarySource(branch.base)
+
+    // HAVING can lift a grand total's labels into the final projection.
+    // Compare their visible positions even if only one branch has HAVING.
+    val labelPositions: Set[Int] = projection match {
+      case Some(cols) if branch.keys.isEmpty =>
+        cols.indices.filter(i => cols(i).isInstanceOf[Literal]).toSet
+      case _ => labels.keySet
+    }
   }
 
   // Match global and grouped summaries on the same unfiltered lookup.
@@ -1117,10 +1129,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // A global summary emits one row even on empty input. Only HAVING
         // can suppress that row, so it needs no extra presence aggregate.
         val measures = a.copy(aggregateExpressions = cols)
-        input(a.child).filter(_ => eligible(measures) && cols.forall {
-          case Alias(ae: AggregateExpression, _) => !ae.isDistinct
-          case _ => false
-        }).map(i => Branch(Nil, Nil, measures, i.base))
+        input(a.child).filter(_ => eligible(measures, summary = true))
+          .map(i => Branch(Nil, Nil, measures, i.base))
       } else {
         branch(a.copy(aggregateExpressions = keys ++ cols))
       }
@@ -1158,7 +1168,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val limit = if (first.branch.keys.isEmpty) maxMeasures else maxMeasures / 2
           i - start < limit && measures + width <= maxMeasures &&
             first.branch.ordinals == next.branch.ordinals &&
-            first.labels.keySet == next.labels.keySet && first.source.sameResult(next.source)
+            first.labelPositions == next.labelPositions && first.source.sameResult(next.source)
         case _ => false
       }
       if (!compatible) {
@@ -1186,7 +1196,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val groups = summaries.map(_.group)
     val labels = summaries.map(_.labels)
     val conditions = summaries.map(_.condition)
-    merge(branches.map(_.measures), first.keys).map { merged =>
+    merge(branches.map(_.measures), Some(first.keys)).map { merged =>
       // Give Expand fresh inputs even when a key also names a union output.
       val agg = merged.copy(aggregateExpressions = merged.aggregateExpressions.map {
         case k: Attribute => Alias(k, k.name)()
