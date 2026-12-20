@@ -709,6 +709,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val negative = positive.replace("LEFT SEMI", "LEFT ANTI").replace("k < 1", "k > 4")
       check(s"SELECT ($positive), ($negative)", scans = 2)
       check(s"SELECT a.n, b.n FROM ($positive) a CROSS JOIN ($negative) b", scans = 2)
+      // Membership filters must not remove unmatched or null keys from
+      // unrestricted totals, even when the lookup has duplicate build keys.
+      val allCount = "SELECT count(*) n FROM fact"
+      check(s"SELECT * FROM ($allCount) a CROSS JOIN ($positive) b", scans = 2)
+      check(s"SELECT * FROM ($negative) a CROSS JOIN ($allCount) b", scans = 2)
+      val allGroups = "SELECT v, count(*) n FROM fact GROUP BY v"
+      val absent = segments(1).replace("LEFT SEMI", "LEFT ANTI")
+      check(s"""SELECT * FROM ($allGroups) a
+        |LEFT JOIN (${segments.head}) b ON a.v = b.v
+        |LEFT JOIN ($absent) c ON a.v <=> c.v ORDER BY a.v""".stripMargin, scans = 2)
+      check(s"SELECT * FROM (SELECT count(*) FROM other) a CROSS JOIN ($positive) b",
+        scans = 3)
       // Each probe must pass both tests in the same branch. A match from
       // another branch cannot supply a missing key, even with duplicate pairs.
       val chained = paired(1, "score < 5").replace("GROUP BY",

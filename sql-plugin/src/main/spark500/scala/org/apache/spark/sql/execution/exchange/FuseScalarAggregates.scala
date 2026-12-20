@@ -292,7 +292,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         AttributeSet(refs.map(mapping(_)))
       }
     }
-    val lookups = bases.flatMap { root =>
+    val byBranch = bases.map { root =>
       root.collectFirst {
         case j @ Join(_, _, LeftSemi | LeftAnti, _, _) => j
       }.flatMap { j =>
@@ -300,17 +300,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           .map(r => Lookup(root, j, r))
       }
     }
+    val lookups = byBranch.flatten
     lookups.headOption.flatMap { head =>
       val first = head.join
       val build = head.right.base
       // Group once per complete build tuple, even when a key is used twice.
       val keys = build.output.filter(head.conditions.keys.get.references.contains)
-      if (lookups.size != bases.size || lookups.size > Integer.SIZE ||
+      // A summary without a membership test needs every probe, including
+      // null keys and rows missing from the build. Only mix direct lookups
+      // with the same bare relation, never bypass a nested or enclosing join.
+      val mixed = lookups.size != bases.size
+      val compatible = !mixed || bases.zip(byBranch).forall {
+        case (base, None) => base.isInstanceOf[LogicalRelation] && base.sameResult(first.left)
+        case (base, Some(b)) => (base eq b.join) && b.join.left.sameResult(first.left)
+      }
+      if (!compatible || lookups.size > Integer.SIZE ||
           keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
       } else for {
-        (probe, prior) <- shareInputs(lookups.map(_.join.left))
+        (shared, prior) <- shareInputs(lookups.map(_.join.left))
+        // Output IDs for all aligned measures come from the first branch.
+        probe = if (byBranch.head.isEmpty) bases.head else shared
+        if probe.outputSet.intersect(build.outputSet).isEmpty
         (rows, nested) <- shareInputs(lookups.map(_.right.base))
       } yield {
         // A build row must pass both its filter and its nested membership
@@ -319,9 +331,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // equality a null build key must never set that branch's bit. This
         // also preserves unmatched null probes in anti joins.
         val nullableKeys = AttributeSet(lookups.flatMap(_.buildKeys(build, nullSafe = true)))
+        val probeKeys = AttributeMap(first.left.output.zip(probe.output))
         val condition = head.conditions.keys.map(_.transformUp {
           case eq: EqualTo if eq.references.exists(nullableKeys.contains) =>
             EqualNullSafe(eq.left, eq.right)
+          case a: Attribute if mixed => probeKeys.getOrElse(a, a)
         })
         val bits = lookups.indices.map(i => Literal(1 << i))
         val candidates = lookups.zip(nested).map {
@@ -352,7 +366,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // introduced by a later join. Only masks and bounds travel with probes.
         // Test the mask, since a matched build key may itself be null.
         // Use the outer join's nullable output and treat a missing mask as zero.
-        val keepUnmatched = lookups.exists(_.join.joinType == LeftAnti)
+        val keepUnmatched = mixed || lookups.exists(_.join.joinType == LeftAnti)
         // A chain of semi and anti joins exposes the same probe columns at
         // every step. Carry earlier masks through each lookup and require
         // every test for the *same* branch to pass on the probe row.
@@ -375,13 +389,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             val limit = branch.conditions.bound.zip(candidates(i)._2).map {
               case (bound, alias) => bound.column -> outputs(alias.toAttribute)
             }
-            val mapping = AttributeMap(branch.join.left.output.zip(first.left.output) ++ limit)
+            val mapping = AttributeMap(branch.join.left.output.zip(probe.output) ++ limit)
             If(guard.transformUp { case a: Attribute => mapping(a) }, test,
               Literal(branch.join.joinType == LeftAnti))
           }
           if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
-        head.replace(Project(probe.output ++ payload, joined)) -> matches
+        val tests = matches.iterator
+        val filters = byBranch.map(_.fold[Expression](Literal.TrueLiteral)(_ => tests.next()))
+        head.replace(Project(probe.output ++ payload, joined)) -> filters
       }
     }
   }
