@@ -541,7 +541,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(guardedPairs, scans = 2)
       check(guardedPairs.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 2)
-      check(guardedPairs.replaceFirst("f.v > 0", "f.v > d.x"), scans = 4)
+      // The guard is constant across matches of the same key tuple. When
+      // d.y is null, the comparison is unknown and only the anti join keeps it.
+      check(guardedPairs.replaceFirst("f.v > 0", "f.v > d.x"), scans = 2)
+      val keyGuard = guardedPairs.replace("f.v > 0", "f.k > d.y")
+      check(keyGuard, scans = 2)
+      check(keyGuard.replace("LEFT ANTI", "LEFT SEMI"), scans = 2)
+      check(keyGuard.replaceFirst("LEFT ANTI", "LEFT SEMI"), scans = 2)
+      check(keyGuard.replace("f.k = d.x", "d.x = f.k")
+        .replace("f.k > d.y", "(f.k > d.y OR d.y IS NULL)"), scans = 2)
+      // Different duplicate rows can have different scores.
+      check(keyGuard.replace("x, y FROM", "x, y, score FROM")
+        .replace("f.k > d.y", "f.k > d.score"), scans = 4)
       check(guardedPairs.replaceFirst("f.v > 0", "f.v + 1 > 0"), scans = 4)
       // A missing pair contributes only to anti branches, regardless of
       // which branch supplies the shared join. Keep different keys separate.

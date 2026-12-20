@@ -68,31 +68,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => membership(e).isDefined
   }
 
-  // In a left anti join, a probe-only ON condition determines whether to
-  // test membership. It cannot be pushed into a filter on the probe input.
-  private def lookupConditions(join: Join): (Option[Expression], Option[Expression]) = {
-    if (join.joinType == LeftAnti) {
-      val (guards, keys) = join.condition.toSeq.flatMap(splitConjunctivePredicates).partition {
-        e => e.references.subsetOf(join.left.outputSet) && safe(e)
-      }
-      (keys.reduceLeftOption(And), guards.reduceLeftOption(And))
-    } else {
-      (join.condition, None)
+  // Orient each direct equality from build to probe, regardless of SQL operand order.
+  private def lookupKey(
+      term: Expression,
+      left: LogicalPlan,
+      right: LogicalPlan): Option[(Attribute, Attribute)] = {
+    def pair(x: Attribute, y: Attribute): Option[(Attribute, Attribute)] = {
+      if (left.outputSet.contains(x) && right.outputSet.contains(y)) Some(y -> x)
+      else if (left.outputSet.contains(y) && right.outputSet.contains(x)) Some(x -> y)
+      else None
+    }
+
+    term match {
+      case EqualTo(x: Attribute, y: Attribute) => pair(x, y)
+      case EqualNullSafe(x: Attribute, y: Attribute) => pair(x, y)
+      case _ => None
     }
   }
 
-  // Each lookup key must be constrained by the probe. A residual predicate
-  // could select different build rows for probes with the same key tuple.
-  private def lookupKeys(cond: Expression, left: LogicalPlan, right: LogicalPlan): Boolean = {
-    def connects(x: Attribute, y: Attribute): Boolean =
-      (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
-        (left.outputSet.contains(y) && right.outputSet.contains(x))
-
-    // Only direct attribute comparisons can be aligned by build key.
-    splitConjunctivePredicates(cond).forall {
-      case EqualTo(x: Attribute, y: Attribute) => connects(x, y)
-      case EqualNullSafe(x: Attribute, y: Attribute) => connects(x, y)
-      case _ => false
+  private def lookupConditions(join: Join): (Option[Expression], Option[Expression]) = {
+    val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
+    val keyed = terms.map(e => e -> lookupKey(e, join.left, join.right))
+    val residual = keyed.collect { case (e, None) => e }
+    if (residual.isEmpty) {
+      (join.condition, None)
+    } else {
+      // On a match each integral build key equals its probe, including a pair of
+      // nulls under <=>. A guard using only those keys and probe columns has the
+      // same value for every matching duplicate. Never substitute a non-key.
+      val mapping = AttributeMap(keyed.flatMap(_._2).filter {
+        case (key, _) => key.dataType.isInstanceOf[IntegralType]
+      })
+      val guard = residual.reduceLeft(And).transformUp {
+        case a: Attribute => mapping.getOrElse(a, a)
+      }
+      if (guard.references.subsetOf(join.left.outputSet) && safe(guard)) {
+        (keyed.collect { case (e, Some(_)) => e }.reduceLeftOption(And), Some(guard))
+      } else {
+        (join.condition, None)
+      }
     }
   }
 
@@ -104,7 +118,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // input has already checked the nested equality and its build side.
     case Join(l, _, LeftSemi | LeftAnti, _, _) => lookupBuild(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE) =>
-      lookupKeys(cond, l, r) && lookupBuild(l) && lookupBuild(r)
+      splitConjunctivePredicates(cond).forall(lookupKey(_, l, r).isDefined) &&
+        lookupBuild(l) && lookupBuild(r)
     case _ => false
   }
 
@@ -119,7 +134,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
     case j @ Join(left, right, LeftSemi | LeftAnti, Some(_), _)
-        if lookupConditions(j)._1.exists(lookupKeys(_, left, right)) =>
+        if lookupConditions(j)._1.exists { cond =>
+          splitConjunctivePredicates(cond).forall(lookupKey(_, left, right).isDefined)
+        } =>
       for {
         l <- input(left)
         r <- input(right)
@@ -276,7 +293,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // the probe in either case, even when the lookup contains its key.
           val current = lookupConditions(branch.join)._2.fold[Expression](test) { guard =>
             val mapping = AttributeMap(branch.join.left.output.zip(first.left.output))
-            If(guard.transformUp { case a: Attribute => mapping(a) }, test, Literal.TrueLiteral)
+            If(guard.transformUp { case a: Attribute => mapping(a) }, test,
+              Literal(branch.join.joinType == LeftAnti))
           }
           if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
