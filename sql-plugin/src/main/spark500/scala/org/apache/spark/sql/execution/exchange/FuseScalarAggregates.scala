@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -167,10 +167,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       dimension: Input): LogicalPlan = {
     val mapping = AttributeMap(keys.filter(_._1.dataType.isInstanceOf[IntegralType]))
     val enforced = splitConjunctivePredicates(probe.predicate)
-    val remaining = splitConjunctivePredicates(dimension.predicate).filterNot { term =>
-      term == Literal.TrueLiteral || (term.references.nonEmpty &&
-        term.references.forall(mapping.contains) && enforced.exists(_.semanticEquals(
-          term.transformUp { case a: Attribute => mapping(a) })))
+    val remaining = splitConjunctivePredicates(dimension.predicate).filterNot {
+      // Ordinary equality can infer IS NOT NULL on every dimension but
+      // only some probes. Keep that common filter on the build side.
+      case _: IsNotNull => false
+      case term =>
+        term == Literal.TrueLiteral || (term.references.nonEmpty &&
+          term.references.forall(mapping.contains) && enforced.exists(_.semanticEquals(
+            term.transformUp { case a: Attribute => mapping(a) })))
     }
     remaining.reduceLeftOption(And).map(Filter(_, dimension.base)).getOrElse(dimension.base)
   }
@@ -312,9 +316,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // A common dimension join can supply columns to the aggregate FILTERs. If only
-  // some branches test membership before that join, compare the entire join
-  // with the direct tests removed, then restore them as masks on the probes.
+  // Membership tests can sit below several common dimension joins. Check
+  // each enclosing join independently, then carry the probe masks back up
+  // through every matching row, including duplicates and unmatched probes.
   private def shareJoinedProbes(
       bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     val joins = bases.collect { case j @ Join(_, _, Inner | LeftOuter, _, JoinHint.NONE) => j }
@@ -323,15 +327,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if (left) j.copy(left = side) else j.copy(right = side)
 
       val sides = joins.map(j => if (left) j.left else j.right)
-      val stripped = joins.zip(sides).collect {
-        case (j, Join(probe: LogicalRelation, _, LeftSemi | LeftAnti, _, _)) =>
-          replace(j, probe)
-        case (j, _: LogicalRelation) => j
+      // A schema-only placeholder preserves attribute positions for sameResult
+      // to compare the ON condition and the opposite input. The actual probes
+      // must independently pass shareInputs before we reuse the first join.
+      val enclosing = joins.zip(sides).map { case (j, side) =>
+        replace(j, LocalRelation(side.output))
       }
-      if (stripped.size == joins.size && sides.exists(_.isInstanceOf[Join]) &&
-          sides.exists(_.isInstanceOf[LogicalRelation]) &&
-          stripped.tail.forall(_.sameResult(stripped.head))) {
-        shareLookups(sides).map { case (shared, masks) =>
+      if (sides.exists(_.isInstanceOf[Join]) &&
+          enclosing.tail.forall(_.sameResult(enclosing.head))) {
+        shareInputs(sides).map { case (shared, masks) =>
           replace(joins.head, shared) -> masks
         }
       } else None

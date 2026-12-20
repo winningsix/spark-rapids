@@ -658,6 +658,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "LEFT SEMI JOIN other o ON f.v = o.k LEFT JOIN pairs")
       check(s"""SELECT * FROM ($restricted) a LEFT JOIN ($early) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      // An optional membership test precedes two joins that can each
+      // replicate a probe. The second join also reads the first dimension.
+      val chain = s"""SELECT * FROM ($restricted) a LEFT JOIN ($early) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+        .replace("count(p.x)", "count(d.flag)")
+        .replace("WHERE f.k", "LEFT JOIN other d ON p.x = d.flag WHERE f.k")
+      check(chain, scans = 4)
+      check(chain.replace("LEFT SEMI", "LEFT ANTI"), scans = 4)
+      // Ordinary equality between summaries rejects null grouping keys
+      // on the optional side only. Both dimensions still reject nulls.
+      val groupedProbe = chain.replace("LEFT SEMI", "LEFT ANTI")
+        .replace("p.x = d.flag", "f.v = d.flag").replace("a.v <=> b.v", "a.v = b.v")
+      check(groupedProbe, scans = 4)
+      check(chain.replaceFirst("p.x = d.flag", "f.k = d.flag"), scans = 7)
+      check(chain.replaceFirst("p.score > 3", "p.score > 8"), scans = 7)
       def paired(id: Int, cond: String): String =
         s"""SELECT $id tag, f.v, count(*) n FROM fact f LEFT SEMI JOIN
           |(SELECT x, y FROM pairs WHERE $cond) d ON f.k = d.x AND d.y = f.v
