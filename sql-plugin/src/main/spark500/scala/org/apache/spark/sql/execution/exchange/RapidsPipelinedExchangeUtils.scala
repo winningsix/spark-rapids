@@ -1747,7 +1747,18 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
-    def merge(l: Branch, r: Branch, pred: Expression): LogicalPlan = {
+    // HAVING is optional on either side. Keep each predicate above the combined
+    // aggregate so a present group with a null total still participates in the join.
+    object Summary {
+      def unapply(p: LogicalPlan): Option[(Aggregate, Option[Expression])] = p match {
+        case a: Aggregate => Some((a, None))
+        case Filter(pred, a: Aggregate) if pred.deterministic &&
+            !SubqueryExpression.hasSubquery(pred) => Some((a, Some(pred)))
+        case _ => None
+      }
+    }
+
+    def merge(l: Branch, r: Branch, predicates: Seq[Expression]): LogicalPlan = {
       // A lookup key may occur repeatedly or in both sets. One mask per key
       // preserves the two independent semi joins without multiplying fact rows.
       def tagged(keys: LogicalPlan, bit: Int): LogicalPlan =
@@ -1773,10 +1784,11 @@ object RapidsPipelinedExchangeUtils {
       val sums = Aggregate(Seq(l.group), Seq(l.key, replace(l.total, total(l, 1)),
         replace(r.key, l.group), replace(r.total, total(r, 2)), seen), input)
       val keep = And(EqualTo(seen.toAttribute, Literal(3)), IsNotNull(l.key.toAttribute))
-      Project(sums.output.dropRight(1), Filter(pred, Filter(keep, sums)))
+      val filtered = predicates.foldLeft(Filter(keep, sums))((child, pred) => Filter(pred, child))
+      Project(sums.output.dropRight(1), filtered)
     }
 
-    def pair(a: Aggregate, b: Aggregate, pred: Expression)(
+    def pair(a: Aggregate, b: Aggregate, predicates: Seq[Expression])(
         connected: (Attribute, Attribute) => Boolean): Option[LogicalPlan] = {
       for {
         l <- branch(a)
@@ -1791,7 +1803,7 @@ object RapidsPipelinedExchangeUtils {
         if r.sum.transformUp { case x: Attribute => mapping(x.exprId) }.semanticEquals(l.sum)
         size = l.keys.stats.sizeInBytes + r.keys.stats.sizeInBytes
         if size <= plan.conf.autoBroadcastJoinThreshold
-      } yield merge(l, r, pred)
+      } yield merge(l, r, predicates)
     }
 
     // In (base JOIN a ON x = a.key) JOIN b ON x = b.key the two group keys
@@ -1803,13 +1815,13 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def nested(input: LogicalPlan, b: Aggregate, cond: Expression): Option[LogicalPlan] =
+    def nested(input: LogicalPlan, b: Aggregate, rightPred: Option[Expression],
+        cond: Expression): Option[LogicalPlan] =
       input match {
-        case left @ Join(base, Filter(pred, a: Aggregate), Inner,
+        case left @ Join(base, Summary(a, leftPred), Inner,
             Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
-            if pred.deterministic && !SubqueryExpression.hasSubquery(pred) &&
-              left.outputSet.intersect(b.outputSet).isEmpty =>
-            val merged = pair(a, b, pred) { (l, r) =>
+            if left.outputSet.intersect(b.outputSet).isEmpty =>
+            val merged = pair(a, b, leftPred.toSeq ++ rightPred) { (l, r) =>
               eq.references.exists(x => base.outputSet.contains(x) &&
                 connects(eq, x, l) && connects(cond, x, r))
             }
@@ -1821,19 +1833,18 @@ object RapidsPipelinedExchangeUtils {
       }
 
     plan.transformUp {
-      case j @ Join(Filter(pred, a: Aggregate), b: Aggregate, Inner,
-          Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming &&
-            pred.deterministic && !SubqueryExpression.hasSubquery(pred) =>
-        pair(a, b, pred)((l, r) => connects(eq, l, r)).getOrElse(j)
-      case j @ Join(input, b: Aggregate, Inner, Some(cond), JoinHint.NONE)
+      case j @ Join(Summary(a, leftPred), Summary(b, rightPred), Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming =>
+        pair(a, b, leftPred.toSeq ++ rightPred)((l, r) => connects(eq, l, r)).getOrElse(j)
+      case j @ Join(input, Summary(b, rightPred), Inner, Some(cond), JoinHint.NONE)
           if enabled && !j.isStreaming && cond.deterministic &&
             !SubqueryExpression.hasSubquery(cond) =>
         input match {
           // Column pruning often drops the first summary's join key. Restore
           // the original output order after evaluating all join predicates.
           case Project(cols, left: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
-            nested(left, b, cond).map(Project(j.output, _)).getOrElse(j)
-          case _ => nested(input, b, cond).getOrElse(j)
+            nested(left, b, rightPred, cond).map(Project(j.output, _)).getOrElse(j)
+          case _ => nested(input, b, rightPred, cond).getOrElse(j)
         }
     }
   }

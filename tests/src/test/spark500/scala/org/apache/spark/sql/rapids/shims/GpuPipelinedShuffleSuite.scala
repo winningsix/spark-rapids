@@ -499,14 +499,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         input("keys", """SELECT CAST(d AS BIGINT) d, side FROM VALUES
           |(1,1), (1,1), (2,2), (3,1), (3,2), (3,2), (NULL,1), (NULL,2)
           |AS t(d,side)""".stripMargin)
-        def query(rhs: String = "v"): DataFrame = spark.sql(
+        def query(rhs: String = "v", left: String = "HAVING sum(v) IS NOT NULL",
+            right: String = ""): DataFrame = spark.sql(
           s"""SELECT l.lk, l.lv, r.rk, r.rv FROM
              |(SELECT k AS lk, sum(v) AS lv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
-             | GROUP BY k HAVING sum(v) IS NOT NULL) l
+             | GROUP BY k $left) l
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
-             | GROUP BY k) r ON l.lk = r.rk""".stripMargin)
+             | GROUP BY k $right) r ON l.lk = r.rk""".stripMargin)
         def nested(on: String, columns: String = "f.k, f.d, l.lk, l.lv, r.rk, r.rv"): DataFrame =
           spark.sql(s"""SELECT $columns FROM facts f
              |JOIN (SELECT k AS lk, sum(v) AS lv FROM facts
@@ -522,6 +523,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(reference.head.size == 7 && reference.last.size == 6)
         val original = query()
         val expected = original.collect().sortBy(_.getLong(0)).toList
+        val having = Seq(("", ""), ("", "HAVING sum(v) > 0"),
+          ("HAVING sum(v) > 4", "HAVING sum(v) IS NULL"))
+        val totals = having.map { case (left, right) =>
+          query(left = left, right = right).collect().sortBy(_.getLong(0)).toList
+        }
+        // Group 7 matches both sets but has only null values on the left.
+        assert(totals.head.last.getLong(0) == 7L && totals.head.last.isNullAt(1))
+        assert(totals.last.map(_.getLong(0)) == Seq(2L))
         // Reproduce the result ID shared by two separate inlined CTE usages.
         val shared = org.apache.spark.sql.catalyst.expressions.NamedExpression.newExprId
         val reused = original.queryExecution.optimizedPlan.transformAllExpressions {
@@ -543,6 +552,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               if a.output.exists(_.name == "_seen_sets") => a
         }.nonEmpty, plan)
         assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        having.zip(totals).foreach { case ((left, right), rows) =>
+          val paired = query(left = left, right = right)
+          assert(paired.collect().sortBy(_.getLong(0)).toList == rows)
+          assert(collect(paired.queryExecution.executedPlan) {
+            case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
+          }.size == 1, paired.queryExecution.optimizedPlan)
+        }
         // Preserve duplicates from the third input and residual join predicates.
         conditions.zip(reference).foreach { case (on, rows) =>
           val paired = nested(on)
