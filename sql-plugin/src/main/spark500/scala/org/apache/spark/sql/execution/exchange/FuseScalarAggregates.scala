@@ -322,28 +322,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def shareJoinedProbes(
       bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     val joins = bases.collect { case j @ Join(_, _, Inner | LeftOuter, _, JoinHint.NONE) => j }
-    def share(left: Boolean): Option[(LogicalPlan, Seq[Expression])] = {
-      def replace(j: Join, side: LogicalPlan): Join =
-        if (left) j.copy(left = side) else j.copy(right = side)
-
-      val sides = joins.map(j => if (left) j.left else j.right)
-      // A schema-only placeholder preserves attribute positions for sameResult
-      // to compare the ON condition and the opposite input. The actual probes
-      // must independently pass shareInputs before we reuse the first join.
-      val enclosing = joins.zip(sides).map { case (j, side) =>
-        replace(j, LocalRelation(side.output))
-      }
-      if (sides.exists(_.isInstanceOf[Join]) &&
-          enclosing.tail.forall(_.sameResult(enclosing.head))) {
-        shareInputs(sides).map { case (shared, masks) =>
-          replace(joins.head, shared) -> masks
-        }
-      } else None
+    // Compare ON expressions by input position before adding any mask columns.
+    // An outer join must keep its entire right input unchanged. Filtering a
+    // matched row afterwards cannot reconstruct a null-extended dimension row.
+    val enclosing = joins.map { j =>
+      j.copy(left = LocalRelation(j.left.output),
+        right = if (j.joinType == Inner) LocalRelation(j.right.output) else j.right)
     }
-    if (joins.size != bases.size) None
-    else share(left = true).orElse {
-      // A membership mask cannot reconstruct a null-extended dimension row.
-      if (joins.forall(_.joinType == Inner)) share(left = false) else None
+    if (joins.size != bases.size || !enclosing.tail.forall(_.sameResult(enclosing.head))) {
+      None
+    } else for {
+      (left, leftMasks) <- shareInputs(joins.map(_.left))
+      (right, rightMasks) <- shareInputs(joins.map(_.right))
+      if left.outputSet.intersect(right.outputSet).isEmpty
+    } yield {
+      // A joined row belongs to a branch only when both inputs qualify
+      // for that same branch. Preserve duplicates from either input.
+      val masks = leftMasks.zip(rightMasks).map {
+        case (Literal.TrueLiteral, r) => r
+        case (l, Literal.TrueLiteral) => l
+        case (l, r) => And(l, r)
+      }
+      joins.head.copy(left = left, right = right) -> masks
     }
   }
 

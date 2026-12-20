@@ -832,6 +832,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "(SELECT * FROM fact t LEFT SEMI JOIN pairs p ON t.k = p.x) f")
       check(s"""SELECT * FROM ($rightSubset) a LEFT JOIN ($fromRight) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      // A duplicate inner match contributes only if the membership tests
+      // on both sides agree on the branch. Include a branch with neither test.
+      val both = """SELECT f.v, count(*) n, sum(o.k) s FROM fact f
+        |LEFT ANTI JOIN pairs p ON f.k = p.x
+        |JOIN (SELECT * FROM other d LEFT SEMI JOIN pairs q ON d.k = q.x) o
+        |ON f.v = o.flag GROUP BY f.v""".stripMargin
+      val opposite = both.replace("ANTI", "SEMI").replace("d LEFT SEMI", "d LEFT ANTI")
+      val neither = "SELECT f.v, count(*) n FROM fact f JOIN other o ON f.v = o.flag GROUP BY f.v"
+      val reports = s"""SELECT * FROM ($neither) a LEFT JOIN ($both) b ON a.v = b.v
+        |LEFT JOIN ($opposite) c ON a.v <=> c.v ORDER BY a.v""".stripMargin
+      check(reports, scans = 4)
+      check(reports.replace("f.v = o.flag", "f.v = o.k"), scans = 4)
+      check(s"""SELECT * FROM ($both) a LEFT JOIN ($opposite) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin.replaceFirst("f.v = o.flag", "f.v = o.k"),
+        scans = 8)
       val changedKey = subset.replace("f.v = o.k", "f.k = o.k")
       check(s"""SELECT * FROM ($joined) a LEFT JOIN ($changedKey) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 5)
