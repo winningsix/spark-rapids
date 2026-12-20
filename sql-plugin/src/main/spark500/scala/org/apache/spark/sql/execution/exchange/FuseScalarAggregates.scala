@@ -305,16 +305,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // Compute the arithmetic after aggregation. A group admitted only by another
   // branch still evaluates this expression before the missing side is nulled.
-  private def paired(op: BinaryArithmetic): Boolean = exactDecimal(op, {
+  private def aggregateArithmetic(e: Expression): Boolean = e match {
+    case op: BinaryArithmetic => exactDecimal(op, aggregateArithmetic)
     case ae: AggregateExpression => !ae.isDistinct && supported(ae)
     case _ => false
-  })
+  }
 
   private def eligible(a: Aggregate, grouped: Boolean = false): Boolean =
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall {
         case Alias(_: Literal, _) => grouped
-        case Alias(op: BinaryArithmetic, _) if grouped => paired(op)
+        case Alias(op: BinaryArithmetic, _) if grouped => aggregateArithmetic(op)
         case col => supported(col)
       }
 
@@ -529,7 +530,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         shareInputs(inputs.map(_.base))
       }
       shared.map { case (base, matches) =>
-        def isPair(col: Expression): Boolean = col match {
+        def isArithmetic(col: Expression): Boolean = col match {
           case Alias(_: BinaryArithmetic, _) => keys.nonEmpty
           case _ => false
         }
@@ -541,12 +542,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           }
           val terms = (splitConjunctivePredicates(align(i.predicate)) :+ matched)
             .filterNot(_ == Literal.TrueLiteral)
-          // For paired measures, project just the shared branch mask. Including
-          // both FILTERs here would intersect independent row sets. Projecting a
+          // For arithmetic, project just the shared branch mask. Combining the
+          // operands' FILTERs would intersect independent row sets. Projecting a
           // mask per operand also multiplies inferred constraints through joins.
           a.aggregateExpressions.map { e =>
             val col = align(e)
-            val local = if (isPair(col)) Nil else col.collect {
+            val local = if (isArithmetic(col)) Nil else col.collect {
               case ae: AggregateExpression => ae.filter.toSeq.flatMap(splitConjunctivePredicates)
             }.flatten
             (terms ++ local, col)
@@ -570,7 +571,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
         val byPredicate = masks.map(m => m.child -> m.toAttribute).toMap
         val requiredInputs = AttributeSet(keys ++ aligned.flatMap { case (_, col) =>
-          if (isPair(col)) col.references.toSeq else {
+          if (isArithmetic(col)) col.references.toSeq else {
             col.collect { case ae: AggregateExpression => ae.aggregateFunction.references }.flatten
           }
         })
@@ -607,7 +608,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             // share a node each filtered measure needs its own result slot.
             case ae: AggregateExpression =>
               val mask = pred.map(byPredicate)
-              val filter = if (isPair(col)) {
+              val filter = if (isArithmetic(col)) {
                 (mask.toSeq ++ ae.filter).reduceLeftOption[Expression](And)
               } else mask
               ae.copy(filter = filter, resultId = NamedExpression.newExprId)
@@ -694,10 +695,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       base: LogicalPlan,
       having: Option[Expression] = None) {
     // Bound both projected columns and aggregate buffers. A literal label needs
-    // no buffer, while a paired measure uses two for one output column.
+    // no buffer. Arithmetic can combine many aggregates in one output column.
     def width: Int = math.max(measures.output.size, measures.aggregateExpressions.map {
       case Alias(_: Literal, _) => 0
-      case Alias(_: BinaryArithmetic, _) => 2
+      case Alias(op: BinaryArithmetic, _) => op.collect { case _: AggregateExpression => 1 }.size
       case _ => 1
     }.sum)
   }
@@ -737,7 +738,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             // labels even when the literal itself is non-nullable.
             case Alias(_: Literal, _) => true
             case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
-            case Alias(op: BinaryArithmetic, _) => paired(op)
+            case Alias(op: BinaryArithmetic, _) => aggregateArithmetic(op)
             case _ => false
           }) {
         input(a.child).collect { case Input(base, _) if groupedInput(base) =>

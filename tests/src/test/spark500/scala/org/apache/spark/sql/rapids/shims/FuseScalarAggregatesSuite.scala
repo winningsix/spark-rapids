@@ -128,6 +128,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$spread UNION ALL $spread ORDER BY v, s")
       // Two aggregates plus the group count fit ten branches per scan.
       check(Seq.fill(11)(spread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
+      // Preserve independent filters at every depth, including empty operands.
+      val netSpread = spread.replace(" s FROM", " - max(price) FILTER (WHERE k > 22) s FROM")
+      val laterNet = netSpread.replace("k < 30", "k >= 7")
+      check(s"$netSpread UNION ALL $laterNet ORDER BY v, s")
+      check(s"""SELECT * FROM ($netSpread) a LEFT JOIN ($laterNet) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      // Three operands plus presence fit eight branches in the buffer budget.
+      check(Seq.fill(9)(netSpread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
+      val nestedDistinct = netSpread.replace("max(price)", "sum(DISTINCT price)")
+      check(s"$nestedDistinct UNION ALL $netSpread ORDER BY v, s", scans = 2)
       // A hidden HAVING count adds a projection above each union child.
       val hiddenCount = bounds.replace(" + ", " * ")
       check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s")
