@@ -393,21 +393,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Group once per complete build tuple, even when a key is used twice.
       val keys = build.output.filter(head.conditions.keys.get.references.contains)
       // A summary without a membership test needs every probe, including
-      // null keys and rows missing from the build. Only mix direct lookups
-      // with the same bare relation, never bypass a nested or enclosing join.
+      // null keys and rows missing from the build. Keep that branch in
+      // the recursive probe comparison so each earlier lookup also retains
+      // unmatched rows. Never bypass an enclosing join.
       val mixed = lookups.size != bases.size
       val compatible = !mixed || bases.zip(byBranch).forall {
-        case (base, None) => base.isInstanceOf[LogicalRelation] && base.sameResult(first.left)
-        case (base, Some(b)) => (base eq b.join) && b.join.left.sameResult(first.left)
+        case (base, None) => base.isInstanceOf[LogicalRelation]
+        case (base, Some(b)) => base eq b.join
       }
       if (!compatible || lookups.size > Integer.SIZE ||
           keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
       } else for {
-        (shared, prior) <- shareInputs(lookups.map(_.join.left))
-        // Output IDs for all aligned measures come from the first branch.
-        probe = if (byBranch.head.isEmpty) bases.head else shared
+        (probe, prior) <- shareInputs(bases.zip(byBranch).map {
+          case (base, lookup) => lookup.fold(base)(_.join.left)
+        })
         if probe.outputSet.intersect(build.outputSet).isEmpty
         (rows, nested) <- shareInputs(lookups.map(_.right.base))
       } yield {
@@ -466,12 +467,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val matches = lookups.indices.map { i =>
           val branch = lookups(i)
           val bit = bits(i)
-          val previous = prior(i)
           val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
           val test = EqualTo(BitwiseAnd(found, bit), expected)
           // FALSE and UNKNOWN both prevent a match, so an anti join keeps
           // the probe in either case, even when the lookup contains its key.
-          val current = branch.conditions.guard.fold[Expression](test) { guard =>
+          branch.conditions.guard.fold[Expression](test) { guard =>
             val limit = branch.conditions.bound.zip(candidates(i)._2).map {
               case (bound, alias) => bound.column -> outputs(alias.toAttribute)
             }
@@ -479,10 +479,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             If(guard.transformUp { case a: Attribute => mapping(a) }, test,
               Literal(branch.join.joinType == LeftAnti))
           }
-          if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
+        // Only branches with this lookup consume a bit. Earlier masks
+        // remain indexed by the full branch list, including bare probes.
         val tests = matches.iterator
-        val filters = byBranch.map(_.fold[Expression](Literal.TrueLiteral)(_ => tests.next()))
+        val filters = byBranch.zip(prior).map {
+          case (None, previous) => previous
+          case (Some(_), Literal.TrueLiteral) => tests.next()
+          case (Some(_), previous) => And(previous, tests.next())
+        }
         head.replace(Project(probe.output ++ payload, joined)) -> filters
       }
     }

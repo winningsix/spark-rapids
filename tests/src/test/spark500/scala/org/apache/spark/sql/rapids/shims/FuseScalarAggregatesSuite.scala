@@ -810,6 +810,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val excludedSegment = filteredTotals.replaceFirst("SEMI", "ANTI")
       check(s"""SELECT * FROM ($excludedSegment) a LEFT JOIN ($commonTotals) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      // Unrestricted groups must survive both optional lookups. Exercise
+      // missing, duplicate and null keys with the bare probe in either position.
+      check(s"""SELECT * FROM ($allGroups) a LEFT JOIN ($filteredTotals) b
+        |ON a.v = b.v LEFT JOIN ($excludedSegment) c ON a.v <=> c.v
+        |ORDER BY a.v""".stripMargin, scans = 3)
+      check(s"""SELECT * FROM ($excludedSegment) a LEFT JOIN ($allGroups) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      check(s"""SELECT * FROM (SELECT flag v, count(*) n FROM other GROUP BY flag) a
+        |LEFT JOIN ($filteredTotals) b ON a.v = b.v ORDER BY a.v""".stripMargin, scans = 4)
       // A measure filter reads the enclosing inner join. Share the probe only
       // when that join still matches after removing the optional membership test.
       val joined = """SELECT f.v, sum(f.price) FILTER (WHERE o.flag > 0) -
