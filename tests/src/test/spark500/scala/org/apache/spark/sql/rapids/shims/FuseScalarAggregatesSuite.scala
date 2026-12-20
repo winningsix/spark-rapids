@@ -514,7 +514,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // alone identifies the rows that qualify, and nulls must not match.
       val pairPath = dir.resolve("pairs").toString
       spark.sql("""SELECT * FROM VALUES (1L, 1L, 2), (1L, 1L, 8), (1L, 1L, 8),
-        |(1L, 2L, 3), (8L, 1L, 9), (3L, NULL, 4) AS t(x, y, score)""".stripMargin)
+        |(1L, 2L, 3), (8L, 1L, 9), (3L, NULL, 4), (3L, NULL, 9),
+        |(3L, NULL, 9) AS t(x, y, score)""".stripMargin)
         .write.parquet(pairPath)
       spark.read.parquet(pairPath).createOrReplaceTempView("pairs")
       def paired(id: Int, cond: String): String =
@@ -525,18 +526,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         paired(2, "score > 6") + " ORDER BY tag, v"
       check(pairedUnion, scans = 2)
       check(pairedUnion.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
-      check(pairedUnion.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
+      check(pairedUnion.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
       check(pairedUnion.replace("d.y = f.v", "d.y > f.v"), scans = 4)
       // An absent pair (including a null probe key) survives every anti
       // join. Duplicate matches only remove the branches whose filters pass.
       val excluded = pairedUnion.replace("LEFT SEMI", "LEFT ANTI")
       check(excluded, scans = 2)
       check(excluded.replace("score > 6", "score > 20"), scans = 2)
-      check(excluded.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
+      check(excluded.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
       // A missing pair contributes only to anti branches, regardless of
       // which branch supplies the shared join. Keep different keys separate.
       val includedFirst = excluded.replaceFirst("LEFT ANTI", "LEFT SEMI")
       check(includedFirst, scans = 2)
+      // The duplicate (3, null) tuple matches both filters only under <=>.
+      // Distinguish its mask from an absent lookup, and never share branches
+      // that disagree about null equality on even one key component.
+      check(includedFirst.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
+      check(includedFirst.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 4)
       check(pairedUnion.replaceFirst("LEFT SEMI", "LEFT ANTI"), scans = 2)
       check(includedFirst.replace("score > 6", "score > 20"), scans = 2)
       check(includedFirst.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
@@ -563,6 +569,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
             "LEFT ANTI JOIN (SELECT flag FROM other WHERE k > 4) e ON f.v = e.flag GROUP BY") +
         " ORDER BY tag, v"
       check(chained, scans = 3)
+      check(chained.replace("d.y = f.v", "d.y <=> f.v")
+        .replace("f.v = e.flag", "f.v <=> e.flag"), scans = 3)
       check(chained.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
         .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
       check(chained.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)

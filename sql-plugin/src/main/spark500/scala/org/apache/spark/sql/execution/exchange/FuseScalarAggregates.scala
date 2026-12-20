@@ -70,13 +70,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // Each lookup key must be constrained by the probe. A residual predicate
   // could select different build rows for probes with the same key tuple.
-  private def lookupKeys(cond: Expression, left: LogicalPlan, right: LogicalPlan): Boolean =
+  private def lookupKeys(cond: Expression, left: LogicalPlan, right: LogicalPlan): Boolean = {
+    def connects(x: Attribute, y: Attribute): Boolean =
+      (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
+        (left.outputSet.contains(y) && right.outputSet.contains(x))
+
+    // Grouping the build keys coalesces nulls. Keep each original comparison
+    // on the shared join so only null-safe key components can match a null.
     splitConjunctivePredicates(cond).forall {
-      case EqualTo(x: Attribute, y: Attribute) =>
-        (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
-          (left.outputSet.contains(y) && right.outputSet.contains(x))
+      case EqualTo(x: Attribute, y: Attribute) => connects(x, y)
+      case EqualNullSafe(x: Attribute, y: Attribute) => connects(x, y)
       case _ => false
     }
+  }
 
   private def input(plan: LogicalPlan): Option[Input] = plan match {
     case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
@@ -201,7 +207,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           Aggregate(keys, keys :+ mask, build))
         // Keep the build keys private so they cannot clash with attributes
         // introduced by a later join. Only the mask travels with probe rows.
-        // Anti joins retain probes with no build row, including null keys.
+        // Test the mask, since a matched build key may itself be null.
         // Use the outer join's nullable output and treat a missing mask as zero.
         val keepUnmatched = lookups.exists(_.join.joinType == LeftAnti)
         // A chain of semi and anti joins exposes the same probe columns at
