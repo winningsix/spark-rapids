@@ -347,16 +347,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val keys = a.groupingExpressions.collect {
         case k: Attribute if k.dataType.isInstanceOf[IntegralType] => k
       }
-      val cols = a.aggregateExpressions.drop(keys.size)
+      // Join predicates refer to output IDs. Match each projected key to its
+      // input position even when SELECT aliases it or interleaves measures.
+      val (projected, cols) = a.aggregateExpressions.partition(c => keys.contains(source(c)))
+      val inputs = projected.map(source)
       if (keys.size == a.groupingExpressions.size && keys.distinct.size == keys.size &&
-          a.aggregateExpressions.take(keys.size) == keys && cols.forall {
+          inputs.size == keys.size && inputs.toSet == keys.toSet && cols.forall {
             case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
             case _ => false
           }) {
         input(a.child).collect { case Input(base, _) if groupedInput(base) =>
-          val ordinals = keys.map(k => base.output.indexWhere(_.semanticEquals(k)))
+          val ordinals = inputs.map(k => base.output.indexWhere(_.semanticEquals(k)))
           val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
-          Branch(keys, ordinals, a.copy(groupingExpressions = Nil,
+          Branch(projected.map(_.toAttribute), ordinals, a.copy(groupingExpressions = Nil,
             aggregateExpressions = cols :+ count), base)
         }
       } else None
@@ -430,7 +433,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
 
     collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls, optional) =>
-      val keys = joined.head.keys
+      val keys = joined.head.ordinals.map(joined.head.base.output)
       val byOrdinal = joined.head.ordinals.zip(keys).toMap
       def present(
           b: Branch,
@@ -474,7 +477,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val replacements = if (sides.isEmpty) {
           positions(joined.tail).iterator.map { case (k, index) => k -> byOrdinal(index) }.toSeq
         } else sides.flatMap(_._2)
-        val values = AttributeMap[Expression](replacements)
+        // The preserved side can also expose an alias of the shared input.
+        val aliases = joined.head.keys.zip(keys).filterNot { case (k, input) =>
+          k.semanticEquals(input)
+        }
+        val values = AttributeMap[Expression](aliases ++ replacements)
         val cols = root.output.map {
           case k if values.contains(k) =>
             Alias(values(k), k.name)(k.exprId, k.qualifier, Some(k.metadata))

@@ -167,6 +167,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |JOIN (SELECT v, max(k) m FROM fact WHERE v IS NOT NULL GROUP BY v) t
         |ON t.v <=> l.v ORDER BY l.v""".stripMargin)
       check(s"SELECT * FROM $left LEFT JOIN $right ON l.v = r.v ORDER BY l.v")
+      // Match input columns even when both sides rename and reorder their keys.
+      val renamed = """(SELECT v AS bucket, count(*) n, k AS id FROM fact
+        |WHERE k < 12 GROUP BY k, v) l""".stripMargin
+      val reordered = """(SELECT k AS ref, v AS tag, sum(k) s FROM fact
+        |WHERE k >= 3 GROUP BY v, k HAVING s > 5 OR tag IS NULL) r""".stripMargin
+      Seq("JOIN", "LEFT JOIN").foreach { kind =>
+        check(s"""SELECT * FROM $renamed $kind $reordered
+          |ON l.bucket <=> r.tag AND l.id = r.ref ORDER BY l.id""".stripMargin)
+      }
+      check(s"""SELECT * FROM $renamed JOIN $reordered
+        |ON l.bucket = r.ref AND l.id = r.tag ORDER BY l.id""".stripMargin, scans = 2)
+      // An unjoined grouping column can produce multiple matches per key.
+      check(s"""SELECT * FROM $left JOIN (SELECT v AS tag, count(*) c FROM fact
+        |GROUP BY v, k) r ON l.v = r.tag ORDER BY l.v""".stripMargin, scans = 2)
       // Missing groups null-extend even a non-nullable count. A matched
       // group with an empty measure filter still has count zero.
       val counted = """(SELECT v, count(*) FILTER (WHERE k < 0) c
