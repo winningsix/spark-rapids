@@ -276,7 +276,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairs + "r.v = l.v AND l.k <=> r.k ORDER BY l.k")
       check(pairs + "r.v <=> l.v AND l.k <=> r.k ORDER BY l.k")
       check(pairs + "l.k <=> r.v AND l.v <=> r.k ORDER BY l.k", scans = 2)
-      check(pairs + "l.k = r.k AND l.v = r.v AND l.n > r.s ORDER BY l.k", scans = 2)
+      check(pairs + "l.k = r.k AND l.v = r.v AND l.n > r.s ORDER BY l.k")
+      // Both comparisons must survive, including the one on a hidden key.
+      // A null measure rejects the group unless another disjunct is true.
+      check(s"""SELECT f.v, a.s, l.n FROM $frequent JOIN $amounts
+        |ON f.v <=> a.v AND (a.s > f.n OR f.n > a.v)
+        |JOIN $left ON a.v <=> l.v AND a.c > l.n ORDER BY f.v""".stripMargin)
+      check(s"""SELECT l.id, r.s FROM $renamed JOIN $reordered
+        |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s >= l.n
+        |ORDER BY l.id""".stripMargin)
+      // Do not move a potentially throwing comparison across a join.
+      check(s"""SELECT * FROM $left JOIN $counted
+        |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       // Sixteen pairs fill the measure budget. Keep the last summary separate.
       val wide = Seq.fill(17)(summary).mkString(" UNION ALL ")
       val widePlan = spark.sql(wide).queryExecution.optimizedPlan

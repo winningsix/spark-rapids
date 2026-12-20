@@ -380,7 +380,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case class Joined(
         branches: Seq[Branch],
         rejectNulls: Set[Int],
-        rights: Seq[RightSide] = Nil)
+        rights: Seq[RightSide] = Nil,
+        residuals: Seq[Expression] = Nil)
 
     def positions(branches: Seq[Branch]): AttributeMap[Int] =
       AttributeMap(branches.flatMap(b => b.keys.zip(b.ordinals)))
@@ -409,18 +410,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if (matched.map(_._1).toSet == expected &&
           rs.branches.head.ordinals.toSet == expected) {
         val required = matched.collect { case (index, true) => index }
+        val residual = terms.filterNot(keyMatch(_).isDefined)
         if (kind != Inner) {
           // A complete key match gives at most one candidate. Extra ON terms
           // can reject it, but must not depend on a previously extended side.
-          val residual = terms.filterNot(keyMatch(_).isDefined)
           val available = AttributeSet(Seq(ls.branches.head, rs.branches.head)
             .flatMap(b => b.keys ++ b.measures.output.init))
           if (residual.forall(e => safe(e) && e.references.subsetOf(available))) {
             val side = RightSide(kind, required.toSet, residual.reduceLeftOption(And))
             Some(Joined(ls.branches ++ rs.branches, Set.empty, ls.rights :+ side))
           } else None
-        } else if (matched.size == terms.size) {
-          Some(Joined(ls.branches ++ rs.branches, ls.rejectNulls ++ rs.rejectNulls ++ required))
+        } else if (residual.forall(safe)) {
+          // Each complete key identifies at most one row per branch. Evaluate
+          // the remaining comparisons once all the summaries are available.
+          Some(Joined(ls.branches ++ rs.branches, ls.rejectNulls ++ rs.rejectNulls ++ required,
+            residuals = ls.residuals ++ rs.residuals ++ residual))
         } else None
       } else None
     }
@@ -455,7 +459,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => None
     }
 
-    collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls, rights) =>
+    collect(root, maxMeasures).flatMap { case Joined(joined, rejectNulls, rights, residuals) =>
       val keys = joined.head.ordinals.map(joined.head.base.output)
       val byOrdinal = joined.head.ordinals.zip(keys).toMap
       def present(
@@ -530,7 +534,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             Alias(values(k), k.name)(k.exprId, k.qualifier, Some(k.metadata))
           case attr => attr
         }
-        Project(cols, Filter(keep, agg))
+        // A lower join can compare a key hidden by a later projection.
+        // Bind it to the shared key here, before restoring the root output.
+        val condition = residuals.foldLeft(keep) { (acc, term) =>
+          And(acc, term.transformUp { case a: Attribute => values.getOrElse(a, a) })
+        }
+        Project(cols, Filter(condition, agg))
       }
     }
   }
