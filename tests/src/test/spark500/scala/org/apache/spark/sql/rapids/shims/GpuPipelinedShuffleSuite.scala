@@ -2069,6 +2069,40 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Compound aggregate predicates require a key shared by every alternative") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen, Expression, Or}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", IntegerType)()
+    val input = LocalRelation(key, value)
+    val first = EqualTo(key, Literal(1))
+    val second = EqualTo(key, Literal(2))
+    val positive = GreaterThan(value, Literal(0))
+    val when = Or(And(EqualTo(value, Literal(3)), first), And(second, positive))
+    val n = Alias(Count(Seq(CaseWhen(Seq(when -> value)))).toAggregateExpression(), "n")()
+    def peak(cond: Expression): Alias =
+      Alias(Max(value).toAggregateExpression().copy(filter = Some(cond)), "peak")()
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+
+    val agg = Aggregate(Nil, Seq(n, peak(And(positive, first))), input)
+    val expected = agg.copy(child = Filter(In(key, Seq(Literal(1), Literal(2))), input))
+    assert(rewrite(agg) == expected)
+    assert(rewrite(expected) == expected)
+    val grouped = agg.copy(groupingExpressions = Seq(value))
+    val having = GreaterThan(n.toAttribute, Literal(0L))
+    assert(rewrite(grouped) == grouped)
+    assert(rewrite(Filter(having, grouped)) ==
+      Filter(having, grouped.copy(child = expected.child)))
+
+    Seq(Or(first, positive), Or(first, EqualTo(value, Literal(3))),
+        And(second, EqualTo(SparkPartitionID(), Literal(0)))).foreach { cond =>
+      val mixed = agg.copy(aggregateExpressions = Seq(n, peak(cond)))
+      assert(rewrite(mixed) == mixed)
+    }
+  }
+
   test("Grouped conditional reductions require HAVING to reject absent contributors") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}

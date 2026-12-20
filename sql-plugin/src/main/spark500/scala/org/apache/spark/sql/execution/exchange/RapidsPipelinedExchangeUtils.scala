@@ -2190,16 +2190,43 @@ object RapidsPipelinedExchangeUtils {
       def contains(condition: Expression, domain: In): Boolean =
         splitConjunctivePredicates(condition).exists(_.semanticEquals(domain))
 
+      private def commonDomain(branches: Seq[Seq[Expression]], key: Attribute): Option[In] = {
+        val values = branches.map { branch =>
+          branch.collectFirst {
+            case EqualTo(a: Attribute, v: Literal) if a.semanticEquals(key) &&
+                v.value != null && v.dataType == key.dataType => v
+          }
+        }
+        Option.when(values.forall(_.isDefined))(In(key, values.flatten.distinct))
+      }
+
       def domain(condition: Expression, key: Attribute): Option[In] =
         splitConjunctivePredicates(condition).iterator.collect { case o: Or => o }.flatMap { o =>
-          val values = splitDisjunctivePredicates(o).map { branch =>
-            splitConjunctivePredicates(branch).collectFirst {
-              case EqualTo(a: Attribute, v: Literal) if a.semanticEquals(key) &&
-                  v.value != null && v.dataType == key.dataType => v
-            }
-          }
-          Option.when(values.forall(_.isDefined))(In(key, values.flatten.distinct))
+          commonDomain(splitDisjunctivePredicates(o).map(splitConjunctivePredicates), key)
         }.nextOption()
+
+      // Each alternative of every metric must constrain the same key. Keep the
+      // original predicates to distinguish overlapping branches and residuals.
+      // Only simple comparisons can be skipped without hiding errors or changing
+      // the evaluation of nondeterministic expressions.
+      def contributorDomain(filters: Seq[Expression]): Option[In] = {
+        import org.apache.spark.sql.catalyst.expressions.BinaryComparison
+
+        val branches = filters.flatMap(splitDisjunctivePredicates).map(splitConjunctivePredicates)
+        val safe = branches.forall(_.forall {
+          case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
+            c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) &&
+            c.left.dataType == c.right.dataType
+          case _ => false
+        })
+        if (safe) {
+          branches.headOption.iterator.flatten.collect {
+            case EqualTo(key: Attribute, _: Literal) => key
+          }.flatMap(commonDomain(branches, _)).nextOption()
+        } else {
+          None
+        }
+      }
     }
 
     // Do not suppress errors from arbitrary expressions or overflowing reductions
@@ -2265,16 +2292,13 @@ object RapidsPipelinedExchangeUtils {
         case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
         case _ => false
       }
-      val filters = metrics.flatMap(contributionFilter).collect {
-        case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
-            v.dataType == k.dataType && v.value != null => k -> v
-      }
-      filters.headOption match {
-        case Some((key, _)) if filters.size == metrics.size &&
-            filters.forall(_._1.semanticEquals(key)) =>
-          val domain = In(key, filters.map(_._2).distinct)
+      val filters = metrics.flatMap(contributionFilter)
+      if (filters.size == metrics.size && filters.nonEmpty) {
+        Predicates.contributorDomain(filters).map { domain =>
           agg.copy(child = restrict(agg.child, domain))
-        case _ => agg
+        }.getOrElse(agg)
+      } else {
+        agg
       }
     }
 
