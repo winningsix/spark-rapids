@@ -199,8 +199,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Fusion can evaluate a measure on rows admitted only by another branch.
   // Keep conditionals intact (including a missing ELSE) and reject arms that
   // could throw on those extra rows, such as ANSI arithmetic or casts.
-  private def simpleValue(e: Expression): Boolean = e match {
+  private def safeValue(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
+    case op: BinaryArithmetic => exactDecimal(op)
+    case If(cond, yes, no) => safe(cond) && safeValue(yes) && safeValue(no)
+    case CaseWhen(branches, otherwise) =>
+      branches.forall { case (cond, value) => safe(cond) && safeValue(value) } &&
+        otherwise.forall(safeValue)
     case _ => false
   }
 
@@ -231,12 +236,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def supportedFunction(a: AggregateExpression): Boolean =
     a.aggregateFunction.children.forall {
       case UnscaledValue(_: Attribute) => true
-      case op: BinaryArithmetic => exactDecimal(op)
-      case If(cond, yes, no) => safe(cond) && simpleValue(yes) && simpleValue(no)
-      case CaseWhen(branches, otherwise) =>
-        branches.forall { case (cond, value) => safe(cond) && simpleValue(value) } &&
-          otherwise.forall(simpleValue)
-      case value if simpleValue(value) => true
+      case value if safeValue(value) => true
       // Boolean aggregates can evaluate their predicate on other branches'
       // rows. Apply the same non-throwing checks as for branch filters.
       case predicate if predicate.dataType == BooleanType => safe(predicate)

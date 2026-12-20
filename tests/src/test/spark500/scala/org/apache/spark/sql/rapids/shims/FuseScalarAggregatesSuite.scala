@@ -89,6 +89,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val gross = "SELECT v, max(price + v) m FROM fact WHERE k > 12 GROUP BY v"
       check(s"""SELECT * FROM ($net) a LEFT JOIN ($gross) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      // Only the selected arm contributes. A null condition falls through
+      // to ELSE, or produces null when there is no matching alternative.
+      val adjusted = """SELECT v, sum(CASE WHEN v > 2 THEN price + price
+        |WHEN k > 3 THEN price - price END) s FROM fact WHERE k < 13 GROUP BY v""".stripMargin
+      val adjustedMax = """SELECT v, max(if(v > 1, price * k, price * v)) s
+        |FROM fact WHERE k >= 9 GROUP BY v""".stripMargin
+      check(s"""SELECT * FROM ($adjusted) a LEFT JOIN ($adjustedMax) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      val nestedAmount = """SELECT max(if(v > 2, price + price,
+        |CASE WHEN v IS NULL THEN price - price ELSE price + price END)) FROM fact""".stripMargin
+      check(s"$nestedAmount WHERE k < 5 UNION ALL $nestedAmount WHERE k > 95 ORDER BY 1")
+      // A narrowing cast inside an arm can throw on the other branch's rows.
+      val narrow = "SELECT max(if(v > 0, cast(k AS DECIMAL(1,0)) + price, null)) FROM fact"
+      check(s"$narrow WHERE k < 5 UNION ALL SELECT max(price + price) FROM fact", scans = 2)
       // Two fractional digits and a carry leave room for 35 integral digits.
       def difference(precision: Int): String =
         s"SELECT max(cast(k AS DECIMAL($precision,0)) - price) FROM fact"
