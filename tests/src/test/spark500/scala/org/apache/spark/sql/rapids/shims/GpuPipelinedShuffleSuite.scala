@@ -2035,6 +2035,40 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Conditional global reductions prune only rows that contribute null to every result") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen, Expression, If}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", IntegerType)()
+    val input = LocalRelation(key, value)
+    val first = EqualTo(key, Literal(1))
+    val second = EqualTo(key, Literal(2))
+    val missing = Literal.create(null, IntegerType)
+    def peak(e: Expression): Alias = Alias(Max(e).toAggregateExpression(), "peak")()
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+
+    val n = Alias(Count(Seq(CaseWhen(Seq(first -> Literal(1))))).toAggregateExpression(), "n")()
+    val low = Alias(Min(If(second, value, missing)).toAggregateExpression(), "low")()
+    val high = peak(CaseWhen(Seq(first -> value), Some(missing)))
+    val filtered = Alias(Max(value).toAggregateExpression().copy(filter = Some(second)), "v")()
+    val agg = Aggregate(Nil, Seq(n, low, high, filtered), input)
+    val expected = agg.copy(child = Filter(In(key, Seq(Literal(1), Literal(2))), input))
+    assert(rewrite(agg) == expected)
+    assert(rewrite(expected) == expected)
+    val grouped = agg.copy(groupingExpressions = Seq(key))
+    assert(rewrite(grouped) == grouped)
+
+    Seq(If(first, value, Literal(0)), CaseWhen(Seq(first -> value), Some(Literal(0))),
+        CaseWhen(Seq(first -> value, second -> value)), If(first, SparkPartitionID(), missing),
+        If(EqualTo(value, Literal(1)), key, missing), If(IsNull(key), value, missing)).foreach {
+      arg =>
+        val mixed = agg.copy(aggregateExpressions = Seq(n, peak(arg)))
+        assert(rewrite(mixed) == mixed)
+    }
+  }
+
   test("HAVING alternatives restrict only a common grouping key and retain residual tests") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Max

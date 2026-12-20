@@ -2183,7 +2183,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def pruneAggregateKeys(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{In, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, If, In, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Count, Max, Min, StddevSamp}
 
     object Predicates extends PredicateHelper {
@@ -2233,21 +2233,39 @@ object RapidsPipelinedExchangeUtils {
       case _ => Filter(domain, p)
     }
 
-    // A global aggregate still emits one row on empty input. If every reduction
-    // has a FILTER on the same column, rows outside their union cannot contribute.
-    // Keep each FILTER for rows that contribute to only some of the reductions.
-    def filteredKey(e: Expression): Option[(Attribute, Literal)] = e match {
-      case Alias(a: AggregateExpression, _) if simple(a.copy(filter = None)) =>
-        a.filter.collect {
-          case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
-              v.dataType == k.dataType && v.value != null => k -> v
-        }
+    // For a single argument, COUNT, MIN and MAX ignore a null result on both
+    // false and unknown conditions. A non-null ELSE could contribute a value.
+    def conditionalFilter(a: AggregateExpression): Option[Expression] = {
+      def nullLiteral(e: Expression): Boolean = e match {
+        case Literal(null, _) => true
+        case _ => false
+      }
+      a.aggregateFunction match {
+        case f @ (_: Count | _: Min | _: Max) =>
+          f.children match {
+            case Seq(CaseWhen(Seq((cond, value)), other))
+                if simple(value) && other.forall(nullLiteral) => Some(cond)
+            case Seq(If(cond, value, Literal(null, _))) if simple(value) => Some(cond)
+            case _ => None
+          }
+        case _ => None
+      }
+    }
+
+    // A global aggregate still emits one row on empty input. Keep each FILTER
+    // or conditional intact for rows contributing to only some reductions.
+    def contributionFilter(e: Expression): Option[Expression] = e match {
+      case Alias(a: AggregateExpression, _) if a.filter.isEmpty => conditionalFilter(a)
+      case Alias(a: AggregateExpression, _) if simple(a.copy(filter = None)) => a.filter
       case _ => None
     }
 
     plan.transformUp {
       case agg: Aggregate if agg.groupingExpressions.isEmpty =>
-        val filters = agg.aggregateExpressions.flatMap(filteredKey)
+        val filters = agg.aggregateExpressions.flatMap(contributionFilter).collect {
+          case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
+              v.dataType == k.dataType && v.value != null => k -> v
+        }
         filters.headOption match {
           case Some((key, _)) if filters.size == agg.aggregateExpressions.size &&
               filters.forall(_._1.semanticEquals(key)) =>
