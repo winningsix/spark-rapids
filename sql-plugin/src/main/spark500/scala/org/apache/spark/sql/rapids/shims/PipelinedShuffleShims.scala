@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
 import org.apache.spark.sql.types.{DataType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -84,6 +85,41 @@ object PipelinedShuffleShims {
     }
   }
 
+  // Join a two-key bridge to its grouped input before attaching the wide side.
+  // This keeps the payload out of the second shuffle and leaves the output
+  // clustered by the wide key for a possible downstream aggregation.
+  private def deferWideLookup(plan: LogicalPlan, conf: => RapidsConf): Option[LogicalPlan] = {
+    def scan(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => scan(child)
+      case Filter(cond, _: LogicalRelation) => cond.deterministic
+      case _ => false
+    }
+
+    plan match {
+      case j @ Join(Project(cols, Join(wide, bridge, Inner,
+          Some(first @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)),
+          groups: Aggregate, Inner, Some(second @ EqualTo(_: Attribute, _: Attribute)),
+          JoinHint.NONE) if bridge.output.size == 2 &&
+            cols.count(c => wide.outputSet.contains(c.toAttribute)) >= 5 &&
+            groups.groupingExpressions.size == 1 && groups.output.size == 2 &&
+            second.references.exists(_.semanticEquals(groups.groupingExpressions.head)) &&
+            cols.forall(_.isInstanceOf[Attribute]) && scan(wide) && scan(bridge) &&
+            first.references.intersect(wide.outputSet).size == 1 &&
+            first.references.intersect(bridge.outputSet).size == 1 &&
+            second.references.intersect(bridge.outputSet).size == 1 &&
+            second.references.intersect(groups.outputSet).size == 1 &&
+            first.references.intersect(second.references).isEmpty &&
+            wide.outputSet.intersect(bridge.outputSet ++ groups.outputSet).isEmpty &&
+            bridge.outputSet.intersect(groups.outputSet).isEmpty && !j.isStreaming &&
+            j.deterministic && j.conf.adaptiveExecutionEnabled &&
+            j.conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(j.conf) &&
+            isUcxPipelinedShuffleAvailable(conf) =>
+        val matched = Join(bridge, groups, Inner, Some(second), JoinHint.NONE)
+        Some(Project(j.output, Join(wide, matched, Inner, Some(first), JoinHint.NONE)))
+      case _ => None
+    }
+  }
+
   // Compress an entire narrow lookup tuple, not just its join keys: different
   // payloads must still produce separate groups. Planning after DecimalAggregates
   // lets us restrict the transformation to Spark's wrapping Long accumulator.
@@ -117,6 +153,7 @@ object PipelinedShuffleShims {
     }
 
     plan match {
+      case _: Join => deferWideLookup(plan, conf)
       case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
         agg.child match {
           case p @ Project(cols, j @ Join(left, dim, Inner, Some(And(x, y)), JoinHint.NONE))
@@ -195,7 +232,8 @@ object PipelinedShuffleShims {
       multiplicity: Int,
       replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val input: RDD[_ <: Product2[Int, ColumnarBatch]] =
-      if (SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+      if (StreamingStageGroup.enabled(SQLConf.get) &&
+          SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
         new StreamingStageGroupRDD[Product2[Int, ColumnarBatch]](
           rdd.asInstanceOf[RDD[Product2[Int, ColumnarBatch]]])
       } else {

@@ -25,45 +25,12 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.jni.TaskPriority
 import org.scalatest.BeforeAndAfterAll
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.DataType
 
 class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
-
-  test("streaming stage group spills upstream buffers to host before the consumer") {
-    def buffer(depth: Int): SpillableDeviceBufferHandle = {
-      val tc = new MockTaskContext(3003L - depth, 0) {
-        override def getLocalProperty(key: String): String =
-          if (key == StreamingStageGroupPriority.UpstreamDepth) depth.toString else null
-      }
-      TrampolineUtil.setTaskContext(tc)
-      try {
-        SpillableDeviceBufferHandle(DeviceMemoryBuffer.allocate(128))
-      } finally {
-        TrampolineUtil.unsetTaskContext()
-      }
-    }
-    try {
-      withResource(buffer(2)) { leaf =>
-        withResource(buffer(1)) { intermediate =>
-          withResource(buffer(0)) { consumer =>
-            val store = SpillFramework.stores.deviceStore
-            assert(store.spill(1) == 128)
-            assert(leaf.host.isDefined && intermediate.dev.isDefined && consumer.dev.isDefined)
-            assert(store.spill(1) == 128)
-            assert(intermediate.host.isDefined && consumer.dev.isDefined)
-          }
-        }
-      }
-    } finally {
-      (3001L to 3003L).foreach(TaskPriority.taskDone)
-    }
-  }
 
   test("spill buffers can be released from another per-thread default stream") {
     // Exercise shutdown without any intervening GPU work. With async allocation

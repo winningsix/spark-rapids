@@ -72,7 +72,8 @@ private[sql] object StreamingStageGroupPlanning {
   // Count shuffle hops on the final graph, after cuts and reuse rewiring. A join,
   // union or project within a narrow stage does not add a hop.
   def annotate(plan: SparkPlan): SparkPlan = {
-    if (Option(SparkEnv.get).exists(_.pipelinedShuffleManager
+    if (StreamingStageGroup.enabled(plan.conf) &&
+        Option(SparkEnv.get).exists(_.pipelinedShuffleManager
         .isInstanceOf[RapidsPipelinedShuffleManagerLike]) &&
         plan.exists { case g: GpuShuffleExchangeExec => g.pipelined; case _ => false }) {
       val limits = budget(plan)

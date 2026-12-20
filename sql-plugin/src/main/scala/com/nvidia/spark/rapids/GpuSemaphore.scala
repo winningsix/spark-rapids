@@ -25,7 +25,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{NvtxColor, NvtxUniqueRange}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
-import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.jni.{RmmSpark, TaskPriority}
 import com.nvidia.spark.rapids.metrics.GpuBubbleTimerManager
 
 import org.apache.spark.TaskContext
@@ -298,8 +298,19 @@ object GpuSemaphore {
       .getOrElse(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.defaultValue)
   }
 
-  private[rapids] def computeDefaultMemory(conf: SQLConf, context: TaskContext,
-      totalMemory: Long = GpuDeviceManager.getMemorySize): Long = {
+  // Seed a cold stage before its first acquisition. Never replace learned estimates or
+  // increase the normal per-task share when the planned group is small.
+  private[rapids] def registerStreamingStageBudget(
+      stageId: Int, plannedDefaultBytes: Long): Unit = {
+    getInstance.stageEstimators.computeIfAbsent(stageId, _ => {
+      val conf = SQLConf.get
+      val seed = math.min(computeDefaultMemory(conf), plannedDefaultBytes)
+      new GpuStageMemoryEstimator(stageId, seed, isDynamicEnabled(conf))
+    })
+  }
+
+  private def computeDefaultMemory(conf: SQLConf): Long = {
+    val totalMemory = GpuDeviceManager.getMemorySize
     val concurrentInt: Integer = RapidsConf.CONCURRENT_GPU_TASKS.get(conf).getOrElse {
       val batchBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
       math.max(1, math.min(4, totalMemory / (4 * batchBytes))).toInt
@@ -307,10 +318,7 @@ object GpuSemaphore {
 
     // Just to be cautious we are going to ask for at least 1 byte as the default
     // This should never happen in practice, but we want to be safe
-    val stages = context.getLocalProperty(StreamingStageGroupPriority.StageCount)
-    val shares = if (stages == null) concurrentInt.intValue()
-      else math.max(concurrentInt.intValue(), stages.toInt)
-    math.max(totalMemory / math.max(shares, 1), 1)
+    math.max(totalMemory / math.max(concurrentInt, 1), 1)
   }
 }
 
@@ -330,7 +338,6 @@ object GpuSemaphore {
  * rare.
  */
 private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
-                                      priority: Long,
                                       memoryEstimator: GpuStageMemoryEstimator,
                                       bubbleTimerMgr: GpuBubbleTimerManager) extends Logging {
   /**
@@ -440,7 +447,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
           val used = semaphore.acquire(() => 
               GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate()),
             () => lastAcquired > 0,
-            priority, taskAttemptId)
+            TaskPriority.getTaskPriority(taskAttemptId), taskAttemptId)
           synchronized {
             permitsUsed = used
             // We now own the semaphore so we need to wake up all of the other tasks that are
@@ -485,7 +492,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
         // No other threads for this task are waiting, so we might be able to grab this directly
         val numPermits = GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate())
         val ret = semaphore.tryAcquire(numPermits,
-          priority,
+          TaskPriority.getTaskPriority(taskAttemptId),
           () => lastAcquired > 0,
           taskAttemptId)
         if (ret) {
@@ -567,13 +574,12 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     val stageId = context.stageId()
     val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
       new GpuStageMemoryEstimator(stageId,
-        computeDefaultMemory(SQLConf.get, context),
+        computeDefaultMemory(SQLConf.get),
         isDynamicEnabled(SQLConf.get))
     })
     val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
       onTaskCompletion(context, completeTask)
-      new SemaphoreTaskInfo(stageId, taskAttemptId, StreamingStageGroupPriority.get(context),
-        stageEstimate, bubbleTimerMgr)
+      new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
     })
     if (taskInfo.tryAcquire(semaphore, taskAttemptId)) {
       GpuDeviceManager.initializeFromTask()
@@ -598,14 +604,13 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
       val stageId = context.stageId()
       val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
         new GpuStageMemoryEstimator(stageId,
-          computeDefaultMemory(SQLConf.get, context),
+          computeDefaultMemory(SQLConf.get),
           isDynamicEnabled(SQLConf.get))
       })
       val taskAttemptId = context.taskAttemptId()
       val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
         onTaskCompletion(context, completeTask)
-        new SemaphoreTaskInfo(stageId, taskAttemptId, StreamingStageGroupPriority.get(context),
-          stageEstimate, bubbleTimerMgr)
+        new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
       })
       taskInfo.blockUntilReady(semaphore)
       GpuDeviceManager.initializeFromTask()

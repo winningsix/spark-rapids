@@ -12,6 +12,18 @@ used the custom Spark build at `bccd51d35`, four
 RTX PRO 4500 Blackwell Server Edition GPUs (one executor per GPU), and the
 same local SF1000 Parquet inputs for all runs.
 
+## Streaming stage groups
+
+For topology-aware priority, build the Spark 500 plugin against a cuDF Spark JNI
+artifact containing `TaskPriority.registerTaskTopologyDepth` (JNI #5745).
+Use the matching native library on every executor. Older JNI artifacts retain
+FIFO task priority with the same group memory budgets. Set
+`spark.cudf.sql.streamingStageGroup.enabled=true` before planning the query.
+The setting defaults to false. Only participating GPU pipelined shuffle
+dependencies seed a stage budget; producers register their upstream depth
+before opening the input iterator. Regular stages retain FIFO priority and
+the usual cold estimate even in an enabled session.
+
 ## TPC-DS scan and shuffle settings
 
 With the UCX regular and incremental shuffle managers, full-plan adaptive

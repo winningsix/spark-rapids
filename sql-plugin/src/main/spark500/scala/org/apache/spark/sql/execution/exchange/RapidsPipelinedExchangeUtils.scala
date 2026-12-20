@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
-import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+import org.apache.spark.sql.rapids.shims.{PipelinedShuffleShims, StreamingStageGroup}
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 
 /**
@@ -1963,6 +1963,104 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Put the union on the producer side of a private group shuffle. Keep the
+  // branch ordinal in the group: summing all rows directly would change the
+  // per-branch decimal overflow and null semantics of the original two sums.
+  private def groupUnionSums(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.EvalMode
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+    import org.apache.spark.sql.catalyst.plans.logical.{GlobalLimit, LocalLimit, Sort}
+    import org.apache.spark.sql.types.DecimalType
+
+    lazy val conf = new RapidsConf(SQLConf.get)
+    case class Branch(agg: Aggregate, group: Attribute, value: Attribute)
+    def projectsKey(out: Expression, key: Attribute): Boolean = out match {
+      case Alias(a: Attribute, _) => key.semanticEquals(a)
+      case a: Attribute => key.semanticEquals(a)
+      case _ => false
+    }
+    def branch(p: LogicalPlan): Option[Branch] = p match {
+      case a @ Aggregate(Seq(k: Attribute), Seq(out,
+          Alias(AggregateExpression(s @ Sum(v: Attribute, _), Complete, false, None, _), _)),
+          _, None) if projectsKey(out, k) && !k.semanticEquals(v) &&
+            v.dataType.isInstanceOf[DecimalType] &&
+            s.evalContext.evalMode == EvalMode.LEGACY =>
+        Some(Branch(a, k, v))
+      case _ => None
+    }
+
+    // Only the terminal top-k path can align the two reader stages below.
+    plan match {
+      case limit @ GlobalLimit(Literal(n: Int, _), local @ LocalLimit(_, sort @ Sort(_, true,
+          outer @ Aggregate(Seq(key: Attribute), _, u: Union, None), _)))
+          if n > 0 && n < SQLConf.get.topKSortFallbackThreshold &&
+            u.children.size >= 2 && !u.byName && !u.allowMissingCol && u.deterministic &&
+            u.output.size == 2 && key.semanticEquals(u.output.head) &&
+            plan.subqueriesAll.isEmpty &&
+            SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+            SQLConf.get.coalesceShufflePartitionsEnabled &&
+            SQLConf.get.pipelinedShuffleFullPlanAQEEnabled &&
+            !SQLConf.get.getConf(SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION) &&
+            PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf) =>
+        val inputs = u.children.flatMap(branch)
+        inputs.headOption match {
+          case Some(Branch(first, k, v)) if inputs.size == u.children.size &&
+              inputs.forall { b =>
+                b.group.dataType == k.dataType && b.group.nullable == k.nullable &&
+                  b.value.dataType == v.dataType && b.value.nullable == v.nullable &&
+                  b.agg.output.last.dataType == first.output.last.dataType
+              } =>
+            val tagged = Union(inputs.zipWithIndex.map { case (b, i) =>
+              val key = b.agg.aggregateExpressions.head
+              Project(Seq(key, b.value, Alias(Literal(i), "_source_group")()), b.agg.child)
+            })
+            // Bind both aggregates to the projected key, including its original alias ID.
+            val grouped = first.copy(
+              groupingExpressions = Seq(tagged.output.head, tagged.output.last),
+              aggregateExpressions = Seq(tagged.output.head, first.aggregateExpressions.last),
+              child = tagged)
+            limit.copy(child = local.copy(child = sort.copy(child = outer.copy(child = grouped))))
+          case _ => plan
+        }
+      case _ => plan
+    }
+  }
+
+  // Inferred bounds can make an unselective lookup look selective and induce a semi join
+  // below the aggregate. Remove only bounds already guaranteed by the other inner join key.
+  private def pruneImpliedLookupBounds(plan: LogicalPlan): LogicalPlan = {
+    lazy val enabled = {
+      val conf = new RapidsConf(SQLConf.get)
+      SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf)
+    }
+
+    plan.transformUp {
+      case j @ Join(left, p @ Project(cols, f @ Filter(cond: And, _: LogicalRelation)), Inner,
+          Some(EqualTo(key: Attribute, lookup: Attribute)), hint)
+          if hint.rightHint.exists(_.strategy.contains(
+            org.apache.spark.sql.catalyst.plans.logical.SHUFFLE_HASH)) &&
+            cols.forall(_.isInstanceOf[Attribute]) && p.outputSet.contains(lookup) &&
+            left.outputSet.contains(key) && key.dataType == lookup.dataType &&
+            (key.dataType == IntegerType || key.dataType == LongType) && enabled &&
+            left.exists(_.isInstanceOf[Aggregate]) =>
+        def implied(e: Expression): Boolean = e match {
+          case And(a, b) => implied(a) && implied(b)
+          case IsNotNull(a: Attribute) => a.semanticEquals(lookup)
+          case GreaterThanOrEqual(a: Attribute, v: Literal) =>
+            a.semanticEquals(lookup) && left.constraints.contains(GreaterThanOrEqual(key, v))
+          case LessThanOrEqual(a: Attribute, v: Literal) =>
+            a.semanticEquals(lookup) && left.constraints.contains(LessThanOrEqual(key, v))
+          case _ => false
+        }
+        if (implied(cond)) {
+          j.copy(right = p.copy(child = f.copy(condition = IsNotNull(lookup))))
+        } else {
+          j
+        }
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1985,8 +2083,10 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val shared = mergeDisjointScans(constrained)
-        val merged = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
+        val shared = mergeDisjointScans(pruneImpliedLookupBounds(constrained))
+        // Try scan sharing before combining shuffles across distinct sources.
+        val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
+        val merged = groupUnionSums(fused)
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
@@ -2065,6 +2165,14 @@ object RapidsPipelinedExchangeUtils {
 
   private def elideRedundantCteRebalance(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
+    import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    def completedShuffle(node: SparkPlan): Boolean = node match {
+      case q: ShuffleQueryStageExec => q.isMaterialized
+      case r: AQEShuffleReadExec => completedShuffle(r.child)
+      case _ => false
+    }
 
     def directInnerShuffle(node: SparkPlan): Option[ShuffleExchangeExec] = node match {
       case s: ShuffleExchangeExec if s.outputPartitioning.numPartitions > 1 => Some(s)
@@ -2091,6 +2199,16 @@ object RapidsPipelinedExchangeUtils {
                 lp.setTagValue(tag, true)
                 if (innerEx.logicalLink.isEmpty) innerEx.setLogicalLink(lp)
               }
+            ex.child
+          // Replanning can restore the CTE rebalance after its underlying
+          // shuffle was already materialized. Keep that durable owner.
+          case None if ex.logicalLink.exists(_.getTagValue(
+              EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) &&
+              (ex.child match {
+                case a: HashAggregateExec => !a.isStreaming && completedShuffle(a.child) &&
+                  a.expressions.forall(_.deterministic) && a.subqueriesAll.isEmpty
+                case _ => false
+              }) =>
             ex.child
           case None =>
             ex
@@ -3754,6 +3872,121 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
     import org.apache.spark.sql.execution.window.WindowExec
 
+    val stageGroups = StreamingStageGroup.enabled(plan.conf)
+    // Allow a wider lookup only for bounded groups; retain the 4 MiB limit
+    // on the separate single-reader path.
+    val lookupLimit: BigInt = if (stageGroups) 16L * 1024 * 1024 else TINY_BCAST_JOIN_SORT_MAX_BYTES
+
+    // The product of build-side tuple counts bounds the number of final groups,
+    // even when a lookup contains duplicate keys. Stop at any probe-sourced key.
+    def lookupBound(node: SparkPlan, keys: AttributeSet): Option[BigInt] = node match {
+      case ProjectExec(cols, child) if keys.subsetOf(AttributeSet(cols.collect {
+          case a: Attribute => a
+        })) => lookupBound(child, keys)
+      case j: BroadcastHashJoinExec if j.joinType == Inner && !j.isSkewJoin &&
+          j.left.outputSet.intersect(j.right.outputSet).isEmpty =>
+        val (build, probe) = if (j.buildSide == BuildLeft) (j.left, j.right) else (j.right, j.left)
+        val fromBuild = keys.intersect(build.outputSet)
+        val remaining = keys -- fromBuild
+        if (fromBuild.isEmpty) {
+          lookupBound(probe, keys)
+        } else {
+          for {
+            stage <- unwrapMaterializedBroadcastStage(build)
+            stats = stage.getRuntimeStatistics
+            if stats.sizeInBytes > 0 && stats.sizeInBytes <= lookupLimit
+            rows <- stats.rowCount if rows > 0
+            rest <- if (remaining.isEmpty) Some(BigInt(1)) else lookupBound(probe, remaining)
+          } yield {
+            // A repeated ordinal (month, quarter, etc.) can have far fewer
+            // distinct values than its lookup has rows. Include a possible NULL.
+            val distinct = fromBuild.toSeq match {
+              case Seq(a) if isIntegralOrDateType(a.dataType) =>
+                val index = build.output.indexWhere(_.semanticEquals(a))
+                extractBroadcastKeyDomain(stage, index, a.dataType).flatMap { case (_, domain) =>
+                  domain.exactSmallValues.map(v => rows.min(BigInt(v.size + 1))).orElse {
+                    // Count the inclusive range plus NULL without overflowing Long.
+                    Option.when(stageGroups && domain.nonNullCount > 0) {
+                      rows.min(BigInt(domain.maxLong) - domain.minLong + 2)
+                    }
+                  }
+                }
+              case _ => None
+            }
+            distinct.getOrElse(rows) * rest
+          }
+        }
+      case _ => None
+    }
+
+    def lookupWidth(p: HashAggregateExec): Option[Int] = {
+      // Keep four reducers for partial batches: the final group count does not
+      // bound how often a group occurs across distinct mapper outputs.
+      val maxGroupsPerReducer = 65536
+      val keys = p.groupingExpressions
+      if (keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute])) {
+        lookupBound(p.child, AttributeSet(keys)).collect {
+          case groups if groups <= 4 * maxGroupsPerReducer => 4
+          case groups if stageGroups && groups <= 8 * maxGroupsPerReducer => 8
+        }
+      } else {
+        None
+      }
+    }
+
+    // Partition partial groups by a subset of their keys when this also satisfies
+    // the final aggregate. Keep the window's local sort and its exact distribution.
+    def alignGroups(sort: SortExec, window: WindowExec): SparkPlan = sort.child match {
+      case ShuffleExchangeExec(h: HashPartitioning, f: HashAggregateExec,
+          ENSURE_REQUIREMENTS, None, true)
+          if !f.isStreaming && f.aggregateExpressions.forall(_.mode == Final) &&
+            h.expressions == window.partitionSpec &&
+            h.expressions.size < f.groupingExpressions.size &&
+            h.satisfies(f.requiredChildDistribution.head) && h.expressions.forall {
+              case key: Attribute =>
+                f.groupingExpressions.exists(_.semanticEquals(key)) &&
+                  f.resultExpressions.exists {
+                    case a: Attribute => a.semanticEquals(key)
+                    case _ => false
+                  }
+              case _ => false
+            } =>
+        f.child match {
+          case lower @ ShuffleExchangeExec(g: HashPartitioning, p: HashAggregateExec,
+              ENSURE_REQUIREMENTS, None, true)
+              if g.numPartitions == h.numPartitions && g.expressions == f.groupingExpressions &&
+                g.expressions == p.groupingExpressions && !p.isStreaming &&
+                p.aggregateExpressions.forall(_.mode == Partial) =>
+            val target = if (h.numPartitions > 4) {
+              lookupWidth(p).filter(_ < h.numPartitions)
+                .map(n => h.copy(numPartitions = n)).getOrElse(h)
+            } else {
+              h
+            }
+            val aligned = lower.copy(outputPartitioning = target)
+            aligned.copyTagsFrom(lower)
+            aligned.copyPipelinedTransportStateFrom(lower)
+            sort.withNewChildren(Seq(f.withNewChildren(Seq(aligned))))
+          case _ => sort
+        }
+      case _ => sort
+    }
+
+    def terminalWindow(node: SparkPlan): SparkPlan = node match {
+      case _: FilterExec | _: ProjectExec => node.mapChildren(terminalWindow)
+      case w: WindowExec if w.partitionSpec.nonEmpty && w.orderSpec.isEmpty =>
+        w.child match {
+          case s: SortExec if !s.global => w.withNewChildren(Seq(alignGroups(s, w)))
+          case _ => w
+        }
+      case _ => node
+    }
+
+    def alignWindow(top: TakeOrderedAndProjectExec): SparkPlan = {
+      if (top.exists(_.isInstanceOf[ReusedExchangeExec])) top
+      else top.mapChildren(terminalWindow)
+    }
+
     def smallLookup(child: SparkPlan, keys: Seq[Expression],
         limit: BigInt = TINY_BCAST_JOIN_SORT_MAX_BYTES): Boolean = child match {
       case ProjectExec(cols, join: BroadcastHashJoinExec)
@@ -3824,8 +4057,8 @@ object RapidsPipelinedExchangeUtils {
             finishLookup(f).map { grouped =>
               val window = w.withNewChildren(Seq(sort.copy(child = grouped)))
               top.withNewChildren(Seq(p.copy(child = window)))
-            }.getOrElse(top)
-          case _ => top
+            }.getOrElse(alignWindow(top))
+          case _ => alignWindow(top)
         }
       // AQE may already be materializing the outer exchange. Its distribution
       // is visible to other stages and must stay unchanged.
@@ -3842,11 +4075,70 @@ object RapidsPipelinedExchangeUtils {
                 f.groupingExpressions == p.groupingExpressions &&
                 f.aggregateExpressions.forall(_.mode == Final) &&
                 p.aggregateExpressions.forall(_.mode == Partial) &&
-                smallLookup(p.child, h.expressions) &&
                 !reused(s) =>
-            top.withNewChildren(Seq(f.withNewChildren(Seq(singleReducer(s)))))
+            // A tiny build supplying the complete tuple bounds distinct groups
+            // independently of probe size. Otherwise retain parallelism even for
+            // small estimates: a selective filter need not reduce every partition.
+            val width = if (smallLookup(p.child, h.expressions)) {
+              1
+            } else if (h.numPartitions > 4) {
+              lookupWidth(p).filter(_ < h.numPartitions).getOrElse {
+                val ready = p.exists {
+                  case q: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
+                    q.isMaterialized
+                  case _ => false
+                }
+                val bytes = if (ready) estimatedPlanBytes(p) else BigInt(0)
+                if (bytes > 0 && bytes < 32L * 1024 * 1024) 4
+                else if (bytes > 0 && bytes < 64L * 1024 * 1024) math.min(8, h.numPartitions)
+                else h.numPartitions
+              }
+            } else {
+              h.numPartitions
+            }
+            // Partition on the common group key, not the branch discriminator.
+            // Both final aggregates then see all contributions on the same reader.
+            val shared = p.child match {
+              case inner: HashAggregateExec if !inner.isStreaming &&
+                  inner.aggregateExpressions.forall(_.mode == Final) &&
+                  inner.groupingExpressions.size == 2 && h.expressions.size == 1 &&
+                  h.expressions.head.isInstanceOf[Attribute] &&
+                  inner.groupingExpressions.head.semanticEquals(h.expressions.head) &&
+                  inner.resultExpressions.headOption.exists(_.semanticEquals(h.expressions.head)) =>
+                inner.child match {
+                  case lower @ ShuffleExchangeExec(g: HashPartitioning, pre: HashAggregateExec,
+                      ENSURE_REQUIREMENTS, None, true)
+                      if !pre.isStreaming && pre.aggregateExpressions.forall(_.mode == Partial) &&
+                        pre.child.isInstanceOf[UnionExec] &&
+                        g.expressions == inner.groupingExpressions &&
+                        g.expressions == pre.groupingExpressions &&
+                        !reused(lower) &&
+                        h.satisfies(inner.requiredChildDistribution.head) =>
+                    // The union can change qualifiers on the same key. Bind
+                    // the partition expression against the lower input.
+                    val target = HashPartitioning(g.expressions.take(1), width)
+                    val aligned = lower.copy(outputPartitioning = target)
+                    aligned.copyTagsFrom(lower)
+                    aligned.copyPipelinedTransportStateFrom(lower)
+                    Some(p.copy(child = inner.copy(child = aligned)))
+                  case _ => None
+                }
+              case _ => None
+            }
+            shared match {
+              case Some(aligned) => top.withNewChildren(Seq(f.copy(child = aligned)))
+              case None if width < h.numPartitions =>
+                val resized = s.copy(outputPartitioning =
+                  if (width == 1) SinglePartition else h.copy(numPartitions = width))
+                resized.copyTagsFrom(s)
+                resized.copyPipelinedTransportStateFrom(s)
+                top.withNewChildren(Seq(f.withNewChildren(Seq(resized))))
+              case None => top
+            }
           case _ => finishLookup(f).map(g => top.withNewChildren(Seq(g))).getOrElse(top)
         }
+      case top: TakeOrderedAndProjectExec if top.subqueriesAll.isEmpty =>
+        alignWindow(top)
       case _ => plan
     }
   }
@@ -3918,6 +4210,36 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A global aggregate consumes its single partition to completion. A private
+  // partial over scan branches needs just one reader, with no cross-job replay.
+  private def privateScalarExchange(plan: SparkPlan): Option[Int] = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
+    import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    def scan(p: SparkPlan): Boolean = p match {
+      case _: FileSourceScanExec => true
+      case p: ProjectExec => p.projectList.forall(_.deterministic) && scan(p.child)
+      case f: FilterExec => f.condition.deterministic && scan(f.child)
+      case _ => false
+    }
+    plan match {
+      case f: HashAggregateExec if !f.isStreaming && f.groupingExpressions.isEmpty &&
+          f.aggregateExpressions.nonEmpty && f.aggregateExpressions.forall(_.mode == Final) &&
+          f.subqueriesAll.isEmpty =>
+        f.child match {
+          case s @ ShuffleExchangeExec(SinglePartition, p: HashAggregateExec,
+              ENSURE_REQUIREMENTS, None, true)
+              if !p.isStreaming && p.groupingExpressions.isEmpty &&
+                p.aggregateExpressions.forall(_.mode == Partial) &&
+                p.child.isInstanceOf[UnionExec] && p.child.children.forall(scan) =>
+            Some(s.pipelinedReuseKey)
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
   /**
    * Sanitize AQE stage plans before `GpuOverrides` runs:
    * 1) Unwrap premature `ReusedSubqueryExec(SubqueryExec(AdaptiveSparkPlanExec))` created before
@@ -3933,6 +4255,12 @@ object RapidsPipelinedExchangeUtils {
     val isBroadcastStage = plan.isInstanceOf[BroadcastExchangeExec]
     val inSubqueryThread = Thread.currentThread().getName.startsWith("subquery")
     val isRapidsUcx = isUcxPipelinedEligible(plan, conf)
+    val privateScalar = if (inSubqueryThread && isRapidsUcx &&
+        conf.pipelinedShuffleFullPlanAQEEnabled) {
+      privateScalarExchange(plan)
+    } else {
+      None
+    }
     val localPipeKeys = mutable.HashSet.empty[Int]
     val reuseCountByKey = mutable.HashMap.empty[Int, Int]
     plan.foreach {
@@ -3974,7 +4302,8 @@ object RapidsPipelinedExchangeUtils {
 
     def sanitizeTree(p: SparkPlan): SparkPlan = p.transformUp {
       case s: ShuffleExchangeExec
-          if s.pipelined && (isBroadcastStage || inSubqueryThread ||
+          if s.pipelined && (isBroadcastStage ||
+            (inSubqueryThread && !privateScalar.contains(s.pipelinedReuseKey)) ||
             (isSubStage && reuseCountByKey.contains(s.pipelinedReuseKey)) ||
             demoteKeys.contains(s.pipelinedReuseKey)) =>
         val regular = s.copy(pipelined = false)
@@ -4414,6 +4743,18 @@ object RapidsPipelinedExchangeUtils {
     case _ => false
   }
 
+  // A join of completed stages has no pending build statistics for AQE.
+  // Preserve a single streamed probe instead of waiting for a broadcast
+  // conversion that cannot happen in this result stage.
+  private def joinedStages(node: SparkPlan): Boolean = node match {
+    case j @ (_: com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec[_] |
+              _: com.nvidia.spark.rapids.GpuShuffledHashJoinExec) =>
+      j.children.forall(c => isMaterializedQueryStage(c) || joinedStages(c))
+    case _: Exchange => false
+    case p: UnaryExecNode => joinedStages(p.child)
+    case _ => false
+  }
+
   private def directJoinExchangeKeys(node: SparkPlan): Seq[Int] = node match {
     case g: GpuShuffleExchangeExec =>
       if (g.pipelined) Seq(g.pipelinedReuseKey) else Nil
@@ -4425,7 +4766,11 @@ object RapidsPipelinedExchangeUtils {
       Nil
   }
 
-  private def hasIndeterminateAncestor(node: SparkPlan): Boolean = node match {
+  private[sql] def hasIndeterminateAncestor(node: SparkPlan): Boolean = node match {
+    // The producer reads the completed broadcast value, not the RDD that
+    // built it. Still follow every shuffle stage, even a materialized one.
+    case b: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
+        if b.isMaterialized => false
     case g: GpuShuffleExchangeExec =>
       g.gpuOutputPartitioning.isInstanceOf[com.nvidia.spark.rapids.GpuRoundRobinPartitioning] ||
         hasIndeterminateAncestor(g.child)
@@ -4460,7 +4805,9 @@ object RapidsPipelinedExchangeUtils {
       execution: Option[String],
       checkSlots: Boolean): Set[Int] = {
     val demoted = mutable.HashSet.empty[Int]
-    val memory = StreamingStageGroupPlanning.budget(plan)
+    val memory = Option.when(StreamingStageGroup.enabled(plan.conf)) {
+      StreamingStageGroupPlanning.budget(plan)
+    }
     val bcastThreshold = SQLConf.get
       .getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
       .getOrElse(SQLConf.get.autoBroadcastJoinThreshold)
@@ -4548,6 +4895,7 @@ object RapidsPipelinedExchangeUtils {
             if (smallCanBc &&
                 aqeBcastCandidateCap > 0 &&
                 !isMaterializedQueryStage(smallPlan) &&
+                !joinedStages(smallPlan) && !joinedStages(largePlan) &&
                 smallBytes <= aqeBcastCandidateCap) {
               directJoinExchangeKeys(smallPlan)
                 .filterNot(protectedReuseKeys.contains)
@@ -4827,8 +5175,8 @@ object RapidsPipelinedExchangeUtils {
             totalConsumerTasks <= limit &&
             joinConsumerStages <= MAX_JOIN_CONSUMER_STAGES_PER_GROUP &&
             fitsSeriesParallelSchedule(k))
-          if (schedulable && memory.fits(mergedExchanges, totalConsumerTasks,
-              joinConsumerStages, predictedBytes)) {
+          if (schedulable && memory.forall(_.fits(mergedExchanges, totalConsumerTasks,
+              joinConsumerStages, predictedBytes))) {
             acceptedKeys += k
             groupEdges.foreach(acceptEdge)
             val newRoot = find(groupEdges.head.consumerStage)

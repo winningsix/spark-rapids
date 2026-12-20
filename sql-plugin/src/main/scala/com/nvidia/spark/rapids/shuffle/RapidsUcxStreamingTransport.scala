@@ -28,7 +28,6 @@ import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuff
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.format.TableMeta
-import com.nvidia.spark.rapids.io.async.{HostMemoryThrottle, Task, TrafficController}
 import com.nvidia.spark.rapids.jni.RmmSpark
 
 import org.apache.spark.TaskContext
@@ -512,23 +511,6 @@ final class RapidsUcxOutputQueue(
   @volatile private var queuedBytes: Long = 0L
   private var pendingDeviceBytes = 0L
   private var pendingHostBytes = 0L
-  private var leafTraffic: TrafficController = _
-
-  // Reserve before constructing the scan iterator, not after it has submitted prefetch.
-  // A separate share per leaf lets both sides of a join make progress.
-  def admitStreamingStageGroupLeaf(context: TaskContext, batch: Long, budget: Long): Unit = {
-    val controller = lock.synchronized {
-      if (leafTraffic == null) {
-        leafTraffic = new TrafficController(new HostMemoryThrottle(budget))
-      }
-      leafTraffic
-    }
-    val reservation = new Task[Unit](batch, () => ())
-    controller.blockUntilRunnable(reservation)
-    ScalableTaskCompletion.onTaskCompletion(context) {
-      controller.taskCompleted(reservation)
-    }
-  }
   private var retainForReplay: Boolean = false
   private var activeLocalWriters: Int = 0
   private var globalAllMappersDone: Boolean = false
