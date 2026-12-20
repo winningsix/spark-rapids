@@ -177,6 +177,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |THEN max(price) FILTER (WHERE k > 5) - min(price) FILTER (WHERE k < 3)
         |ELSE coalesce(max(price), 0.00) END s FROM fact WHERE k < 20""".stripMargin
       val emptyTotal = grandTotal.replace("early", "empty").replace("k < 20", "k > 100")
+      // Scalar subqueries and cross joins both return a single row. Retain
+      // each operand's FILTER, including when a branch has no qualifying rows.
+      val scalar = grandTotal.replace("'early' tag, ", "")
+      val emptyScalar = scalar.replace("k < 20", "k > 100")
+      check(s"SELECT ($scalar), ($emptyScalar), (SELECT count(*) FROM fact WHERE k < 8)")
+      check(s"SELECT * FROM ($scalar) a CROSS JOIN ($emptyScalar) b")
+      check(s"SELECT ($emptyScalar), (${emptyScalar.replace("100", "200")})")
+      val decimalSum = scalar.replace("max(price)", "sum(price)")
+      check(s"SELECT ($decimalSum), ($emptyScalar)")
+      val distinctScalar = scalar.replace("count(*)", "count(DISTINCT k)")
+      check(s"SELECT ($scalar), ($distinctScalar)", scans = 2)
+      val many = (1 to 9).map(i => scalar.replace("k < 20", s"k < $i"))
+      check(many.mkString("SELECT (", "), (", ")"), scans = 9)
       check(s"$grandTotal UNION ALL $emptyTotal ORDER BY tag")
       check(s"$emptyTotal UNION ALL $emptyTotal ORDER BY tag")
       check(s"""$grandTotal HAVING count(*) > 0 UNION ALL $emptyTotal HAVING count(*) = 0

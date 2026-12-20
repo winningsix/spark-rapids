@@ -323,6 +323,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Compute the result after aggregation. A group admitted only by another
   // branch still evaluates this expression before the missing side is nulled.
   private def groupedMeasure(e: Expression): Boolean = e match {
+    // DecimalAggregates may have optimized a scalar subquery before its
+    // parent. Keep the decimal conversion around the masked unscaled sum.
+    case d: MakeDecimal => d.child match {
+      case a: AggregateExpression if a.aggregateFunction.isInstanceOf[Sum] =>
+        !a.isDistinct && supported(a)
+      case _ => false
+    }
     case op: BinaryArithmetic => exactDecimal(op, groupedMeasure)
     // Each alternative has its own FILTER. A literal default applies to
     // an existing group with no matching measures, never to a missing group.
@@ -335,11 +342,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
+  private def isCompound(col: Expression): Boolean = col match {
+    case Alias(_: Add | _: Subtract | _: Multiply | _: Coalesce | _: If | _: CaseWhen, _) => true
+    case _ => false
+  }
+
   private def eligible(a: Aggregate, summary: Boolean = false): Boolean =
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
       a.aggregateExpressions.forall {
         case Alias(_: Literal, _) => summary
-        case Alias(value, _) if summary => groupedMeasure(value)
+        case col @ Alias(value, _) if summary || isCompound(col) => groupedMeasure(value)
         case col => supported(col)
       }
 
@@ -543,7 +555,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       summaryKeys: Option[Seq[Attribute]] = None): Option[Aggregate] = {
     val keys = summaryKeys.getOrElse(Nil)
     val aggs = branches.collect { case a: Aggregate if eligible(a, summaryKeys.isDefined) => a }
-    if (aggs.length < 2 || aggs.length != branches.length) {
+    // A single scalar output can require several independent aggregate buffers.
+    // Preserve the existing path for simple scalars, including DISTINCT.
+    val wideScalar = summaryKeys.isEmpty &&
+      aggs.exists(_.aggregateExpressions.exists(isCompound)) &&
+      aggs.map(measureWidth).sum > maxMeasures
+    if (aggs.length < 2 || aggs.length != branches.length || wideScalar) {
       None
     } else {
       val inputs = aggs.flatMap(a => input(a.child))
@@ -557,12 +574,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         shareInputs(inputs.map(_.base))
       }
       shared.map { case (base, matches) =>
-        def isCompound(col: Expression): Boolean = col match {
-          case Alias(_: BinaryArithmetic | _: Coalesce | _: If | _: CaseWhen, _) =>
-            summaryKeys.isDefined
-          case _ => false
-        }
-
         val aligned = aggs.zip(inputs).zip(matches).flatMap { case ((a, i), matched) =>
           val mapping = AttributeMap(i.base.output.zip(inputs.head.base.output))
           def align(e: Expression): Expression = e.transformUp {
@@ -722,14 +733,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       measures: Aggregate,
       base: LogicalPlan,
       having: Option[Expression] = None) {
-    // Bound both projected columns and aggregate buffers. A literal label needs
-    // no buffer. One output can combine many aggregates.
-    def width: Int = math.max(measures.output.size, measures.aggregateExpressions.map {
+    def width: Int = measureWidth(measures)
+  }
+
+  // Bound both projected columns and aggregate buffers. A literal label needs
+  // no buffer. One output can combine many aggregates.
+  private def measureWidth(measures: Aggregate): Int =
+    math.max(measures.output.size, measures.aggregateExpressions.map {
       case Alias(_: Literal, _) => 0
       case Alias(value, _) => value.collect { case _: AggregateExpression => 1 }.size
       case _ => 1
     }.sum)
-  }
 
   // Require a connecting equality at every level of the common join tree.
   // Use its full output for key positions, even when a branch projects away
