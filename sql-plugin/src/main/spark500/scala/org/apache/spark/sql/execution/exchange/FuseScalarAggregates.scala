@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, IntegralType, LongType}
+import org.apache.spark.sql.types.{BooleanType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -345,7 +345,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def branch(plan: LogicalPlan): Option[Branch] = plan match {
     case a: Aggregate if a.groupingExpressions.nonEmpty && a.hint.isEmpty =>
       val keys = a.groupingExpressions.collect {
-        case k: Attribute if k.dataType.isInstanceOf[IntegralType] => k
+        // One shared key must reproduce each branch's original value. With a
+        // non-binary collation, equal groups can have different spellings.
+        case k: Attribute if k.dataType.isInstanceOf[IntegralType] || k.dataType == StringType => k
       }
       // Join predicates refer to output IDs. Match each projected key to its
       // input position even when SELECT aliases it or interleaves measures.

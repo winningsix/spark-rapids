@@ -89,6 +89,29 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY tag, v, bucket, s""".stripMargin)
       check("""SELECT v, 1L FROM fact WHERE k < 5 GROUP BY v UNION ALL
         |SELECT 2L, v FROM fact WHERE k > 3 GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+      val textPath = dir.resolve("text").toString
+      spark.range(100).selectExpr("id k", "id % 2 bucket",
+        "collate(if(id < 50, 'a', 'A'), 'UTF8_LCASE') folded",
+        "array('A', 'a', 'é', 'e', 'a ', '', null)[int(id % 7)] city").write.parquet(textPath)
+      spark.read.parquet(textPath).createOrReplaceTempView("places")
+      val earlyPlaces =
+        "SELECT city, bucket, sum(k) s FROM places WHERE k < 60 GROUP BY city, bucket"
+      val latePlaces =
+        "SELECT bucket, city, count(*) n FROM places WHERE k > 30 GROUP BY bucket, city"
+      check(s"""SELECT a.city, b.city, a.bucket, a.s, b.n FROM ($earlyPlaces) a JOIN ($latePlaces) b
+        |ON a.city <=> b.city AND a.bucket = b.bucket ORDER BY a.city, a.bucket""".stripMargin)
+      check(s"""SELECT a.city, a.bucket, a.s FROM ($earlyPlaces) a LEFT ANTI JOIN ($latePlaces) b
+        |ON a.city = b.city AND a.bucket = b.bucket AND a.s > b.n
+        |ORDER BY a.city, a.bucket""".stripMargin)
+      check(s"""$earlyPlaces UNION ALL SELECT city, bucket, count(*) FROM places WHERE k > 70
+        |GROUP BY city, bucket ORDER BY city, bucket, s""".stripMargin)
+      check(s"""SELECT a.city, b.city FROM ($earlyPlaces) a JOIN ($latePlaces) b ON a.city = b.city
+        |ORDER BY a.city, b.city""".stripMargin, scans = 2)
+      // The join matches, but the two branches must retain different spellings.
+      check("""SELECT a.folded, b.folded FROM
+        |(SELECT folded FROM places WHERE k < 50 GROUP BY folded) a JOIN
+        |(SELECT folded FROM places WHERE k >= 50 GROUP BY folded) b
+        |ON a.folded = b.folded""".stripMargin, scans = 2)
       val grouped = "SELECT v, count(v) n, sum(k) s FROM fact WHERE k < 12 GROUP BY v"
       val frequentGroups = s"$grouped HAVING n >= 2 OR v IS NULL"
       check(s"""$frequentGroups UNION ALL $grouped UNION ALL $frequentGroups
