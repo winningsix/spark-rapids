@@ -25,7 +25,9 @@ import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.expressions.NamedExpression
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 import org.apache.spark.util.Utils
@@ -407,13 +409,36 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(lookups.replace("e.flag WHERE d.k >", "e.k WHERE d.k >"), scans = 6)
       check(lookups.replace("f.v = e.flag", "f.v < e.k"), scans = 6)
       check(lookups.replace("d.k > 3", "e.k > 3"), scans = 3)
-      // Duplicate build keys must preserve membership semantics. Different
-      // lookup filters or probe keys require separate membership tests.
+      // Duplicate build keys must preserve membership semantics. Vary the
+      // lookup filter below an inner join that can multiply the probe rows.
       val membership = combined.replace("ON f.v = d.flag",
         "ON f.v = d.flag LEFT SEMI JOIN " +
           "(SELECT flag FROM other WHERE k < 6) e ON f.v = e.flag")
       check(membership, scans = 3)
-      check(membership.replaceFirst("k < 6", "k < 1"), scans = 6)
+      val filtered = membership.replaceFirst("k < 6", "k < 1")
+      check(filtered, scans = 3)
+      val decimals = filtered
+        .replace("count(*) n", "sum(f.price) n").replace("sum(f.k) s", "sum(f.price) s")
+      check(decimals, scans = 3)
+      // Model an inlined CTE with different output aliases but the same
+      // aggregate result ID in both branches. Use integral inputs so decimal
+      // lowering in the optimized plan does not wrap the aggregates.
+      enabled = false
+      val slot = NamedExpression.newExprId
+      val repeated = spark.sql(filtered).queryExecution.optimizedPlan.transformAllExpressions {
+        case ae: AggregateExpression => ae.copy(resultId = slot)
+      }
+      enabled = true
+      val merged = FuseScalarAggregates(repeated)
+      val ids = merged.collect { case a: Aggregate =>
+        a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae.resultId })
+      }
+      assert(ids.exists(_.size == 4) && ids.forall(xs => xs.distinct.size == xs.size), merged)
+      check(filtered.replace("k < 1", "k < 0"), scans = 3)
+      check(filtered.replace("f.v = d.flag LEFT", "f.k = d.k LEFT"), scans = 3)
+      // A different enclosing join must prevent sharing even if the semi
+      // joins themselves have compatible inputs and keys.
+      check(filtered.replaceFirst("f.v = d.flag", "f.v = d.k"), scans = 6)
       check(membership.replaceFirst("f.v = e.flag", "f.k = e.flag"), scans = 6)
       // For a direct semi join, different filters may select different rows
       // of a duplicate key. A probe row still counts once per matching segment.

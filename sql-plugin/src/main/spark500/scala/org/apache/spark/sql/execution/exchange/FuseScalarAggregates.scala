@@ -127,24 +127,34 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // inputs and equality keys agree. Accumulate one bit per branch per key so
   // duplicate lookup rows never multiply the probe rows, even across filters.
   private def shareLookups(inputs: Seq[Input]): Option[(LogicalPlan, Seq[Expression])] = {
-    val lookups = inputs.flatMap {
-      case Input(j @ Join(_, right, LeftSemi, _, _), _) =>
-        input(right).filter(r => j.left.outputSet.intersect(r.base.outputSet).isEmpty)
-          .map(r => (j.copy(right = r.base), r.predicate))
-      case _ => None
+    // A membership test can sit below further inner joins. Compare the entire
+    // join tree with just that lookup's filter removed. Every other lookup,
+    // join condition and output position must still agree across branches.
+    case class Lookup(root: LogicalPlan, join: Join, right: Input) {
+      def replace(plan: LogicalPlan): LogicalPlan = root.transformDown {
+        case j: Join if j eq join => plan
+      }
+      lazy val normalized: LogicalPlan = replace(join.copy(right = right.base))
     }
-    lookups.headOption.flatMap { case (first, _) =>
-      val build = first.right
+    val lookups = inputs.flatMap { i =>
+      i.base.collectFirst { case j: Join if j.joinType == LeftSemi => j }.flatMap { j =>
+        input(j.right).filter(r => j.left.outputSet.intersect(r.base.outputSet).isEmpty)
+          .map(r => Lookup(i.base, j, r))
+      }
+    }
+    lookups.headOption.flatMap { head =>
+      val first = head.join
+      val build = head.right.base
       val keys = first.condition.toSeq.flatMap(_.references).filter(build.outputSet.contains)
       if (lookups.size != inputs.size || lookups.size > Integer.SIZE ||
           keys.size != 1 || !keys.head.dataType.isInstanceOf[IntegralType] ||
-          !lookups.tail.forall(_._1.sameResult(first))) {
+          !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
       } else {
         val bits = lookups.indices.map(i => Literal(1 << i))
-        val flags = lookups.zip(bits).map { case ((join, predicate), bit) =>
-          val mapping = AttributeMap(join.right.output.zip(build.output))
-          val aligned = predicate.transformUp { case a: Attribute => mapping(a) }
+        val flags = lookups.zip(bits).map { case (branch, bit) =>
+          val mapping = AttributeMap(branch.right.base.output.zip(build.output))
+          val aligned = branch.right.predicate.transformUp { case a: Attribute => mapping(a) }
           If(aligned, bit, Literal(0))
         }
         val value = flags.reduceLeft[Expression](BitwiseOr)
@@ -152,7 +162,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
           Aggregate(keys, keys :+ mask, build))
         val matches = bits.map(bit => EqualTo(BitwiseAnd(mask.toAttribute, bit), bit))
-        Some(first.copy(right = lookup, joinType = Inner) -> matches)
+        // Keep the build key private so it cannot clash with attributes
+        // introduced by a later join. Only the mask travels with probe rows.
+        val joined = first.copy(right = lookup, joinType = Inner)
+        Some(head.replace(Project(first.left.output :+ mask.toAttribute, joined)) -> matches)
       }
     }
   }
@@ -240,7 +253,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
         val outputs = aligned.zip(predicates).map { case ((_, col), pred) =>
           col.transformUp {
-            case ae: AggregateExpression => ae.copy(filter = pred.map(byPredicate))
+            // Inlined references to one CTE can have distinct output aliases
+            // but the same internal aggregate result ID. Once the branches
+            // share a node each filtered measure needs its own result slot.
+            case ae: AggregateExpression =>
+              ae.copy(filter = pred.map(byPredicate), resultId = NamedExpression.newExprId)
           }.asInstanceOf[NamedExpression]
         }
         Aggregate(keys, keys ++ outputs, projected)
