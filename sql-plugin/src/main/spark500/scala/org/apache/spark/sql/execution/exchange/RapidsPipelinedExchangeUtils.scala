@@ -2182,6 +2182,74 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A shared aggregate can have a different HAVING test for each requested key.
+  // Keep those tests above the aggregate, but discard groups that cannot pass any
+  // alternative before building the hash table. NULL keys cannot satisfy EqualTo.
+  private[sql] def pruneHavingKeys(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{In, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Count, Max, Min, StddevSamp}
+
+    object Predicates extends PredicateHelper {
+      def contains(condition: Expression, domain: In): Boolean =
+        splitConjunctivePredicates(condition).exists(_.semanticEquals(domain))
+
+      def domain(condition: Expression, key: Attribute): Option[In] =
+        splitConjunctivePredicates(condition).iterator.collect { case o: Or => o }.flatMap { o =>
+          val values = splitDisjunctivePredicates(o).map { branch =>
+            splitConjunctivePredicates(branch).collectFirst {
+              case EqualTo(a: Attribute, v: Literal) if a.semanticEquals(key) &&
+                  v.value != null && v.dataType == key.dataType => v
+            }
+          }
+          Option.when(values.forall(_.isDefined))(In(key, values.flatten.distinct))
+        }.nextOption()
+    }
+
+    // Do not suppress errors from arbitrary expressions or overflowing reductions
+    // on the discarded groups. Restrict moment inputs to integral columns.
+    def simple(e: Expression): Boolean = e match {
+      case _: Attribute | _: Literal => true
+      case a: Alias => simple(a.child)
+      case a: AggregateExpression if a.filter.isEmpty => a.aggregateFunction match {
+        case f @ (_: Count | _: Min | _: Max) => f.children.forall(simple)
+        case Average(x: Attribute, _) => isIntegralOrDateType(x.dataType)
+        case s: StddevSamp => s.child match {
+          case c: Cast if c.child.isInstanceOf[Attribute] => isIntegralOrDateType(c.child.dataType)
+          case _ => false
+        }
+        case _ => false
+      }
+      case _ => false
+    }
+
+    // This rule runs after predicate pushdown. Reach the dimension side of
+    // an inner equijoin so its broadcast can also restrict the fact scan.
+    def restrict(p: LogicalPlan, domain: In): LogicalPlan = p match {
+      case pr: Project if pr.projectList.forall(_.isInstanceOf[Attribute]) =>
+        pr.copy(child = restrict(pr.child, domain))
+      case j @ Join(l, r, Inner, Some(EqualTo(_: Attribute, _: Attribute)), _) =>
+        if (domain.references.subsetOf(l.outputSet)) j.copy(left = restrict(l, domain))
+        else j.copy(right = restrict(r, domain))
+      case f: Filter if f.condition.deterministic =>
+        if (Predicates.contains(f.condition, domain)) f
+        else f.copy(condition = And(f.condition, domain))
+      case _ => Filter(domain, p)
+    }
+
+    plan.transformUp {
+      case f @ Filter(cond, agg: Aggregate) if cond.exists(_.isInstanceOf[Or]) &&
+          cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) &&
+          agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          agg.aggregateExpressions.forall(simple) =>
+        val keys = agg.groupingExpressions.collect {
+          case a: Attribute if agg.outputSet.contains(a) && isIntegralOrDateType(a.dataType) => a
+        }
+        keys.iterator.flatMap(Predicates.domain(cond, _)).nextOption().map { domain =>
+          f.copy(child = agg.copy(child = restrict(agg.child, domain)))
+        }.getOrElse(f)
+    }
+  }
+
   def applySafeSubplanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -2207,7 +2275,7 @@ object RapidsPipelinedExchangeUtils {
         val shared = mergeDisjointScans(pruneImpliedLookupBounds(constrained))
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
-        val merged = groupUnionSums(fused)
+        val merged = pruneHavingKeys(groupUnionSums(fused))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)

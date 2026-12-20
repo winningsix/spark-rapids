@@ -2004,6 +2004,44 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("HAVING alternatives restrict only a common grouping key and retain residual tests") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Max
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", IntegerType)()
+    val id = AttributeReference("id", IntegerType)()
+    val fk = AttributeReference("fk", IntegerType)()
+    val dimension = Filter(IsNotNull(id), LocalRelation(id, key))
+    val joined = Join(LocalRelation(fk, value), dimension, Inner, Some(EqualTo(fk, id)),
+      JoinHint.NONE)
+    val input = Project(Seq(key, value), joined)
+    val peak = Alias(Max(value).toAggregateExpression(), "peak")()
+    val agg = Aggregate(Seq(key), Seq(key, peak), input)
+    val high = GreaterThan(peak.toAttribute, Literal(3))
+    val first = And(EqualTo(key, Literal(1)), high)
+    val second = EqualTo(key, Literal(2))
+    val condition = Or(first, second)
+    val original = Filter(condition, agg)
+    val domain = In(key, Seq(Literal(1), Literal(2)))
+    val filtered = dimension.copy(condition = And(dimension.condition, domain))
+    val expected = original.copy(child = agg.copy(child =
+      input.copy(child = joined.copy(right = filtered))))
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneHavingKeys(p)
+
+    assert(rewrite(original) == expected)
+    assert(rewrite(expected) == expected)
+    Seq(Or(first, high), Or(first, IsNull(key)), Or(first, EqualTo(peak.toAttribute, Literal(2))),
+      Or(first, And(second, EqualTo(SparkPartitionID(), Literal(0))))).foreach { predicate =>
+      val plan = Filter(predicate, agg)
+      assert(rewrite(plan) == plan)
+    }
+    val total = Alias(Sum(value).toAggregateExpression(), "total")()
+    val unsafe = original.copy(child = agg.copy(aggregateExpressions = Seq(key, peak, total)))
+    assert(rewrite(unsafe) == unsafe)
+  }
+
   test("Disjoint union scans preserve duplicate rows and require matching keys and outputs") {
     val dir = Files.createTempDirectory(tmpRoot, "disjoint-scans")
     val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
