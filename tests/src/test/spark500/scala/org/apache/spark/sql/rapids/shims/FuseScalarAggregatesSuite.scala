@@ -58,6 +58,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      // The aggregate filter must still distinguish a missing group from a
+      // present group whose CASE expression produces only nulls.
+      val conditional = """SELECT v, sum(CASE WHEN k < 2 THEN k WHEN k > 28 THEN v END) s
+        |FROM fact WHERE k < 30 GROUP BY v""".stripMargin
+      val conditionalMax = """SELECT v, max(if(k > 97, v, 0L)) s
+        |FROM fact WHERE k >= 97 GROUP BY v""".stripMargin
+      check(s"$conditional UNION ALL $conditionalMax ORDER BY v, s")
+      check(s"""SELECT a.v, b.v, a.s, b.s FROM ($conditional) a
+        |JOIN ($conditionalMax) b ON a.v = b.v ORDER BY a.v""".stripMargin)
+      check("""SELECT sum(CASE WHEN v IS NULL THEN k ELSE v END) FROM fact WHERE k < 5
+        |UNION ALL SELECT sum(if(v > 1, k, NULL)) FROM fact WHERE k > 95""".stripMargin)
+      // Division is safe only in the original branch, which excludes zero.
+      val guarded = "SELECT sum(if(v IS NULL, 100 DIV k, v)) FROM fact WHERE k > 0"
+      val zero = "SELECT sum(k) FROM fact WHERE k = 0"
+      check(s"$guarded UNION ALL $zero", scans = 2)
+      check(s"""SELECT sum(if(100 DIV k > 0, v, k)) FROM fact WHERE k > 0
+        |UNION ALL $zero""".stripMargin, scans = 2)
+      check(s"""SELECT sum(CASE WHEN v IS NULL THEN k ELSE 100 DIV k END)
+        |FROM fact WHERE k > 0 UNION ALL $zero""".stripMargin, scans = 2)
       // Overlapping branches may produce duplicate rows. An empty branch must
       // still contribute one row, with zero for count and null for sum.
       val summary = "SELECT count(*) n, sum(v) s FROM fact WHERE k < 20"
