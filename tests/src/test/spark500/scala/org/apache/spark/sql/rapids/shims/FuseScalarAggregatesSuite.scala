@@ -510,6 +510,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(segments.mkString(" UNION ALL ") + " ORDER BY tag, v", scans = 2)
       check(segments.take(2).mkString(" UNION ALL ")
         .replaceFirst("f.v = e.flag", "f.k = e.flag") + " ORDER BY tag, v", scans = 4)
+      // Duplicate pairs can satisfy different filters. Neither component
+      // alone identifies the rows that qualify, and nulls must not match.
+      val pairPath = dir.resolve("pairs").toString
+      spark.sql("""SELECT * FROM VALUES (1L, 1L, 2), (1L, 1L, 8), (1L, 1L, 8),
+        |(1L, 2L, 3), (8L, 1L, 9), (3L, NULL, 4) AS t(x, y, score)""".stripMargin)
+        .write.parquet(pairPath)
+      spark.read.parquet(pairPath).createOrReplaceTempView("pairs")
+      def paired(id: Int, cond: String): String =
+        s"""SELECT $id tag, f.v, count(*) n FROM fact f LEFT SEMI JOIN
+          |(SELECT x, y FROM pairs WHERE $cond) d ON f.k = d.x AND d.y = f.v
+          |GROUP BY f.v""".stripMargin
+      val pairedUnion = paired(1, "score < 5") + " UNION ALL " +
+        paired(2, "score > 6") + " ORDER BY tag, v"
+      check(pairedUnion, scans = 2)
+      check(pairedUnion.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
+      check(pairedUnion.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
+      check(pairedUnion.replace("d.y = f.v", "d.y > f.v"), scans = 4)
       val dimensionMasks =
         """SELECT * FROM
           |(SELECT count(*) n FROM fact f JOIN other d ON f.v = d.k WHERE d.flag = 0)

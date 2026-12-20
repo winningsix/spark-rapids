@@ -68,6 +68,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => membership(e).isDefined
   }
 
+  // Each lookup key must be constrained by the probe. A residual predicate
+  // could select different build rows for probes with the same key tuple.
+  private def lookupKeys(cond: Expression, left: LogicalPlan, right: LogicalPlan): Boolean =
+    splitConjunctivePredicates(cond).forall {
+      case EqualTo(x: Attribute, y: Attribute) =>
+        (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
+          (left.outputSet.contains(y) && right.outputSet.contains(x))
+      case _ => false
+    }
+
   private def input(plan: LogicalPlan): Option[Input] = plan match {
     case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
         l.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
@@ -78,9 +88,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // A semi join exposes only the probe columns. Keep the entire lookup
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
-    case j @ Join(left, right, LeftSemi, Some(EqualTo(x: Attribute, y: Attribute)), _)
-        if (left.outputSet.contains(x) && right.outputSet.contains(y)) ||
-          (left.outputSet.contains(y) && right.outputSet.contains(x)) =>
+    case j @ Join(left, right, LeftSemi, Some(cond), _) if lookupKeys(cond, left, right) =>
       for {
         l <- input(left)
         r <- input(right)
@@ -158,9 +166,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     lookups.headOption.flatMap { head =>
       val first = head.join
       val build = head.right.base
-      val keys = first.condition.toSeq.flatMap(_.references).filter(build.outputSet.contains)
+      // Group once per complete build tuple, even when a key is used twice.
+      val keys = build.output.filter(first.condition.get.references.contains)
       if (lookups.size != inputs.size || lookups.size > Integer.SIZE ||
-          keys.size != 1 || !keys.head.dataType.isInstanceOf[IntegralType] ||
+          keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
         None
       } else {
@@ -175,7 +184,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
           Aggregate(keys, keys :+ mask, build))
         val matches = bits.map(bit => EqualTo(BitwiseAnd(mask.toAttribute, bit), bit))
-        // Keep the build key private so it cannot clash with attributes
+        // Keep the build keys private so they cannot clash with attributes
         // introduced by a later join. Only the mask travels with probe rows.
         val joined = first.copy(right = lookup, joinType = Inner)
         Some(head.replace(Project(first.left.output :+ mask.toAttribute, joined)) -> matches)
