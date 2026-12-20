@@ -314,9 +314,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // A missing count can still match through a default or null-safe equality.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
         |LEFT JOIN $right ON r.v = l.v AND coalesce(t.c, 0L) < r.s
-        |ORDER BY l.v""".stripMargin, scans = 2)
+        |ORDER BY l.v""".stripMargin)
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
-        |LEFT JOIN $right ON r.v = l.v AND t.c <=> r.s ORDER BY l.v""".stripMargin, scans = 2)
+        |LEFT JOIN $right ON r.v = l.v AND t.c <=> r.s ORDER BY l.v""".stripMargin)
+      // Missing or rejected groups can enable a later match. Reuse both
+      // null-extended values in a subsequent comparison.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v AND t.c > l.n
+        |LEFT JOIN $right ON r.v <=> l.v AND (t.c IS NULL OR r.s < t.c)
+        |LEFT JOIN $frequent ON f.v <=> l.v AND coalesce(r.s, t.c, 0L) < f.n
+        |ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN $frequent ON l.v = f.v
+        |LEFT JOIN $right ON r.v = l.v AND 100 DIV f.n > r.s
+        |ORDER BY l.v""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left LEFT JOIN $counted
         |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left JOIN (SELECT k, count(*) c FROM fact GROUP BY k) r
