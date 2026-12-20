@@ -533,7 +533,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(excluded, scans = 2)
       check(excluded.replace("score > 6", "score > 20"), scans = 2)
       check(excluded.replace("d.y = f.v", "d.y <=> f.v"), scans = 4)
-      check(excluded.replaceFirst("LEFT ANTI", "LEFT SEMI"), scans = 4)
+      // A missing pair contributes only to anti branches, regardless of
+      // which branch supplies the shared join. Keep different keys separate.
+      val includedFirst = excluded.replaceFirst("LEFT ANTI", "LEFT SEMI")
+      check(includedFirst, scans = 2)
+      check(pairedUnion.replaceFirst("LEFT SEMI", "LEFT ANTI"), scans = 2)
+      check(includedFirst.replace("score > 6", "score > 20"), scans = 2)
+      check(includedFirst.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
       check(segments.map(_.replace("LEFT SEMI", "LEFT ANTI"))
         .mkString(" UNION ALL ") + " ORDER BY tag, v", scans = 2)
       val dimensionMasks =
