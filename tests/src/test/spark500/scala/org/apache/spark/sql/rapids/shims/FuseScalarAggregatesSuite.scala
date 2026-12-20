@@ -130,7 +130,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(Seq.fill(11)(spread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
       // A hidden HAVING count adds a projection above each union child.
       val hiddenCount = bounds.replace(" + ", " * ")
-      check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s", scans = 2)
+      check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s")
+      check("""SELECT v, 'early' tag, sum(k) s FROM fact WHERE k < 30 GROUP BY v
+        |HAVING count(*) > 2 UNION ALL
+        |SELECT v, 'late', max(k) FROM fact WHERE k > 40 GROUP BY v
+        |HAVING count(*) > 4 ORDER BY tag, v""".stripMargin)
+      // Only the first branch projects the HAVING measures away. A missing
+      // group must stay absent even when its hidden maximum would be null.
+      check("""SELECT v, sum(k) s, v FROM fact WHERE k < 6 GROUP BY v
+        |HAVING count(*) > 1 OR max(v) IS NULL UNION ALL
+        |SELECT v, sum(k), v FROM fact WHERE k > 30 GROUP BY v ORDER BY 1, 2""".stripMargin)
+      check("""SELECT sum(v) s FROM fact WHERE k > 100 HAVING count(*) = 0
+        |UNION ALL SELECT max(v) FROM fact HAVING min(k) > 0""".stripMargin)
+      check("""SELECT v FROM fact GROUP BY v HAVING count(DISTINCT k) > 1
+        |UNION ALL SELECT v FROM fact GROUP BY v ORDER BY v""".stripMargin, scans = 2)
       val productBounds = "SELECT v, max(price) * min(price) s FROM fact GROUP BY v"
       check(s"$productBounds UNION ALL $productBounds ORDER BY v, s")
       val tooWide = productBounds.replace("price", "cast(price AS DECIMAL(19,2))")

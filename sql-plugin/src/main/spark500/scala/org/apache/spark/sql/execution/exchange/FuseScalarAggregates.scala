@@ -1041,7 +1041,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       group: Aggregate,
       condition: Option[Expression],
       labels: Map[Int, Literal],
-      branch: Branch) {
+      branch: Branch,
+      projection: Option[Seq[Expression]]) {
     val source: LogicalPlan = summarySource(branch.base)
   }
 
@@ -1060,7 +1061,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def summary(plan: LogicalPlan): Option[Summary] = {
-    val aggregate = plan match {
+    // Catalyst hides measures used only by HAVING with a projection. Keep
+    // them through aggregation and apply that projection when expanding rows.
+    val (child, projection) = plan match {
+      case Project(cols, filter: Filter) =>
+        // Spark aliases repeated keys and can move labels above HAVING.
+        val values = cols.map {
+          case Alias(value, _) => value
+          case attr => attr
+        }
+        (filter, Some(values))
+      case _ => (plan, None)
+    }
+    val aggregate = child match {
       case a: Aggregate => Some(a -> None)
       case Filter(cond, a: Aggregate) if safe(cond) => Some(a -> Some(cond))
       case _ => None
@@ -1087,7 +1100,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else {
         branch(a.copy(aggregateExpressions = keys ++ cols))
       }
-      candidate.filterNot(_.ordinals.contains(-1)).map(Summary(a, condition, constants, _))
+      candidate.filterNot(_.ordinals.contains(-1)).filter { _ =>
+        projection.forall(_.forall {
+          case _: Attribute | _: Literal => true
+          case _ => false
+        })
+      }.map(Summary(a, condition, constants, _, projection))
     }
   }
 
@@ -1151,12 +1169,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // Bind HAVING to this branch's labels and measures. For grouped
           // summaries a true condition cannot revive an absent group.
           val present = if (global) Literal(1L) else group.last
-          val count = conditions(index).fold[Expression](present) { cond =>
-            val mapping = AttributeMap(groups(index).output.zip(row))
-            val keep = cond.transformUp { case a: Attribute => mapping(a) }
-            If(keep, present, Literal(0L))
+          conditions(index) match {
+            case Some(cond) =>
+              val mapping = AttributeMap(groups(index).output.zip(row))
+              val keep = cond.transformUp { case a: Attribute => mapping(a) }
+              // Bind HAVING against all measures, but emit only the visible
+              // columns in this child's order, including repeated keys.
+              val visible = summaries(index).projection.fold[Seq[Expression]](row)(_.map {
+                case a: Attribute => mapping(a)
+                case label => label
+              })
+              visible :+ If(keep, present, Literal(0L))
+            case None => row :+ present
           }
-          row :+ count
         } else row
       }
       if (needsFilter) {
