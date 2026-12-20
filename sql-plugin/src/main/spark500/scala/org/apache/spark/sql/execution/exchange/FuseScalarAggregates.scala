@@ -158,6 +158,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
+  // Spark can infer a different range on the dimension key for every probe
+  // range. A matching row has equal keys, so only discard a dimension term
+  // when the probe already enforces that exact predicate on an integral key.
+  private def outerDimension(
+      keys: Seq[(Attribute, Attribute)],
+      probe: Input,
+      dimension: Input): LogicalPlan = {
+    val mapping = AttributeMap(keys.filter(_._1.dataType.isInstanceOf[IntegralType]))
+    val enforced = splitConjunctivePredicates(probe.predicate)
+    val remaining = splitConjunctivePredicates(dimension.predicate).filterNot { term =>
+      term == Literal.TrueLiteral || (term.references.nonEmpty &&
+        term.references.forall(mapping.contains) && enforced.exists(_.semanticEquals(
+          term.transformUp { case a: Attribute => mapping(a) })))
+    }
+    remaining.reduceLeftOption(And).map(Filter(_, dimension.base)).getOrElse(dimension.base)
+  }
+
   private def input(plan: LogicalPlan): Option[Input] = plan match {
     case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
         l.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
@@ -177,6 +194,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         r <- input(right)
         if lookupBuild(r.base) && l.base.outputSet.intersect(r.base.outputSet).isEmpty
       } yield Input(j.copy(left = l.base), l.predicate)
+    // Only filters on the preserved side commute with a left outer join.
+    // Keep independent dimension filters and the complete ON condition
+    // in the shared input. Moving either into a mask could lose unmatched
+    // rows or change the number of matches for a duplicate dimension key.
+    case j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE) if safe(cond) =>
+      val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right))
+      for {
+        l <- if (keys.nonEmpty) input(left) else None
+        r <- input(right)
+        if r.base.isInstanceOf[LogicalRelation]
+        if l.base.outputSet.intersect(r.base.outputSet).isEmpty
+      } yield Input(j.copy(left = l.base, right = outerDimension(keys, l, r)), l.predicate)
     case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) if safe(cond) =>
       for {
         l <- input(left)
@@ -283,12 +312,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // A common inner join can supply columns to the aggregate FILTERs. If only
+  // A common dimension join can supply columns to the aggregate FILTERs. If only
   // some branches test membership before that join, compare the entire join
   // with the direct tests removed, then restore them as masks on the probes.
   private def shareJoinedProbes(
       bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
-    val joins = bases.collect { case j @ Join(_, _, Inner, _, JoinHint.NONE) => j }
+    val joins = bases.collect { case j @ Join(_, _, Inner | LeftOuter, _, JoinHint.NONE) => j }
     def share(left: Boolean): Option[(LogicalPlan, Seq[Expression])] = {
       def replace(j: Join, side: LogicalPlan): Join =
         if (left) j.copy(left = side) else j.copy(right = side)
@@ -307,7 +336,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       } else None
     }
-    if (joins.size == bases.size) share(left = true).orElse(share(left = false)) else None
+    if (joins.size != bases.size) None
+    else share(left = true).orElse {
+      // A membership mask cannot reconstruct a null-extended dimension row.
+      if (joins.forall(_.joinType == Inner)) share(left = false) else None
+    }
   }
 
   // Differently filtered semi or anti joins can share a lookup if their unfiltered
@@ -649,6 +682,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _: LogicalRelation => true
     // input already verified the lookup and its connecting equality.
     case Join(l, _, LeftSemi | LeftAnti, _, _) => groupedInput(l)
+    // input verified the connecting equality and the filtered Parquet dimension.
+    case Join(l, _, LeftOuter, _, _) => groupedInput(l)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE)
         if groupedInput(l) && groupedInput(r) =>
       splitConjunctivePredicates(cond).exists {

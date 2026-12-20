@@ -641,6 +641,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(3L, NULL, 9) AS t(x, y, score)""".stripMargin)
         .write.parquet(pairPath)
       spark.read.parquet(pairPath).createOrReplaceTempView("pairs")
+      // Keep unmatched probes and duplicate matches. A condition on the
+      // dimension in ON runs before null extension, unlike a WHERE filter.
+      def outerTotals(where: String): String =
+        s"""SELECT f.v, count(*) n, count(p.x) matches, sum(f.price)
+          |FILTER (WHERE p.score IS NULL) s FROM fact f LEFT JOIN pairs p
+          |ON f.k = p.x AND p.score > 3 WHERE $where GROUP BY f.v""".stripMargin
+      val early = outerTotals("f.k < 20")
+      val laterTotals = outerTotals("f.k >= 3 AND (p.score IS NULL OR f.k < 12)")
+      check(s"""SELECT * FROM ($early) a LEFT JOIN ($laterTotals) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 2)
+      val different = laterTotals.replace("p.score > 3", "p.score > 8")
+      check(s"""SELECT * FROM ($early) a LEFT JOIN ($different) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 4)
+      val restricted = early.replace("LEFT JOIN pairs",
+        "LEFT SEMI JOIN other o ON f.v = o.k LEFT JOIN pairs")
+      check(s"""SELECT * FROM ($restricted) a LEFT JOIN ($early) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
       def paired(id: Int, cond: String): String =
         s"""SELECT $id tag, f.v, count(*) n FROM fact f LEFT SEMI JOIN
           |(SELECT x, y FROM pairs WHERE $cond) d ON f.k = d.x AND d.y = f.v
