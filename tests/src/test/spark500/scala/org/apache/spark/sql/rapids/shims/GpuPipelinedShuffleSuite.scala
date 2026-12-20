@@ -508,8 +508,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
              | GROUP BY k $right) r ON l.lk = r.rk""".stripMargin)
-        def nested(on: String, columns: String = "f.k, f.d, l.lk, l.lv, r.rk, r.rv"): DataFrame =
-          spark.sql(s"""SELECT $columns FROM facts f
+        def nested(on: String, columns: String = "f.k, f.d, l.lk, l.lv, r.rk, r.rv",
+            hint: String = ""): DataFrame =
+          spark.sql(s"""SELECT $hint $columns FROM facts f
              |JOIN (SELECT k AS lk, sum(v) AS lv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
              | GROUP BY k HAVING sum(v) IS NOT NULL) l ON l.lk = f.k
@@ -573,6 +574,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(collect(paired.queryExecution.executedPlan) {
             case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
           }.size == 1)
+        }
+        // The shared join must retain the requested strategy on both inputs.
+        val hinted = nested(conditions.last, pruned, "/*+ SHUFFLE_HASH(f, l, r) */")
+        assert(hinted.collect().toList == projected.last)
+        val optimized = hinted.queryExecution.optimizedPlan
+        assert(optimized.toString.contains("_set_mask"), optimized)
+        val strategies = optimized.collect {
+          case Join(_, _, Inner, Some(cond), hint) if hint != JoinHint.NONE =>
+            assert(cond.collect { case eq: EqualTo => eq }.size == 1, cond)
+            hint
+        }
+        val shuffle = org.apache.spark.sql.catalyst.plans.logical.SHUFFLE_HASH
+        assert(strategies.size == 1, optimized)
+        assert(strategies.head.leftHint.exists(_.strategy.contains(shuffle)), optimized)
+        assert(strategies.head.rightHint.exists(_.strategy.contains(shuffle)), optimized)
+        Seq("SHUFFLE_HASH(l)", "SHUFFLE_HASH(l), BROADCAST(r)").foreach { hints =>
+          val separate = nested(conditions.head, pruned, s"/*+ $hints */")
+          assert(!separate.queryExecution.optimizedPlan.toString.contains("_set_mask"))
         }
         assert(!nested("f.d = r.rk", pruned).queryExecution.optimizedPlan.toString
           .contains("_set_mask"))

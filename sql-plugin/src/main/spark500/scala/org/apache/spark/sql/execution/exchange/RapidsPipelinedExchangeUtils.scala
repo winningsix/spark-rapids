@@ -1809,25 +1809,46 @@ object RapidsPipelinedExchangeUtils {
     // In (base JOIN a ON x = a.key) JOIN b ON x = b.key the two group keys
     // must be equal and non-null. Merge only the summaries, retaining all
     // duplicates from base and any additional predicates on the second join.
+    def conjuncts(e: Expression): Seq[Expression] = e match {
+      case And(l, r) => conjuncts(l) ++ conjuncts(r)
+      case _ => Seq(e)
+    }
+
     def connects(cond: Expression, x: Attribute, key: Attribute): Boolean = cond match {
-      case And(l, r) => connects(l, x, key) || connects(r, x, key)
       case eq @ EqualTo(_: Attribute, _: Attribute) => eq.references == AttributeSet(Seq(x, key))
       case _ => false
     }
 
+    // A chain of shuffle hash joins can retain the first join's strategy
+    // when both summaries request the same build strategy. The outer left
+    // side (base joined with the first summary) disappears during fusion.
+    def compatibleHints(inner: JoinHint, outer: JoinHint): Boolean = {
+      import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, SHUFFLE_HASH}
+      val shuffle = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
+      (inner == JoinHint.NONE && outer == JoinHint.NONE) ||
+        (inner.rightHint == shuffle && outer.rightHint == shuffle &&
+          (outer.leftHint.isEmpty || outer.leftHint == inner.leftHint) &&
+          (inner.leftHint.isEmpty || inner.leftHint == shuffle))
+    }
+
     def nested(input: LogicalPlan, b: Aggregate, rightPred: Option[Expression],
-        cond: Expression): Option[LogicalPlan] =
+        cond: Expression, outerHint: JoinHint): Option[LogicalPlan] =
       input match {
         case left @ Join(base, Summary(a, leftPred), Inner,
-            Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
-            if left.outputSet.intersect(b.outputSet).isEmpty =>
-            val merged = pair(a, b, leftPred.toSeq ++ rightPred) { (l, r) =>
-              eq.references.exists(x => base.outputSet.contains(x) &&
-                connects(eq, x, l) && connects(cond, x, r))
-            }
-            merged.map { sums =>
-              val joined = left.copy(right = sums)
-              if (cond.isInstanceOf[EqualTo]) joined else Filter(cond, joined)
+            Some(eq @ EqualTo(_: Attribute, _: Attribute)), hint)
+            if compatibleHints(hint, outerHint) && left.outputSet.intersect(b.outputSet).isEmpty =>
+            eq.references.find(base.outputSet.contains).flatMap { x =>
+              val terms = conjuncts(cond)
+              val merged = pair(a, b, leftPred.toSeq ++ rightPred) { (l, r) =>
+                connects(eq, x, l) && terms.exists(connects(_, x, r))
+              }
+              merged.map { sums =>
+                val joined = left.copy(right = sums)
+                // Both key aliases now name the same group. Keeping the
+                // second equality would repartition on a duplicate key.
+                val residual = terms.filterNot(connects(_, x, b.output.head))
+                residual.reduceLeftOption(And).map(Filter(_, joined)).getOrElse(joined)
+              }
             }
         case _ => None
       }
@@ -1836,15 +1857,15 @@ object RapidsPipelinedExchangeUtils {
       case j @ Join(Summary(a, leftPred), Summary(b, rightPred), Inner,
           Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming =>
         pair(a, b, leftPred.toSeq ++ rightPred)((l, r) => connects(eq, l, r)).getOrElse(j)
-      case j @ Join(input, Summary(b, rightPred), Inner, Some(cond), JoinHint.NONE)
+      case j @ Join(input, Summary(b, rightPred), Inner, Some(cond), hint)
           if enabled && !j.isStreaming && cond.deterministic &&
             !SubqueryExpression.hasSubquery(cond) =>
         input match {
           // Column pruning often drops the first summary's join key. Restore
           // the original output order after evaluating all join predicates.
           case Project(cols, left: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
-            nested(left, b, rightPred, cond).map(Project(j.output, _)).getOrElse(j)
-          case _ => nested(input, b, rightPred, cond).getOrElse(j)
+            nested(left, b, rightPred, cond, hint).map(Project(j.output, _)).getOrElse(j)
+          case _ => nested(input, b, rightPred, cond, hint).getOrElse(j)
         }
     }
   }
