@@ -305,6 +305,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ON l.bucket = r.tag AND r.s > l.n ORDER BY l.id""".stripMargin, scans = 2)
       check(s"""SELECT * FROM $left LEFT ANTI JOIN $counted
         |ON l.v = t.v AND 100 DIV l.n > t.c ORDER BY l.v""".stripMargin, scans = 2)
+      // Membership predicates read the earlier null-extended measures. UNKNOWN
+      // keeps the group for an anti join and rejects it for a semi join.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT ANTI JOIN $frequent ON l.v <=> f.v AND t.c < f.n
+        |LEFT JOIN $right ON l.v <=> r.v ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT SEMI JOIN $frequent ON l.v <=> f.v AND coalesce(t.c, 0L) < f.n
+        |ORDER BY l.v""".stripMargin)
+      // A null-extended key alone cannot identify the group for null-safe equality.
+      check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
+        |LEFT ANTI JOIN $frequent ON t.v <=> f.v ORDER BY l.v""".stripMargin, scans = 2)
       // The later predicate needs the null-extended count from the earlier side.
       check(s"""SELECT * FROM $left LEFT JOIN $counted ON l.v = t.v
         |LEFT JOIN $right ON r.v = l.v AND t.c < r.s ORDER BY l.v""".stripMargin)

@@ -587,7 +587,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // GROUP BY treats nulls as equal. Ordinary equality rejects a null key
   // globally for inner joins, but only for the affected side of a left join.
   private def mergeJoined(root: Join): Option[LogicalPlan] = {
-    val membershipJoin = root.joinType == LeftSemi || root.joinType == LeftAnti
     case class RightSide(
         kind: JoinType,
         required: Set[Int],
@@ -655,18 +654,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // DISTINCT keys need only the row count to distinguish an absent group.
     val minWidth = 1
     def collect(node: LogicalPlan, budget: Int): Option[Joined] = node match {
-      // Spark may hide measures used only by HAVING on a membership input.
+      // Spark may hide measures used only by HAVING on a grouped input.
       // Keep them through the match and restore root.output after filtering.
       case Project(cols, child: Filter)
-          if membershipJoin && cols.forall(_.isInstanceOf[Attribute]) =>
+          if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
       case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
       // Join reordering can put another group of summaries on either side.
       case Join(left, right, kind, Some(condition), JoinHint.NONE)
-          if budget >= 2 * minWidth && (kind == root.joinType ||
-            (root.joinType == LeftOuter && kind == Inner) ||
-            (membershipJoin && (kind == LeftSemi || kind == LeftAnti))) =>
+          if budget >= 2 * minWidth && (kind == Inner || kind == LeftOuter ||
+            kind == LeftSemi || kind == LeftAnti) =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.branches.map(_.measures.output.size).sum)
@@ -717,6 +715,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }.toSeq
       val sides = optional.zip(rights).map { case (b, side) =>
         val measures = b.measures.aggregateExpressions
+        // Semi and anti joins filter the preserved row without adding output.
+        // Only outer joins expose null-extended values to subsequent predicates.
+        val membershipJoin = side.kind == LeftSemi || side.kind == LeftAnti
         val fresh = if (membershipJoin) measures.init else measures.init.map(_.newInstance())
         val values = b.ordinals.map(byOrdinal) ++ fresh.map(_.toAttribute)
         val bindings = (b.keys ++ b.measures.output.init).zip(values)
