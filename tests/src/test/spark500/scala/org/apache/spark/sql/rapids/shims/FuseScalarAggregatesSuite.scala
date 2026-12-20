@@ -362,6 +362,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
       check("SELECT count(*) FROM fact UNION ALL SELECT count(*) FROM other", scans = 2)
+      // The unrelated input can duplicate a group. Keep its comparisons
+      // with later measures outside the shared scan, even across projections.
+      val trailing = """SELECT o.k, a.v, b.n, c.m FROM other o
+        |JOIN (SELECT v, sum(k) s FROM fact WHERE k < 70 GROUP BY v) a
+        |  ON o.flag = a.v
+        |JOIN (SELECT v, count(*) n FROM fact WHERE k > 20 GROUP BY v) b
+        |  ON b.v <=> a.v AND o.k < b.n
+        |JOIN (SELECT v, max(k) m FROM fact WHERE k < 90 GROUP BY v) c
+        |  ON a.v = c.v AND a.s > c.m AND o.k < c.m
+        |ORDER BY o.k""".stripMargin
+      check(trailing, scans = 2)
+      check(trailing.replace("k > 20", "k > 200"), scans = 2)
+      // Without a connecting key inside the group, keep the last scan separate.
+      check(trailing.replace("a.v = c.v", "o.flag = c.v"), scans = 3)
       // Both tables have k in the same position. Share adjacent scans only
       // within each table, even when a later branch returns to the first one.
       val totals = Seq("fact", "fact", "other", "other", "fact").zipWithIndex.map {

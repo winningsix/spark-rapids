@@ -561,6 +561,49 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A left-deep inner join can hide a second family of grouped scans:
+  // ((other JOIN a) JOIN b) JOIN c. Keep comparisons with other outside
+  // the shared aggregate. Only reassociate if the remaining predicates
+  // independently establish complete grouping-key matches.
+  private def mergeTrailingSummaries(root: Join): Option[LogicalPlan] = {
+    // Null propagation can put an IS NOT NULL filter on a summary
+    // referenced by a join comparison. mergeJoined handles it as HAVING.
+    def summaryInput(plan: LogicalPlan): Boolean = plan match {
+      case _: Aggregate | Filter(_, _: Aggregate) => true
+      case _ => false
+    }
+    def search(
+        node: LogicalPlan,
+        tail: List[(Join, Expression)]): Option[LogicalPlan] = node match {
+      case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
+        search(child, tail)
+      case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE)
+          if tail.size < maxMeasures && summaryInput(right) && cond.deterministic &&
+            !cond.throwable && !SubqueryExpression.hasSubquery(cond) =>
+        search(left, (j, cond) :: tail).orElse {
+          if (tail.isEmpty) None else {
+            val (group, remaining) = tail.foldLeft((j.right, Seq(cond))) {
+              case ((plan, outer), (next, predicate)) =>
+                val (external, local) = splitConjunctivePredicates(predicate)
+                  .partition(_.references.intersect(left.outputSet).nonEmpty)
+                (next.copy(left = plan, condition = local.reduceLeftOption(And)), outer ++ external)
+            }
+            group match {
+              case joins: Join if joins.resolved =>
+                mergeJoined(joins).map { merged =>
+                  // Intermediate projections may have hidden keys or reordered columns.
+                  Project(root.output, j.copy(right = merged,
+                    condition = remaining.reduceLeftOption(And)))
+                }.filter(_.resolved)
+              case _ => None
+            }
+          }
+        }
+      case _ => None
+    }
+    search(root, Nil)
+  }
+
   private case class Summary(
       group: Aggregate,
       condition: Option[Expression],
@@ -697,7 +740,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
-      mergeJoined(j).getOrElse(j)
+      mergeJoined(j).orElse(mergeTrailingSummaries(j)).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       merge(branches(j)).getOrElse(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
