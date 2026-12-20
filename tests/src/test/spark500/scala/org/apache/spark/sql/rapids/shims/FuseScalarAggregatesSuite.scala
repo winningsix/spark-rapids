@@ -103,6 +103,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Restore branch labels at their original positions, including null
       // labels and repeated groups. The empty branch contributes no label.
       val tagged = "SELECT 'early' tag, v, 1 bucket, sum(k) s FROM fact WHERE k < 9 GROUP BY v"
+      val later = "SELECT v, 'late' tag, count(*) n FROM fact WHERE k > 95 GROUP BY v"
+      check(s"""SELECT * FROM ($tagged) l JOIN ($later) r
+        |ON l.v <=> r.v ORDER BY l.v""".stripMargin)
+      // A missing group or a failed ON comparison nulls the right label.
+      // A null-safe match on a present null key retains it.
+      check(s"""SELECT * FROM ($tagged) l LEFT JOIN ($later) r
+        |ON l.v <=> r.v AND l.s > r.n AND l.s > 7 ORDER BY l.v""".stripMargin)
+      check(s"""SELECT * FROM ($tagged) l LEFT JOIN ($later HAVING n > 1) r
+        |ON l.v = r.v ORDER BY l.v""".stripMargin)
       check(s"""$tagged UNION ALL
         |SELECT 'late', v, cast(null AS INT), sum(k) FROM fact WHERE k >= 6 GROUP BY v
         |UNION ALL $tagged UNION ALL

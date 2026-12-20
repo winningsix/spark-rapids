@@ -222,9 +222,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => false
     })
 
-  private def eligible(a: Aggregate): Boolean =
+  private def eligible(a: Aggregate, grouped: Boolean = false): Boolean =
     a.groupingExpressions.isEmpty && a.hint.isEmpty && a.aggregateExpressions.nonEmpty &&
-      a.aggregateExpressions.forall(supported)
+      a.aggregateExpressions.forall {
+        case Alias(_: Literal, _) => grouped
+        case col => supported(col)
+      }
 
   // For comparison only. Both join types expose the same probe columns.
   // The branch mask below accounts for the filter and membership test.
@@ -361,7 +364,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def merge(
       branches: Seq[LogicalPlan],
       keys: Seq[Attribute] = Nil): Option[Aggregate] = {
-    val aggs = branches.collect { case a: Aggregate if eligible(a) => a }
+    val aggs = branches.collect { case a: Aggregate if eligible(a, keys.nonEmpty) => a }
     if (aggs.length < 2 || aggs.length != branches.length) {
       None
     } else {
@@ -560,6 +563,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val inputs = projected.map(source)
       if (keys.size == a.groupingExpressions.size && keys.distinct.size == keys.size &&
           inputs.size == keys.size && inputs.toSet == keys.toSet && cols.forall {
+            // Keep constant labels alongside the measures. The group count
+            // determines presence, so an unmatched outer side also nulls its
+            // labels even when the literal itself is non-nullable.
+            case Alias(_: Literal, _) => true
             case Alias(ae: AggregateExpression, _) => !ae.isDistinct && supported(ae)
             case _ => false
           }) {
