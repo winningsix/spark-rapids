@@ -1194,6 +1194,64 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Constraint inference can copy an IN subquery to both sides of an inner
+  // equality. Retain the test on the small lookup and avoid a second semi
+  // join on the fact rows. The inner join still rejects nulls and preserves
+  // every matching lookup row, including duplicates.
+  private[sql] def pruneRedundantMembership(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{ListQuery, PredicateHelper}
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    // Even a deterministic plan can select arbitrary keys with LIMIT or FIRST.
+    def supported(node: LogicalPlan): Boolean = node match {
+      case _: LogicalRelation | _: LocalRelation => true
+      case _: Filter | _: Project | _: Join | _: Union => true
+      case a: Aggregate => a.aggregateExpressions.forall {
+        case _: Attribute => true
+        case Alias(e: AggregateExpression, _) => e.aggregateFunction.isInstanceOf[BitOrAgg]
+        case _ => false
+      }
+      case _ => false
+    }
+
+    def stable(p: LogicalPlan): Boolean = !p.isStreaming && p.deterministic &&
+      !p.exists(node => !supported(node)) && p.subqueriesAll.isEmpty
+
+    object Membership extends PredicateHelper {
+      def unapply(p: LogicalPlan): Option[(Project, Filter, Attribute, ListQuery)] = p match {
+        case pr @ Project(cols, f @ Filter(cond, _: LogicalRelation))
+            if cols.forall(_.isInstanceOf[Attribute]) =>
+          splitConjunctivePredicates(cond).partition(_.isInstanceOf[InSubquery]) match {
+            case (Seq(InSubquery(Seq(key: Attribute), q)), rest)
+                if pr.outputSet.contains(key) && isIntegralOrDateType(key.dataType) &&
+                  q.outerAttrs.isEmpty && q.joinCond.isEmpty && q.hint.isEmpty &&
+                  rest.nonEmpty && rest.forall {
+                    case IsNotNull(_: Attribute) => true
+                    case _ => false
+                  } =>
+              Some((pr, f.copy(condition = rest.reduceLeft(And)), key, q))
+            case _ => None
+          }
+        case _ => None
+      }
+    }
+
+    plan.transformUp {
+      case j @ Join(Membership(left, l, a, x), Membership(right, r, b, y), Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          if j.duplicateResolved && eq.references.contains(a) && eq.references.contains(b) &&
+            a.dataType == b.dataType && x == y && stable(x.plan) =>
+        val limit = j.conf.autoBroadcastJoinThreshold
+        if (left.stats.sizeInBytes > limit && right.stats.sizeInBytes <= limit) {
+          j.copy(left = left.copy(child = l))
+        } else if (right.stats.sizeInBytes > limit && left.stats.sizeInBytes <= limit) {
+          j.copy(right = right.copy(child = r))
+        } else {
+          j
+        }
+    }
+  }
+
   private def optimizeSmallDomainSemiJoins(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -2366,7 +2424,12 @@ object RapidsPipelinedExchangeUtils {
       }
     val semiPlan = optimizeSmallDomainSemiJoins(
       if (folded.resolved && !folded.isStreaming) {
-        combineMembershipSums(filterProbeBeforeOuterJoin(folded))
+        val combined = combineMembershipSums(filterProbeBeforeOuterJoin(folded))
+        if (combined.containsPattern(PLAN_EXPRESSION) && new RapidsConf(SQLConf.get).isSqlEnabled) {
+          pruneRedundantMembership(combined)
+        } else {
+          combined
+        }
       } else folded)
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))

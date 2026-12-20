@@ -2937,6 +2937,63 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Redundant membership tests only the smaller side of an inner equality") {
+    val dir = Files.createTempDirectory(tmpRoot, "membership")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def relation(name: String, sql: String): LogicalPlan = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).coalesce(1).write.parquet(path)
+          spark.read.parquet(path).queryExecution.analyzed
+        }
+        val fact = relation("fact", "SELECT id k, id + 1 v FROM range(1000)")
+        val dim = relation("dim", "SELECT * FROM VALUES (1L), (1L), (2L), (NULL) t(k)")
+        val keys = relation("keys", "SELECT * FROM VALUES (1L), (3L), (NULL) t(k)")
+        val query = ListQuery(keys, numCols = 1)
+        def filtered(p: LogicalPlan, q: ListQuery): Project = {
+          val k = p.output.head
+          Project(p.output, Filter(And(InSubquery(Seq(k), q), IsNotNull(k)), p))
+        }
+        val left = filtered(fact, query)
+        val right = filtered(dim, query)
+        val key = fact.output.head
+        val other = dim.output.head
+        val join = Join(left, right, Inner, Some(EqualTo(key, other)), JoinHint.NONE)
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.pruneRedundantMembership(p)
+
+        assert(left.stats.sizeInBytes > right.stats.sizeInBytes)
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", right.stats.sizeInBytes.toLong)
+        val probe = Project(fact.output, Filter(IsNotNull(key), fact))
+        val expected = join.copy(left = probe)
+        assert(rewrite(join) == expected)
+        assert(rewrite(expected) == expected)
+        assert(rewrite(join.copy(left = right, right = left)) ==
+          join.copy(left = right, right = probe))
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        Seq(join, expected).foreach { plan =>
+          val rows = org.apache.spark.sql.classic.Dataset.ofRows(session, plan).collect()
+          assert(rows.toList == List.fill(2)(Row(1L, 2L, 1L)))
+        }
+
+        val limited = query.copy(plan = LocalLimit(Literal(1), keys))
+        Seq(join.copy(joinType = LeftOuter),
+            join.copy(condition = Some(EqualNullSafe(key, other))),
+            join.copy(condition = Some(EqualTo(fact.output.last, other))),
+            join.copy(right = filtered(dim, query.copy(plan = dim))),
+            join.copy(left = filtered(fact, limited), right = filtered(dim, limited))).foreach {
+          plan => assert(rewrite(plan) == plan)
+        }
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", -1L)
+        assert(rewrite(join) == join)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Defer string lookup across a grouped join without losing duplicate matches") {
     val dir = Files.createTempDirectory(tmpRoot, "deferred-lookup")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
