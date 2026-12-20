@@ -85,6 +85,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
       check("""SELECT sum(price * price) FROM fact WHERE k < 2 UNION ALL
         |SELECT sum(price * price) FROM fact WHERE k > 90""".stripMargin)
+      val net = "SELECT v, sum(k * price - price) s FROM fact WHERE k < 8 GROUP BY v"
+      val gross = "SELECT v, max(price + v) m FROM fact WHERE k > 12 GROUP BY v"
+      check(s"""SELECT * FROM ($net) a LEFT JOIN ($gross) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      // Two fractional digits and a carry leave room for 35 integral digits.
+      def difference(precision: Int): String =
+        s"SELECT max(cast(k AS DECIMAL($precision,0)) - price) FROM fact"
+      check(s"${difference(35)} WHERE k < 8 UNION ALL ${difference(35)} WHERE k >= 8")
+      check(s"${difference(36)} WHERE k < 8 UNION ALL ${difference(36)} WHERE k >= 8",
+        scans = 2)
+      check("""SELECT max(price + (k - v)) FROM fact WHERE k < 8 UNION ALL
+        |SELECT max(price + (k - v)) FROM fact WHERE k >= 8""".stripMargin, scans = 2)
       // The product needs the sum of operand precisions plus one digit.
       def product(precision: Int): String =
         s"SELECT max(cast(k AS DECIMAL($precision,0)) * price) FROM fact"

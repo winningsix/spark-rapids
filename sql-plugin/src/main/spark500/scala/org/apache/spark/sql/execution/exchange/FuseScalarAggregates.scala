@@ -204,29 +204,34 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
-  // A shared scan can evaluate a product outside its original WHERE clause.
-  // Require an exact quantity conversion and enough room for the full product
-  // so that those extra rows cannot trigger an ANSI overflow.
-  private def exactProduct(product: Multiply): Boolean = {
-    def operand(e: Expression): Boolean = e match {
-      case _: Attribute => true
-      case c: Cast if c.child.isInstanceOf[Attribute] =>
-        c.child.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType)
-      case _ => false
-    }
-    (product.left.dataType, product.right.dataType) match {
-      case (left: DecimalType, right: DecimalType) =>
-        left.scale >= 0 && right.scale >= 0 &&
-          left.precision + right.precision + 1 <= DecimalType.MAX_PRECISION &&
-          operand(product.left) && operand(product.right)
-      case _ => false
-    }
+  // A shared scan can evaluate a measure outside its original WHERE clause.
+  // Check every intermediate result before Spark caps its precision. Otherwise
+  // an extra row could trigger an ANSI overflow even if the final value fits.
+  private def exactDecimal(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case c: Cast if c.child.isInstanceOf[Attribute] =>
+      c.child.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType)
+    case op @ (_: Add | _: Subtract | _: Multiply) =>
+      val x = op.children.head
+      val y = op.children.last
+      (x.dataType, y.dataType) match {
+        case (l: DecimalType, r: DecimalType) if l.scale >= 0 && r.scale >= 0 =>
+          val precision = op match {
+            case _: Multiply => l.precision + r.precision + 1
+            // Align the decimal points and reserve one digit for a carry.
+            case _ => math.max(l.precision - l.scale, r.precision - r.scale) +
+              math.max(l.scale, r.scale) + 1
+          }
+          precision <= DecimalType.MAX_PRECISION && exactDecimal(x) && exactDecimal(y)
+        case _ => false
+      }
+    case _ => false
   }
 
   private def supportedFunction(a: AggregateExpression): Boolean =
     a.aggregateFunction.children.forall {
       case UnscaledValue(_: Attribute) => true
-      case product: Multiply => exactProduct(product)
+      case op: BinaryArithmetic => exactDecimal(op)
       case If(cond, yes, no) => safe(cond) && simpleValue(yes) && simpleValue(no)
       case CaseWhen(branches, otherwise) =>
         branches.forall { case (cond, value) => safe(cond) && simpleValue(value) } &&
