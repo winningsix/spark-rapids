@@ -69,6 +69,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |JOIN ($conditionalMax) b ON a.v = b.v ORDER BY a.v""".stripMargin)
       check("""SELECT sum(CASE WHEN v IS NULL THEN k ELSE v END) FROM fact WHERE k < 5
         |UNION ALL SELECT sum(if(v > 1, k, NULL)) FROM fact WHERE k > 95""".stripMargin)
+      // A widened quantity and a decimal price have an exact product.
+      // Include null quantities and rows seen by only one of the summaries.
+      val revenue = "SELECT v, sum(k * price) s FROM fact WHERE k < 8 GROUP BY v"
+      val weighted = "SELECT v, max(price * v) m FROM fact WHERE k > 12 GROUP BY v"
+      check(s"""SELECT * FROM ($revenue) a LEFT JOIN ($weighted) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      check("""SELECT sum(price * price) FROM fact WHERE k < 2 UNION ALL
+        |SELECT sum(price * price) FROM fact WHERE k > 90""".stripMargin)
+      // The product needs the sum of operand precisions plus one digit.
+      def product(precision: Int): String =
+        s"SELECT max(cast(k AS DECIMAL($precision,0)) * price) FROM fact"
+      check(s"${product(30)} WHERE k < 8 UNION ALL ${product(30)} WHERE k >= 8")
+      check(s"${product(31)} WHERE k < 8 UNION ALL ${product(31)} WHERE k >= 8", scans = 2)
+      // A narrowing cast could overflow on rows admitted by the other branch.
+      check("""SELECT sum(cast(k AS DECIMAL(1,0)) * price) FROM fact WHERE k < 8 UNION ALL
+        |SELECT sum(cast(k AS DECIMAL(2,0)) * price) FROM fact WHERE k >= 8""".stripMargin,
+        scans = 2)
+      check("""SELECT sum(k * v) FROM fact WHERE k < 8 UNION ALL
+        |SELECT sum(k * v) FROM fact WHERE k >= 8""".stripMargin, scans = 2)
       // Division is safe only in the original branch, which excludes zero.
       val guarded = "SELECT sum(if(v IS NULL, 100 DIV k, v)) FROM fact WHERE k > 0"
       val zero = "SELECT sum(k) FROM fact WHERE k = 0"

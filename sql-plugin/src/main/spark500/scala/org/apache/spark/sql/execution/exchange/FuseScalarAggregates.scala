@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, IntegralType, LongType, StringType}
+import org.apache.spark.sql.types.{BooleanType, DecimalType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -204,9 +204,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
+  // A shared scan can evaluate a product outside its original WHERE clause.
+  // Require an exact quantity conversion and enough room for the full product
+  // so that those extra rows cannot trigger an ANSI overflow.
+  private def exactProduct(product: Multiply): Boolean = {
+    def operand(e: Expression): Boolean = e match {
+      case _: Attribute => true
+      case c: Cast if c.child.isInstanceOf[Attribute] =>
+        c.child.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType)
+      case _ => false
+    }
+    (product.left.dataType, product.right.dataType) match {
+      case (left: DecimalType, right: DecimalType) =>
+        left.scale >= 0 && right.scale >= 0 &&
+          left.precision + right.precision + 1 <= DecimalType.MAX_PRECISION &&
+          operand(product.left) && operand(product.right)
+      case _ => false
+    }
+  }
+
   private def supportedFunction(a: AggregateExpression): Boolean =
     a.aggregateFunction.children.forall {
       case UnscaledValue(_: Attribute) => true
+      case product: Multiply => exactProduct(product)
       case If(cond, yes, no) => safe(cond) && simpleValue(yes) && simpleValue(no)
       case CaseWhen(branches, otherwise) =>
         branches.forall { case (cond, value) => safe(cond) && simpleValue(value) } &&
