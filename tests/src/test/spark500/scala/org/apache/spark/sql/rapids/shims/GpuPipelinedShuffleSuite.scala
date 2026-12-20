@@ -2252,6 +2252,50 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped summary uses the detail membership only on a shared grouping key") {
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-summary")
+    val conf = baseGpuConf("local[2]").set("spark.sql.autoBroadcastJoinThreshold", "4k")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).coalesce(1).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("facts", "SELECT id % 5 k, id v, id % 7 amt, id unused FROM range(20000)")
+        input("dim", "SELECT * FROM VALUES (1L,1), (1L,1), (2L,0), (NULL,1) d(x,flag)")
+        val query = """SELECT a.k, count(*) FROM
+          |(SELECT k, v, sum(amt) qty FROM facts LEFT SEMI JOIN
+          | (SELECT x FROM dim WHERE flag = 1) d ON k = x GROUP BY k, v) a
+          |JOIN (SELECT sk, avg(total) threshold FROM
+          | (SELECT k sk, sum(amt) total FROM facts GROUP BY k, v) t GROUP BY sk) b
+          |ON a.k = b.sk AND a.qty > b.threshold GROUP BY a.k""".stripMargin
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.restrictGroupedSummary(p)
+        val original = spark.sql(query).queryExecution.optimizedPlan
+        val updated = rewrite(original)
+        assert(updated.resolved)
+        assertResult(original.output)(updated.output)
+        assertResult(2)(updated.collect { case j: Join if j.joinType == LeftSemi => j }.size)
+        assertResult(updated)(rewrite(updated))
+        Seq(query.replace("a.k = b.sk", "a.k <=> b.sk"),
+          query.replace("ON k = x", "ON v = x"),
+          query.replace("JOIN (SELECT sk", "LEFT JOIN (SELECT sk"),
+          query.replace("flag = 1", "flag = 1 LIMIT 1")).foreach { sql =>
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assertResult(plan)(rewrite(plan))
+        }
+        val expected = spark.sql(query).collect().toList
+        assert(expected.size == 1 && expected.head.getLong(0) == 1L)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        assertResult(expected)(spark.sql(query).collect().toList)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Unmatched rows use an anti join only for a required right equality key") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.plans.LeftAnti

@@ -1939,6 +1939,80 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // If the detail groups already pass a membership test, a summary joined on
+  // that same key need only aggregate those groups. Keep the original test:
+  // the new semi join prunes whole groups without multiplying duplicate keys.
+  private[sql] def restrictGroupedSummary(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.PredicateHelper
+
+    def groupedKey(agg: Aggregate, output: Attribute): Option[Attribute] =
+      agg.aggregateExpressions.find(_.exprId == output.exprId).collect {
+        case key: Attribute => key
+        case Alias(key: Attribute, _) => key
+      }.filter(key => agg.groupingExpressions.exists(_.semanticEquals(key)))
+
+    def groups(p: LogicalPlan): Option[Aggregate] = p match {
+      case a: Aggregate => Some(a)
+      case Filter(_, a: Aggregate) => Some(a)
+      case _ => None
+    }
+
+    object Keys extends PredicateHelper {
+      def lookup(j: Join): Option[Attribute] = j.right match {
+        case Project(Seq(key: Attribute), Filter(pred, relation: LogicalRelation))
+            if relation.relation.isInstanceOf[HadoopFsRelation] &&
+              relation.relation.asInstanceOf[HadoopFsRelation]
+                .fileFormat.isInstanceOf[ParquetFileFormat] &&
+              j.right.stats.sizeInBytes <= j.conf.autoBroadcastJoinThreshold =>
+          val terms = splitConjunctivePredicates(pred)
+          // Duplicating an arbitrary lookup (e.g. LIMIT) could pick different keys.
+          val tests = terms.filterNot(_.isInstanceOf[IsNotNull])
+          Option.when(tests.nonEmpty && tests.forall {
+            case EqualTo(_: Attribute, _: Literal) => true
+            case _ => false
+          } && j.right.deterministic && j.right.subqueriesAll.isEmpty)(key)
+        case _ => None
+      }
+
+      def restrict(j: Join, cond: Expression): Option[Join] = for {
+        detail <- groups(j.left)
+        summary <- groups(j.right)
+        nested <- Some(summary.child).collect { case a: Aggregate => a }
+        if nested.groupingExpressions.size > summary.groupingExpressions.size
+        semi <- Some(detail.child).collect {
+          case s @ Join(_, _, LeftSemi, Some(EqualTo(_: Attribute, _: Attribute)), _) => s
+        }
+        dimKey <- lookup(semi)
+        eq <- splitConjunctivePredicates(cond).collectFirst {
+          case e @ EqualTo(_: Attribute, _: Attribute) => e
+        }
+        l <- eq.references.find(detail.outputSet.contains)
+        r <- eq.references.find(summary.outputSet.contains)
+        if isIntegralOrDateType(l.dataType) && l.dataType == r.dataType
+        probe <- groupedKey(detail, l)
+        if semi.condition.exists(e => e.references.contains(probe) &&
+          e.references.contains(dimKey))
+        outer <- groupedKey(summary, r)
+        key <- groupedKey(nested, outer)
+        input = nested.child
+        if input.isInstanceOf[Project] && input.outputSet.intersect(semi.right.outputSet).isEmpty
+        if input.stats.sizeInBytes > j.conf.autoBroadcastJoinThreshold && j.right.deterministic
+      } yield {
+        val pruned = Join(input, semi.right, LeftSemi, Some(EqualTo(key, dimKey)), JoinHint.NONE)
+        val updated = summary.copy(child = nested.copy(child = pruned))
+        j.copy(right = j.right match {
+          case f: Filter => f.copy(child = updated)
+          case _ => updated
+        })
+      }
+    }
+
+    plan.transformUp {
+      case j @ Join(_, _, Inner, Some(cond), JoinHint.NONE) if j.duplicateResolved =>
+        Keys.restrict(j, cond).getOrElse(j)
+    }
+  }
+
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.IsNull
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
@@ -2450,7 +2524,8 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val shared = mergeDisjointScans(pruneImpliedLookupBounds(constrained))
+        val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(constrained))
+        val shared = mergeDisjointScans(restricted)
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
         val merged = pruneAggregateKeys(groupUnionSums(fused))
