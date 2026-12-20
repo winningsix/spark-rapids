@@ -3619,9 +3619,52 @@ object RapidsPipelinedExchangeUtils {
       case _ => branch
     }
 
+    // AQE may have already filtered the lookup by the very same broadcast
+    // as a semi join on the probe. Every inner match then implies membership.
+    // Check exchange identity, not plan equivalence or approximate key bounds.
+    def sharedMembership(join: BroadcastHashJoinExec, probe: BroadcastHashJoinExec): Boolean = {
+      import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
+
+      def broadcast(p: SparkPlan): Option[GpuBroadcastExchangeExec] =
+        unwrapMaterializedBroadcastStage(p).flatMap(completedBroadcast)
+
+      (join.leftKeys, join.rightKeys, probe.leftKeys, probe.rightKeys) match {
+        case (Seq(a: Attribute), Seq(b: Attribute), Seq(k: Attribute), Seq(v: Attribute))
+            if a.semanticEquals(k) && isIntegralOrDateType(a.dataType) &&
+              probe.right.output.size == 1 && v.semanticEquals(probe.right.output.head) =>
+          // ReusedExchange can remap expression IDs. Follow the output ordinal
+          // into the original lookup and require a direct, single-column key.
+          val ordinal = join.right.output.indexWhere(_.semanticEquals(b))
+          broadcast(join.right).exists { lookup =>
+            lookup.child match {
+              case semi: GpuBroadcastHashJoinExecBase if semi.joinType == LeftSemi &&
+                  semi.condition.isEmpty && semi.leftKeys.size == 1 &&
+                  semi.output.lift(ordinal).exists(semi.leftKeys.head.semanticEquals) &&
+                  semi.right.output.size == 1 && semi.rightKeys.size == 1 &&
+                  semi.rightKeys.head.semanticEquals(semi.right.output.head) =>
+                broadcast(probe.right).exists { keys =>
+                  broadcast(semi.right).exists(_ eq keys)
+                }
+              case _ => false
+            }
+          }
+        case _ => false
+      }
+    }
+
     // Repeating an identical probe row cannot change a group's bitwise OR.
     // Only compact locally: the outer aggregate still combines partitions.
     plan.transformUp {
+      case j: BroadcastHashJoinExec if j.joinType == Inner && j.buildSide == BuildRight &&
+          j.condition.isEmpty && !j.isSkewJoin =>
+        j.left match {
+          case probe: BroadcastHashJoinExec if probe.joinType == LeftSemi &&
+              probe.buildSide == BuildRight && probe.condition.isEmpty && !probe.isSkewJoin &&
+              sharedMembership(j, probe) =>
+            j.copy(left = probe.left)
+          case _ => j
+        }
+
       case a: HashAggregateExec if !a.isStreaming && a.child.isInstanceOf[UnionExec] &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
           a.aggregateExpressions.size == 1 && a.aggregateExpressions.forall { e =>

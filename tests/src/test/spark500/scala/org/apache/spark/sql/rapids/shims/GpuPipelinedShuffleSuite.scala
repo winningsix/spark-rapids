@@ -2937,6 +2937,47 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Shared broadcast membership filters the lookup once under AQE") {
+    val dir = Files.createTempDirectory(tmpRoot, "shared-membership")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "1m")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).coalesce(1).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("facts", "SELECT * FROM VALUES (1,5), (1,0), (2,4), (3,7), (NULL,9) t(k,v)")
+        input("dim", "SELECT * FROM VALUES (1), (1), (2), (3), (NULL) t(d)")
+        // Sparse keys prevent replacement of the semi joins by exact scan bounds.
+        input("keys", "SELECT cast(id as int) x FROM range(1, 150, 2) UNION ALL " +
+          "SELECT NULL UNION ALL SELECT 1")
+        input("other", "SELECT cast(id as int) x FROM range(1, 150, 2) UNION ALL SELECT 2")
+        Seq("keys", "other").foreach { list =>
+          val sql = s"""SELECT /*+ BROADCAST(b) */ a.k, a.v, b.d
+            |FROM (SELECT * FROM facts LEFT SEMI JOIN keys ON k = x WHERE v > 0) a
+            |JOIN (SELECT * FROM dim LEFT SEMI JOIN $list ON d = x) b ON a.k = b.d
+            |""".stripMargin
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+          assert(expected == List(Row(1, 5, 1), Row(1, 5, 1), Row(3, 7, 3)))
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val df = spark.sql(sql)
+          assert(df.collect().toList.sortBy(_.toString) == expected)
+          val plan = df.queryExecution.executedPlan
+          val probes = collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftSemi => j
+          }
+          assert(probes.size == (if (list == "keys") 1 else 2), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Redundant membership tests only the smaller side of an inner equality") {
     val dir = Files.createTempDirectory(tmpRoot, "membership")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
