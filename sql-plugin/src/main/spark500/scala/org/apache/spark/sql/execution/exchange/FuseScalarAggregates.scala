@@ -1112,7 +1112,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def mergeUnion(union: Union): Option[LogicalPlan] = {
     // A grand total emits one row even on empty input. Never batch it with
     // grouped summaries, or let an unrelated child prevent sharing on either side.
-    val summaries = union.children.map(summary)
+    val original = union.children.map(summary)
+    // UNION ALL has no ordering guarantee. When every child is a grouped
+    // summary, bring matching inputs together before applying the buffer cap.
+    // Keep buckets in first-seen order so the first child still supplies the
+    // union output IDs. Leave mixed and global runs in their original order.
+    val order = if (original.size > 2 && original.forall(_.exists(_.branch.keys.nonEmpty))) {
+      val grouped = original.flatten
+      grouped.indices.groupBy { i =>
+        val s = grouped(i)
+        (s.source.canonicalized, s.branch.ordinals, s.labels.keySet)
+      }.values.toSeq.sortBy(_.head).flatten
+    } else original.indices
+    val summaries = order.map(original)
     var measures = 0
     var start = 0
     val starts = summaries.indices.filter { i =>
@@ -1133,7 +1145,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       i == start
     }
     val children = starts.zip(starts.tail :+ summaries.size).flatMap { case (from, until) =>
-      val run = union.children.slice(from, until)
+      val run = order.slice(from, until).map(union.children)
       if (run.size == 1) run
       else mergeSummaries(union.copy(children = run), summaries.slice(from, until).flatten)
         .map(Seq(_)).getOrElse(run)

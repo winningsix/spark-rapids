@@ -278,8 +278,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY n""".stripMargin)
       check("""SELECT v, count(*) FROM fact GROUP BY v UNION ALL
         |SELECT k, count(*) FROM fact GROUP BY k ORDER BY 1, 2""".stripMargin, scans = 2)
-      // Two runs share scans independently. Keep a trailing singleton and
-      // duplicate branches, including their null groups and HAVING filters.
+      // Interleaved grouping keys share scans independently. Keep duplicate
+      // branches, including their null groups and HAVING filters.
       val byKey = "SELECT k, count(v) n FROM fact WHERE k < 10 GROUP BY k"
       val byValue = "SELECT v, count(*) n FROM fact GROUP BY v HAVING n > 1"
       // Three measures including presence fit ten branches per aggregate.
@@ -289,7 +289,9 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(wideGroups.mkString(" UNION ALL ") + " ORDER BY 1, 2", scans = 4)
       check(s"""$byValue UNION ALL $byValue UNION ALL $byKey UNION ALL
         |SELECT k, count(*) FROM fact WHERE k > 6 GROUP BY k UNION ALL $byValue
-        |ORDER BY 1, 2""".stripMargin, scans = 3)
+        |ORDER BY 1, 2""".stripMargin, scans = 2)
+      check(Seq.fill(17)(Seq(byValue, byKey)).flatten.mkString(" UNION ALL ") +
+        " ORDER BY 1, 2", scans = 4)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
         |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
       // Totals survive empty input. An unsupported branch between runs
@@ -568,14 +570,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(trailing.replace("k > 20", "k > 200"), scans = 2)
       // Without a connecting key inside the group, keep the last scan separate.
       check(trailing.replace("a.v = c.v", "o.flag = c.v"), scans = 3)
-      // Both tables have k in the same position. Share adjacent scans only
-      // within each table, even when a later branch returns to the first one.
+      // Both tables have k in the same position. Grouped branches can return
+      // to an earlier table, while global summaries share only adjacent scans.
       val totals = Seq("fact", "fact", "other", "other", "fact").zipWithIndex.map {
         case (table, i) => s"SELECT $i tag, count(*) n FROM $table WHERE k > $i"
       }
       check(totals.mkString(" UNION ALL "), scans = 3)
       check(totals.map(_ + " GROUP BY k").mkString(" UNION ALL ") + " ORDER BY tag",
-        scans = 3)
+        scans = 2)
       // The first branch has no residual predicate after factoring out a shared filter.
       check("""SELECT (SELECT count(*) FROM fact WHERE v > 0) n,
         |(SELECT sum(k) FROM fact WHERE v > 0 AND k < 10) s""".stripMargin)
