@@ -815,17 +815,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       withCustomSession(conf) { spark =>
         def input(name: String, rows: String): Unit = {
           val path = dir.resolve(name).toString
-          spark.sql(s"SELECT k, cast(v AS DECIMAL(7,2)) v FROM VALUES $rows AS t(k,v)")
+          spark.sql(s"SELECT k, g, cast(v AS DECIMAL(7,2)) v FROM VALUES $rows AS t(k,g,v)")
             .repartition(3).write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView(name)
         }
-        input("first_branch", "(1,1.0),(1,1.0),(2,NULL),(NULL,5.0)")
-        input("second_branch", "(1,2.0),(2,NULL),(NULL,-1.0),(3,6.0)")
+        input("first_branch", "(1,0,1.0),(1,0,1.0),(2,NULL,NULL),(NULL,1,5.0)")
+        input("second_branch", "(1,1,2.0),(2,NULL,NULL),(NULL,1,-1.0),(3,1,6.0)")
         def query(sum: String): DataFrame = spark.sql(
           s"""SELECT k, sum(total), count(*), count(total) FROM (
              |SELECT k, sum(v) total FROM first_branch GROUP BY k UNION ALL
              |SELECT k, $sum total FROM second_branch GROUP BY k)
              |GROUP BY k ORDER BY k LIMIT 10""".stripMargin)
+        def composite(count: String, groups: String = "k, g"): DataFrame = spark.sql(
+          s"""SELECT id, bucket, sum(total), sum(n), count(*) FROM (
+             |SELECT k AS id, g AS bucket, sum(v) total, count(*) n
+             |FROM first_branch GROUP BY k, g UNION ALL
+             |SELECT k AS other, g AS label, sum(v) total, $count n
+             |FROM second_branch GROUP BY $groups)
+             |GROUP BY id, bucket ORDER BY id, bucket LIMIT 10""".stripMargin)
+        val pairs = composite("count(*)").collect().toList
+        assert(pairs.map(_.getLong(3)) == List(2L, 2L, 1L, 2L, 1L))
         val expected = query("sum(v)").collect().toList
         assert(expected.map(_.getLong(2)) == List(2L, 2L, 2L, 1L))
         spark.conf.set("spark.rapids.sql.enabled", "true")
@@ -844,6 +853,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(aliased.collect().toList == expected)
         val streams = collectPipelinedExchanges(aliased.queryExecution.executedPlan)
         assert(streams.size == 1 && streams.head.output.exists(_.name == "_source_group"))
+        val grouped = composite("count(*)")
+        assert(grouped.collect().toList == pairs)
+        val groupedPlan = grouped.queryExecution.executedPlan
+        val shuffles = collectPipelinedExchanges(groupedPlan)
+        assert(shuffles.size == 1, groupedPlan)
+        assert(shuffles.head.output.exists(_.name == "_source_group"), groupedPlan)
+        assert(!composite("count(v)").queryExecution.optimizedPlan.toString
+          .contains("_source_group"))
+        assert(!composite("count(*)", "g, k").queryExecution.optimizedPlan.toString
+          .contains("_source_group"))
         Seq("sum(distinct v)", "max(v)", "sum(-v)").foreach { other =>
           assert(!query(other).queryExecution.optimizedPlan.toString.contains("_source_group"))
         }

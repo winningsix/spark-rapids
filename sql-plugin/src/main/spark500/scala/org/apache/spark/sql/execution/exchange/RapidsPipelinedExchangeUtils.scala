@@ -1968,56 +1968,72 @@ object RapidsPipelinedExchangeUtils {
   // per-branch decimal overflow and null semantics of the original two sums.
   private def groupUnionSums(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.EvalMode
-    import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
     import org.apache.spark.sql.catalyst.plans.logical.{GlobalLimit, LocalLimit, Sort}
     import org.apache.spark.sql.types.DecimalType
 
     lazy val conf = new RapidsConf(SQLConf.get)
-    case class Branch(agg: Aggregate, group: Attribute, value: Attribute)
+    case class Branch(agg: Aggregate, keys: Seq[Attribute], value: Attribute)
     def projectsKey(out: Expression, key: Attribute): Boolean = out match {
       case Alias(a: Attribute, _) => key.semanticEquals(a)
       case a: Attribute => key.semanticEquals(a)
       case _ => false
     }
-    def branch(p: LogicalPlan): Option[Branch] = p match {
-      case a @ Aggregate(Seq(k: Attribute), Seq(out,
-          Alias(AggregateExpression(s @ Sum(v: Attribute, _), Complete, false, None, _), _)),
-          _, None) if projectsKey(out, k) && !k.semanticEquals(v) &&
-            v.dataType.isInstanceOf[DecimalType] &&
-            s.evalContext.evalMode == EvalMode.LEGACY =>
-        Some(Branch(a, k, v))
+    // COUNT(*) needs no input column. Do not substitute it for a nullable measure count.
+    def rowCount(expr: Expression): Boolean = expr match {
+      case Alias(AggregateExpression(Count(Seq(Literal(1, IntegerType))),
+          Complete, false, None, _), _) => true
+      case _ => false
+    }
+    def branch(p: LogicalPlan, width: Int): Option[Branch] = p match {
+      case a @ Aggregate(groups, outputs, _, None) if groups.size == width =>
+        val keys = groups.collect { case k: Attribute => k }
+        val (projected, measures) = outputs.splitAt(width)
+        measures.headOption match {
+          case Some(Alias(AggregateExpression(s @ Sum(v: Attribute, _),
+              Complete, false, None, _), _)) if keys.size == width &&
+              projected.zip(keys).forall { case (out, k) => projectsKey(out, k) } &&
+              !keys.exists(_.semanticEquals(v)) && v.dataType.isInstanceOf[DecimalType] &&
+              s.evalContext.evalMode == EvalMode.LEGACY &&
+              measures.size <= 2 && measures.tail.forall(rowCount) =>
+            Some(Branch(a, keys, v))
+          case _ => None
+        }
       case _ => None
     }
 
     // Only the terminal top-k path can align the two reader stages below.
     plan match {
       case limit @ GlobalLimit(Literal(n: Int, _), local @ LocalLimit(_, sort @ Sort(_, true,
-          outer @ Aggregate(Seq(key: Attribute), _, u: Union, None), _)))
+          outer @ Aggregate(keys, _, u: Union, None), _)))
           if n > 0 && n < SQLConf.get.topKSortFallbackThreshold &&
             u.children.size >= 2 && !u.byName && !u.allowMissingCol && u.deterministic &&
-            u.output.size == 2 && key.semanticEquals(u.output.head) &&
+            keys.nonEmpty && keys.size < u.output.size &&
+            keys.zip(u.output).forall { case (k, out) => k.semanticEquals(out) } &&
             plan.subqueriesAll.isEmpty &&
             SQLConf.get.adaptiveExecutionEnabled && conf.isSqlEnabled &&
             SQLConf.get.coalesceShufflePartitionsEnabled &&
             SQLConf.get.pipelinedShuffleFullPlanAQEEnabled &&
             !SQLConf.get.getConf(SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION) &&
             PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf) =>
-        val inputs = u.children.flatMap(branch)
+        val width = keys.size
+        val inputs = u.children.flatMap(branch(_, width))
         inputs.headOption match {
-          case Some(Branch(first, k, v)) if inputs.size == u.children.size &&
+          case Some(Branch(first, groups, v)) if inputs.size == u.children.size &&
               inputs.forall { b =>
-                b.group.dataType == k.dataType && b.group.nullable == k.nullable &&
-                  b.value.dataType == v.dataType && b.value.nullable == v.nullable &&
-                  b.agg.output.last.dataType == first.output.last.dataType
+                b.keys.zip(groups).forall { case (a, k) =>
+                  a.dataType == k.dataType && a.nullable == k.nullable
+                } && b.value.dataType == v.dataType && b.value.nullable == v.nullable
               } =>
             val tagged = Union(inputs.zipWithIndex.map { case (b, i) =>
-              val key = b.agg.aggregateExpressions.head
-              Project(Seq(key, b.value, Alias(Literal(i), "_source_group")()), b.agg.child)
+              val projected = b.agg.aggregateExpressions.take(width)
+              Project(projected ++ Seq(b.value, Alias(Literal(i), "_source_group")()), b.agg.child)
             })
-            // Bind both aggregates to the projected key, including its original alias ID.
+            // Bind both aggregates to the projected keys, including their original alias IDs.
+            val projected = tagged.output.take(width)
             val grouped = first.copy(
-              groupingExpressions = Seq(tagged.output.head, tagged.output.last),
-              aggregateExpressions = Seq(tagged.output.head, first.aggregateExpressions.last),
+              groupingExpressions = projected :+ tagged.output.last,
+              aggregateExpressions = projected ++ first.aggregateExpressions.drop(width),
               child = tagged)
             limit.copy(child = local.copy(child = sort.copy(child = outer.copy(child = grouped))))
           case _ => plan
@@ -4101,10 +4117,14 @@ object RapidsPipelinedExchangeUtils {
             val shared = p.child match {
               case inner: HashAggregateExec if !inner.isStreaming &&
                   inner.aggregateExpressions.forall(_.mode == Final) &&
-                  inner.groupingExpressions.size == 2 && h.expressions.size == 1 &&
-                  h.expressions.head.isInstanceOf[Attribute] &&
-                  inner.groupingExpressions.head.semanticEquals(h.expressions.head) &&
-                  inner.resultExpressions.headOption.exists(_.semanticEquals(h.expressions.head)) =>
+                  h.expressions.nonEmpty &&
+                  inner.groupingExpressions.size == h.expressions.size + 1 &&
+                  inner.resultExpressions.size >= h.expressions.size &&
+                  h.expressions.zipWithIndex.forall { case (key, i) =>
+                    key.isInstanceOf[Attribute] &&
+                      inner.groupingExpressions(i).semanticEquals(key) &&
+                      inner.resultExpressions(i).semanticEquals(key)
+                  } =>
                 inner.child match {
                   case lower @ ShuffleExchangeExec(g: HashPartitioning, pre: HashAggregateExec,
                       ENSURE_REQUIREMENTS, None, true)
@@ -4116,7 +4136,7 @@ object RapidsPipelinedExchangeUtils {
                         h.satisfies(inner.requiredChildDistribution.head) =>
                     // The union can change qualifiers on the same key. Bind
                     // the partition expression against the lower input.
-                    val target = HashPartitioning(g.expressions.take(1), width)
+                    val target = HashPartitioning(g.expressions.take(h.expressions.size), width)
                     val aligned = lower.copy(outputPartitioning = target)
                     aligned.copyTagsFrom(lower)
                     aligned.copyPipelinedTransportStateFrom(lower)
