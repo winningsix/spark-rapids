@@ -106,6 +106,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |FROM fact WHERE k >= 9 GROUP BY v""".stripMargin
       check(s"""SELECT * FROM ($discounted) a LEFT JOIN ($fallback) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      // The two filters are disjoint. Combining them would turn every result
+      // into null, even in groups that have qualifying rows on both sides.
+      val spread = """SELECT v, sum(price) FILTER (WHERE k < 10) -
+        |sum(price) FILTER (WHERE k >= 10) s FROM fact WHERE k < 30 GROUP BY v""".stripMargin
+      val bounds = """SELECT v, max(price) + min(price) s FROM fact
+        |WHERE k > 96 GROUP BY v HAVING count(*) > 0""".stripMargin
+      check(s"""SELECT * FROM ($spread) a LEFT JOIN ($bounds) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      check(s"$spread UNION ALL $spread ORDER BY v, s")
+      // Two aggregates plus the group count fit ten branches per scan.
+      check(Seq.fill(11)(spread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
+      // A hidden HAVING count adds a projection above each union child.
+      val hiddenCount = bounds.replace(" + ", " * ")
+      check(s"$hiddenCount UNION ALL $hiddenCount ORDER BY v, s", scans = 2)
+      val productBounds = "SELECT v, max(price) * min(price) s FROM fact GROUP BY v"
+      check(s"$productBounds UNION ALL $productBounds ORDER BY v, s")
+      val tooWide = productBounds.replace("price", "cast(price AS DECIMAL(19,2))")
+      check(s"$tooWide UNION ALL $tooWide ORDER BY v, s", scans = 2)
+      val ratio = "SELECT v, max(price) / min(price) s FROM fact WHERE k > 0 GROUP BY v"
+      check(s"$ratio UNION ALL $ratio ORDER BY v, s", scans = 2)
+      val uniqueSum = spread.replace("sum(price)", "sum(DISTINCT price)")
+      check(s"$uniqueSum UNION ALL $spread ORDER BY v, s", scans = 2)
       // A default that fits on this branch can overflow on the other scan's rows.
       check("""SELECT max(price - coalesce(price * v,
         |cast(k AS DECIMAL(1,0)))) FROM fact WHERE k < 5 UNION ALL
@@ -756,6 +778,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val excludedSegment = filteredTotals.replaceFirst("SEMI", "ANTI")
       check(s"""SELECT * FROM ($excludedSegment) a LEFT JOIN ($commonTotals) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      // A measure filter reads the enclosing inner join. Share the probe only
+      // when that join still matches after removing the optional membership test.
+      val joined = """SELECT f.v, sum(f.price) FILTER (WHERE o.flag > 0) -
+        |sum(f.price) FILTER (WHERE f.k < 8) s FROM fact f
+        |JOIN other o ON f.v = o.k GROUP BY f.v""".stripMargin
+      val subset = joined.replace("JOIN other", "LEFT ANTI JOIN pairs p ON f.k = p.x JOIN other")
+      check(s"""SELECT * FROM ($joined) a LEFT JOIN ($subset) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      val fromRight = joined.replace("fact f\nJOIN other o", "other o JOIN fact f")
+      val rightSubset = fromRight.replace("fact f",
+        "(SELECT * FROM fact t LEFT SEMI JOIN pairs p ON t.k = p.x) f")
+      check(s"""SELECT * FROM ($rightSubset) a LEFT JOIN ($fromRight) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 3)
+      val changedKey = subset.replace("f.v = o.k", "f.k = o.k")
+      check(s"""SELECT * FROM ($joined) a LEFT JOIN ($changedKey) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin, scans = 5)
       val otherKey = commonTotals.replace("o.flag", "o.k")
       check(s"""SELECT * FROM ($otherKey) a LEFT JOIN ($filteredTotals) b
         |ON a.v = b.v ORDER BY a.v""".stripMargin, scans = 5)
