@@ -663,6 +663,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => Seq(plan)
   }
 
+  // A report can alternate totals from several inputs. Only regroup global
+  // aggregates, which produce exactly one row even on empty input. Keep the
+  // original output order when bringing nonadjacent columns together.
+  private def mergeTotals(root: Join): LogicalPlan = {
+    val parts = branches(root)
+    merge(parts).getOrElse {
+      val sources = parts.flatMap {
+        case a: Aggregate if eligible(a) => input(a.child).map(i => summarySource(i.base))
+        case _ => None
+      }
+      if (parts.size < 3 || sources.size != parts.size) {
+        root
+      } else {
+        val groups = parts.indices.groupBy(i => sources(i).canonicalized)
+        val totals = groups.values.toSeq.sortBy(_.head).flatMap { indices =>
+          val group = indices.map(parts)
+          if (group.size == 1 || groups.size == 1) group
+          else merge(group).map(Seq(_)).getOrElse(group)
+        }
+        if (totals.size == parts.size) root else {
+          val joined = totals.reduceLeft((l, r) => Join(l, r, Cross, None, JoinHint.NONE))
+          Project(root.output, joined)
+        }
+      }
+    }
+  }
+
   // A filtered global aggregate already ignores every row outside the union of
   // its masks. For a single numeric column, keep the union in Parquet dataFilters
   // but avoid a redundant GPU filter and gather before computing the masks.
@@ -1263,7 +1290,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if j.resolved && !j.isStreaming =>
       mergeJoined(j).orElse(mergeTrailingSummaries(j)).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
-      merge(branches(j)).getOrElse(j)
+      mergeTotals(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
         cols.forall(_.deterministic) =>
       val subs = cols.flatMap(_.collect {

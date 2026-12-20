@@ -631,6 +631,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       spark.range(10).selectExpr("id k", "id % 2 flag").write.parquet(other)
       spark.read.parquet(other).createOrReplaceTempView("other")
       check("SELECT count(*) FROM fact UNION ALL SELECT count(*) FROM other", scans = 2)
+      // SELECT * checks that both sets of interleaved totals stay in order.
+      // A missing input row gives a null sum and a zero count.
+      val interleaved = """SELECT * FROM (SELECT sum(v) s, count(*) n FROM fact WHERE k > 200)
+        |CROSS JOIN (SELECT max(k) m FROM other WHERE flag = 1)
+        |CROSS JOIN (SELECT count(DISTINCT v) c FROM fact WHERE k < 10)
+        |CROSS JOIN (SELECT sum(k) t FROM other WHERE flag = 0)""".stripMargin
+      check(interleaved, scans = 2)
+      check(interleaved.replace("max(k) m", "max(k) m, min(flag) f"), scans = 2)
+      // A grouped relation can multiply rows. Leave the join tree intact.
+      check("""SELECT * FROM (SELECT sum(k) s FROM fact)
+        |CROSS JOIN (SELECT flag, max(k) m FROM other GROUP BY flag)
+        |CROSS JOIN (SELECT min(k) t FROM fact) ORDER BY flag""".stripMargin, scans = 3)
       // The unrelated input can duplicate a group. Keep its comparisons
       // with later measures outside the shared scan, even across projections.
       val trailing = """SELECT o.k, a.v, b.n, c.m FROM other o
