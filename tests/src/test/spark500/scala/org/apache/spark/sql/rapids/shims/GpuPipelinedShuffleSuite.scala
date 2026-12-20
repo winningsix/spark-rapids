@@ -500,14 +500,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           |(1,1), (1,1), (2,2), (3,1), (3,2), (3,2), (NULL,1), (NULL,2)
           |AS t(d,side)""".stripMargin)
         def query(rhs: String = "v", left: String = "HAVING sum(v) IS NOT NULL",
-            right: String = ""): DataFrame = spark.sql(
+            right: String = "", on: String = "l.lk = r.rk"): DataFrame = spark.sql(
           s"""SELECT l.lk, l.lv, r.rk, r.rv FROM
              |(SELECT k AS lk, sum(v) AS lv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 1) x ON facts.d = x.d
              | GROUP BY k $left) l
              |JOIN (SELECT k AS rk, sum($rhs) AS rv FROM facts
              | LEFT SEMI JOIN (SELECT d FROM keys WHERE side = 2) y ON facts.d = y.d
-             | GROUP BY k $right) r ON l.lk = r.rk""".stripMargin)
+             | GROUP BY k $right) r ON $on""".stripMargin)
         def nested(on: String, columns: String = "f.k, f.d, l.lk, l.lv, r.rk, r.rv",
             hint: String = ""): DataFrame =
           spark.sql(s"""SELECT $hint $columns FROM facts f
@@ -522,6 +522,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val pruned = "r.rv, f.k, l.lv, f.d"
         val projected = conditions.map(on => nested(on, pruned).collect().toList)
         assert(reference.head.size == 7 && reference.last.size == 6)
+        val comparisons = Seq(
+          "r.rk = l.lk AND (l.lv > r.rv OR r.rv IS NULL)",
+          "l.lv >= r.rv AND l.lk = r.rk AND l.lv < r.rv + 2")
+        val compared = comparisons.map { on =>
+          query(on = on).collect().sortBy(_.getLong(0)).toList
+        }
+        assert(compared.map(_.map(_.getLong(0))) == Seq(Seq(1L, 2L), Seq(5L)))
         val original = query()
         val expected = original.collect().sortBy(_.getLong(0)).toList
         val having = Seq(("", ""), ("", "HAVING sum(v) > 0"),
@@ -560,6 +567,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
           }.size == 1, paired.queryExecution.optimizedPlan)
         }
+        comparisons.zip(compared).foreach { case (on, rows) =>
+          val paired = query(on = on)
+          assert(paired.collect().sortBy(_.getLong(0)).toList == rows)
+          assert(collect(paired.queryExecution.executedPlan) {
+            case s: GpuFileSourceScanExec if s.output.exists(_.name == "v") => s
+          }.size == 1, paired.queryExecution.optimizedPlan)
+        }
+        // Equality within a disjunction does not guarantee matching groups.
+        assert(!query(on = "l.lk = r.rk OR l.lv > r.rv").queryExecution.optimizedPlan
+          .toString.contains("_set_mask"))
         // Preserve duplicates from the third input and residual join predicates.
         conditions.zip(reference).foreach { case (on, rows) =>
           val paired = nested(on)

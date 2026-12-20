@@ -1819,6 +1819,14 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // Fusion makes the two group keys equal and non-null. Keep all other
+    // join conditions above the combined totals, including null-aware comparisons.
+    def applyResidual(input: LogicalPlan, terms: Seq[Expression],
+        x: Attribute, key: Attribute): LogicalPlan = {
+      val residual = terms.filterNot(connects(_, x, key))
+      residual.reduceLeftOption(And).map(Filter(_, input)).getOrElse(input)
+    }
+
     // A chain of shuffle hash joins can retain the first join's strategy
     // when both summaries request the same build strategy. The outer left
     // side (base joined with the first summary) disappears during fusion.
@@ -1846,8 +1854,7 @@ object RapidsPipelinedExchangeUtils {
                 val joined = left.copy(right = sums)
                 // Both key aliases now name the same group. Keeping the
                 // second equality would repartition on a duplicate key.
-                val residual = terms.filterNot(connects(_, x, b.output.head))
-                residual.reduceLeftOption(And).map(Filter(_, joined)).getOrElse(joined)
+                applyResidual(joined, terms, x, b.output.head)
               }
             }
         case _ => None
@@ -1855,8 +1862,12 @@ object RapidsPipelinedExchangeUtils {
 
     plan.transformUp {
       case j @ Join(Summary(a, leftPred), Summary(b, rightPred), Inner,
-          Some(eq @ EqualTo(_: Attribute, _: Attribute)), _) if enabled && !j.isStreaming =>
-        pair(a, b, leftPred.toSeq ++ rightPred)((l, r) => connects(eq, l, r)).getOrElse(j)
+          Some(cond), _) if enabled && !j.isStreaming && cond.deterministic &&
+            !SubqueryExpression.hasSubquery(cond) =>
+        val terms = conjuncts(cond)
+        pair(a, b, leftPred.toSeq ++ rightPred) { (l, r) =>
+          terms.exists(connects(_, l, r))
+        }.map(applyResidual(_, terms, a.output.head, b.output.head)).getOrElse(j)
       case j @ Join(input, Summary(b, rightPred), Inner, Some(cond), hint)
           if enabled && !j.isStreaming && cond.deterministic &&
             !SubqueryExpression.hasSubquery(cond) =>
