@@ -2004,6 +2004,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Filtered global reductions restrict shared keys without dropping empty groups") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Max
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    val key = AttributeReference("k", IntegerType)()
+    val value = AttributeReference("v", IntegerType)()
+    val input = LocalRelation(key, value)
+    val first = EqualTo(key, Literal(1))
+    val second = EqualTo(key, Literal(2))
+    def peak(condition: Expression): Alias =
+      Alias(Max(value).toAggregateExpression().copy(filter = Some(condition)), "peak")()
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+
+    val agg = Aggregate(Nil, Seq(peak(first), peak(second), peak(first)), input)
+    val expected = agg.copy(child = Filter(In(key, Seq(Literal(1), Literal(2))), input))
+    assert(rewrite(agg) == expected)
+    assert(rewrite(expected) == expected)
+    val grouped = agg.copy(groupingExpressions = Seq(key))
+    assert(rewrite(grouped) == grouped)
+
+    val unfiltered = Alias(Max(value).toAggregateExpression(), "all")()
+    val computed = Alias(Max(SparkPartitionID()).toAggregateExpression()
+      .copy(filter = Some(second)), "partition")()
+    Seq(unfiltered, computed, peak(EqualTo(value, Literal(1))), peak(IsNull(key)),
+        peak(EqualTo(key, Literal.create(null, IntegerType)))).foreach { other =>
+      val mixed = agg.copy(aggregateExpressions = Seq(peak(first), other))
+      assert(rewrite(mixed) == mixed)
+    }
+  }
+
   test("HAVING alternatives restrict only a common grouping key and retain residual tests") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Max
@@ -2028,7 +2059,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     val filtered = dimension.copy(condition = And(dimension.condition, domain))
     val expected = original.copy(child = agg.copy(child =
       input.copy(child = joined.copy(right = filtered))))
-    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneHavingKeys(p)
+    def rewrite(p: LogicalPlan): LogicalPlan = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
 
     assert(rewrite(original) == expected)
     assert(rewrite(expected) == expected)

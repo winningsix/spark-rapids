@@ -2182,10 +2182,7 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // A shared aggregate can have a different HAVING test for each requested key.
-  // Keep those tests above the aggregate, but discard groups that cannot pass any
-  // alternative before building the hash table. NULL keys cannot satisfy EqualTo.
-  private[sql] def pruneHavingKeys(plan: LogicalPlan): LogicalPlan = {
+  private[sql] def pruneAggregateKeys(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{In, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Count, Max, Min, StddevSamp}
 
@@ -2236,7 +2233,32 @@ object RapidsPipelinedExchangeUtils {
       case _ => Filter(domain, p)
     }
 
+    // A global aggregate still emits one row on empty input. If every reduction
+    // has a FILTER on the same column, rows outside their union cannot contribute.
+    // Keep each FILTER for rows that contribute to only some of the reductions.
+    def filteredKey(e: Expression): Option[(Attribute, Literal)] = e match {
+      case Alias(a: AggregateExpression, _) if simple(a.copy(filter = None)) =>
+        a.filter.collect {
+          case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
+              v.dataType == k.dataType && v.value != null => k -> v
+        }
+      case _ => None
+    }
+
     plan.transformUp {
+      case agg: Aggregate if agg.groupingExpressions.isEmpty =>
+        val filters = agg.aggregateExpressions.flatMap(filteredKey)
+        filters.headOption match {
+          case Some((key, _)) if filters.size == agg.aggregateExpressions.size &&
+              filters.forall(_._1.semanticEquals(key)) =>
+            val domain = In(key, filters.map(_._2).distinct)
+            agg.copy(child = restrict(agg.child, domain))
+          case _ => agg
+        }
+
+      // A shared aggregate can have a different HAVING test for each requested key.
+      // Keep those tests above the aggregate, but discard groups that cannot pass any
+      // alternative before building the hash table. NULL keys cannot satisfy EqualTo.
       case f @ Filter(cond, agg: Aggregate) if cond.exists(_.isInstanceOf[Or]) &&
           cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) &&
           agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
@@ -2275,7 +2297,7 @@ object RapidsPipelinedExchangeUtils {
         val shared = mergeDisjointScans(pruneImpliedLookupBounds(constrained))
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
-        val merged = pruneHavingKeys(groupUnionSums(fused))
+        val merged = pruneAggregateKeys(groupUnionSums(fused))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
