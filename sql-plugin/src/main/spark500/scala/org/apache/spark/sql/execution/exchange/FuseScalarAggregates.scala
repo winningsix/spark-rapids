@@ -23,7 +23,7 @@ package org.apache.spark.sql.execution.exchange
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
@@ -681,6 +681,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         collect(child, budget)
       case Project(cols, child: Join) if cols.forall(_.isInstanceOf[Attribute]) =>
         collect(child, budget)
+      // Collect the preserved side first. ON references bind by expression ID,
+      // and the final projection uses root.output in the original column order.
+      case j @ Join(left, right, RightOuter, Some(_), JoinHint.NONE) =>
+        collect(j.copy(left = right, right = left, joinType = LeftOuter), budget)
       // Join reordering can put another group of summaries on either side.
       case Join(left, right, kind, Some(condition), JoinHint.NONE)
           if budget >= 2 * minWidth && (kind == Inner || kind == LeftOuter ||
@@ -981,7 +985,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
-    case j @ Join(_, _, Inner | LeftOuter | LeftSemi | LeftAnti,
+    case j @ Join(_, _, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>

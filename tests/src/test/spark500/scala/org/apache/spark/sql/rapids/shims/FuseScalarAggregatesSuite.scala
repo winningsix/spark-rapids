@@ -67,6 +67,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$conditional UNION ALL $conditionalMax ORDER BY v, s")
       check(s"""SELECT a.v, b.v, a.s, b.s FROM ($conditional) a
         |JOIN ($conditionalMax) b ON a.v = b.v ORDER BY a.v""".stripMargin)
+      // Keep the right key even when the left group is missing or fails ON.
+      // SELECT * also checks the original order of the null-extended columns.
+      val lateCounts = "SELECT v, count(*) n FROM fact WHERE k > 94 GROUP BY v"
+      check(s"""SELECT * FROM ($lateCounts) a RIGHT JOIN ($conditional) b
+        |ON a.v = b.v AND b.s > 0 ORDER BY b.v""".stripMargin)
+      check(s"""SELECT * FROM ($lateCounts) a RIGHT JOIN
+        |(($conditional) b LEFT JOIN ($conditionalMax) c ON b.v = c.v)
+        |ON a.v <=> b.v AND c.s IS NULL ORDER BY b.v""".stripMargin)
       check("""SELECT sum(CASE WHEN v IS NULL THEN k ELSE v END) FROM fact WHERE k < 5
         |UNION ALL SELECT sum(if(v > 1, k, NULL)) FROM fact WHERE k > 95""".stripMargin)
       // A widened quantity and a decimal price have an exact product.
