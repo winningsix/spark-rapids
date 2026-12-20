@@ -67,6 +67,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$conditional UNION ALL $conditionalMax ORDER BY v, s")
       check(s"""SELECT a.v, b.v, a.s, b.s FROM ($conditional) a
         |JOIN ($conditionalMax) b ON a.v = b.v ORDER BY a.v""".stripMargin)
+      // Null keys form separate full-join rows under ordinary equality.
+      // A failed or unknown residual must also preserve both input groups.
+      val earlyGroup = """SELECT v, 'early' tag, count(*) n, sum(v) s FROM fact
+        |WHERE k < 25 GROUP BY v HAVING count(*) > 1""".stripMargin
+      val lateGroup = """SELECT v, 'late' tag, count(*) FILTER (WHERE k < 3) n FROM fact
+        |WHERE k > 92 GROUP BY v""".stripMargin
+      val full = s"SELECT * FROM ($earlyGroup) a FULL OUTER JOIN ($lateGroup) b ON"
+      check(s"$full a.v = b.v ORDER BY a.v, b.v, a.tag, b.tag")
+      check(s"$full b.v <=> a.v ORDER BY a.v, b.v, a.tag, b.tag")
+      check(s"$full a.v <=> b.v AND a.s > b.n ORDER BY a.v, b.v, a.tag, b.tag")
+      check(s"$full a.n = b.n ORDER BY a.v, b.v, a.tag, b.tag", scans = 2)
       // Keep the right key even when the left group is missing or fails ON.
       // SELECT * also checks the original order of the null-extended columns.
       val lateCounts = "SELECT v, count(*) n FROM fact WHERE k > 94 GROUP BY v"

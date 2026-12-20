@@ -23,7 +23,7 @@ package org.apache.spark.sql.execution.exchange
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
@@ -838,12 +838,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Join reordering can put another group of summaries on either side.
       case Join(left, right, kind, Some(condition), JoinHint.NONE)
           if budget >= 2 * minWidth && (kind == Inner || kind == LeftOuter ||
-            kind == LeftSemi || kind == LeftAnti) =>
+            kind == LeftSemi || kind == LeftAnti || (kind == FullOuter && node.eq(root))) =>
         for {
           ls <- collect(left, budget - minWidth)
           rs <- collect(right, budget - ls.branches.map(_.width).sum)
           if ((kind == Inner && ls.rights.isEmpty && rs.rights.isEmpty) ||
-            (kind != Inner && rs.branches.size == 1))
+            (kind != Inner && rs.branches.size == 1 &&
+              (kind != FullOuter || ls.branches.size == 1)))
           result <- combine(kind, condition, ls, rs)
         } yield result
       case Filter(cond, a: Aggregate) if safe(cond) =>
@@ -952,9 +953,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val condition = residuals.foldLeft(keep) { (acc, term) =>
           And(acc, term.transformUp { case a: Attribute => values.getOrElse(a, a) })
         }
-        Project(cols, Filter(condition, projected))
+        if (root.joinType == FullOuter) {
+          val side = sides.head
+          val right = present(optional.head, Set.empty, side.input.output.init)
+          expandFullOuter(root, agg, first, right, side.matched,
+            AttributeMap(keyBindings ++ side.bindings))
+        } else {
+          Project(cols, Filter(condition, projected))
+        }
       }
     }
+  }
+
+  // Each complete grouping key identifies at most one row on each side. When
+  // both groups exist but ON is false or unknown (including NULL = NULL), a
+  // full join must produce two separate null-extended rows for that key.
+  private def expandFullOuter(
+      join: Join,
+      agg: Aggregate,
+      left: Expression,
+      right: Expression,
+      rightMatch: Expression,
+      bindings: AttributeMap[Attribute]): LogicalPlan = {
+    val matched = Coalesce(Seq(And(left, rightMatch), Literal.FalseLiteral))
+    val leftRow = join.left.output.map(a => bindings.getOrElse(a, a))
+    val rightRow = join.right.output.map(bindings)
+    def missing(a: Attribute): Literal = Literal.create(null, a.dataType)
+
+    // Keep the original IDs above Expand, with fresh inputs below it.
+    val values = (leftRow ++ rightRow).map(a => Alias(a, a.name)())
+    val flags = Seq(Alias(left, "_left_present")(), Alias(right, "_right_present")(),
+      Alias(matched, "_matched")())
+    val input = Project(values ++ flags, agg)
+    val (ls, rs) = values.map(_.toAttribute).splitAt(leftRow.size)
+    val hit = flags.last.toAttribute
+    val rows = Seq(
+      ls ++ rs.map(a => If(hit, a, missing(a))) :+ flags.head.toAttribute,
+      ls.map(missing) ++ rs :+ And(flags(1).toAttribute, Not(hit)))
+    val keep = AttributeReference("_keep", BooleanType)()
+    Project(join.output, Filter(keep, Expand(rows, join.output :+ keep, input)))
   }
 
   // A left-deep inner join can hide a second family of grouped scans:
@@ -1135,7 +1172,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
-    case j @ Join(_, _, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
+    case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
