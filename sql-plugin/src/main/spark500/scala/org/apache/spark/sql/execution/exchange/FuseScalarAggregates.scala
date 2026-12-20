@@ -84,6 +84,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Keep the complete build join in the canonical source. Branch filters may
+  // reference either side, so compute membership on joined rows before folding
+  // duplicate keys. Require an equijoin at each step to avoid a cross product.
+  private def lookupBuild(base: LogicalPlan): Boolean = base match {
+    case _: LogicalRelation => true
+    case Join(l, r, Inner, Some(cond), JoinHint.NONE) =>
+      lookupKeys(cond, l, r) && lookupBuild(l) && lookupBuild(r)
+    case _ => false
+  }
+
   private def input(plan: LogicalPlan): Option[Input] = plan match {
     case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
         l.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
@@ -99,8 +109,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       for {
         l <- input(left)
         r <- input(right)
-        if r.base.isInstanceOf[LogicalRelation] &&
-          l.base.outputSet.intersect(right.outputSet).isEmpty
+        if lookupBuild(r.base) && l.base.outputSet.intersect(r.base.outputSet).isEmpty
       } yield Input(j.copy(left = l.base), l.predicate)
     case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) if safe(cond) =>
       for {

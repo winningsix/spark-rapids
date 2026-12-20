@@ -555,6 +555,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(lookupTotals, scans = 2)
       check(lookupTotals.replace("score < 5", "score < 0"), scans = 2)
       check(lookupTotals.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
+      // Several dimension rows can match a single pair. Apply both filters
+      // to the same joined row before testing membership, even for anti joins.
+      val joinedPairs = includedFirst.replace("FROM pairs WHERE",
+        "FROM pairs JOIN other ON x = flag WHERE")
+        .replace("score < 5", "score < 5 AND k < 3")
+        .replace("score > 6", "score > 6 AND k > 4")
+      check(joinedPairs, scans = 3)
+      check(joinedPairs.replace("f.v, count(*) n", "count(*) n, sum(f.k) s")
+        .replace("GROUP BY f.v", "").replace("ORDER BY tag, v", "ORDER BY tag"), scans = 3)
+      check(joinedPairs.replaceFirst("x = flag", "y = flag"), scans = 6)
+      check(joinedPairs.replace("x = flag", "x > flag"), scans = 6)
       val positive = "SELECT count(*) n FROM fact f LEFT SEMI JOIN " +
         "(SELECT flag FROM other WHERE k < 1) d ON f.v = d.flag"
       val negative = positive.replace("LEFT SEMI", "LEFT ANTI").replace("k < 1", "k > 4")
