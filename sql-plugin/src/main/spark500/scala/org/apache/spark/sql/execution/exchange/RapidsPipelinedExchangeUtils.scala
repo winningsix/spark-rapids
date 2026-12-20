@@ -2260,19 +2260,47 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
+    def restrictContributors(agg: Aggregate): Aggregate = {
+      val metrics = agg.aggregateExpressions.filterNot {
+        case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
+        case _ => false
+      }
+      val filters = metrics.flatMap(contributionFilter).collect {
+        case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
+            v.dataType == k.dataType && v.value != null => k -> v
+      }
+      filters.headOption match {
+        case Some((key, _)) if filters.size == metrics.size &&
+            filters.forall(_._1.semanticEquals(key)) =>
+          val domain = In(key, filters.map(_._2).distinct)
+          agg.copy(child = restrict(agg.child, domain))
+        case _ => agg
+      }
+    }
+
+    // Removing the last row of a group is safe only when HAVING rejects the
+    // result for no contributors. COUNT returns zero and extrema return null.
+    def rejectsEmpty(cond: Expression, agg: Aggregate): Boolean = {
+      def matches(attr: Attribute)(test: AggregateExpression => Boolean): Boolean =
+        agg.aggregateExpressions.exists {
+          case a @ Alias(e: AggregateExpression, _) => a.exprId == attr.exprId && test(e)
+          case _ => false
+        }
+
+      cond match {
+        case And(l, r) => rejectsEmpty(l, agg) || rejectsEmpty(r, agg)
+        case Or(l, r) => rejectsEmpty(l, agg) && rejectsEmpty(r, agg)
+        case GreaterThan(a: Attribute, Literal(n: Long, _)) if n >= 0 =>
+          matches(a)(_.aggregateFunction.isInstanceOf[Count])
+        case IsNotNull(a: Attribute) => matches(a) { e =>
+          e.aggregateFunction.isInstanceOf[Min] || e.aggregateFunction.isInstanceOf[Max]
+        }
+        case _ => false
+      }
+    }
+
     plan.transformUp {
-      case agg: Aggregate if agg.groupingExpressions.isEmpty =>
-        val filters = agg.aggregateExpressions.flatMap(contributionFilter).collect {
-          case EqualTo(k: Attribute, v: Literal) if isIntegralOrDateType(k.dataType) &&
-              v.dataType == k.dataType && v.value != null => k -> v
-        }
-        filters.headOption match {
-          case Some((key, _)) if filters.size == agg.aggregateExpressions.size &&
-              filters.forall(_._1.semanticEquals(key)) =>
-            val domain = In(key, filters.map(_._2).distinct)
-            agg.copy(child = restrict(agg.child, domain))
-          case _ => agg
-        }
+      case agg: Aggregate if agg.groupingExpressions.isEmpty => restrictContributors(agg)
 
       // A shared aggregate can have a different HAVING test for each requested key.
       // Keep those tests above the aggregate, but discard groups that cannot pass any
@@ -2287,6 +2315,13 @@ object RapidsPipelinedExchangeUtils {
         keys.iterator.flatMap(Predicates.domain(cond, _)).nextOption().map { domain =>
           f.copy(child = agg.copy(child = restrict(agg.child, domain)))
         }.getOrElse(f)
+
+      case f @ Filter(cond, agg: Aggregate) if agg.groupingExpressions.nonEmpty &&
+          agg.groupingExpressions.forall(e => e.isInstanceOf[Attribute] &&
+            isIntegralOrDateType(e.dataType)) &&
+          cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) &&
+          rejectsEmpty(cond, agg) =>
+        f.copy(child = restrictContributors(agg))
     }
   }
 
