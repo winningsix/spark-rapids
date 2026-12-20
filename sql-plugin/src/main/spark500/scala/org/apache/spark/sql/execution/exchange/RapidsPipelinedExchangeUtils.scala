@@ -1974,17 +1974,32 @@ object RapidsPipelinedExchangeUtils {
 
     plan.transformUpWithPruning(_.containsPattern(UNION)) {
       case u: Union if !u.byName && u.children.size > 1 =>
-        val branches = u.children.flatMap(branch)
-        if (branches.size == u.children.size) {
-          val first = branches.head
-          val ordinal = first.keyOrdinal
-          val columns = first.columns
-          // Require the very same file listing and reader options. Attribute IDs can
-          // differ between references, so compare the key and projections by position.
-          if (ordinal >= 0 && branches.tail.forall { b =>
+        // A different source, projection or unsupported branch ends a run,
+        // but should not prevent sharing in the rest of the union.
+        val original = u.children.toIndexedSeq
+        val inputs = original.map(branch)
+        val result = Seq.newBuilder[LogicalPlan]
+        var start = 0
+        while (start < inputs.size) {
+          var end = start + 1
+          inputs(start).foreach { first =>
+            val ordinal = first.keyOrdinal
+            val columns = first.columns
+            // Require the same file listing and options. Compare columns by
+            // position because each reference can have different attribute IDs.
+            def compatible(b: Branch): Boolean =
               (b.scan.relation eq first.scan.relation) &&
                 b.keyOrdinal == ordinal && b.columns.sameResult(columns)
-            }) {
+
+            while (ordinal >= 0 && end < inputs.size && inputs(end).exists(compatible)) {
+              end += 1
+            }
+          }
+          if (end == start + 1) {
+            result += original(start)
+          } else {
+            val branches = inputs.slice(start, end).flatten
+            val first = branches.head
             val key = first.interval.key
             val sorted = branches.sortBy(_.interval.lower)
             val spans = sorted.map(_.interval)
@@ -2005,23 +2020,24 @@ object RapidsPipelinedExchangeUtils {
               Project(outputs, Filter(condition, first.scan))
             }
             if (pairs.exists { case (a, b) => a.upper >= b.lower }) {
-              u
+              result ++= original.slice(start, end)
             } else if (spans.forall(i => i.lower == i.upper)) {
-              shared(In(key, spans.map(_.lo)))
+              result += shared(In(key, spans.map(_.lo)))
             } else if (pairs.forall { case (a, b) => a.upper + 1 == b.lower }) {
               // Strict separation above ensures no left endpoint can overflow here.
               val bounds = And(GreaterThanOrEqual(key, spans.head.lo),
                 LessThanOrEqual(key, spans.last.hi))
-              shared(bounds)
+              result += shared(bounds)
             } else {
-              u
+              result ++= original.slice(start, end)
             }
-          } else {
-            u
           }
-        } else {
-          u
+          start = end
         }
+        val children = result.result()
+        if (children.size == u.children.size) u
+        else if (children.size == 1) children.head
+        else u.copy(children = children)
     }
   }
 

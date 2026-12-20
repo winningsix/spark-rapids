@@ -2019,7 +2019,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val high = "SELECT v AS y FROM facts WHERE k BETWEEN 3 AND 5"
         val earlier = "SELECT 'early' AS period, v, 7 AS id FROM facts WHERE k BETWEEN 1 AND 2"
         val later = "SELECT 'late' AS tag, v, 4 AS n FROM facts WHERE k = 3"
+        val otherPath = dir.resolve("other").toString
+        spark.sql("SELECT * FROM VALUES (1,8), (2,9), (3,7) AS t(k,v)").write.parquet(otherPath)
+        spark.read.parquet(otherPath).createOrReplaceTempView("others")
+        val otherLow = "SELECT v FROM others WHERE k = 1"
+        val otherHigh = "SELECT v FROM others WHERE k = 2"
+        val residual = "SELECT v FROM facts WHERE k = 2 AND v > 1"
         val cases = Seq(
+          (Seq(low, high, otherLow, otherHigh), 2),
+          (Seq(otherLow, first, second, otherHigh), 3),
+          (Seq(first, first, otherLow, otherHigh), 3),
+          (Seq(first, second, residual, high, low), 3),
+          (Seq(residual, low, high), 2),
+          (Seq(later, earlier, "SELECT 'x', k, 8 FROM facts WHERE k = 1"), 2),
+          (Seq(first, second, "SELECT k FROM facts WHERE v = 1",
+            "SELECT k FROM facts WHERE v = 2"), 2),
           (Seq(later, earlier), 1),
           (Seq(later, "SELECT 'first', v, 1 FROM facts WHERE k = 1"), 1),
           (Seq(earlier, "SELECT 'other', v, 2 FROM facts WHERE k = 2"), 2),
@@ -2036,7 +2050,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           (Seq(first, "SELECT v FROM facts WHERE v = 2"), 2),
           (Seq(first, "SELECT k FROM facts WHERE k = 2"), 2),
           (Seq(first, "SELECT v FROM facts WHERE k >= 1"), 2),
-          (Seq(first, "SELECT v FROM facts WHERE k = 2 AND v > 1"), 2))
+          (Seq(first, residual), 2))
         cases.foreach { case (branches, scans) =>
           def query = spark.sql(branches.mkString(" UNION ALL "))
           spark.conf.set("spark.rapids.sql.enabled", "false")
