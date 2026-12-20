@@ -1999,12 +1999,20 @@ object RapidsPipelinedExchangeUtils {
             result += original(start)
           } else {
             val branches = inputs.slice(start, end).flatten
-            val first = branches.head
-            val key = first.interval.key
-            val sorted = branches.sortBy(_.interval.lower)
-            val spans = sorted.map(_.interval)
-            val pairs = spans.zip(spans.tail)
-            def shared(condition: Expression): Project = {
+            val ordered = branches.indices.sortBy(i => branches(i).interval.lower)
+
+            def shared(indices: Seq[Int], points: Boolean): Project = {
+              // Sort by key for label selection, but take the output attributes
+              // from the earliest original branch in this scan.
+              val first = branches(indices.min)
+              val key = first.interval.key
+              val sorted = indices.map(branches)
+              val spans = sorted.map(_.interval)
+              val condition = if (points) {
+                In(key, spans.map(_.lo))
+              } else {
+                And(GreaterThanOrEqual(key, spans.head.lo), LessThanOrEqual(key, spans.last.hi))
+              }
               // Only matching, non-null keys survive the filter. For disjoint
               // intervals the first matching upper bound identifies the branch,
               // even for a sparse IN list. Keep the original output IDs.
@@ -2019,17 +2027,36 @@ object RapidsPipelinedExchangeUtils {
               }
               Project(outputs, Filter(condition, first.scan))
             }
-            if (pairs.exists { case (a, b) => a.upper >= b.lower }) {
-              result ++= original.slice(start, end)
-            } else if (spans.forall(i => i.lower == i.upper)) {
-              result += shared(In(key, spans.map(_.lo)))
-            } else if (pairs.forall { case (a, b) => a.upper + 1 == b.lower }) {
-              // Strict separation above ensures no left endpoint can overflow here.
-              val bounds = And(GreaterThanOrEqual(key, spans.head.lo),
-                LessThanOrEqual(key, spans.last.hi))
-              result += shared(bounds)
+            val spans = ordered.map(i => branches(i).interval)
+            if (spans.forall(i => i.lower == i.upper) &&
+                spans.map(_.lower).distinct.size == spans.size) {
+              result += shared(ordered, points = true)
             } else {
-              result ++= original.slice(start, end)
+              // Each chain covers a contiguous range exactly once. Overlapping
+              // windows must use separate scans so their intersection contributes
+              // once per window. Multiple chains can end at the same key.
+              val chains = mutable.ArrayBuffer.empty[mutable.ArrayBuffer[Int]]
+              val waiting = mutable.HashMap.empty[Long, List[Int]]
+              ordered.foreach { i =>
+                val span = branches(i).interval
+                val chain = waiting.getOrElse(span.lower, Nil) match {
+                  case id :: rest =>
+                    waiting(span.lower) = rest
+                    id
+                  case Nil =>
+                    chains += mutable.ArrayBuffer.empty[Int]
+                    chains.size - 1
+                }
+                chains(chain) += i
+                if (span.upper < Long.MaxValue) {
+                  val next = span.upper + 1
+                  waiting(next) = chain :: waiting.getOrElse(next, Nil)
+                }
+              }
+              chains.sortBy(_.min).foreach { indices =>
+                if (indices.size == 1) result += original(start + indices.head)
+                else result += shared(indices.toSeq, points = false)
+              }
             }
           }
           start = end
