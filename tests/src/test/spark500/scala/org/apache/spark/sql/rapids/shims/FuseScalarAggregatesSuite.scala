@@ -527,7 +527,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairedUnion, scans = 2)
       check(pairedUnion.replaceFirst("d.y = f.v", "d.y = f.k"), scans = 4)
       check(pairedUnion.replace("d.y = f.v", "d.y <=> f.v"), scans = 2)
-      check(pairedUnion.replace("d.y = f.v", "d.y > f.v"), scans = 4)
+      check(pairedUnion.replace("d.y = f.v", "d.y > f.v"), scans = 2)
       // An absent pair (including a null probe key) survives every anti
       // join. Duplicate matches only remove the branches whose filters pass.
       val excluded = pairedUnion.replace("LEFT SEMI", "LEFT ANTI")
@@ -550,7 +550,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(keyGuard.replaceFirst("LEFT ANTI", "LEFT SEMI"), scans = 2)
       check(keyGuard.replace("f.k = d.x", "d.x = f.k")
         .replace("f.k > d.y", "(f.k > d.y OR d.y IS NULL)"), scans = 2)
-      // Different duplicate rows can have different scores.
+      // Different duplicates supply the minimum and maximum. Restrict each
+      // bound to its own branch, including empty and all-null groups.
+      val ranges = excluded.replace("d.y = f.v", "d.y >= f.v")
+        .replaceFirst("d.y >= f.v", "f.v > d.y")
+      check(ranges, scans = 2)
+      check(ranges.replaceFirst("LEFT ANTI", "LEFT SEMI"), scans = 2)
+      check(ranges.replace("score > 6", "score > 20"), scans = 2)
+      check(ranges.replace("f.v > d.y", "d.y <= f.v"), scans = 2)
+      check(ranges.replace("f.v > d.y", "f.v > 0"), scans = 2)
+      check(ranges.replace("d.y >= f.v", "d.y = f.v"), scans = 4)
+      // Two range comparisons must agree on a single build row.
+      check(ranges.replace("d.y >= f.v", "d.y >= f.v AND d.y < f.k"), scans = 4)
+      // An implicit widening cast on score is outside direct integral bounds.
       check(keyGuard.replace("x, y FROM", "x, y, score FROM")
         .replace("f.k > d.y", "f.k > d.score"), scans = 4)
       check(guardedPairs.replaceFirst("f.v > 0", "f.v + 1 > 0"), scans = 4)
@@ -571,6 +583,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(includedFirst.replace("d.y = f.v", "d.y <=> f.v")
           .replaceFirst("d.y <=> f.v", "f.v = d.y"), scans = 2)
         check(excluded.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
+        check(ranges.replace("f.k = d.x", "f.k <=> d.x"), scans = 2)
         check(pairedUnion.replaceFirst("d.y = f.v", "d.y <=> f.v"), scans = 2)
       } finally {
         spark.conf.set(propagation, previous)

@@ -86,26 +86,61 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  private def lookupConditions(join: Join): (Option[Expression], Option[Expression]) = {
+  private case class Bound(column: Attribute, minimum: Boolean)
+  private case class LookupConditions(
+      keys: Option[Expression],
+      guard: Option[Expression] = None,
+      bound: Option[Bound] = None)
+
+  // For a fixed equality tuple, x > ANY(y) is equivalent to x > min(y).
+  // The same holds for inclusive comparisons and for maximum in the other
+  // direction. Two inequalities could need different witnesses, so only
+  // allow one term that still depends on the build row.
+  private def lookupBound(term: Expression, join: Join): Option[Bound] = {
+    def ordered(low: Expression, high: Expression): Option[Bound] = (low, high) match {
+      case (x: Attribute, y: Attribute) if x.dataType.isInstanceOf[IntegralType] &&
+          x.dataType == y.dataType =>
+        lookupKey(EqualTo(x, y), join.left, join.right).map { case (key, _) =>
+          Bound(key, key.semanticEquals(x))
+        }
+      case _ => None
+    }
+
+    term match {
+      case LessThan(x, y) => ordered(x, y)
+      case LessThanOrEqual(x, y) => ordered(x, y)
+      case GreaterThan(x, y) => ordered(y, x)
+      case GreaterThanOrEqual(x, y) => ordered(y, x)
+      case _ => None
+    }
+  }
+
+  private def lookupConditions(join: Join): LookupConditions = {
     val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
     val keyed = terms.map(e => e -> lookupKey(e, join.left, join.right))
     val residual = keyed.collect { case (e, None) => e }
     if (residual.isEmpty) {
-      (join.condition, None)
+      LookupConditions(join.condition)
     } else {
       // On a match each integral build key equals its probe, including a pair of
       // nulls under <=>. A guard using only those keys and probe columns has the
-      // same value for every matching duplicate. Never substitute a non-key.
+      // same value for every matching duplicate.
       val mapping = AttributeMap(keyed.flatMap(_._2).filter {
         case (key, _) => key.dataType.isInstanceOf[IntegralType]
       })
-      val guard = residual.reduceLeft(And).transformUp {
+      val guards = residual.map(_.transformUp {
         case a: Attribute => mapping.getOrElse(a, a)
+      })
+      val dependent = guards.filterNot(_.references.subsetOf(join.left.outputSet))
+      val bound = dependent match {
+        case Seq(term) => lookupBound(term, join)
+        case _ => None
       }
-      if (guard.references.subsetOf(join.left.outputSet) && safe(guard)) {
-        (keyed.collect { case (e, Some(_)) => e }.reduceLeftOption(And), Some(guard))
+      if ((dependent.isEmpty || bound.isDefined) && guards.forall(safe)) {
+        LookupConditions(keyed.collect { case (e, Some(_)) => e }.reduceLeftOption(And),
+          Some(guards.reduceLeft(And)), bound)
       } else {
-        (join.condition, None)
+        LookupConditions(join.condition)
       }
     }
   }
@@ -134,7 +169,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
     case j @ Join(left, right, LeftSemi | LeftAnti, Some(_), _)
-        if lookupConditions(j)._1.exists { cond =>
+        if lookupConditions(j).keys.exists { cond =>
           splitConjunctivePredicates(cond).forall(lookupKey(_, left, right).isDefined)
         } =>
       for {
@@ -195,7 +230,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // The branch mask below accounts for the filter and membership test.
   private def lookupSource(join: Join, build: Input): Join =
     join.copy(left = summarySource(join.left), right = summarySource(build.base),
-      joinType = LeftSemi, condition = lookupConditions(join)._1.map(_.transformUp {
+      joinType = LeftSemi, condition = lookupConditions(join).keys.map(_.transformUp {
         case EqualTo(x, y) => EqualNullSafe(x, y)
       }))
 
@@ -219,7 +254,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case j: Join if j eq join => plan
       }
       lazy val normalized: LogicalPlan = replace(lookupSource(join, right))
-      val comparisons = lookupConditions(join)._1.toSeq.flatMap(splitConjunctivePredicates)
+      val conditions = lookupConditions(join)
+      val comparisons = conditions.keys.toSeq.flatMap(splitConjunctivePredicates)
 
       def buildKeys(build: LogicalPlan, nullSafe: Boolean): AttributeSet = {
         val mapping = AttributeMap(right.base.output.zip(build.output))
@@ -240,7 +276,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val first = head.join
       val build = head.right.base
       // Group once per complete build tuple, even when a key is used twice.
-      val keys = build.output.filter(first.condition.get.references.contains)
+      val keys = build.output.filter(head.conditions.keys.get.references.contains)
       if (lookups.size != bases.size || lookups.size > Integer.SIZE ||
           keys.isEmpty || !keys.forall(_.dataType.isInstanceOf[IntegralType]) ||
           !lookups.tail.forall(_.normalized.sameResult(head.normalized))) {
@@ -255,26 +291,37 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // equality a null build key must never set that branch's bit. This
         // also preserves unmatched null probes in anti joins.
         val nullableKeys = AttributeSet(lookups.flatMap(_.buildKeys(build, nullSafe = true)))
-        val condition = lookupConditions(first)._1.map(_.transformUp {
+        val condition = head.conditions.keys.map(_.transformUp {
           case eq: EqualTo if eq.references.exists(nullableKeys.contains) =>
             EqualNullSafe(eq.left, eq.right)
         })
         val bits = lookups.indices.map(i => Literal(1 << i))
-        val flags = lookups.zip(bits).zip(nested).map {
-          case ((branch, bit), matched) =>
+        val candidates = lookups.zip(nested).map {
+          case (branch, matched) =>
             val mapping = AttributeMap(branch.right.base.output.zip(build.output))
             val aligned = branch.right.predicate.transformUp { case a: Attribute => mapping(a) }
             val keep = if (matched == Literal.TrueLiteral) aligned else And(aligned, matched)
             val rejectNulls = branch.buildKeys(build, nullSafe = false).intersect(nullableKeys)
             val valid = rejectNulls.foldLeft(keep)((pred, key) => And(pred, IsNotNull(key)))
-            If(valid, bit, Literal(0))
+            // Only rows that qualify for this branch can supply its extremum.
+            val limit = branch.conditions.bound.map { bound =>
+              val column = mapping(bound.column)
+              val selected = If(valid, column, Literal.create(null, column.dataType))
+              val agg = if (bound.minimum) Min(selected) else Max(selected)
+              Alias(agg.toAggregateExpression(), "_lookup_bound")()
+            }
+            valid -> limit
+        }
+        val limits = candidates.flatMap(_._2)
+        val flags = candidates.zip(bits).map { case ((valid, _), bit) =>
+          If(valid, bit, Literal(0))
         }
         val value = flags.reduceLeft[Expression](BitwiseOr)
         val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_lookup_mask")()
         val lookup = Filter(Not(EqualTo(mask.toAttribute, Literal(0))),
-          Aggregate(keys, keys :+ mask, rows))
+          Aggregate(keys, keys ++ limits :+ mask, rows))
         // Keep the build keys private so they cannot clash with attributes
-        // introduced by a later join. Only the mask travels with probe rows.
+        // introduced by a later join. Only masks and bounds travel with probes.
         // Test the mask, since a matched build key may itself be null.
         // Use the outer join's nullable output and treat a missing mask as zero.
         val keepUnmatched = lookups.exists(_.join.joinType == LeftAnti)
@@ -286,19 +333,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           joinType = if (keepUnmatched) LeftOuter else Inner)
         val flagsOut = joined.output.last
         val found = if (keepUnmatched) Coalesce(Seq(flagsOut, Literal(0))) else flagsOut
-        val matches = lookups.zip(bits).zip(prior).map { case ((branch, bit), previous) =>
+        val payload = joined.output.takeRight(limits.size + 1)
+        val outputs = AttributeMap(payload.map(a => a -> a))
+        val matches = lookups.indices.map { i =>
+          val branch = lookups(i)
+          val bit = bits(i)
+          val previous = prior(i)
           val expected = if (branch.join.joinType == LeftAnti) Literal(0) else bit
           val test = EqualTo(BitwiseAnd(found, bit), expected)
           // FALSE and UNKNOWN both prevent a match, so an anti join keeps
           // the probe in either case, even when the lookup contains its key.
-          val current = lookupConditions(branch.join)._2.fold[Expression](test) { guard =>
-            val mapping = AttributeMap(branch.join.left.output.zip(first.left.output))
+          val current = branch.conditions.guard.fold[Expression](test) { guard =>
+            val limit = branch.conditions.bound.zip(candidates(i)._2).map {
+              case (bound, alias) => bound.column -> outputs(alias.toAttribute)
+            }
+            val mapping = AttributeMap(branch.join.left.output.zip(first.left.output) ++ limit)
             If(guard.transformUp { case a: Attribute => mapping(a) }, test,
               Literal(branch.join.joinType == LeftAnti))
           }
           if (previous == Literal.TrueLiteral) current else And(previous, current)
         }
-        head.replace(Project(probe.output :+ flagsOut, joined)) -> matches
+        head.replace(Project(probe.output ++ payload, joined)) -> matches
       }
     }
   }
