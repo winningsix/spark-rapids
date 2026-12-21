@@ -27,12 +27,32 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.TaskPriority
+import com.nvidia.spark.rapids.shuffle.RapidsUcxPacket
 import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework, SpillUnitTestBase}
 
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 
 class StreamingStageGroupSuite extends SpillUnitTestBase {
+  test("local shuffle holds the same GPU buffer and restores a spilled replay") {
+    val (ct, types) = buildTableOfLongs(4096)
+    val address = ct.getBuffer.getAddress
+    val held = SpillableColumnarBatch(ct, types, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    withResource(RapidsUcxPacket.fromLocal(held)) { owner =>
+      withResource(owner.retainCopy().toColumnarBatch(types)) { batch =>
+        val col = batch.column(0).asInstanceOf[GpuColumnVectorFromBuffer]
+        assert(col.getBuffer.getAddress == address)
+      }
+      assert(SpillFramework.stores.deviceStore.spill(1) > 0)
+      withResource(owner.retainCopy().toColumnarBatch(types)) { restored =>
+        assert(restored.numRows() == 4096)
+        withResource(restored.column(0).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+          host => assert(host.getLong(4095) == 4095L)
+        }
+      }
+    }
+  }
+
   test("blocking FIFO decrements exactly once per task and cleanup forgets depth") {
     try {
       val first = TaskPriority.getTaskPriority(1001L)

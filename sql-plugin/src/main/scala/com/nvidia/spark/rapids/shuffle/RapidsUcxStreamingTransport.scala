@@ -47,7 +47,10 @@ final class RapidsUcxPacket(
     @volatile private var _devBuf: DeviceMemoryBuffer,
     @volatile private var _hostBuf: HostMemoryBuffer,
     val dataSize: Long,
-    val atEnd: Boolean) extends AutoCloseable {
+    val atEnd: Boolean,
+    private val local: SpillableColumnarBatch = null) extends AutoCloseable {
+
+  def isInProcess: Boolean = local != null
 
   private val closed = new AtomicBoolean(false)
 
@@ -57,10 +60,12 @@ final class RapidsUcxPacket(
 
   def hasPayload: Boolean = dataSize > 0L && (_devBuf != null || _hostBuf != null)
 
-  def deviceDataSize: Long = if (_devBuf != null) dataSize else 0L
+  def deviceDataSize: Long = if (isInProcess || _devBuf != null) dataSize else 0L
 
   def needsGpuToMaterialize: Boolean = {
-    if (_devBuf != null) {
+    if (isInProcess) {
+      true
+    } else if (_devBuf != null) {
       false
     } else if (_hostBuf != null) {
       true
@@ -86,7 +91,13 @@ final class RapidsUcxPacket(
   def retainCopy(): RapidsUcxPacket = {
     val d = _devBuf
     val h = _hostBuf
-    if (d != null) {
+    if (isInProcess) {
+      // SpillableColumnarBatch reference counts are not atomic. Replay readers can
+      // release their independent references concurrently with queue cleanup.
+      local.synchronized {
+        RapidsUcxPacket.fromLocal(local.incRefCount())
+      }
+    } else if (d != null) {
       d.incRefCount()
       new RapidsUcxPacket(tableMeta, serializedMeta, d, null, dataSize, atEnd)
     } else if (h != null) {
@@ -99,7 +110,11 @@ final class RapidsUcxPacket(
 
   def toColumnarBatch(sparkTypes: Array[DataType]): ColumnarBatch = {
     withResource(this) { _ =>
-      if (_devBuf != null) {
+      if (isInProcess) {
+        RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
+          local.getColumnarBatch()
+        }
+      } else if (_devBuf != null) {
         val bufferMeta = tableMeta.bufferMeta()
         if (bufferMeta == null || bufferMeta.codecBufferDescrsLength() == 0) {
           MetaUtils.getBatchFromMeta(_devBuf, tableMeta, sparkTypes)
@@ -136,6 +151,11 @@ final class RapidsUcxPacket(
 
   override def close(): Unit = {
     if (closed.compareAndSet(false, true)) {
+      if (isInProcess) {
+        local.synchronized {
+          Arm.withResource(local)(_ => ())
+        }
+      }
       if (_devBuf != null) {
         _devBuf.close()
         _devBuf = null
@@ -149,6 +169,14 @@ final class RapidsUcxPacket(
 }
 
 object RapidsUcxPacket {
+  // Takes one reference. No wire header, host staging buffer or raw device address.
+  def fromLocal(batch: SpillableColumnarBatch): RapidsUcxPacket = {
+    closeOnExcept(batch) { held =>
+      new RapidsUcxPacket(null, Array.emptyByteArray, null, null, held.sizeInBytes,
+        atEnd = false, local = held)
+    }
+  }
+
   val EndMarker: RapidsUcxPacket =
     new RapidsUcxPacket(null, Array.emptyByteArray, null, null, 0L, true)
 
@@ -648,7 +676,9 @@ final class RapidsUcxOutputQueue(
           val pkt = packets(sIdx)
           // Strictly cap GPU RMM residency per shuffle at maxOutputBufferBytes; spill only
           // overflow above maxOutputBufferBytes into a single coalesced HostMemoryBuffer.
-          if (pkt.deviceDataSize > 0L &&
+          // Local batches count towards backpressure but SpillFramework owns their
+          // residency, including spill to disk when the host tier fills.
+          if (!pkt.isInProcess && pkt.deviceDataSize > 0L &&
               (projected + pkt.deviceDataSize) > maxOutputBufferBytes) {
             toSpill += pkt
             hostReservation += pkt.deviceDataSize

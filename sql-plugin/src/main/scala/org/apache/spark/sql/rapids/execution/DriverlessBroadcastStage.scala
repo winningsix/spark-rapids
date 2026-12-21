@@ -60,7 +60,11 @@ private[execution] class DriverlessBroadcastStage(
     exchange.metrics(GpuMetric.NUM_OUTPUT_ROWS).set(rows)
     exchange.metrics("dataSize").set(uncompressed)
     exchange.metrics("driverlessBuildBytes").set(uncompressed)
-    val token = context.broadcast[Any](shuffle.shuffleId)
+    val token = if (context.isLocal) {
+      LocalGpuBroadcast(shuffle.shuffleId)
+    } else {
+      context.broadcast[Any](shuffle.shuffleId)
+    }
     completedStatistics = statistics
     accepted = true
     logInfo(s"Driverless AQE build ready for exchange ${exchange.id}, " +
