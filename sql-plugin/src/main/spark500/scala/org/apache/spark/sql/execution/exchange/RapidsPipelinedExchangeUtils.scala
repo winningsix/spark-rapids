@@ -1707,11 +1707,14 @@ object RapidsPipelinedExchangeUtils {
     plan.transformUp {
       // A single-key summary can restrict the finer groups on the other side.
       // Keep this separate from composite joins to avoid filtering peer summaries.
-      case j @ Join(l: Aggregate, r: Aggregate, Inner, Some(eq: EqualTo), JoinHint.NONE)
-          if j.duplicateResolved =>
+      // For outer joins only the non-preserved detail side can lose groups.
+      case j @ Join(l: Aggregate, r: Aggregate, Inner | LeftOuter | RightOuter,
+          Some(eq: EqualTo), JoinHint.NONE) if j.duplicateResolved =>
         (l.groupingExpressions.size, r.groupingExpressions.size) match {
-          case (1, n) if n > 1 => prune(l, r, Seq(eq)).map(p => j.copy(right = p)).getOrElse(j)
-          case (n, 1) if n > 1 => prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
+          case (1, n) if n > 1 && j.joinType != RightOuter =>
+            prune(l, r, Seq(eq)).map(p => j.copy(right = p)).getOrElse(j)
+          case (n, 1) if n > 1 && j.joinType != LeftOuter =>
+            prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
           case _ => j
         }
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
