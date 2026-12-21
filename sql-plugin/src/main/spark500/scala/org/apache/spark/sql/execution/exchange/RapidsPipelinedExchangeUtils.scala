@@ -1632,16 +1632,33 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
-    def prune(probe: LogicalPlan, target: LogicalPlan, pair: And): Option[LogicalPlan] = {
+    // Every equality is necessary for a match, even with additional range
+    // predicates. Leave the full condition on the join. Avoid changing which
+    // rows evaluate arbitrary expressions, including casts that can throw.
+    object CompositeKeys extends PredicateHelper {
+      private def simpleComparison(e: Expression): Boolean = e match {
+        case _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
+            _: LessThanOrEqual => e.children.forall(_.isInstanceOf[Attribute])
+        case _ => false
+      }
+
+      def unapply(cond: And): Option[Seq[EqualTo]] = {
+        val terms = splitConjunctivePredicates(cond)
+        val keys = terms.collect { case e: EqualTo => e }
+        Option.when(keys.size >= 2 && terms.forall(simpleComparison))(keys)
+      }
+    }
+
+    def prune(probe: LogicalPlan, target: LogicalPlan, keys: Seq[EqualTo]): Option[LogicalPlan] = {
       if (!largeInput(target) || probe.stats.sizeInBytes <= broadcastLimit) {
         None
       } else {
-        pair.children.iterator.flatMap {
+        keys.iterator.flatMap {
           case EqualTo(a: Attribute, b: Attribute) if isIntegralOrDateType(a.dataType) =>
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst)) {
               lookup(probe, src).filter(_.outputSet.intersect(target.outputSet).isEmpty).map {
-                keys => Join(target, keys, LeftSemi, Some(EqualTo(dst, keys.output.head)),
+                build => Join(target, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
                   JoinHint.NONE)
               }
             } else {
@@ -1654,12 +1671,11 @@ object RapidsPipelinedExchangeUtils {
 
     plan.transformUp {
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
-          Some(pair @ And(EqualTo(_: Attribute, _: Attribute),
-            EqualTo(_: Attribute, _: Attribute))), JoinHint.NONE) if j.duplicateResolved =>
+          Some(CompositeKeys(keys)), JoinHint.NONE) if j.duplicateResolved =>
         // For semi and anti joins only the existence of a match matters. Removing
         // impossible matches on the right preserves that test even for null left keys.
-        def pruneRight = prune(l, r, pair).map(next => j.copy(right = next))
-        def pruneLeft = prune(r, l, pair).map(next => j.copy(left = next))
+        def pruneRight = prune(l, r, keys).map(next => j.copy(right = next))
+        def pruneLeft = prune(r, l, keys).map(next => j.copy(left = next))
         j.joinType match {
           case LeftOuter | LeftSemi | LeftAnti => pruneRight.getOrElse(j)
           case RightOuter => pruneLeft.getOrElse(j)

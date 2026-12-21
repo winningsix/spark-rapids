@@ -2760,6 +2760,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val pruned = prune(wide)
         assert(pruned == wide.copy(right = semi))
         assert(prune(pruned) == pruned)
+        // Matching both keys is necessary but insufficient. Only one lookup
+        // row passes the comparison, and a null limit never qualifies.
+        val ranges = input("ranges",
+          "(1,2,7), (1,2,NULL), (2,1,0) AS t(x,y,lim)", 3L << 30)
+        val Seq(x, y, lim) = ranges.output
+        val pair = And(EqualTo(j, y), EqualTo(x, i))
+        val ranged = wide.copy(right = ranges, condition = Some(And(GreaterThan(v, lim), pair)))
+        val narrowed = semi.copy(left = ranges, condition = Some(EqualTo(x, id)))
+        assert(prune(ranged) == ranged.copy(right = narrowed))
+        assert(prune(prune(ranged)) == prune(ranged))
+        val triple = ranged.copy(condition = Some(And(pair, EqualTo(v, lim))))
+        assert(prune(triple) == triple.copy(right = narrowed))
+        val unsafeRange = ranged.copy(condition = Some(And(pair, GreaterThan(SparkPartitionID(),
+          lim))))
+        assert(prune(unsafeRange) == unsafeRange)
         val computed = Project(Seq(Alias(SparkPartitionID(), "pid")(), id), keys.child)
         val unsafe = facts.copy(left = probe.copy(left = computed))
         assert(prune(unsafe) == unsafe)
@@ -2794,7 +2809,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedMembers == List.fill(2)(Row(1, 2, 1, 2)))
         val expectedWide = frame(wide).collect().toList.sortBy(_.getInt(2))
         assert(expectedWide == List(7, 7, 8, 8).map(n => Row(1, 2, n, 1, 2)))
+        val expectedRange = counts(ranged)
+        assert(expectedRange == Map(Row(1, 2, 8, 1, 2, 7) -> 1))
+        val expectedTriple = counts(triple)
+        assert(expectedTriple == Map(Row(1, 2, 7, 1, 2, 7) -> 1))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(ranged)) == expectedRange)
+        assert(counts(prune(triple)) == expectedTriple)
         assert(counts(prune(listed)) == expectedListed)
         assert(counts(prune(outer)) == expectedOuter)
         assert(counts(prune(right)) == expectedRight)
