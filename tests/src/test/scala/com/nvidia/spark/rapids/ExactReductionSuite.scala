@@ -22,7 +22,7 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
-import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEndsWith, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr, GpuStartsWith}
 import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -123,6 +123,57 @@ class ExactReductionSuite extends AnyFunSuite {
         assert(ExactReduction.rangeMask(GpuNot(in), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuInSet(x, Seq.fill(63)(UTF8String.EMPTY_UTF8)), cb)
           .isEmpty)
+      }
+    }
+  }
+
+  test("binary prefix, suffix and exclusions preserve null and byte boundaries") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, StringType, nullable = true)(ExprId(0), "x")
+    val full = "12345678éééé"
+    val samples = Seq(null, "", "é", "a", "É", "é\u0000", "aé\u0000", full, full + "a",
+      "a" + full, full + full, "é\u0000" + full, "a" + full + "é\u0000")
+    // Cross the 65536-row filter threshold and include a partial validity word.
+    val values = Array.tabulate(65539)(i => samples(i % samples.size))
+    val excluded = Seq("a", full).map(UTF8String.fromString)
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromStrings(values: _*)) { a =>
+        new ColumnarBatch(Array(GpuColumnVector.from(a, StringType)), values.length)
+      }
+      withResource(batch) { cb =>
+        def check(expr: Expression)(expected: String => Boolean): Unit = {
+          withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+            withResource(mask.copyToHost()) { host =>
+              assert(values.indices.forall { i =>
+                host.getBoolean(i) == (values(i) != null && expected(values(i)))
+              })
+            }
+          }
+        }
+        for (key <- Seq("", "é", "é\u0000", full)) {
+          val starts = GpuStartsWith(x, GpuLiteral(key))
+          val ends = GpuEndsWith(x, GpuLiteral(key))
+          check(GpuAnd(starts, GpuNot(ends)))(v => v.startsWith(key) && !v.endsWith(key))
+          check(GpuOr(GpuNot(starts), ends))(v => !v.startsWith(key) || v.endsWith(key))
+          check(GpuAnd(starts, GpuNot(GpuInSet(x, excluded)))) { v =>
+            v.startsWith(key) && v != "a" && v != full
+          }
+          check(GpuAnd(ends, GpuNot(GpuEqualTo(x, GpuLiteral(key))))) { v =>
+            v.endsWith(key) && v != key
+          }
+        }
+        val alias = GpuAlias(GpuNot(GpuStartsWith(x, GpuLiteral("é"))), "other")()
+        val ref = GpuBoundReference(0, BooleanType, nullable = true)(alias.exprId, "other")
+        val project = new GpuTieredProject(Seq(Seq(alias), Seq(GpuAnd(ref, ref)))) {
+          override def project(batch: ColumnarBatch): ColumnarBatch =
+            fail("expected a fused negated prefix")
+        }
+        withResource(GpuFilter(cb, project)) { filtered =>
+          assert(filtered.numRows() == values.count(v => v != null && !v.startsWith("é")))
+        }
+        assert(ExactReduction.rangeMask(GpuNot(GpuInSet(x, excluded :+ null)), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuEndsWith(x, GpuLiteral(full + "x")), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuStartsWith(x, x), cb).isEmpty)
       }
     }
   }

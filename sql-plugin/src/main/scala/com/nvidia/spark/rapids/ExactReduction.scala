@@ -71,12 +71,18 @@ private[rapids] object ExactReduction {
   // comparisons of input columns and remap every pass-through ordinal too.
   // Leave the original tiers intact for the fallback projector.
   def rangePredicate(tiers: Seq[Seq[GpuExpression]]): Option[Expression] = {
+    def comparison(e: Expression): Boolean = e match {
+      case GpuInSet(_: GpuBoundReference, _, _) => true
+      case GpuEqualTo(_: GpuBoundReference, _: GpuLiteral) => true
+      case GpuStartsWith(_: GpuBoundReference, _: GpuLiteral) => true
+      case GpuEndsWith(_: GpuBoundReference, _: GpuLiteral) => true
+      case c: CudfBinaryComparison => c.children.forall(_.isInstanceOf[GpuBoundReference])
+      case _ => false
+    }
     def simple(e: Expression): Boolean = e match {
       case _: GpuBoundReference => true
-      case GpuAlias(GpuInSet(_: GpuBoundReference, _, _), _) => true
-      case GpuAlias(GpuEqualTo(_: GpuBoundReference, _: GpuLiteral), _) => true
-      case GpuAlias(c: CudfBinaryComparison, _) =>
-        c.children.forall(_.isInstanceOf[GpuBoundReference])
+      case GpuAlias(GpuNot(child), _) => comparison(child)
+      case GpuAlias(child, _) => comparison(child)
       case _ => false
     }
     tiers match {
@@ -178,7 +184,7 @@ private[rapids] object ExactReduction {
     }
 
     def needsProgram(e: Expression): Boolean = e.exists {
-      case _: GpuOr | _: GpuInSet => true
+      case _: GpuOr | _: GpuInSet | _: GpuStartsWith | _: GpuEndsWith => true
       case GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral) if ref.dataType == StringType =>
         true
       case c: CudfBinaryComparison => c.right.isInstanceOf[GpuBoundReference]
@@ -224,22 +230,27 @@ private[rapids] object ExactReduction {
         case _ => false
       }
 
-      // Binary UTF-8 equality only. Each set uses one header followed by one
-      // descriptor per literal. Include byte lengths so trailing zeros are significant.
-      def strings(ref: GpuBoundReference, list: Seq[Any]): Boolean = {
-        val stringSet = 512L // Shared with filter_ranges in ExactReduction.cu.
+      // Binary UTF-8 tests use one header followed by one descriptor per literal.
+      // These flags match filter_ranges in ExactReduction.cu.
+      val stringSet = 512L
+      val prefix = 1024L
+      val suffix = 2048L
+      val negate = 4096L
+      def strings(ref: GpuBoundReference, list: Seq[Any], flags: Long = 0L): Boolean = {
         val maxBytes = 2 * java.lang.Long.BYTES
         val col = cb.column(ref.ordinal).asInstanceOf[GpuColumnVector].getBase
         val offsets = col.getOffsets
         val keys = list.collect { case v: UTF8String if v.numBytes() <= maxBytes => v }
-        if (keys.isEmpty || keys.size != list.count(_ != null) ||
+        // A miss in a set containing NULL is UNKNOWN even after negation.
+        if (ref.dataType != StringType || keys.isEmpty || keys.size != list.count(_ != null) ||
+            ((flags & negate) != 0 && keys.size != list.size) ||
             code.size + (1 + keys.size) * fieldsPerInstruction > limit ||
             col.getType != DType.STRING || col.getRowCount != cb.numRows() ||
             offsets == null || offsets.getLength != (col.getRowCount + 1) * Integer.BYTES) {
           false
         } else {
           code ++= Seq(offsets.getAddress, Option(col.getValid).fold(0L)(_.getAddress),
-            stringSet, Option(col.getData).fold(0L)(_.getAddress), keys.size.toLong)
+            stringSet | flags, Option(col.getData).fold(0L)(_.getAddress), keys.size.toLong)
           keys.foreach { key =>
             val bytes = ByteBuffer.allocate(maxBytes).order(ByteOrder.LITTLE_ENDIAN)
             bytes.put(key.getBytes)
@@ -248,6 +259,20 @@ private[rapids] object ExactReduction {
           }
           true
         }
+      }
+
+      // Invert only a leaf's match bit, before applying the column validity mask.
+      def stringTest(e: Expression, flags: Long): Boolean = e match {
+        case GpuEqualTo(ref: GpuBoundReference, GpuLiteral(v, StringType)) =>
+          strings(ref, Seq(v), flags)
+        case GpuStartsWith(ref: GpuBoundReference, GpuLiteral(v, StringType)) =>
+          strings(ref, Seq(v), flags | prefix)
+        case GpuEndsWith(ref: GpuBoundReference, GpuLiteral(v, StringType)) =>
+          strings(ref, Seq(v), flags | suffix)
+        case GpuInSet(ref: GpuBoundReference, list, _)
+            if ref.dataType == StringType && list.size < maxInstructions =>
+          strings(ref, list, flags)
+        case _ => false
       }
 
       // Compile consecutive literal values into one inclusive interval. A null
@@ -321,8 +346,6 @@ private[rapids] object ExactReduction {
             case GpuOr(l, r) => binary(l, r, orOp)
             case GpuAnd(l, r) if needsProgram(e) => binary(l, r, andOp)
             case GpuInSet(ref: GpuBoundReference, list, _) => membership(ref, list)
-            case GpuEqualTo(ref: GpuBoundReference, GpuLiteral(v, StringType))
-                if ref.dataType == StringType => strings(ref, Seq(v))
             case _ if collectGroup(e) =>
               bounds.iterator.zipWithIndex.foreach { case ((index, b), i) =>
                 code ++= descriptor(index, b)
@@ -333,9 +356,10 @@ private[rapids] object ExactReduction {
             case GpuLessThanOrEqual(l, r) => compare(l, r, less | equal)
             case GpuGreaterThan(l, r) => compare(l, r, greater)
             case GpuGreaterThanOrEqual(l, r) => compare(l, r, greater | equal)
-            case GpuEqualTo(l, r) => compare(l, r, equal)
-            case GpuNot(GpuEqualTo(l, r)) => compare(l, r, less | greater)
-            case _ => false
+            case GpuEqualTo(l, r: GpuBoundReference) => compare(l, r, equal)
+            case GpuNot(GpuEqualTo(l, r: GpuBoundReference)) => compare(l, r, less | greater)
+            case GpuNot(child) => stringTest(child, negate)
+            case _ => stringTest(e, 0L)
           }
         }
       }

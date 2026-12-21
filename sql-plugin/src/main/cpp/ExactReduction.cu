@@ -295,6 +295,9 @@ constexpr int64_t equal = 128;
 constexpr int64_t greater = 256;
 constexpr int64_t relations = less | equal | greater;
 constexpr int64_t string_set = 512;
+constexpr int64_t prefix = 1024;
+constexpr int64_t suffix = 2048;
+constexpr int64_t negate = 4096;
 
 // Match Spark's ordering without floating-point arithmetic. The magnitude
 // increases up to infinity, then every NaN payload sorts at the same key.
@@ -350,13 +353,22 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       keep = true;
     }
     keep &= valid_at(col.validity, row);
-    if (capacity == max_instructions && col.width == string_set) {
+    if (capacity == max_instructions && (col.width & string_set)) {
       // Load this row once for all the needles. Never read across a string
       // boundary, including for empty strings with a null chars buffer.
       auto const* offsets = reinterpret_cast<int32_t const*>(col.data);
       auto const* chars = reinterpret_cast<uint8_t const*>(col.lower);
-      int const begin = offsets[row];
-      int const size = offsets[row + 1] - begin;
+      int begin = offsets[row];
+      int size = offsets[row + 1] - begin;
+      // Affix tests have one literal. Leave shorter rows at their actual
+      // length so they fail equality without reading into an adjacent row.
+      if (col.width & (prefix | suffix)) {
+        int const bytes = static_cast<int>(input.columns[i + 1].width);
+        if (size > bytes) {
+          if (col.width & suffix) begin += size - bytes;
+          size = bytes;
+        }
+      }
       uint64_t lo = 0;
       uint64_t hi = 0;
       if (keep && size <= 16) {
@@ -372,7 +384,7 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
         found |= size == key.width && lo == static_cast<uint64_t>(key.lower) &&
                  hi == static_cast<uint64_t>(key.upper);
       }
-      keep &= found;
+      keep &= (col.width & negate) ? !found : found;
     } else if (col.width) {
       auto const value = key_at(col.data, col.width, row);
       if (capacity == max_instructions && (col.width & relations)) {
@@ -411,8 +423,11 @@ void launch_filter(
   if constexpr (capacity == max_instructions) {
     for (int i = 0; i < count; ++i) {
       auto const& col = input.columns[i];
-      if (col.width == string_set) {
-        if (col.upper <= 0 || col.upper >= count - i) {
+      if (col.width > 0 && (col.width & string_set)) {
+        if (col.upper <= 0 || col.upper >= count - i ||
+            ((col.width & (prefix | suffix)) &&
+             (col.upper != 1 || input.columns[i + 1].width < 0 ||
+              input.columns[i + 1].width > 16))) {
           env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid string set");
           return;
         }
