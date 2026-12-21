@@ -1318,9 +1318,12 @@ object RapidsPipelinedExchangeUtils {
 
       // For a positive IN filter only matches survive. A NULL in any branch
       // cannot produce a match on its own. Keep NOT and nested predicates intact.
-      def combineLists(or: Or, child: LogicalPlan): Expression = {
+      private def combineLists(
+          or: Or,
+          child: LogicalPlan,
+          terms: Seq[Expression],
+          exists: Seq[(Keys, (Exists, Keys))]): Expression = {
         val input = child.outputSet
-        val terms = splitDisjunctivePredicates(or)
         val lists = terms.collect {
           case in @ InSubquery(values, q) if values.nonEmpty && q.outerAttrs.isEmpty &&
               q.joinCond.isEmpty && q.hint.isEmpty && q.plan.deterministic &&
@@ -1334,13 +1337,19 @@ object RapidsPipelinedExchangeUtils {
             Option.when(AttributeSet(probe).size == values.size &&
               AttributeSet(build).size == values.size)((in, probe, build))
         }.flatten
-        if (lists.size == terms.size && lists.forall(l => sameKeys(l._2, lists.head._2))) {
+        // A decorrelated equality EXISTS can contribute its matching keys to
+        // the same list. In a positive filter, UNKNOWN also rejects the row.
+        if (lists.nonEmpty && lists.size + exists.size == terms.size &&
+            lists.forall(l => sameKeys(l._2, lists.head._2)) &&
+            exists.forall(e => sameKeys(e._1, lists.head._2))) {
           val (first, probe, _) = lists.head
-          val tests = lists.flatMap { case (in, _, _) => selfTest(in, child, Nil) }
-          if (tests.size == lists.size) {
+          val tests = lists.flatMap { case (in, _, _) => selfTest(in, child, Nil) } ++
+            exists.flatMap { case (_, (e, _)) => selfExists(e, child, Nil) }
+          if (tests.size == terms.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
-            val plans = lists.map { case (in, _, keys) => (in.query.plan, keys) }
+            val plans = lists.map { case (in, _, keys) => (in.query.plan, keys) } ++
+              exists.map { case (_, (e, keys)) => (e.plan, keys) }
             val source = sharedKeys(plans).getOrElse {
               Union(plans.map { case (p, k) => if (sameKeys(p.output, k)) p else Project(k, p) })
             }
@@ -1441,7 +1450,7 @@ object RapidsPipelinedExchangeUtils {
                 branches.size * branches.head._1.size) {
             mergeExists(branches.head._1, branches.map(_._2))
           } else {
-            combineLists(or, child)
+            combineLists(or, child, terms, branches)
           }
         case e: Exists => selfExists(e, child, requiredFilters).getOrElse(e)
         case in: InSubquery => selfTest(in, child, requiredFilters).getOrElse(in)

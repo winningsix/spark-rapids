@@ -3746,8 +3746,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               |OR (p.v,$key) IN (SELECT v,k FROM items WHERE v >= 2)""".stripMargin
             val reversed = tuples.replace("SELECT v,k", "SELECT k,v")
             val filtered = tuples.replace("WHERE v", "WHERE w")
+            val combined = s"""EXISTS (SELECT 1 FROM items a
+              |WHERE a.v = p.v AND a.k = p.k AND a.w = 1)
+              |OR (p.v,$key) IN (SELECT v,k FROM items WHERE w >= 1)""".stripMargin
+            val different = combined.replace("SELECT v,k", "SELECT k,v")
+            val localPair = combined.replace("a.w", "a.v").replace("WHERE w", "WHERE v")
             val predicates = Seq(exists, chain, mixed, lists, self, other, pair, swapped,
-              tuples, reversed, filtered)
+              tuples, reversed, filtered, combined, different, localPair)
             predicates.foreach { predicate =>
               val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
               spark.conf.set("spark.cudf.sql.enabled", "false")
@@ -3757,13 +3762,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               val plan = result.queryExecution.optimizedPlan
               val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
               val sameProbe = key == "p.k"
-              val local = sameProbe && (predicate == self || predicate == tuples)
+              val local = sameProbe && Seq(self, tuples, localPair).contains(predicate)
               assert(semi.size == (if (sameProbe && !local) 1 else 0), plan)
               if (local) {
                 assert(plan.collect { case j: Join => j }.isEmpty, plan)
               } else if (sameProbe) {
                 val scans = plan.collect { case r: LogicalRelation => r }
-                val differentKeys = Seq(mixed, swapped, reversed).contains(predicate)
+                val differentKeys = Seq(mixed, swapped, reversed, different).contains(predicate)
                 assert(scans.size == (if (differentKeys) 3 else 2), plan)
               }
               assert(result.collect().toList.sortBy(_.toString) == expected)
