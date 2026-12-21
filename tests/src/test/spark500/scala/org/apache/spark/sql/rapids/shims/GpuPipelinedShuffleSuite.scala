@@ -3730,6 +3730,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val absent = "NOT EXISTS (SELECT 1 FROM items b WHERE b.k = p.k AND p.v = b.v " +
             "AND b.w = 2)"
           val cases = Seq(
+            // The two positive tests can be witnessed by different rows.
+            Seq(s"(($first AND $second) OR $absent)") -> true,
+            Seq(s"(($first AND $second) OR $absent)", "w = 0") -> true,
+            Seq(s"(($first AND $absent) OR ($second AND NOT $present))") -> true,
+            Seq(s"(($first AND $second) OR ($absent AND NOT $present))") -> true,
+            Seq(s"(($first AND ($second OR $absent)) OR $present)") -> true,
+            Seq(s"(($first AND w = 2) OR $absent)") -> false,
+            Seq(s"(($first AND NOT ($second)) OR $present)") -> false,
+            Seq(s"(($first AND $second) OR k IN (SELECT k FROM items WHERE w = 2))") -> false,
             Seq(s"($first OR $present)", absent) -> true,
             Seq(s"($first OR $second OR $third)", "w = 2") -> true,
             Seq(s"($first OR $second)", s"($third OR $present)") -> true,

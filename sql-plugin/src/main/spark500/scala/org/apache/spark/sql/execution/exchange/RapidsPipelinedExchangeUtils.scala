@@ -1400,33 +1400,41 @@ object RapidsPipelinedExchangeUtils {
         if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE || !canPruneGroups(agg)) {
           agg
         } else {
-          // An OR containing NOT EXISTS needs one bit per exclusion. Each
-          // exclusion can have a different witness, even in the same group.
-          // NOT IN is null-aware and remains unsupported.
           val (lookups, local) = terms.partition(SubqueryExpression.hasSubquery)
-          val (mixed, simple) = lookups.partition {
-            case or: Or => splitDisjunctivePredicates(or).exists {
-              case Not(_: Exists) => true
-              case _ => false
-            }
-            case _ => false
+          val tests = mutable.ArrayBuffer.empty[Expression]
+          type Check = Expression => Expression
+
+          // AND needs independent witnesses, even inside an OR. Evaluate the
+          // Boolean tree on the group mask, never on a single input row. Only
+          // positive alternatives can share a bit. NOT IN remains null-aware
+          // and must stay with Spark.
+          def witness(term: Expression): Option[Check] = matches(term).map { test =>
+            val bit = Literal(1 << tests.size)
+            tests += test
+            mask => EqualTo(BitwiseAnd(mask, bit), bit)
           }
-          val (required, forbidden) = simple.partitionMap {
-            case Not(e: Exists) => Right(e)
-            case other => Left(other)
+
+          def compile(term: Expression): Option[Check] = term match {
+            case And(left, right) =>
+              for (l <- compile(left); r <- compile(right)) yield {
+                mask => And(l(mask), r(mask))
+              }
+            case or: Or =>
+              val (positive, other) = splitDisjunctivePredicates(or).partition {
+                case _: InSubquery | _: Exists => true
+                case _ => false
+              }
+              val shared = positive.reduceLeftOption(Or.apply).map(witness)
+              val branches = other.map(compile) ++ shared
+              Option.when(branches.forall(_.isDefined)) {
+                mask => buildBalancedPredicate(branches.flatten.map(_(mask)), Or.apply)
+              }
+            case Not(e: Exists) => witness(e).map(check => mask => Not(check(mask)))
+            case other => witness(other)
           }
-          val clauses = mixed.map { or =>
-            val (positive, negative) = splitDisjunctivePredicates(or).partitionMap {
-              case Not(e: Exists) => Right(e)
-              case other => Left(other)
-            }
-            (negative, positive.reduceLeftOption(Or.apply))
-          }
-          val predicates = required ++ forbidden ++ clauses.flatMap {
-            case (negative, positive) => negative ++ positive
-          }
-          val tests = predicates.flatMap(matches)
-          if (tests.isEmpty || tests.size >= Integer.SIZE || tests.size != predicates.size ||
+
+          val checks = lookups.flatMap(compile)
+          if (tests.isEmpty || tests.size >= Integer.SIZE || checks.size != lookups.size ||
               local.exists { e =>
               !e.deterministic || e.throwable || !e.references.subsetOf(scan.outputSet)
             }) {
@@ -1434,14 +1442,17 @@ object RapidsPipelinedExchangeUtils {
           } else {
             // IF treats UNKNOWN as a miss. OR counts overlapping matches and
             // ignores duplicates without discarding rows from the original counts.
-            val bits = tests.zipWithIndex.map { case (test, i) =>
+            val bits = tests.toSeq.zipWithIndex.map { case (test, i) =>
               If(test, Literal(1 << i), Literal(0))
             }
             val rowMask = buildBalancedPredicate(bits, BitwiseOr.apply)
             val valid = buildBalancedPredicate(agg.groupingExpressions.map(IsNotNull(_)), And.apply)
             // A NULL key misses every equality but can satisfy a clause
             // via NOT EXISTS. Only a mandatory positive test rules it out.
-            val allowNullKeys = required.isEmpty
+            val allowNullKeys = !lookups.exists {
+              case _: InSubquery | _: Exists => true
+              case _ => false
+            }
             val input = if (allowNullKeys) scan else Filter(valid, scan)
             val lookupMask = if (allowNullKeys) If(valid, rowMask, Literal(0)) else rowMask
             // A row outside the probe filter can still witness a lookup. Apply
@@ -1460,27 +1471,11 @@ object RapidsPipelinedExchangeUtils {
             }
             val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
             val grouped = Aggregate(agg.groupingExpressions, outputs :+ mask, input)
-            val requiredBits = ((1L << required.size) - 1).toInt | probeBit
             val result = mask.toAttribute
-            val complete = if (clauses.isEmpty) {
-              EqualTo(result, Literal(requiredBits))
-            } else {
-              def lowBits(n: Int): Int = ((1L << n) - 1).toInt
-
-              val mandatory = lowBits(simple.size) | probeBit
-              val base = EqualTo(BitwiseAnd(result, Literal(mandatory)), Literal(requiredBits))
-              val offsets = clauses.scanLeft(simple.size) { case (start, (negative, positive)) =>
-                start + negative.size + positive.size
-              }
-              val checks = clauses.zip(offsets).map { case ((negative, positive), start) =>
-                // The only failing pattern has every excluded key present
-                // and no positive witness. UNKNOWN from IN cannot pass WHERE.
-                val failed = lowBits(negative.size) << start
-                val bits = lowBits(negative.size + positive.size) << start
-                Not(EqualTo(BitwiseAnd(result, Literal(bits)), Literal(failed)))
-              }
-              buildBalancedPredicate(base +: checks, And.apply)
+            val hasProbe = probe.map { _ =>
+              EqualTo(BitwiseAnd(result, Literal(probeBit)), Literal(probeBit))
             }
+            val complete = buildBalancedPredicate(checks.map(_(result)) ++ hasProbe, And.apply)
             Project(agg.output, Filter(complete, grouped))
           }
         }
