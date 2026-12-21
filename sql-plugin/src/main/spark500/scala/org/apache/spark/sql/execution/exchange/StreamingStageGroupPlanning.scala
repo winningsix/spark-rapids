@@ -24,7 +24,7 @@ import scala.collection.mutable
 import scala.concurrent.Future
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.{GpuDeviceManager, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuDeviceManager, RapidsConf}
 import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxOutputQueueManager}
 
 import org.apache.spark.{MapOutputStatistics, SparkEnv}
@@ -33,6 +33,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
+import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.shims.{RapidsPipelinedShuffleInternalManager, StreamingStageGroup}
 import org.apache.spark.util.Utils
 
@@ -88,6 +89,18 @@ private[sql] object StreamingStageGroupPlanning {
         val leaves = mutable.HashSet.empty[Int]
         def visit(node: SparkPlan, depth: Int): Unit = node match {
           case _: QueryStageExec =>
+          case j: GpuDriverlessBroadcastHashJoinExec =>
+            val (build, probe) = j.buildSide match {
+              case GpuBuildLeft => (j.left, j.right)
+              case GpuBuildRight => (j.right, j.left)
+            }
+            // AQE reuse wraps the admitted, already materialized shuffle. A direct
+            // non-AQE build is blocking and starts its own component at depth zero.
+            build match {
+              case ReusedExchangeExec(_, _: GpuShuffleExchangeExec) =>
+              case other => component(other)
+            }
+            visit(probe, depth)
           case g: GpuShuffleExchangeExec if g.pipelined =>
             members += ((g, depth + 1))
             val before = members.size

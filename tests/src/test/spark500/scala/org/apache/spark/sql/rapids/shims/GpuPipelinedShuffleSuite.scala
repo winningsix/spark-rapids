@@ -21,7 +21,7 @@ package org.apache.spark.sql.rapids.shims
 
 import java.nio.file.Files
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuSemaphore, GpuShuffleCoalesceExec, GpuStageMemoryEstimator, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, StrategyRules}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuSemaphore, GpuShuffleCoalesceExec, GpuStageMemoryEstimator, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, RowBasedShuffleChecksumConf, StrategyRules}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.TaskPriority
 import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxPacket}
@@ -34,7 +34,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, NO_BROADCAST_HASH, Project, SHUFFLE_HASH}
@@ -43,7 +43,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, Broadca
 import org.apache.spark.sql.execution.datasources.{FilePartition, HadoopFsRelation, InMemoryFileIndex, LogicalRelation, PartitionedFile}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
-import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuDriverlessBroadcastHashJoinExec}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.types.{ByteType, DataType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -664,6 +664,135 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  private def driverlessConf: SparkConf =
+    baseGpuConf("local[16]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
+      .set(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.cudf.sql.driverlessBroadcast.enabled", "true")
+      .set(StreamingStageGroup.Enabled, "true")
+      .set("spark.rapids.sql.enabled", "false")
+
+  test("Driverless AQE broadcasts preserve probe pipelines and small dimension bounds") {
+    val dir = Files.createTempDirectory(tmpRoot, "driverless-aqe")
+    try {
+      withCustomSession(driverlessConf) { spark =>
+        val path = dir.resolve("fact").toString
+        spark.range(0, 20000, 1, 4).selectExpr("id", "id % 128 AS k", "id % 19 AS grp")
+          .write.parquet(path)
+        def query(roundRobin: Boolean = false): DataFrame = {
+          val fact = spark.read.parquet(path)
+          val small = spark.range(32, 96, 1, 2).selectExpr("id AS k", "id % 7 AS w")
+          // The 8.8 MB estimate exceeds the small-domain cutoff.
+          val ids = spark.range(0, 1100000, 1, 4)
+          val large = if (roundRobin) ids.repartition(3) else ids
+          val orders = spark.range(0, 20000, 2, 4)
+          fact.join(small.hint("broadcast"), "k")
+            .join(large.hint("broadcast"), "id")
+            .join(orders.hint("shuffle_hash"), "id")
+            .groupBy("grp").sum("w")
+        }
+        val expected = query().collect().toList.sortBy(_.getLong(0))
+        assert(expected.size == 19)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val df = query()
+        assert(df.collect().toList.sortBy(_.getLong(0)) == expected)
+        val plan = df.queryExecution.executedPlan
+        val joins = collect(plan) { case j: GpuDriverlessBroadcastHashJoinExec => j }
+        assert(joins.size == 1, plan)
+        val join = joins.head
+        assert(join.metrics("executorBuilds").value > 0, plan)
+        assert(join.fallbackBroadcast.metrics("driverlessBuildBytes").value > 8L * 1024 * 1024,
+          plan)
+        assert(join.fallbackBroadcast.metrics("driverlessStageFallbacks").value == 0, plan)
+        val builds = join.children.collect {
+          case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) => g
+        }
+        assert(builds.size == 1 && builds.head.initializedShuffleId.isDefined, plan)
+        assert(!builds.head.pipelined && builds.head.streamingStageGroup.isEmpty, plan)
+        assert(!RapidsPipelinedExchangeUtils.hasIndeterminateAncestor(join), plan)
+        val scans = collect(plan) { case s: GpuFileSourceScanExec => s }
+        assert(scans.exists(_.dataFilters.exists {
+          case GreaterThanOrEqual(a: Attribute, Literal(32L, LongType)) => a.name == "k"
+          case _ => false
+        }), plan)
+        assert(scans.exists(_.dataFilters.exists {
+          case LessThanOrEqual(a: Attribute, Literal(95L, LongType)) => a.name == "k"
+          case _ => false
+        }), plan)
+        val streams = collectPipelinedExchanges(plan)
+        assert(streams.size >= 2 && streams.forall(_.gpuOutputPartitioning
+          .isInstanceOf[com.nvidia.spark.rapids.shims.GpuHashPartitioning]), plan)
+        val keys = streams.map(_.pipelinedReuseKey).toSet
+        assert(streams.forall(_.streamingStageGroup.exists(_.keys == keys)), plan)
+        assert(!keys.contains(builds.head.pipelinedReuseKey), plan)
+        // A pipelined final aggregate alone would mask a blocking fact-side shuffle.
+        assert(streams.exists { g =>
+          g.streamingStageGroup.exists(_.upstreamDepth == 2) &&
+            g.child.exists(_ eq join)
+        }, plan)
+
+        // Losing the probe group must not replace or invalidate the admitted build.
+        val root = streams.minBy(_.streamingStageGroup.get.upstreamDepth)
+        val lost = new PipelinedGroupLostException(root.shuffleId, "lost probe")
+        val retry = StreamingStageGroupRecovery.recover(root, lost)
+        assert(!StreamingStageGroupRecovery.containsGroup(retry))
+        assert(retry.exists {
+          case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) => g eq builds.head
+          case _ => false
+        }, retry)
+
+        // A round-robin build would leave the producer statically indeterminate.
+        val guarded = query(roundRobin = true)
+        assert(guarded.collect().toList.sortBy(_.getLong(0)) == expected)
+        val safe = guarded.queryExecution.executedPlan
+        assert(collect(safe) { case j: GpuDriverlessBroadcastHashJoinExec => j }.isEmpty, safe)
+        assert(collectPipelinedExchanges(safe).nonEmpty, safe)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Driverless non-AQE builds isolate their own pipelined aggregate") {
+    val conf = driverlessConf.set("spark.sql.adaptive.enabled", "false")
+    withCustomSession(conf) { spark =>
+      def query(): DataFrame = {
+        val probe = spark.range(0, 20000, 1, 4).selectExpr("id % 100 AS k").groupBy("k").count()
+        val build = spark.range(0, 10000, 1, 4).selectExpr("id % 50 AS k").groupBy("k").count()
+        build.hint("broadcast").join(probe, "k")
+      }
+      val expected = query().collect().toList.sortBy(_.getLong(0))
+      assert(expected.size == 50)
+      spark.conf.set("spark.rapids.sql.enabled", "true")
+      val df = query()
+      assert(df.collect().toList.sortBy(_.getLong(0)) == expected)
+      val plan = df.queryExecution.executedPlan
+      val Seq(join) = collect(plan) { case j: GpuDriverlessBroadcastHashJoinExec => j }
+      val build = join.left.asInstanceOf[GpuShuffleExchangeExec]
+      assert(!build.pipelined && build.streamingStageGroup.isEmpty, plan)
+      val Seq(producer) = collectPipelinedExchanges(build.child)
+      val Seq(probe) = collectPipelinedExchanges(join.right)
+      assert(producer.pipelinedReuseKey != probe.pipelinedReuseKey)
+      Seq(producer, probe).foreach { g =>
+        assert(g.streamingStageGroup.exists(group =>
+          group.keys == Set(g.pipelinedReuseKey) && group.upstreamDepth == 1), plan)
+      }
+      val lost = new PipelinedGroupLostException(probe.shuffleId, "lost probe")
+      val retry = StreamingStageGroupRecovery.recover(join, lost)
+      assert(retry.children.head eq build)
+      assert(collectPipelinedExchanges(retry) == Seq(producer), retry)
     }
   }
 

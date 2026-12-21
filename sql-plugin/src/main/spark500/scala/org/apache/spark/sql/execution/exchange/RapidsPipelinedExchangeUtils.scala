@@ -2283,6 +2283,7 @@ object RapidsPipelinedExchangeUtils {
   }
   private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(32L * 1024L * 1024L)
   private val MAX_BCAST_DOMAIN_ROWS: Int = 262144
+  private val MAX_DOMAIN_BROADCAST_BYTES = 8L * 1024 * 1024
   private val MAX_EXACT_IN_VALUES: Int = 32
   private val MAX_DENSE_DOMAIN_VALUES: Int = 4096
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
@@ -2460,6 +2461,26 @@ object RapidsPipelinedExchangeUtils {
       case DateType => Literal(v.toInt, DateType)
       case _ => Literal(v, LongType)
     }
+  }
+
+  // Decide before AQE starts the build. A driverless stage completes with a shuffle ID,
+  // which cannot supply completedBatch's exact keys, bounds or labels. Keep small key
+  // domains on the standard path without collecting a second copy of a large build.
+  def requiresBroadcastPayload(build: BroadcastExchangeExec): Boolean = {
+    import org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode
+
+    def smallKeyDomain: Boolean = build.mode match {
+      case HashedRelationBroadcastMode(keys, false) =>
+        keys.exists(k => isIntegralOrDateType(k.dataType)) &&
+          build.child.logicalLink.exists(_.stats.sizeInBytes <= MAX_DOMAIN_BROADCAST_BYTES)
+      case _ => false
+    }
+
+    // Even a materialized driverless shuffle remains an RDD dependency of the probe.
+    // Spark rejects pipelined producers with indeterminate round-robin ancestors.
+    isUcxPipelinedEligible(build, build.conf) &&
+      (hasIndeterminateAncestor(build.child) ||
+        (StreamingStageGroup.enabled(build.conf) && smallKeyDomain))
   }
 
   private def completedBatch(
