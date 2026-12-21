@@ -1196,19 +1196,35 @@ object RapidsPipelinedExchangeUtils {
 
   // Changing which groups reach the aggregate must not add or suppress
   // errors from expressions such as overflowing sums.
-  private def canPruneGroups(a: Aggregate): Boolean = {
+  private def canPruneGroups(a: Aggregate, allowFilters: Boolean = false): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, IsNull, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+
+    // The shared scan can evaluate a measure's filter on rows previously
+    // discarded by a join. Exclude computed operands, including ANSI arithmetic.
+    def safeFilter(e: Expression): Boolean = e match {
+      case And(l, r) => safeFilter(l) && safeFilter(r)
+      case Or(l, r) => safeFilter(l) && safeFilter(r)
+      case IsNull(_: Attribute) | IsNotNull(_: Attribute) => true
+      case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
+        c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) &&
+        c.left.dataType == c.right.dataType
+      case _ => false
+    }
 
     a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
       a.aggregateExpressions.forall {
         case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
-        case Alias(AggregateExpression(f, Complete, false, None, _), _) => f match {
-          case _: Min | _: Max | _: Count => f.children.forall {
-            case _: Attribute | _: Literal => true
+        case Alias(AggregateExpression(f, Complete, false, filter, _), _)
+            if filter.forall(p => allowFilters && safeFilter(p) &&
+              p.references.subsetOf(a.child.outputSet)) =>
+          f match {
+            case _: Min | _: Max | _: Count => f.children.forall {
+              case _: Attribute | _: Literal => true
+              case _ => false
+            }
             case _ => false
           }
-          case _ => false
-        }
         case _ => false
       }
   }
@@ -1397,7 +1413,8 @@ object RapidsPipelinedExchangeUtils {
           case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
           case _ => false
         }
-        if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE || !canPruneGroups(agg)) {
+        if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE ||
+            !canPruneGroups(agg, allowFilters = true)) {
           agg
         } else {
           val (lookups, local) = terms.partition(SubqueryExpression.hasSubquery)
@@ -1465,7 +1482,10 @@ object RapidsPipelinedExchangeUtils {
             }.getOrElse(lookupMask)
             val outputs = agg.aggregateExpressions.map {
               case alias @ Alias(a: AggregateExpression, _) if probe.isDefined =>
-                alias.copy(child = a.copy(filter = probe))(alias.exprId, alias.qualifier,
+                // FILTER limits only this measure. A row rejected by every measure
+                // may still establish the group or witness a membership test.
+                val rows = probe.map(p => a.filter.fold(p)(And(p, _)))
+                alias.copy(child = a.copy(filter = rows))(alias.exprId, alias.qualifier,
                   alias.explicitMetadata, alias.nonInheritableMetadataKeys)
               case other => other
             }

@@ -3774,8 +3774,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Seq(first, second, "k IN (SELECT k FROM items WHERE w >= 0)") -> false,
             Seq(first, second.replace("SELECT v,k", "SELECT k,v"), third) -> false,
             Seq(first, second, third.replace(" IN ", " NOT IN ")) -> false)
-          cases.foreach { case (terms, shared) =>
-            val sql = "SELECT k,v,count(*),min(w),max(w) FROM items p WHERE " +
+          def check(terms: Seq[String], measures: String, shared: Boolean): Unit = {
+            val sql = s"SELECT k,v,$measures FROM items p WHERE " +
               terms.mkString(" AND ") + " GROUP BY k,v"
             spark.conf.set("spark.cudf.sql.enabled", "false")
             val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
@@ -3792,6 +3792,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               case s: GpuFileSourceScanExec => s
             }.nonEmpty)
           }
+          cases.foreach { case (terms, shared) =>
+            check(terms, "count(*),min(w),max(w)", shared)
+          }
+          val filtered = "count(*) FILTER (WHERE w = 0), min(w) FILTER (WHERE w > 0), " +
+            "max(w) FILTER (WHERE w IS NULL), count(w)"
+          check(Seq(first, second), filtered, shared = true)
+          // The row with w = 2 witnesses the second lookup but fails the probe.
+          check(Seq(first, second, "w = 0"), filtered, shared = true)
+          // Even when all measures reject the row, the group must survive.
+          check(Seq(absent, "w = 1"), "count(*) FILTER (WHERE w = 0)", shared = true)
+          check(Seq(first, second), "count(*) FILTER (WHERE w DIV (w + 1) = 0)",
+            shared = false)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
