@@ -75,6 +75,8 @@ private[rapids] object ExactReduction {
       case GpuIsNull(_: GpuBoundReference) | GpuIsNotNull(_: GpuBoundReference) => true
       case GpuInSet(_: GpuBoundReference, _, _) => true
       case GpuEqualTo(_: GpuBoundReference, _: GpuLiteral) => true
+      case GpuEqualTo(GpuBitwiseAnd(_: GpuBoundReference, _: GpuLiteral), _: GpuLiteral) =>
+        true
       case GpuStartsWith(_: GpuBoundReference, _: GpuLiteral) => true
       case GpuEndsWith(_: GpuBoundReference, _: GpuLiteral) => true
       case c: CudfBinaryComparison => c.children.forall(_.isInstanceOf[GpuBoundReference])
@@ -82,6 +84,7 @@ private[rapids] object ExactReduction {
     }
     def simple(e: Expression): Boolean = e match {
       case _: GpuBoundReference => true
+      case GpuAlias(GpuBitwiseAnd(_: GpuBoundReference, _: GpuLiteral), _) => true
       case GpuAlias(GpuNot(child), _) => comparison(child)
       case GpuAlias(child, _) => comparison(child)
       case _ => false
@@ -202,6 +205,7 @@ private[rapids] object ExactReduction {
     }
 
     def needsProgram(e: Expression): Boolean = e.exists {
+      case _: GpuBitwiseAnd => true
       case _: GpuIsNull | _: GpuOr | _: GpuInSet | _: GpuStartsWith | _: GpuEndsWith => true
       case GpuNot(_: GpuEqualTo) => true
       case GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral) if ref.dataType == StringType =>
@@ -256,6 +260,31 @@ private[rapids] object ExactReduction {
       val prefix = 1024L
       val suffix = 2048L
       val negate = 4096L
+      // Reuse the two bounds as a bit mask and expected value. key_at sign-extends
+      // 32-bit inputs, so widen both literals the same way, including the sign bit.
+      val maskedEqual = 32768L
+      def masked(and: GpuBitwiseAnd, expected: GpuLiteral, flags: Long): Boolean =
+        (and.left, and.right) match {
+          case (ref: GpuBoundReference, mask: GpuLiteral)
+              if ref.dataType == mask.dataType && ref.dataType == expected.dataType =>
+            val width = ref.dataType.defaultSize.toLong
+            def append(bits: Long, value: Long): Boolean = {
+              if (compatible(ref.ordinal, Bounds(width))) {
+                val test = Bounds(width | maskedEqual | flags, bits, value)
+                code ++= descriptor(ref.ordinal, test)
+                true
+              } else {
+                false
+              }
+            }
+            (ref.dataType, mask.value, expected.value) match {
+              case (IntegerType, bits: Int, value: Int) => append(bits, value)
+              case (LongType, bits: Long, value: Long) => append(bits, value)
+              case _ => false
+            }
+          case _ => false
+        }
+
       def strings(ref: GpuBoundReference, list: Seq[Any], flags: Long): Boolean = {
         val maxBytes = 2 * java.lang.Long.BYTES
         val col = cb.column(ref.ordinal).asInstanceOf[GpuColumnVector].getBase
@@ -389,6 +418,9 @@ private[rapids] object ExactReduction {
             case GpuGreaterThanOrEqual(l, r) => compare(l, r, greater | equal)
             case GpuEqualTo(l, r: GpuBoundReference) => compare(l, r, equal)
             case GpuNot(GpuEqualTo(l, r: GpuBoundReference)) => compare(l, r, less | greater)
+            case GpuEqualTo(and: GpuBitwiseAnd, lit: GpuLiteral) => masked(and, lit, 0L)
+            case GpuNot(GpuEqualTo(and: GpuBitwiseAnd, lit: GpuLiteral)) =>
+              masked(and, lit, negate)
             case GpuNot(eq @ GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral))
                 if collectGroup(eq) =>
               val bound = bounds(ref.ordinal)

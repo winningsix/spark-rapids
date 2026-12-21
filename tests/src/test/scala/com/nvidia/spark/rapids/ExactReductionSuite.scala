@@ -22,7 +22,7 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
-import org.apache.spark.sql.rapids.{GpuAnd, GpuEndsWith, GpuEqualNullSafe, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr, GpuStartsWith}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuBitwiseAnd, GpuEndsWith, GpuEqualNullSafe, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr, GpuStartsWith}
 import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -367,6 +367,37 @@ class ExactReductionSuite extends AnyFunSuite {
             assert(values.indices.filter(i => host.getBoolean(i)) == Seq(0, 1, 4, 8, 10))
           }
         }
+      }
+    }
+  }
+
+  test("masked comparisons preserve sign bits and nulls under negation and disjunction") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, LongType, nullable = true)(ExprId(1), "y")
+    val xs = Seq[Integer](null, Int.MinValue, -1, 0, 1, null, 2)
+    val ys = Seq[java.lang.Long](null, null, Long.MinValue, -1L, 0L, 1L, null)
+    val negativeEven = GpuEqualTo(GpuBitwiseAnd(x, GpuLiteral(Int.MinValue | 1)),
+      GpuLiteral(Int.MinValue))
+    val sign = GpuAlias(GpuBitwiseAnd(y, GpuLiteral(Long.MinValue)), "sign")()
+    val shared = GpuBoundReference(1, LongType, nullable = true)(sign.exprId, "sign")
+    val expr = GpuOr(negativeEven, GpuNot(GpuEqualTo(shared, GpuLiteral(Long.MinValue))))
+    val predicate = ExactReduction.rangePredicate(Seq(Seq(x, sign), Seq(expr))).get
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedInts(xs: _*)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedLongs(ys: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, IntegerType),
+            GpuColumnVector.from(b, LongType)), xs.size)
+        }
+      }
+      withResource(batch) { cb =>
+        withResource(ExactReduction.rangeMask(predicate, cb).get._1) { mask =>
+          withResource(mask.copyToHost()) { host =>
+            assert(xs.indices.filter(i => host.getBoolean(i)) == Seq(1, 4, 5))
+          }
+        }
+        val unsupported = GpuEqualTo(GpuBitwiseAnd(x, x), GpuLiteral(0))
+        assert(ExactReduction.rangeMask(GpuOr(negativeEven, unsupported), cb).isEmpty)
       }
     }
   }

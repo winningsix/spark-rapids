@@ -300,6 +300,7 @@ constexpr int64_t suffix = 2048;
 constexpr int64_t negate = 4096;
 constexpr int64_t is_null = 8192;
 constexpr int64_t null_safe = 16384;
+constexpr int64_t masked_equal = 32768;
 
 // Match Spark's ordering without floating-point arithmetic. The magnitude
 // increases up to infinity, then every NaN payload sorts at the same key.
@@ -402,6 +403,9 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
         } else {
           keep &= right_valid && (col.width & outcome) != 0;
         }
+      } else if (capacity == max_instructions && (col.width & masked_equal)) {
+        bool const found = (value & col.lower) == col.upper;
+        keep &= (col.width & negate) ? !found : found;
       } else if (capacity == max_instructions && (col.width & bitmap_flag)) {
         // Unsigned subtraction rejects values below the base without signed overflow.
         auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);
