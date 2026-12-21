@@ -72,6 +72,7 @@ private[rapids] object ExactReduction {
       cb: ColumnarBatch): Option[(ColumnVector, Boolean)] = {
     case class Bounds(width: Long = 0, lo: Long = Long.MinValue, hi: Long = Long.MaxValue)
     val bounds = scala.collection.mutable.LinkedHashMap.empty[Int, Bounds]
+    val floatingFlag = 32L // Shared with filter_ranges in ExactReduction.cu.
 
     def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean,
         strict: Boolean = false): Boolean =
@@ -92,9 +93,19 @@ private[rapids] object ExactReduction {
             }
             true
           }
+          // Signed magnitude maps both zeros to zero. Reserve the largest key
+          // for all NaNs so strict and inclusive bounds follow Spark ordering.
+          def floating(bits: Long, nan: Boolean, magnitudeMask: Long): Boolean = {
+            val ordered = if (bits < 0) -(bits & magnitudeMask) else bits
+            update(if (nan) Long.MaxValue else ordered, floatingFlag | lit.dataType.defaultSize)
+          }
           (lit.dataType, lit.value) match {
             case (LongType, v: Long) => update(v, java.lang.Long.BYTES)
             case (IntegerType | DateType, v: Int) => update(v, Integer.BYTES)
+            case (DoubleType, v: Double) =>
+              floating(java.lang.Double.doubleToRawLongBits(v), v.isNaN, Long.MaxValue)
+            case (FloatType, v: Float) =>
+              floating(java.lang.Float.floatToRawIntBits(v), v.isNaN, Int.MaxValue)
             // Equal scales make signed storage order identical to decimal order.
             // A strict bound advances by one unscaled unit, including below zero.
             case (d: DecimalType, v: Decimal) if d.precision <= Decimal.MAX_LONG_DIGITS &&
@@ -124,7 +135,7 @@ private[rapids] object ExactReduction {
     def compatible(index: Int, b: Bounds): Boolean = {
       val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
       col.getRowCount == cb.numRows() && (b.width == 0 ||
-        (col.getType.getSizeInBytes == b.width && col.getData != null))
+        (col.getType.getSizeInBytes == (b.width & ~floatingFlag) && col.getData != null))
     }
     def collectGroup(e: Expression): Boolean = {
       bounds.clear()

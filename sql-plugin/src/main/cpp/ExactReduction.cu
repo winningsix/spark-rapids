@@ -287,6 +287,17 @@ namespace {
 constexpr int max_instructions = 63;
 // Bitmap descriptors use lower as the base and upper as the membership bits.
 constexpr int64_t bitmap_flag = 16;
+constexpr int64_t floating_flag = 32;
+
+// Match Spark's ordering without floating-point arithmetic. The magnitude
+// increases up to infinity, then every NaN payload sorts at the same key.
+__device__ int64_t floating_key(int64_t bits, bool wide)
+{
+  auto const magnitude = bits & (wide ? INT64_MAX : INT32_MAX);
+  auto const infinity = wide ? 0x7ff0000000000000LL : 0x7f800000;
+  if (magnitude > infinity) return INT64_MAX;
+  return bits < 0 ? -magnitude : magnitude;
+}
 template <int capacity>
 struct ranges {
   struct bound {
@@ -321,9 +332,10 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       keep &= (bits[row / 32] & (1u << (row % 32))) != 0;
     }
     if (col.width) {
-      auto const width = col.width & ~bitmap_flag;
-      int64_t const value = width == 8 ? reinterpret_cast<int64_t const*>(col.data)[row]
-                                       : reinterpret_cast<int32_t const*>(col.data)[row];
+      auto const width = col.width & ~(bitmap_flag | floating_flag);
+      int64_t value = width == 8 ? reinterpret_cast<int64_t const*>(col.data)[row]
+                                 : reinterpret_cast<int32_t const*>(col.data)[row];
+      if (col.width & floating_flag) value = floating_key(value, width == 8);
       if (capacity == max_instructions && (col.width & bitmap_flag)) {
         // Unsigned subtraction rejects values below the base without signed overflow.
         auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);

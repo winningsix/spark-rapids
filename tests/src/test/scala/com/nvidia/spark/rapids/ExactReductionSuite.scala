@@ -23,7 +23,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
-import org.apache.spark.sql.types.{Decimal, DecimalType, IntegerType, LongType}
+import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class ExactReductionSuite extends AnyFunSuite {
@@ -175,6 +175,45 @@ class ExactReductionSuite extends AnyFunSuite {
             })
           }
         }
+      }
+    }
+  }
+
+  test("floating ranges order NaNs last and compare signed zeros equally") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, DoubleType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, FloatType, nullable = true)(ExprId(1), "y")
+    // Indices are in Spark order, including negative NaNs with noncanonical payloads.
+    val doubles = Seq(Double.NegativeInfinity, -1.0, -Double.MinPositiveValue, -0.0, 0.0,
+      Double.MinPositiveValue, 1.0, Double.PositiveInfinity, Double.NaN,
+      java.lang.Double.longBitsToDouble(-1L)).map(Double.box) :+ null
+    val floats = Seq(Float.NegativeInfinity, -1.0f, -Float.MinPositiveValue, -0.0f, 0.0f,
+      Float.MinPositiveValue, 1.0f, Float.PositiveInfinity, Float.NaN,
+      java.lang.Float.intBitsToFloat(-1)).map(Float.box) :+ null
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedDoubles(doubles: _*)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedFloats(floats: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, DoubleType),
+            GpuColumnVector.from(b, FloatType)), doubles.size)
+        }
+      }
+      withResource(batch) { cb =>
+        def check(expr: Expression, expected: Int*): Unit = {
+          withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+            withResource(mask.copyToHost()) { host =>
+              assert(doubles.indices.filter(i => host.getBoolean(i)) == expected)
+            }
+          }
+        }
+        check(GpuEqualTo(x, GpuLiteral(-0.0)), 3, 4)
+        check(GpuEqualTo(y, GpuLiteral(Float.NaN)), 8, 9)
+        check(GpuGreaterThan(x, GpuLiteral(Double.NaN)))
+        check(GpuGreaterThan(y, GpuLiteral(Float.PositiveInfinity)), 8, 9)
+        check(GpuAnd(GpuGreaterThan(x, GpuLiteral(-1.0)), GpuLessThan(y, GpuLiteral(0f))), 2)
+        check(GpuOr(GpuLessThan(x, GpuLiteral(-Double.MinPositiveValue)),
+          GpuGreaterThanOrEqual(y, GpuLiteral(Float.MinPositiveValue))), 0, 1, 5, 6, 7, 8, 9)
+        check(GpuAnd(GpuLessThan(x, GpuLiteral(Double.NaN)),
+          GpuGreaterThan(y, GpuLiteral(-0.0f))), 5, 6, 7)
       }
     }
   }
