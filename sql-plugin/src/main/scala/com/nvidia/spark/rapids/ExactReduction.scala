@@ -72,6 +72,7 @@ private[rapids] object ExactReduction {
   // Leave the original tiers intact for the fallback projector.
   def rangePredicate(tiers: Seq[Seq[GpuExpression]]): Option[Expression] = {
     def comparison(e: Expression): Boolean = e match {
+      case GpuIsNull(_: GpuBoundReference) | GpuIsNotNull(_: GpuBoundReference) => true
       case GpuInSet(_: GpuBoundReference, _, _) => true
       case GpuEqualTo(_: GpuBoundReference, _: GpuLiteral) => true
       case GpuStartsWith(_: GpuBoundReference, _: GpuLiteral) => true
@@ -85,15 +86,31 @@ private[rapids] object ExactReduction {
       case GpuAlias(child, _) => comparison(child)
       case _ => false
     }
-    tiers match {
-      case Seq(Seq(expr)) => Some(expr)
-      case Seq(inputs, Seq(expr)) if inputs.forall(simple) =>
-        Some(expr.transformUp {
-          case ref: GpuBoundReference => inputs(ref.ordinal) match {
-            case GpuAlias(child, _) => child
-            case input => input
+    def inline(expr: Expression, inputs: Seq[Expression]): Expression =
+      expr.transformUp {
+        case ref: GpuBoundReference => inputs(ref.ordinal) match {
+          case GpuAlias(child, _) => child
+          case input => input
+        }
+      }
+
+    // A comparison and its negation can be shared in successive tiers. Resolve
+    // each tier against the previous one, keeping aliases on pass-through inputs.
+    // Recheck after substitution so a tier cannot expand a compound subtree.
+    tiers.lastOption match {
+      case Some(Seq(expr)) if tiers.size == 1 => Some(expr)
+      case Some(Seq(expr)) =>
+        val first: Option[Seq[Expression]] = Some(tiers.head).filter(_.forall(simple))
+        val inputs = tiers.init.tail.foldLeft(first) { (previous, tier) =>
+          previous.flatMap { resolved =>
+            val next = tier.map {
+              case ref: GpuBoundReference => resolved(ref.ordinal)
+              case other => inline(other, resolved)
+            }
+            Some(next).filter(_.forall(simple))
           }
-        })
+        }
+        inputs.map(inline(expr, _))
       case _ => None
     }
   }
@@ -105,6 +122,7 @@ private[rapids] object ExactReduction {
       cb: ColumnarBatch): Option[(ColumnVector, Boolean)] = {
     case class Bounds(width: Long = 0, lo: Long = Long.MinValue, hi: Long = Long.MaxValue)
     val bounds = scala.collection.mutable.LinkedHashMap.empty[Int, Bounds]
+    val isNull = 8192L
     val floatingFlag = 32L // Shared with filter_ranges in ExactReduction.cu.
 
     def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean,
@@ -178,13 +196,13 @@ private[rapids] object ExactReduction {
 
     def descriptor(index: Int, b: Bounds): Iterator[Long] = {
       val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
-      val data = if (b.width == 0) 0L else col.getData.getAddress
+      val data = if (b.width == 0 || b.width == isNull) 0L else col.getData.getAddress
       val valid = Option(col.getValid).fold(0L)(_.getAddress)
       Iterator(data, valid, b.width, b.lo, b.hi)
     }
 
     def needsProgram(e: Expression): Boolean = e.exists {
-      case _: GpuOr | _: GpuInSet | _: GpuStartsWith | _: GpuEndsWith => true
+      case _: GpuIsNull | _: GpuOr | _: GpuInSet | _: GpuStartsWith | _: GpuEndsWith => true
       case GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral) if ref.dataType == StringType =>
         true
       case c: CudfBinaryComparison => c.right.isInstanceOf[GpuBoundReference]
@@ -208,6 +226,7 @@ private[rapids] object ExactReduction {
       val less = 64L
       val equal = 128L
       val greater = 256L
+      val nullSafe = 16384L
       def compare(l: Expression, r: Expression, accept: Long): Boolean = (l, r) match {
         case (a: GpuBoundReference, b: GpuBoundReference) if a.dataType == b.dataType =>
           val width = a.dataType match {
@@ -352,6 +371,12 @@ private[rapids] object ExactReduction {
                 if (i > 0) emit(andOp)
               }
               true
+            case GpuIsNull(ref: GpuBoundReference) if compatible(ref.ordinal, Bounds()) =>
+              // Only the validity address is needed, even for variable-width columns.
+              code ++= descriptor(ref.ordinal, Bounds(isNull))
+              true
+            case GpuEqualNullSafe(l, r) => compare(l, r, nullSafe | equal)
+            case GpuNot(GpuEqualNullSafe(l, r)) => compare(l, r, nullSafe | less | greater)
             case GpuLessThan(l, r) => compare(l, r, less)
             case GpuLessThanOrEqual(l, r) => compare(l, r, less | equal)
             case GpuGreaterThan(l, r) => compare(l, r, greater)

@@ -298,6 +298,8 @@ constexpr int64_t string_set = 512;
 constexpr int64_t prefix = 1024;
 constexpr int64_t suffix = 2048;
 constexpr int64_t negate = 4096;
+constexpr int64_t is_null = 8192;
+constexpr int64_t null_safe = 16384;
 
 // Match Spark's ordering without floating-point arithmetic. The magnitude
 // increases up to infinity, then every NaN payload sorts at the same key.
@@ -353,7 +355,9 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       keep = true;
     }
     keep &= valid_at(col.validity, row);
-    if (capacity == max_instructions && (col.width & string_set)) {
+    if (capacity == max_instructions && col.width == is_null) {
+      keep = !keep;
+    } else if (capacity == max_instructions && (col.width & string_set)) {
       // Load this row once for all the needles. Never read across a string
       // boundary, including for empty strings with a null chars buffer.
       auto const* offsets = reinterpret_cast<int32_t const*>(col.data);
@@ -390,7 +394,14 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       if (capacity == max_instructions && (col.width & relations)) {
         auto const rhs = key_at(col.lower, col.width, row);
         auto const outcome = value < rhs ? less : value == rhs ? equal : greater;
-        keep &= valid_at(col.upper, row) && (col.width & outcome) != 0;
+        bool const right_valid = valid_at(col.upper, row);
+        if (col.width & null_safe) {
+          // Two nulls compare equal. Exactly one null passes only negated equality.
+          bool const same = keep && right_valid ? outcome == equal : keep == right_valid;
+          keep = same == ((col.width & equal) != 0);
+        } else {
+          keep &= right_valid && (col.width & outcome) != 0;
+        }
       } else if (capacity == max_instructions && (col.width & bitmap_flag)) {
         // Unsigned subtraction rejects values below the base without signed overflow.
         auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);

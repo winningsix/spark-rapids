@@ -22,7 +22,7 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
-import org.apache.spark.sql.rapids.{GpuAnd, GpuEndsWith, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr, GpuStartsWith}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEndsWith, GpuEqualNullSafe, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr, GpuStartsWith}
 import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -50,7 +50,15 @@ class ExactReductionSuite extends AnyFunSuite {
         }
       }
       withResource(batch) { cb =>
-        assert(ExactReduction.rangeMask(GpuOr(lower, GpuIsNull(y)), cb).isEmpty)
+        val (nullable, rejects) = ExactReduction.rangeMask(GpuOr(lower, GpuIsNull(y)), cb).get
+        withResource(nullable) { mask =>
+          assert(!rejects)
+          withResource(mask.copyToHost()) { host =>
+            assert(values.indices.forall { i =>
+              host.getBoolean(i) == (flags(i) == null || (i % 13 != 0 && i % 11 >= 2))
+            })
+          }
+        }
         val (mixed, rejectsNulls) = ExactReduction.rangeMask(condition, cb).get
         withResource(mixed) { mask =>
           assert(rejectsNulls)
@@ -174,6 +182,58 @@ class ExactReductionSuite extends AnyFunSuite {
         assert(ExactReduction.rangeMask(GpuNot(GpuInSet(x, excluded :+ null)), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuEndsWith(x, GpuLiteral(full + "x")), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuStartsWith(x, x), cb).isEmpty)
+      }
+    }
+  }
+
+  test("shared comparisons bind through successive tiers without expanding compound aliases") {
+    val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, LongType, nullable = true)(ExprId(1), "y")
+    val same = GpuAlias(GpuEqualNullSafe(x, y), "same")()
+    val first = Seq(y, same)
+    val key = GpuBoundReference(0, LongType, nullable = true)(y.exprId, "key")
+    val equal = GpuBoundReference(1, BooleanType, nullable = false)(same.exprId, "same")
+    val different = GpuAlias(GpuNot(equal), "different")()
+    val missing = GpuAlias(GpuIsNull(key), "missing")()
+    val second = Seq(equal, different, missing)
+    val a = GpuBoundReference(0, BooleanType, nullable = false)(same.exprId, "same")
+    val b = GpuBoundReference(1, BooleanType, nullable = false)(different.exprId, "different")
+    val c = GpuBoundReference(2, BooleanType, nullable = false)(missing.exprId, "missing")
+    val expr = GpuOr(a, GpuAnd(b, c))
+    val expected = GpuOr(same.child, GpuAnd(GpuNot(same.child), GpuIsNull(y)))
+    assert(ExactReduction.rangePredicate(Seq(first, second, Seq(expr))).contains(expected))
+    val compound = GpuAlias(GpuAnd(equal, GpuIsNull(key)), "both")()
+    assert(ExactReduction.rangePredicate(Seq(first, Seq(compound), Seq(a))).isEmpty)
+  }
+
+  test("shared null checks fuse across empty strings and absent validity buffers") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, StringType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, IntegerType, nullable = false)(ExprId(1), "y")
+    val n = 65539
+    val strings = Array.tabulate(n)(i => if (i % 3 == 0) null else "")
+    val missing = GpuAlias(GpuIsNull(x), "missing")()
+    val ref = GpuBoundReference(1, BooleanType, nullable = false)(missing.exprId, "missing")
+    val key = GpuBoundReference(0, IntegerType, nullable = false)(y.exprId, "key")
+    val condition = GpuOr(GpuIsNull(key), GpuAnd(ref, ref))
+    val project = new GpuTieredProject(Seq(Seq(y, missing), Seq(condition))) {
+      override def project(batch: ColumnarBatch): ColumnarBatch =
+        fail("expected a fused null check")
+    }
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromStrings(strings: _*)) { a =>
+        closeOnExcept(ColumnVector.fromInts((0 until n): _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, StringType),
+            GpuColumnVector.from(b, IntegerType)), n)
+        }
+      }
+      withResource(batch) { cb =>
+        withResource(GpuFilter(cb, project)) { filtered =>
+          assert(filtered.numRows() == strings.count(_ == null))
+          withResource(filtered.column(1).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+            host => assert((0 until filtered.numRows()).forall(i => host.getInt(i) == 3 * i))
+          }
+        }
       }
     }
   }
@@ -371,8 +431,9 @@ class ExactReductionSuite extends AnyFunSuite {
     val y = GpuBoundReference(1, DoubleType, nullable = true)(ExprId(1), "y")
     val nan = java.lang.Double.longBitsToDouble(-1L)
     val left = Seq(-1.0, -0.0, Double.NaN, nan, Double.PositiveInfinity, 1.0)
-      .map(Double.box) ++ Seq(null, Double.box(1.0))
-    val right = Seq(-2.0, 0.0, nan, 2.0, Double.NaN, 2.0, 3.0).map(Double.box) :+ null
+      .map(Double.box) ++ Seq(null, Double.box(1.0), null)
+    val right = Seq(-2.0, 0.0, nan, 2.0, Double.NaN, 2.0, 3.0).map(Double.box) ++
+      Seq(null, null)
     withRetryNoSplit[Unit] {
       val batch = closeOnExcept(ColumnVector.fromBoxedDoubles(left: _*)) { a =>
         closeOnExcept(ColumnVector.fromBoxedDoubles(right: _*)) { b =>
@@ -388,6 +449,9 @@ class ExactReductionSuite extends AnyFunSuite {
             }
           }
         }
+        check(GpuEqualNullSafe(x, y), 1, 2, 8)
+        check(GpuNot(GpuEqualNullSafe(x, y)), 0, 3, 4, 5, 6, 7)
+        check(GpuAnd(GpuIsNull(x), GpuNot(GpuEqualNullSafe(x, y))), 6)
         check(GpuEqualTo(x, y), 1, 2)
         check(GpuNot(GpuEqualTo(x, y)), 0, 3, 4, 5)
         check(GpuGreaterThan(x, y), 0, 3)
