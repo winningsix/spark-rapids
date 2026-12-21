@@ -3632,7 +3632,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(w = 1 OR k = 1) AND k IN (SELECT k FROM items WHERE w = 1)" -> false,
           "(k,v) IN (SELECT v,k FROM items WHERE k = 1)" -> false,
           "(k,v) IN (SELECT k,v FROM items WHERE w = 1)" -> false,
-          "(k,v) NOT IN (SELECT k,v FROM items WHERE k = 1)" -> false)
+          "(k,v) NOT IN (SELECT k,v FROM items WHERE k = 1)" -> false,
+          "EXISTS (SELECT 1 FROM items i WHERE items.k = i.k AND i.k > 1)" -> true,
+          ("w = 1 AND EXISTS (SELECT 1 FROM items i WHERE i.v = items.v " +
+            "AND items.k = i.k AND i.k >= 1 AND i.w = 1)") -> true,
+          "EXISTS (SELECT 1 FROM items i WHERE i.k = items.k AND i.w = 1)" -> false,
+          "EXISTS (SELECT 1 FROM items i WHERE i.k = items.v AND i.k > 1)" -> false,
+          ("EXISTS (SELECT 1 FROM items i WHERE i.k = items.k " +
+            "AND i.v > items.v AND i.k >= 1)") -> false,
+          "NOT EXISTS (SELECT 1 FROM items i WHERE i.k = items.k AND i.k > 1)" -> false)
         cases.foreach { case (predicate, local) =>
           val sql = s"SELECT * FROM items WHERE $predicate"
           spark.conf.set("spark.cudf.sql.enabled", "false")

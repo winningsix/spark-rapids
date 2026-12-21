@@ -1214,28 +1214,67 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      // Each surviving probe witnesses its own membership when its keys are
-      // non-null and it passes the list filters. Equal tuples agree on key
-      // filters. For other columns, duplicates can disagree, so require the
-      // same predicate as a conjunct of the enclosing positive filter.
       def selfTest(
           in: InSubquery,
           child: LogicalPlan,
           requiredFilters: Seq[Expression]): Option[Expression] = {
+        val q = in.query
+        q.plan match {
+          case Project(keys, source) if q.outerAttrs.isEmpty && q.joinCond.isEmpty &&
+              q.hint.isEmpty =>
+            selfMatch(child, source, keys, in.values, requiredFilters)
+          case _ => None
+        }
+      }
+
+      // After decorrelation, EXISTS exposes its keys in the join conditions,
+      // independent of projection order. Every condition must be accounted for.
+      def selfExists(
+          e: Exists,
+          child: LogicalPlan,
+          requiredFilters: Seq[Expression]): Option[Expression] = e.plan match {
+        case p: Project if e.hint.isEmpty && e.joinCond.nonEmpty &&
+            p.outputSet.intersect(child.outputSet).isEmpty && p.projectList.forall {
+              case _: Attribute | Alias(_: Literal, _) => true
+              case _ => false
+            } =>
+          def pair(key: Attribute, probe: Attribute): Option[(Attribute, Attribute)] =
+            Option.when(p.outputSet.contains(key) && child.outputSet.contains(probe)) {
+              (key, probe)
+            }
+          val pairs = e.joinCond.flatMap {
+            case EqualTo(a: Attribute, b: Attribute) => pair(a, b).orElse(pair(b, a))
+            case _ => None
+          }
+          if (pairs.size == e.joinCond.size) {
+            selfMatch(child, p.child, pairs.map(_._1), pairs.map(_._2), requiredFilters)
+          } else {
+            None
+          }
+        case _ => None
+      }
+
+      // Each surviving probe witnesses its own membership when its keys are
+      // non-null and it passes the list filters. Equal tuples agree on key
+      // filters. For other columns, duplicates can disagree, so require the
+      // same predicate as a conjunct of the enclosing positive filter.
+      private def selfMatch(
+          child: LogicalPlan,
+          source: LogicalPlan,
+          keys: Seq[Expression],
+          probes: Seq[Expression],
+          requiredFilters: Seq[Expression]): Option[Expression] = {
         import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison}
 
-        val q = in.query
-        (child, q.plan) match {
-          case (outer: LogicalRelation,
-              Project(keys, Filter(cond, inner: LogicalRelation)))
-              if q.outerAttrs.isEmpty && q.joinCond.isEmpty && q.hint.isEmpty &&
-                (outer.relation eq inner.relation) && outer.sameResult(inner) &&
-                keys.size == in.values.size && keys.nonEmpty =>
+        (child, source) match {
+          case (outer: LogicalRelation, Filter(cond, inner: LogicalRelation))
+              if (outer.relation eq inner.relation) && outer.sameResult(inner) &&
+                keys.size == probes.size && keys.nonEmpty =>
             val parquet = outer.relation match {
               case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
               case _ => false
             }
-            val pairs = keys.zip(in.values).collect {
+            val pairs = keys.zip(probes).collect {
               case (key: Attribute, probe: Attribute) if isIntegralOrDateType(key.dataType) &&
                   key.dataType == probe.dataType && outer.output.zip(inner.output).exists {
                     case (a, b) => a.semanticEquals(probe) && b.semanticEquals(key)
@@ -1314,6 +1353,7 @@ object RapidsPipelinedExchangeUtils {
             l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
           }
           merged.getOrElse(cond)
+        case e: Exists => selfExists(e, child, requiredFilters).getOrElse(e)
         case in: InSubquery => selfTest(in, child, requiredFilters).getOrElse(in)
         case or: Or => combineLists(or, child)
         case And(l, r) =>
