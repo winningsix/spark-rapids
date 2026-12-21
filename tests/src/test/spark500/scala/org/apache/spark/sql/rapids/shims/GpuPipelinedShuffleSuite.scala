@@ -2716,6 +2716,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val result = prune(facts)
         assert(result == facts.copy(right = semi))
         assert(prune(result) == result)
+        // Preserve the value bounds as well as the list. The bounds exclude
+        // one of the two rows with the same lookup key.
+        val bounds = And(GreaterThanOrEqual(v, Literal(8)), LessThanOrEqual(v, Literal(9)))
+        def withLookup(lookup: Project) =
+          facts.copy(left = Project(a.output, probe.copy(left = lookup)))
+        val choices = Seq(Literal(1), Literal(3), Literal.create(null, IntegerType))
+        val listedKeys = keys.copy(child = Filter(And(In(flag, choices), bounds), dim))
+        val listed = withLookup(listedKeys)
+        val set = org.apache.spark.sql.catalyst.expressions.InSet(flag, Set[Any](1, 3, null))
+        Seq(listedKeys, keys.copy(child = Filter(And(bounds, set), dim))).foreach { lookup =>
+          val plan = withLookup(lookup)
+          assert(prune(plan) == plan.copy(right = semi.copy(right = lookup)))
+          assert(prune(prune(plan)) == prune(plan))
+        }
+        Seq(bounds, In(flag, Seq(v)), In(flag, (1 to 20).map(n => Literal(n)))).foreach { pred =>
+          val unchanged = withLookup(keys.copy(child = Filter(pred, dim)))
+          assert(prune(unchanged) == unchanged)
+        }
         val swapped = facts.copy(left = b, right = facts.left)
         assert(prune(swapped) == swapped.copy(left = semi))
         val outer = facts.copy(joinType = LeftOuter)
@@ -2762,6 +2780,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def counts(p: LogicalPlan) = frame(p).collect().toList.groupBy(identity).map {
           case (row, matches) => row -> matches.size
         }
+        val expectedListed = counts(listed)
+        assert(expectedListed == Map(Row(1, 2, 1, 2) -> 2))
         val expectedOuter = counts(outer)
         assert(expectedOuter == Map(Row(1, 2, 1, 2) -> 4, Row(1, 3, null, null) -> 2,
           Row(1, null, null, null) -> 2))
@@ -2775,6 +2795,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedWide = frame(wide).collect().toList.sortBy(_.getInt(2))
         assert(expectedWide == List(7, 7, 8, 8).map(n => Row(1, 2, n, 1, 2)))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(listed)) == expectedListed)
         assert(counts(prune(outer)) == expectedOuter)
         assert(counts(prune(right)) == expectedRight)
         assert(counts(prune(exists)) == expectedExists)

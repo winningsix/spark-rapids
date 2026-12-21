@@ -1564,7 +1564,7 @@ object RapidsPipelinedExchangeUtils {
   // shuffle. The same implication holds for A LEFT SEMI JOIN D. Keep the
   // original join in either case to preserve its handling of duplicate keys.
   private[sql] def filterCompositeInputs(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.Contains
+    import org.apache.spark.sql.catalyst.expressions.{Contains, In, InSet, PredicateHelper}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
     val broadcastLimit = SQLConf.get.autoBroadcastJoinThreshold
@@ -1588,10 +1588,28 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def selective(e: Expression): Boolean = e match {
-      case And(l, r) => (nullChecks(l) || selective(l)) && (nullChecks(r) || selective(r))
-      case EqualTo(_: Attribute, _: Literal) | Contains(_: Attribute, _: Literal) => true
-      case _ => false
+    object LookupFilter extends PredicateHelper {
+      // A short membership list can restrict the build just like an equality.
+      // Keep any literal bounds with it, but never infer selectivity from a
+      // range alone. Long lists may cover most of the dimension.
+      private val maxChoices = 10
+
+      private def restricts(e: Expression): Boolean = e match {
+        case EqualTo(_: Attribute, _: Literal) | Contains(_: Attribute, _: Literal) => true
+        case In(_: Attribute, values) =>
+          values.size <= maxChoices && values.forall(_.isInstanceOf[Literal])
+        case InSet(_: Attribute, values) => values.size <= maxChoices
+        case _ => false
+      }
+
+      def selective(e: Expression): Boolean = {
+        val terms = splitConjunctivePredicates(e)
+        terms.exists(restricts) && terms.forall {
+          case IsNotNull(_: Attribute) | GreaterThanOrEqual(_: Attribute, _: Literal) |
+              LessThanOrEqual(_: Attribute, _: Literal) => true
+          case term => restricts(term)
+        }
+      }
     }
 
     def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
@@ -1604,7 +1622,7 @@ object RapidsPipelinedExchangeUtils {
           case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 cols.forall(_.isInstanceOf[Attribute]) && build.outputSet.contains(other) &&
-                parquet(scan) && !nullChecks(cond) && selective(cond) &&
+                parquet(scan) && LookupFilter.selective(cond) &&
                 build.stats.sizeInBytes <= broadcastLimit =>
             // The inner join still needs the lookup payload. Only send its key
             // to the opposite input, even when the key is not the first column.
