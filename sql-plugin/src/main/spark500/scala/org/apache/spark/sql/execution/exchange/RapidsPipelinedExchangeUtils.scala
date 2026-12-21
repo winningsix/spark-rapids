@@ -2581,11 +2581,30 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def countsGroupingKeys(agg: Aggregate, e: Expression): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
+
+    e match {
+      case AggregateExpression(Count(xs), Complete, true, filter, _) =>
+        filter.forall(safeCountInput) && xs.nonEmpty && xs.forall {
+          case x: Attribute => agg.groupingExpressions.exists(_.semanticEquals(x))
+          case _ => false
+        }
+      case _ => false
+    }
+  }
+
   private def replaceBoundedCounts(agg: Aggregate): Aggregate = {
     import org.apache.spark.sql.catalyst.expressions.If
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
     agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+      case out @ Alias(e @ PresenceCount(rows), _) if countsGroupingKeys(agg, e) =>
+        // At most one tuple per group. Count it only when a complete tuple
+        // passes the filter, including when the group contains duplicate rows.
+        val count = If(GreaterThan(rows, Literal(0L)), Literal(1L), Literal(0L))
+        out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
+          out.nonInheritableMetadataKeys)
       case a @ Alias(test @ PresenceTest(PresenceCount(count)), _) =>
         val flag = test.withNewChildren(Seq(count, test.children.last))
         a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
@@ -2628,10 +2647,15 @@ object RapidsPipelinedExchangeUtils {
           })
           val remaining = distinct.filterNot {
             case Alias(BooleanCount(_), _) | Alias(PresenceTest(PresenceCount(_)), _) => true
+            case Alias(e, _) => countsGroupingKeys(agg, e)
             case _ => false
           }
           remaining match {
-            case Seq() if distinct.size > 1 => replaceBoundedCounts(agg)
+            case Seq() if distinct.size > 1 || distinct.exists {
+                case Alias(e: AggregateExpression, _) =>
+                  e.filter.nonEmpty && countsGroupingKeys(agg, e)
+                case _ => false
+              } => replaceBoundedCounts(agg)
             case Seq(Alias(AggregateExpression(Count(Seq(_: Attribute)), Complete,
                 true, filter, _), _)) if (distinct.size > 1 || filter.nonEmpty) &&
                 filter.forall(safeCountInput) =>

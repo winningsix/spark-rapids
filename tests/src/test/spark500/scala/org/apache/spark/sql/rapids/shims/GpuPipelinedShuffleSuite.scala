@@ -2376,7 +2376,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             "count(DISTINCT x = 1) FILTER (WHERE y > 1) AS states, " +
             "count(DISTINCT x, y) FILTER (WHERE y > 2) = 0 AS absent"
           val tuple = ", count(DISTINCT y, k) FILTER (WHERE x = 1) AS accepted"
+          val fixed = ", count(DISTINCT k) FILTER (WHERE x = 1) AS present"
           Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact,
+            "SELECT k, count(*) AS n" + fixed, filteredFlags + fixed,
+            fields + fixed + exact, fields + ", count(DISTINCT k) AS known",
             fields + ", count(DISTINCT k, x) AS entries", filteredFlags + tuple,
             "SELECT k, count(*) AS n" + tuple,
             filteredFlags, filteredFlags + exact, filteredFlags + filtered,
