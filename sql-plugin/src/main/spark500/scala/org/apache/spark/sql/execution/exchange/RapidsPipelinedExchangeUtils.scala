@@ -1194,6 +1194,48 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Two existence tests on the same probe key need just one semi join.
+  // Duplicates, including matches in both branches, cannot multiply probe rows.
+  private def combineExistenceTests(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Exists, Or}
+    import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+
+    object Membership {
+      def keys(e: Exists, input: AttributeSet): Option[(Attribute, Attribute)] = {
+        def pair(a: Attribute, b: Attribute): Option[(Attribute, Attribute)] =
+          Option.when(input.contains(a) && e.plan.outputSet.contains(b) &&
+            a.dataType == b.dataType && isIntegralOrDateType(a.dataType))((a, b))
+
+        e.joinCond match {
+          case Seq(EqualTo(a: Attribute, b: Attribute)) if e.hint.isEmpty &&
+              e.plan.deterministic && e.plan.outputSet.intersect(input).isEmpty =>
+            pair(a, b).orElse(pair(b, a))
+          case _ => None
+        }
+      }
+
+      def combine(cond: Expression, input: AttributeSet): Expression = cond match {
+        case Or(l: Exists, r: Exists) =>
+          val merged = for {
+            (probe, a) <- keys(l, input)
+            (other, b) <- keys(r, input)
+            if probe.semanticEquals(other) && !a.semanticEquals(b)
+          } yield {
+            val both = Union(Seq(Project(Seq(a), l.plan), Project(Seq(b), r.plan)))
+            l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
+          }
+          merged.getOrElse(cond)
+        case And(l, r) => And(combine(l, input), combine(r, input))
+        case _ => cond
+      }
+    }
+
+    plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case f @ Filter(cond, child) if cond.containsPattern(PLAN_EXPRESSION) =>
+        f.copy(condition = Membership.combine(cond, child.outputSet))
+    }
+  }
+
   // Constraint inference can copy an IN subquery to both sides of an inner
   // equality. Retain the test on the small lookup and avoid a second semi
   // join on the fact rows. The inner join still rejects nulls and preserves
@@ -3046,7 +3088,7 @@ object RapidsPipelinedExchangeUtils {
       if (folded.resolved && !folded.isStreaming) {
         val combined = combineMembershipSums(filterProbeBeforeOuterJoin(folded))
         if (combined.containsPattern(PLAN_EXPRESSION) && new RapidsConf(SQLConf.get).isSqlEnabled) {
-          pruneRedundantMembership(combined)
+          pruneRedundantMembership(combineExistenceTests(combined))
         } else {
           combined
         }

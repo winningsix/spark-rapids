@@ -3612,6 +3612,39 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Disjunctive membership uses one semi join only for a common probe key") {
+    val dir = Files.createTempDirectory(tmpRoot, "membership-union")
+    try {
+      withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
+        spark =>
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val path = dir.resolve("input").toString
+          spark.sql("SELECT * FROM VALUES (1,1), (1,1), (1,2), (2,1), (3,2), (4,NULL), " +
+            "(NULL,1), (NULL,2) t(k,v)").write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView("items")
+          Seq("p.k", "p.v").foreach { key =>
+            val sql = s"""SELECT p.k, p.v FROM items p WHERE
+              |EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)
+              |OR EXISTS (SELECT 1 FROM items b WHERE $key = b.k AND b.v = 2)
+              |""".stripMargin
+            spark.conf.set("spark.cudf.sql.enabled", "false")
+            val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+            spark.conf.set("spark.cudf.sql.enabled", "true")
+            val result = spark.sql(sql)
+            val plan = result.queryExecution.optimizedPlan
+            val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
+            assert(semi.size == (if (key == "p.k") 1 else 0), plan)
+            assert(result.collect().toList.sortBy(_.toString) == expected)
+            assert(collect(result.queryExecution.executedPlan) {
+              case s: GpuFileSourceScanExec => s
+            }.nonEmpty)
+          }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Shared broadcast membership filters the lookup once under AQE") {
     val dir = Files.createTempDirectory(tmpRoot, "shared-membership")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
