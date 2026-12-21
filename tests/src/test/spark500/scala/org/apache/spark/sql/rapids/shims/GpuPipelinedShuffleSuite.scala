@@ -2351,7 +2351,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Grouped distinct counts avoid expansion for multiple Boolean inputs") {
+  test("Grouped distinct counts avoid expansion for presence tests and Boolean inputs") {
     import org.apache.spark.sql.catalyst.plans.logical.Expand
 
     val dir = Files.createTempDirectory(tmpRoot, "distinct-flags")
@@ -2366,19 +2366,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val fields = "SELECT k, count(*) AS n, count(DISTINCT x = 1) AS a, " +
             "count(DISTINCT CASE WHEN x IS NOT NULL THEN y > 2 END) AS b"
           val from = " FROM flags GROUP BY k"
-          val sql = fields + from
-          val original = spark.sql(sql)
+          val presence = "SELECT k, count(*) AS n, count(DISTINCT x, y) > 0 AS complete, " +
+            "count(DISTINCT CASE WHEN y > 2 THEN x END) = 0L AS absent"
           def expanded(p: LogicalPlan): Boolean = p.exists(_.isInstanceOf[Expand])
-          assert(expanded(original.queryExecution.optimizedPlan))
-          val cpu = original.collect().toList.sortBy(_.toString)
-          spark.conf.set("spark.cudf.sql.enabled", "true")
-          val result = spark.sql(sql)
-          assert(result.schema == original.schema)
-          assert(!expanded(result.queryExecution.optimizedPlan))
-          assert(result.collect().toList.sortBy(_.toString) == cpu)
-          assert(collect(result.queryExecution.executedPlan) {
-            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
-          }.nonEmpty)
+          Seq(fields, presence, presence + ", count(DISTINCT x = 1) AS states").foreach {
+            select =>
+              val sql = select + from
+              spark.conf.set("spark.cudf.sql.enabled", "false")
+              val original = spark.sql(sql)
+              assert(expanded(original.queryExecution.optimizedPlan))
+              val cpu = original.collect().toList.sortBy(_.toString)
+              spark.conf.set("spark.cudf.sql.enabled", "true")
+              val result = spark.sql(sql)
+              assert(result.schema == original.schema)
+              assert(!expanded(result.queryExecution.optimizedPlan))
+              assert(result.collect().toList.sortBy(_.toString) == cpu)
+              assert(collect(result.queryExecution.executedPlan) {
+                case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+              }.nonEmpty)
+          }
+          val exact = spark.sql(presence + ", count(DISTINCT y)" + from)
+          assert(expanded(exact.queryExecution.optimizedPlan))
           val mixed = spark.sql(fields + ", count(DISTINCT y)" + from)
           assert(expanded(mixed.queryExecution.optimizedPlan))
       }

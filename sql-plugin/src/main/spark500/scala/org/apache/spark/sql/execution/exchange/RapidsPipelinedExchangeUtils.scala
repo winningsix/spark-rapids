@@ -2529,6 +2529,41 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Duplicates cannot change a zero test. Count complete rows with a single
+  // nullable marker so even wide tuples need no distinct keys in the shuffle.
+  private object PresenceCount {
+    import org.apache.spark.sql.catalyst.expressions.If
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
+
+    def unapply(e: Expression): Option[AggregateExpression] = e match {
+      case AggregateExpression(Count(xs), Complete, true, None, _) if xs.nonEmpty &&
+          xs.forall(x => x.deterministic && !x.throwable &&
+            !SubqueryExpression.hasSubquery(x)) =>
+        val complete = xs.map(x => IsNotNull(x): Expression).reduceLeft(And)
+        val marker = If(complete, Literal(1), Literal.create(null, IntegerType))
+        Some(Count(Seq(marker)).toAggregateExpression())
+      case _ => None
+    }
+  }
+
+  private object PresenceTest {
+    // Before constant folding, SQL integer literals are widened to match COUNT.
+    private object Threshold {
+      def unapply(e: Expression): Option[Long] = e match {
+        case Literal(n: Long, _) => Some(n)
+        case Cast(Literal(n: Int, _), LongType, _, _) => Some(n.toLong)
+        case _ => None
+      }
+    }
+
+    def unapply(e: Expression): Option[Expression] = e match {
+      case EqualTo(n, Threshold(0L)) => Some(n)
+      case GreaterThan(n, Threshold(0L)) => Some(n)
+      case GreaterThanOrEqual(n, Threshold(1L)) => Some(n)
+      case _ => None
+    }
+  }
+
   private object BooleanCount {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
 
@@ -2540,11 +2575,15 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  private def replaceBooleanCounts(agg: Aggregate): Aggregate = {
+  private def replaceBoundedCounts(agg: Aggregate): Aggregate = {
     import org.apache.spark.sql.catalyst.expressions.If
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 
     agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+      case a @ Alias(test @ PresenceTest(PresenceCount(count)), _) =>
+        val flag = test.withNewChildren(Seq(count, test.children.last))
+        a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
+          a.nonInheritableMetadataKeys)
       case out @ Alias(BooleanCount(x), _) =>
         // Both extrema ignore nulls. Equal non-null extrema mean one state.
         val lo = Min(x).toAggregateExpression()
@@ -2557,8 +2596,9 @@ object RapidsPipelinedExchangeUtils {
   }
 
   // Spark expands one row per distinct input before the pre-CBO rules run.
-  // Handle multiple Boolean counts before that expansion, leaving mixed sets alone.
-  def pruneBooleanDistinctSets(plan: LogicalPlan): LogicalPlan = {
+  // If every distinct output is a presence test or a Boolean count, partial
+  // aggregates suffice even when the inputs are unrelated or composite.
+  def pruneBoundedDistinctSets(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 
     if (!plan.containsPattern(AGGREGATE) || !plan.resolved || plan.isStreaming ||
@@ -2572,10 +2612,10 @@ object RapidsPipelinedExchangeUtils {
             case _ => false
           })
           if (distinct.size > 1 && distinct.forall {
-              case Alias(BooleanCount(_), _) => true
+              case Alias(BooleanCount(_), _) | Alias(PresenceTest(PresenceCount(_)), _) => true
               case _ => false
             }) {
-            replaceBooleanCounts(agg)
+            replaceBoundedCounts(agg)
           } else {
             agg
           }
@@ -2821,29 +2861,6 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    // Duplicates cannot change a zero test. Count complete rows with a single
-    // nullable marker so even wide tuples need no distinct keys in the shuffle.
-    object PresenceCount {
-      def unapply(e: Expression): Option[AggregateExpression] = e match {
-        case AggregateExpression(Count(xs), Complete, true, None, _) if xs.nonEmpty &&
-            xs.forall(x => x.deterministic && !x.throwable &&
-              !SubqueryExpression.hasSubquery(x)) =>
-          val complete = xs.map(x => IsNotNull(x): Expression).reduceLeft(And)
-          val marker = If(complete, Literal(1), Literal.create(null, IntegerType))
-          Some(Count(Seq(marker)).toAggregateExpression())
-        case _ => None
-      }
-    }
-
-    object PresenceTest {
-      def unapply(e: Expression): Option[Expression] = e match {
-        case EqualTo(n, Literal(0L, _)) => Some(n)
-        case GreaterThan(n, Literal(0L, _)) => Some(n)
-        case GreaterThanOrEqual(n, Literal(1L, _)) => Some(n)
-        case _ => None
-      }
-    }
-
     object CardinalityTest {
       // A nonempty set of pairs is a singleton iff both components are constant.
       type Bounds = Seq[(Expression, Expression)]
@@ -2887,18 +2904,12 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
-      case Seq(Alias(BooleanCount(_), _)) => replaceBooleanCounts(agg)
+      case Seq(Alias(BooleanCount(_), _)) => replaceBoundedCounts(agg)
       case tests if tests.nonEmpty && tests.forall {
           case Alias(PresenceTest(PresenceCount(_)), _) => true
           case _ => false
         } =>
-        agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
-          case a @ Alias(test @ PresenceTest(PresenceCount(count)), _) =>
-            val flag = test.withNewChildren(Seq(count, test.children.last))
-            a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
-              a.nonInheritableMetadataKeys)
-          case other => other
-        })
+        replaceBoundedCounts(agg)
       // Share the same reductions across all tests of this input. Retain
       // the original plan if another output still needs the distinct shuffle.
       case Alias(CardinalityTest(DistinctInput(xs), _), _) +: rest if rest.forall {

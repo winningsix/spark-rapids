@@ -84,7 +84,7 @@ object SparkShimImpl extends Spark420PlusShims {
   override def applyShimPostHocResolutionRule(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
-    val pruned = RapidsPipelinedExchangeUtils.pruneBooleanDistinctSets(plan)
+    val pruned = RapidsPipelinedExchangeUtils.pruneBoundedDistinctSets(plan)
     RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(pruned)
   }
 
