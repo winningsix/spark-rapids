@@ -65,6 +65,29 @@ private[rapids] object ExactReduction {
   private val MaxTerms = 8
   private val MaxKeys = 4
 
+  // A repeated comparison can introduce a projection tier. Inline only simple
+  // comparisons of input columns and remap every pass-through ordinal too.
+  // Leave the original tiers intact for the fallback projector.
+  def rangePredicate(tiers: Seq[Seq[GpuExpression]]): Option[Expression] = {
+    def simple(e: Expression): Boolean = e match {
+      case _: GpuBoundReference => true
+      case GpuAlias(c: CudfBinaryComparison, _) =>
+        c.children.forall(_.isInstanceOf[GpuBoundReference])
+      case _ => false
+    }
+    tiers match {
+      case Seq(Seq(expr)) => Some(expr)
+      case Seq(inputs, Seq(expr)) if inputs.forall(simple) =>
+        Some(expr.transformUp {
+          case ref: GpuBoundReference => inputs(ref.ordinal) match {
+            case GpuAlias(child, _) => child
+            case input => input
+          }
+        })
+      case _ => None
+    }
+  }
+
   // Only filter masks may map UNKNOWN to false. Keep one pair of inclusive
   // bounds per input, and evaluate nullable keys in the same pass as the ranges.
   private[rapids] def rangeMask(
@@ -152,6 +175,7 @@ private[rapids] object ExactReduction {
 
     def needsProgram(e: Expression): Boolean = e.exists {
       case _: GpuOr | _: GpuInSet => true
+      case c: CudfBinaryComparison => c.right.isInstanceOf[GpuBoundReference]
       case _ => false
     }
 
@@ -166,6 +190,33 @@ private[rapids] object ExactReduction {
       val orOp = -2L
       val code = scala.collection.mutable.ArrayBuffer.empty[Long]
       def emit(op: Long): Unit = code ++= Seq(0L, 0L, op, 0L, 0L)
+
+      // Match the relation bits in filter_ranges. A column comparison uses the
+      // two literal slots for the right input's data and validity addresses.
+      val less = 64L
+      val equal = 128L
+      val greater = 256L
+      def compare(l: Expression, r: Expression, accept: Long): Boolean = (l, r) match {
+        case (a: GpuBoundReference, b: GpuBoundReference) if a.dataType == b.dataType =>
+          val width = a.dataType match {
+            case IntegerType | DateType | LongType => a.dataType.defaultSize.toLong
+            case FloatType | DoubleType => floatingFlag | a.dataType.defaultSize
+            case d: DecimalType if d.precision <= Decimal.MAX_LONG_DIGITS =>
+              DecimalUtil.createCudfDecimal(d).getSizeInBytes.toLong
+            case _ => 0L
+          }
+          val rhs = cb.column(b.ordinal).asInstanceOf[GpuColumnVector].getBase
+          if (width != 0 && compatible(a.ordinal, Bounds(width)) &&
+              compatible(b.ordinal, Bounds(width)) &&
+              cb.column(a.ordinal).asInstanceOf[GpuColumnVector].getBase.getType == rhs.getType) {
+            code ++= descriptor(a.ordinal, Bounds(width | accept, rhs.getData.getAddress,
+              Option(rhs.getValid).fold(0L)(_.getAddress)))
+            true
+          } else {
+            false
+          }
+        case _ => false
+      }
 
       // Compile consecutive literal values into one inclusive interval. A null
       // needle can only turn a miss into UNKNOWN, which still fails this filter.
@@ -242,6 +293,12 @@ private[rapids] object ExactReduction {
                 if (i > 0) emit(andOp)
               }
               true
+            case GpuLessThan(l, r) => compare(l, r, less)
+            case GpuLessThanOrEqual(l, r) => compare(l, r, less | equal)
+            case GpuGreaterThan(l, r) => compare(l, r, greater)
+            case GpuGreaterThanOrEqual(l, r) => compare(l, r, greater | equal)
+            case GpuEqualTo(l, r) => compare(l, r, equal)
+            case GpuNot(GpuEqualTo(l, r)) => compare(l, r, less | greater)
             case _ => false
           }
         }

@@ -975,6 +975,9 @@ case class GpuProjectExec(
  */
  case class GpuTieredProject(exprTiers: Seq[Seq[GpuExpression]]) {
 
+  private[rapids] lazy val rangePredicate: Option[Expression] =
+    ExactReduction.rangePredicate(exprTiers)
+
   // Inspect the whole projection, since an earlier tier can compute values even
   // when the final tier consists entirely of references.
   private[rapids] lazy val referencesOnly: Boolean = exprTiers match {
@@ -1395,10 +1398,13 @@ object GpuFilter extends ShimPredicateHelper {
     }
     boundCondition.exprTiers match {
       case Seq(Seq(expr)) if passesNullChecks(expr, cb) => None
-      // Amortize descriptor setup over a large batch, only for single-tier predicates.
-      case Seq(Seq(expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet))) if cb.numRows() >= 65536 &&
-          ExactReduction.kernel.isDefined =>
-        ExactReduction.rangeMask(expr, cb) match {
+      // Amortize descriptor setup over a large batch.
+      case _ if cb.numRows() >= 65536 && ExactReduction.kernel.isDefined =>
+        val fused = boundCondition.rangePredicate.flatMap {
+          case expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet) => ExactReduction.rangeMask(expr, cb)
+          case _ => None
+        }
+        fused match {
           case Some((mask, true)) => Some(mask)
           case Some((mask, false)) =>
             withResource(mask) { m =>

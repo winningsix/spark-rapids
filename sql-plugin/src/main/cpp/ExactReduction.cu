@@ -288,6 +288,12 @@ constexpr int max_instructions = 63;
 // Bitmap descriptors use lower as the base and upper as the membership bits.
 constexpr int64_t bitmap_flag = 16;
 constexpr int64_t floating_flag = 32;
+// A nonzero relation mask compares two columns. The two bound fields
+// then hold the right data and validity addresses, respectively.
+constexpr int64_t less = 64;
+constexpr int64_t equal = 128;
+constexpr int64_t greater = 256;
+constexpr int64_t relations = less | equal | greater;
 
 // Match Spark's ordering without floating-point arithmetic. The magnitude
 // increases up to infinity, then every NaN payload sorts at the same key.
@@ -298,6 +304,21 @@ __device__ int64_t floating_key(int64_t bits, bool wide)
   if (magnitude > infinity) return INT64_MAX;
   return bits < 0 ? -magnitude : magnitude;
 }
+
+__device__ bool valid_at(int64_t validity, int row)
+{
+  auto const* bits = reinterpret_cast<uint32_t const*>(validity);
+  return !bits || (bits[row / 32] & (1u << (row % 32))) != 0;
+}
+
+__device__ int64_t key_at(int64_t data, int64_t flags, int row)
+{
+  bool const wide = (flags & (bitmap_flag - 1)) == 8;
+  int64_t const value = wide ? reinterpret_cast<int64_t const*>(data)[row]
+                             : reinterpret_cast<int32_t const*>(data)[row];
+  return flags & floating_flag ? floating_key(value, wide) : value;
+}
+
 template <int capacity>
 struct ranges {
   struct bound {
@@ -327,16 +348,14 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       }
       keep = true;
     }
-    if (col.validity) {
-      auto const* bits = reinterpret_cast<uint32_t const*>(col.validity);
-      keep &= (bits[row / 32] & (1u << (row % 32))) != 0;
-    }
+    keep &= valid_at(col.validity, row);
     if (col.width) {
-      auto const width = col.width & ~(bitmap_flag | floating_flag);
-      int64_t value = width == 8 ? reinterpret_cast<int64_t const*>(col.data)[row]
-                                 : reinterpret_cast<int32_t const*>(col.data)[row];
-      if (col.width & floating_flag) value = floating_key(value, width == 8);
-      if (capacity == max_instructions && (col.width & bitmap_flag)) {
+      auto const value = key_at(col.data, col.width, row);
+      if (capacity == max_instructions && (col.width & relations)) {
+        auto const rhs = key_at(col.lower, col.width, row);
+        auto const outcome = value < rhs ? less : value == rhs ? equal : greater;
+        keep &= valid_at(col.upper, row) && (col.width & outcome) != 0;
+      } else if (capacity == max_instructions && (col.width & bitmap_flag)) {
         // Unsigned subtraction rejects values below the base without signed overflow.
         auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);
         keep &= offset < 64 && ((static_cast<uint64_t>(col.upper) >> offset) & 1u);

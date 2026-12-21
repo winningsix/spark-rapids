@@ -22,8 +22,8 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
-import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
-import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr}
+import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class ExactReductionSuite extends AnyFunSuite {
@@ -218,6 +218,84 @@ class ExactReductionSuite extends AnyFunSuite {
     }
   }
 
+  test("date comparisons combine with membership across validity words") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, DateType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, DateType, nullable = true)(ExprId(1), "y")
+    val n = 65539
+    val left = Array.tabulate[Integer](n)(i => if (i % 7 == 0) null else Int.box(i % 5 - 2))
+    val right = Array.tabulate[Integer](n)(i => if (i % 11 == 0) null else Int.box(i % 3 - 1))
+    val expr = GpuAnd(GpuLessThan(x, y), GpuInSet(y, Seq(-1, 1)))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.timestampDaysFromBoxedInts(left: _*)) { a =>
+        closeOnExcept(ColumnVector.timestampDaysFromBoxedInts(right: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, DateType),
+            GpuColumnVector.from(b, DateType)), n)
+        }
+      }
+      withResource(batch) { cb =>
+        withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+          withResource(mask.copyToHost()) { host =>
+            assert(left.indices.forall { i =>
+              val keep = i % 7 != 0 && i % 11 != 0 && i % 3 != 1 && i % 5 - 2 < i % 3 - 1
+              host.getBoolean(i) == keep
+            })
+          }
+        }
+        val same = GpuAlias(GpuEqualTo(x, y), "same")()
+        val ref = GpuBoundReference(1, BooleanType, nullable = true)(same.exprId, "same")
+        val date = GpuBoundReference(0, DateType, nullable = true)(y.exprId, "y")
+        val condition = GpuOr(ref, GpuAnd(GpuNot(ref), GpuInSet(date, Seq(1))))
+        val project = new GpuTieredProject(Seq(Seq(y, same), Seq(condition))) {
+          override def project(batch: ColumnarBatch): ColumnarBatch =
+            fail("expected a fused shared comparison")
+        }
+        withResource(GpuFilter(cb, project)) { filtered =>
+          assert(filtered.numRows() == left.indices.count { i =>
+            i % 7 != 0 && i % 11 != 0 && (i % 5 - 2 == i % 3 - 1 || i % 3 == 2)
+          })
+        }
+        assert(ExactReduction.rangePredicate(Seq(Seq(y, GpuAlias(expr, "complex")()),
+          Seq(condition))).isEmpty)
+      }
+    }
+  }
+
+  test("column comparisons use Spark ordering and check both validity masks") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, DoubleType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, DoubleType, nullable = true)(ExprId(1), "y")
+    val nan = java.lang.Double.longBitsToDouble(-1L)
+    val left = Seq(-1.0, -0.0, Double.NaN, nan, Double.PositiveInfinity, 1.0)
+      .map(Double.box) ++ Seq(null, Double.box(1.0))
+    val right = Seq(-2.0, 0.0, nan, 2.0, Double.NaN, 2.0, 3.0).map(Double.box) :+ null
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedDoubles(left: _*)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedDoubles(right: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, DoubleType),
+            GpuColumnVector.from(b, DoubleType)), left.size)
+        }
+      }
+      withResource(batch) { cb =>
+        def check(expr: Expression, expected: Int*): Unit = {
+          withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+            withResource(mask.copyToHost()) { host =>
+              assert(left.indices.filter(i => host.getBoolean(i)) == expected)
+            }
+          }
+        }
+        check(GpuEqualTo(x, y), 1, 2)
+        check(GpuNot(GpuEqualTo(x, y)), 0, 3, 4, 5)
+        check(GpuGreaterThan(x, y), 0, 3)
+        check(GpuGreaterThanOrEqual(x, y), 0, 1, 2, 3)
+        check(GpuLessThanOrEqual(x, y), 1, 2, 4, 5)
+        check(GpuOr(GpuLessThan(x, y), GpuEqualTo(x, GpuLiteral(1.0))), 4, 5, 7)
+        check(GpuAnd(GpuLessThan(x, y), GpuLessThan(y, GpuLiteral(3.0))), 5)
+        assert(ExactReduction.rangeMask(GpuNot(GpuLessThan(x, y)), cb).isEmpty)
+      }
+    }
+  }
+
   test("decimal ranges compare signed unscaled values and require matching scales") {
     assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
     val price = DecimalType(9, 2)
@@ -237,6 +315,7 @@ class ExactReductionSuite extends AnyFunSuite {
       }
       withResource(batch) { cb =>
         val wrongScale = GpuLiteral(Decimal(-101L, 9, 3), DecimalType(9, 3))
+        assert(ExactReduction.rangeMask(GpuEqualTo(x, y), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuAnd(GpuGreaterThan(x, wrongScale), upper), cb).isEmpty)
         val (mask, rejectsNulls) = ExactReduction.rangeMask(GpuAnd(lower, upper), cb).get
         withResource(mask) { m =>
