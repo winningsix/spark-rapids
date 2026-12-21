@@ -408,6 +408,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |UNION ALL SELECT count(DISTINCT x) FROM tuples WHERE x < 0""".stripMargin)
       check("""SELECT count(DISTINCT x, y) FROM tuples UNION ALL
         |SELECT count(DISTINCT g, y) FROM tuples ORDER BY 1""".stripMargin, scans = 2)
+      // Count duplicate rows and null tuples independently of distinct pairs.
+      check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
+        |FROM tuples WHERE y IS NULL GROUP BY g HAVING count(*) > 0
+        |ORDER BY 1, 2, 3, 4""".stripMargin)
+      val mixedCounts = "SELECT count(DISTINCT x) d, count(*), count(y) FROM tuples"
+      check(s"$mixedCounts WHERE g > 8 UNION ALL $mixedCounts WHERE g < 0")
+      check(s"$mixedCounts WHERE g > 8 UNION ALL $mixedCounts ORDER BY 1")
+      val unsupportedSum = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
+      check(s"""$unsupportedSum GROUP BY g UNION ALL
+        |$unsupportedSum WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin, scans = 2)
       val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
         |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 2)
