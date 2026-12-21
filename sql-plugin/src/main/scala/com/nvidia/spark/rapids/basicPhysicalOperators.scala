@@ -1396,7 +1396,7 @@ object GpuFilter extends ShimPredicateHelper {
     boundCondition.exprTiers match {
       case Seq(Seq(expr)) if passesNullChecks(expr, cb) => None
       // Amortize descriptor setup over a large batch, only for single-tier predicates.
-      case Seq(Seq(expr @ (_: GpuAnd | _: GpuOr))) if cb.numRows() >= 65536 &&
+      case Seq(Seq(expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet))) if cb.numRows() >= 65536 &&
           ExactReduction.kernel.isDefined =>
         ExactReduction.rangeMask(expr, cb) match {
           case Some((mask, true)) => Some(mask)

@@ -127,6 +127,35 @@ class ExactReductionSuite extends AnyFunSuite {
     }
   }
 
+  test("integer membership filters merge runs and preserve gaps and null alternatives") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, IntegerType, nullable = true)(ExprId(1), "y")
+    val keys = Seq[Any](Long.MaxValue, null, Long.MinValue, Long.MaxValue - 1, Long.MaxValue)
+    val ids = GpuInSet(y, (40 to 80).reverse ++ Seq(2, 3, 5), useInSetSemantics = false)
+    val expr = GpuOr(GpuInSet(x, keys), GpuAnd(ids, GpuLessThan(y, GpuLiteral(80))))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedLongs(Long.MinValue, Long.MaxValue,
+          Long.MaxValue - 1, Long.MaxValue - 2, null, null, 0L, 0L, 0L, 0L)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedInts(null, 1, 4, 4, 3, null, 40, 79, 80, 39)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, LongType),
+            GpuColumnVector.from(b, IntegerType)), 10)
+        }
+      }
+      withResource(batch) { cb =>
+        val expected = Seq(true, true, true, false, true, false, true, true, false, false)
+        withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+          withResource(mask.copyToHost()) { host =>
+            assert(expected.indices.forall(i => host.getBoolean(i) == expected(i)))
+          }
+        }
+        assert(ExactReduction.rangeMask(GpuInSet(y, Seq(null)), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 64 by 2), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 256), cb).isEmpty)
+      }
+    }
+  }
+
   test("decimal ranges compare signed unscaled values and require matching scales") {
     assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
     val price = DecimalType(9, 2)

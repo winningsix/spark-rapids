@@ -139,6 +139,11 @@ private[rapids] object ExactReduction {
       Iterator(data, valid, b.width, b.lo, b.hi)
     }
 
+    def needsProgram(e: Expression): Boolean = e.exists {
+      case _: GpuOr | _: GpuInSet => true
+      case _ => false
+    }
+
     // In a filter made only of AND and OR, mapping UNKNOWN leaves to false preserves
     // exactly the TRUE rows. Merge bounds within a conjunction, never across an OR.
     // Negative widths are postfix operators, matching filter_ranges in ExactReduction.cu.
@@ -150,6 +155,43 @@ private[rapids] object ExactReduction {
       val orOp = -2L
       val code = scala.collection.mutable.ArrayBuffer.empty[Long]
       def emit(op: Long): Unit = code ++= Seq(0L, 0L, op, 0L, 0L)
+
+      // Compile consecutive literal values into one inclusive interval. A null
+      // needle can only turn a miss into UNKNOWN, which still fails this filter.
+      // Bound sorting work per batch even for sets that collapse to a single run.
+      def membership(ref: GpuBoundReference, list: Seq[Any]): Boolean = {
+        val maxLiterals = 256
+        if (list.size > maxLiterals) {
+          false
+        } else {
+          val literals = list.filterNot(_ == null)
+          val values = ref.dataType match {
+            case IntegerType | DateType => literals.collect { case v: Int => v.toLong }
+            case LongType => literals.collect { case v: Long => v }
+            case _ => Seq.empty[Long]
+          }
+          val width = ref.dataType.defaultSize.toLong
+          if (values.isEmpty || values.size != literals.size ||
+              !compatible(ref.ordinal, Bounds(width))) {
+            false
+          } else {
+            val sorted = values.sorted.iterator.buffered
+            var first = true
+            while (sorted.hasNext && code.size < limit) {
+              val lo = sorted.next()
+              var hi = lo
+              while (sorted.hasNext && (sorted.head == hi ||
+                  (hi != Long.MaxValue && sorted.head == hi + 1))) {
+                hi = sorted.next()
+              }
+              code ++= descriptor(ref.ordinal, Bounds(width, lo, hi))
+              if (!first) emit(orOp)
+              first = false
+            }
+            !sorted.hasNext
+          }
+        }
+      }
 
       def compile(e: Expression): Boolean = {
         def binary(l: Expression, r: Expression, op: Long): Boolean = {
@@ -163,7 +205,8 @@ private[rapids] object ExactReduction {
         } else {
           e match {
             case GpuOr(l, r) => binary(l, r, orOp)
-            case GpuAnd(l, r) if e.exists(_.isInstanceOf[GpuOr]) => binary(l, r, andOp)
+            case GpuAnd(l, r) if needsProgram(e) => binary(l, r, andOp)
+            case GpuInSet(ref: GpuBoundReference, list, _) => membership(ref, list)
             case _ if collectGroup(e) =>
               bounds.iterator.zipWithIndex.foreach { case ((index, b), i) =>
                 code ++= descriptor(index, b)
@@ -180,7 +223,7 @@ private[rapids] object ExactReduction {
     val conjunction = cb.numRows() > 0 && collectGroup(expr)
     val descriptors = if (conjunction) {
       Some(bounds.iterator.flatMap { case (index, b) => descriptor(index, b) }.toArray)
-    } else if (cb.numRows() > 0 && expr.exists(_.isInstanceOf[GpuOr])) {
+    } else if (cb.numRows() > 0 && needsProgram(expr)) {
       program()
     } else {
       None
