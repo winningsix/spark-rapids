@@ -133,7 +133,8 @@ private[rapids] object UcxShuffleReclaimExecutor extends Logging {
       val endpoint = new ShuffleCleanupEndpoint(
         pluginContext,
         pollIntervalMs = 50L,
-        ucxReclaimer = Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext))))
+        ucxReclaimer = Some(new UcxCatalogReclaimer(
+          send = UcxCatalogReclaimer.sendTo(pluginContext))))
       endpoint.start()
       Some(endpoint)
     } else {

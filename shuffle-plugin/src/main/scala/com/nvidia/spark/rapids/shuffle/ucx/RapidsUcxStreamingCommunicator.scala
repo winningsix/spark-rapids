@@ -138,7 +138,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         registeredUcpMem.add(mem)
       } catch {
         case NonFatal(e) =>
-          logWarning("RapidsUcxStreamingCommunicator UcpContext.memoryMap failed (continuing with IPC)", e)
+          logWarning("RapidsUcxStreamingCommunicator UcpContext.memoryMap failed " +
+            "(continuing with IPC)", e)
       }
     }
     if (Thread.currentThread() eq progressThreadRef) {
@@ -436,7 +437,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       })
       latch.await(30, TimeUnit.SECONDS)
       if (err != null) {
-        throw new IllegalStateException("Failed starting RapidsUcxStreamingCommunicator listener", err)
+        throw new IllegalStateException(
+          "Failed starting RapidsUcxStreamingCommunicator listener", err)
       }
       boundPort
     }
@@ -495,7 +497,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
               serverStreams.put(streamToken, srv)
               srv.start()
             } else {
-              logError(s"RapidsUcxStreamingCommunicator missing reply endpoint for peer=$consumerPeerIdx")
+              logError("RapidsUcxStreamingCommunicator missing reply endpoint " +
+                s"for peer=$consumerPeerIdx")
             }
           }
         } catch {
@@ -677,7 +680,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         val p = pkts(i)
         metaPayloadBytes += 16 + p.serializedMeta.length
         if (p.hasPayload) {
-          alignedTotalBytes = align256(alignedTotalBytes)
+          alignedTotalBytes = RapidsStreamingChunkController.alignUp(alignedTotalBytes)
           offsets(i) = alignedTotalBytes
           alignedTotalBytes += p.dataSize
           nonEmptyCount += 1
@@ -1738,7 +1741,7 @@ object RapidsUcxStreamingCommunicator {
   private val META_HEADER_BYTES: Int = 20
   private val MAX_META_FRAME_BYTES: Int = 256 * 1024
 
-  private val DEFAULT_SLAB_BYTES: Long = 32L * 1024L * 1024L
+  private val DEFAULT_SLAB_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES
   private val DEFAULT_SEND_SLABS_LARGE_GPU: Int = 36
   private val DEFAULT_RECV_SLABS_LARGE_GPU: Int = 24
   private val SMALL_GPU_SLAB_BYTES: Long = 8L * 1024L * 1024L
@@ -1757,8 +1760,6 @@ object RapidsUcxStreamingCommunicator {
   private val PHASE_MATERIALIZE: Int = 5
   private val PHASE_CLOSED: Int = 6
   private val PHASE_WAIT_GATE: Int = 7
-
-  @inline private def align256(x: Long): Long = (x + 255L) & ~255L
 
   @inline private def makeTag(streamToken: Long, op: Long, seq: Int): Long = {
     (streamToken << 26) | (op << 24) | (seq.toLong & 0xFFFFFFL)
