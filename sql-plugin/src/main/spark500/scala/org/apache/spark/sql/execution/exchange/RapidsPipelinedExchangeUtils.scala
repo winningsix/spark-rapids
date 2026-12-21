@@ -1358,7 +1358,18 @@ object RapidsPipelinedExchangeUtils {
         import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseAnd, BitwiseOr, If, Not}
 
         val terms = splitConjunctivePredicates(filter.condition)
-        val groups = AttributeSet(agg.groupingExpressions)
+        // For a global reduction, first aggregate by the lookup key. The
+        // alignment checks below must prove every lookup uses that same key.
+        val global = agg.groupingExpressions.isEmpty
+        val grouping = if (global) {
+          filter.condition.collectFirst {
+            case in: InSubquery => in.values
+            case e: Exists => keys(e, scan.outputSet).map(_._1).getOrElse(Seq.empty)
+          }.getOrElse(Seq.empty)
+        } else {
+          agg.groupingExpressions
+        }
+        val groups = AttributeSet(grouping)
         def alignedTest(
             source: LogicalPlan,
             build: Seq[Expression],
@@ -1451,7 +1462,9 @@ object RapidsPipelinedExchangeUtils {
           }
 
           val checks = lookups.flatMap(compile)
-          if (tests.isEmpty || tests.size >= Integer.SIZE || checks.size != lookups.size ||
+          // A single lookup does not justify adding a grouped reduction.
+          if (tests.isEmpty || (global && tests.size < 2) || tests.size >= Integer.SIZE ||
+              checks.size != lookups.size ||
               local.exists { e =>
               !e.deterministic || e.throwable || !e.references.subsetOf(scan.outputSet)
             }) {
@@ -1463,7 +1476,7 @@ object RapidsPipelinedExchangeUtils {
               If(test, Literal(1 << i), Literal(0))
             }
             val rowMask = buildBalancedPredicate(bits, BitwiseOr.apply)
-            val valid = buildBalancedPredicate(agg.groupingExpressions.map(IsNotNull(_)), And.apply)
+            val valid = buildBalancedPredicate(grouping.map(IsNotNull(_)), And.apply)
             // A NULL key misses every equality but can satisfy a clause
             // via NOT EXISTS. Only a mandatory positive test rules it out.
             val allowNullKeys = !lookups.exists {
@@ -1490,14 +1503,51 @@ object RapidsPipelinedExchangeUtils {
               case other => other
             }
             val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
-            val grouped = Aggregate(agg.groupingExpressions, outputs :+ mask, input)
+            val partials = if (global) outputs.map(_.newInstance()) else outputs
+            val grouped = Aggregate(grouping, partials :+ mask, input)
             val result = mask.toAttribute
             val hasProbe = probe.map { _ =>
               EqualTo(BitwiseAnd(result, Literal(probeBit)), Literal(probeBit))
             }
             val complete = buildBalancedPredicate(checks.map(_(result)) ++ hasProbe, And.apply)
-            Project(agg.output, Filter(complete, grouped))
+            val eligible = Filter(complete, grouped)
+            if (global) {
+              mergeGroups(agg, partials.map(_.toAttribute), eligible)
+            } else {
+              Project(agg.output, eligible)
+            }
           }
+        }
+      }
+
+      // The partials already applied each measure's FILTER. Merge only
+      // eligible groups and preserve COUNT's zero on empty input.
+      private def mergeGroups(
+          agg: Aggregate,
+          partials: Seq[Attribute],
+          eligible: LogicalPlan): LogicalPlan = {
+        import org.apache.spark.sql.catalyst.expressions.Coalesce
+        import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
+
+        val merged = agg.aggregateExpressions.zip(partials).flatMap {
+          case (out @ Alias(a: AggregateExpression, _), value) =>
+            val result = a.aggregateFunction match {
+              case _: Count =>
+                Some(Coalesce(Seq(Sum(value).toAggregateExpression(), Literal(0L))))
+              case _: Min if isIntegralOrDateType(value.dataType) =>
+                Some(Min(value).toAggregateExpression())
+              case _: Max if isIntegralOrDateType(value.dataType) =>
+                Some(Max(value).toAggregateExpression())
+              case _ => None
+            }
+            result.map(e => out.copy(child = e)(out.exprId, out.qualifier,
+              out.explicitMetadata, out.nonInheritableMetadataKeys))
+          case _ => None
+        }
+        if (merged.size == partials.size) {
+          agg.copy(aggregateExpressions = merged, child = eligible)
+        } else {
+          agg
         }
       }
 

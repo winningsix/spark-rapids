@@ -3774,9 +3774,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Seq(first, second, "k IN (SELECT k FROM items WHERE w >= 0)") -> false,
             Seq(first, second.replace("SELECT v,k", "SELECT k,v"), third) -> false,
             Seq(first, second, third.replace(" IN ", " NOT IN ")) -> false)
-          def check(terms: Seq[String], measures: String, shared: Boolean): Unit = {
-            val sql = s"SELECT k,v,$measures FROM items p WHERE " +
-              terms.mkString(" AND ") + " GROUP BY k,v"
+          def check(
+              terms: Seq[String],
+              measures: String,
+              shared: Boolean,
+              global: Boolean = false): Unit = {
+            val keys = if (global) "" else "k,v,"
+            val grouping = if (global) "" else " GROUP BY k,v"
+            val sql = s"SELECT $keys$measures FROM items p WHERE " +
+              terms.mkString(" AND ") + grouping
             spark.conf.set("spark.cudf.sql.enabled", "false")
             val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
             spark.conf.set("spark.cudf.sql.enabled", "true")
@@ -3802,6 +3808,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           check(Seq(first, second, "w = 0"), filtered, shared = true)
           // Even when all measures reject the row, the group must survive.
           check(Seq(absent, "w = 1"), "count(*) FILTER (WHERE w = 0)", shared = true)
+          val totals = "count(*),count(w),min(w),max(w)"
+          check(Seq(first, second), totals, shared = true, global = true)
+          check(Seq(first, second, "w = 0"), filtered, shared = true, global = true)
+          check(Seq(s"(($first AND $second) OR $absent)"), totals, shared = true,
+            global = true)
+          // No probe survives. Global COUNT returns zero and extrema return NULL.
+          check(Seq(first, second, "w > 100"), totals, shared = true, global = true)
+          check(Seq(first), totals, shared = false, global = true)
+          check(Seq(first, second), "count(distinct w)", shared = false, global = true)
+          check(Seq(first, second), "sum(w)", shared = false, global = true)
           check(Seq(first, second), "count(*) FILTER (WHERE w DIV (w + 1) = 0)",
             shared = false)
       }
