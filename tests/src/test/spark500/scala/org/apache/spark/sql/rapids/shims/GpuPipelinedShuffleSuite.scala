@@ -3744,7 +3744,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Seq(first, second, third.replace(">= 0", "> 2")) -> true,
             Seq(first, second) -> true,
             Seq(first) -> true,
-            Seq(first, second, "w IS NOT NULL") -> false,
+            Seq(first, second, "w IS NOT NULL") -> true,
+            Seq(first, second, "w = 0") -> true,
+            Seq(present, "w >= 0", "w < 2") -> true,
+            Seq(absent, "w = 1") -> true,
+            Seq(absent, "w IS NULL") -> true,
+            Seq(first, present, "w > 2") -> true,
             Seq(first, second, "k IN (SELECT k FROM items WHERE w >= 0)") -> false,
             Seq(first, second.replace("SELECT v,k", "SELECT k,v"), third) -> false,
             Seq(first, second, third.replace(" IN ", " NOT IN ")) -> false)

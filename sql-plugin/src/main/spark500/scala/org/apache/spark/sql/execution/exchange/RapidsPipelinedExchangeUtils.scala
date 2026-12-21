@@ -1393,12 +1393,15 @@ object RapidsPipelinedExchangeUtils {
         } else {
           // Put forbidden matches in the high bits. NOT IN is null-aware and
           // cannot be treated as a negated equality-based EXISTS.
-          val (required, forbidden) = terms.partitionMap {
+          val (lookups, local) = terms.partition(SubqueryExpression.hasSubquery)
+          val (required, forbidden) = lookups.partitionMap {
             case Not(e: Exists) => Right(e)
             case other => Left(other)
           }
           val tests = (required ++ forbidden).flatMap(matches)
-          if (tests.size != terms.size) {
+          if (tests.isEmpty || tests.size != lookups.size || local.exists { e =>
+              !e.deterministic || e.throwable || !e.references.subsetOf(scan.outputSet)
+            }) {
             agg
           } else {
             // IF treats UNKNOWN as a miss. OR counts overlapping matches and
@@ -1412,11 +1415,25 @@ object RapidsPipelinedExchangeUtils {
             // these groups and count their rows with an empty match mask.
             val exclusionsOnly = required.isEmpty
             val input = if (exclusionsOnly) scan else Filter(valid, scan)
-            val value = if (exclusionsOnly) If(valid, rowMask, Literal(0)) else rowMask
+            val lookupMask = if (exclusionsOnly) If(valid, rowMask, Literal(0)) else rowMask
+            // A row outside the probe filter can still witness a lookup. Apply
+            // the filter only to the original aggregates and reserve one bit
+            // to drop groups with no qualifying probe, even for NULL keys.
+            val probe = local.reduceLeftOption(And.apply)
+            val probeBit = if (probe.isDefined) 1 << tests.size else 0
+            val value = probe.map { condition =>
+              BitwiseOr(lookupMask, If(condition, Literal(probeBit), Literal(0)))
+            }.getOrElse(lookupMask)
+            val outputs = agg.aggregateExpressions.map {
+              case alias @ Alias(a: AggregateExpression, _) if probe.isDefined =>
+                alias.copy(child = a.copy(filter = probe))(alias.exprId, alias.qualifier,
+                  alias.explicitMetadata, alias.nonInheritableMetadataKeys)
+              case other => other
+            }
             val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
-            val grouped = Aggregate(
-              agg.groupingExpressions, agg.aggregateExpressions :+ mask, input)
-            val complete = EqualTo(mask.toAttribute, Literal(((1L << required.size) - 1).toInt))
+            val grouped = Aggregate(agg.groupingExpressions, outputs :+ mask, input)
+            val requiredBits = ((1L << required.size) - 1).toInt | probeBit
+            val complete = EqualTo(mask.toAttribute, Literal(requiredBits))
             Project(agg.output, Filter(complete, grouped))
           }
         }
