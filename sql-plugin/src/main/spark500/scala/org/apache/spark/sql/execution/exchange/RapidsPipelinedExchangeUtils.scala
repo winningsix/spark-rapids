@@ -4105,8 +4105,9 @@ object RapidsPipelinedExchangeUtils {
       val sc = scOpt.get
       val clusterSlots =
         sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
-      // Local execution skips cluster scheduling heuristics, not memory admission.
-      val checkSlots = !memoryOnly && clusterSlots > 0 && !sc.isLocal
+      // Local consumer tasks also occupy scheduler slots while waiting for their maps.
+      // Leave room for producers even when the driver is the only executor.
+      val checkSlots = !memoryOnly && clusterSlots > 0
       clusterSlotAdmissionLock.synchronized {
         val isSubStage = plan.isInstanceOf[Exchange]
         val isPostStageCreation = isSubStage ||

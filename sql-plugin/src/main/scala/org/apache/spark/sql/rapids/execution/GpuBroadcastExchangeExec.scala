@@ -55,6 +55,45 @@ import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
+// In local mode the plan owns the payload. Only an identifier crosses Spark's task
+// serialization boundary. A weak index must never extend the lifetime of the plan.
+private[rapids] final class LocalGpuBroadcast private (
+    key: UUID,
+    @transient private var payload: Any) extends Broadcast[Any](key.getLeastSignificantBits) {
+
+  override protected def getValue(): Any = {
+    if (payload == null) LocalGpuBroadcast.lookup(key) else payload
+  }
+
+  override protected def doUnpersist(blocking: Boolean): Unit = ()
+
+  override protected def doDestroy(blocking: Boolean): Unit = {
+    LocalGpuBroadcast.remove(key)
+    payload = null
+  }
+}
+
+private[rapids] object LocalGpuBroadcast {
+  private val owners = new java.util.WeakHashMap[UUID, WeakReference[LocalGpuBroadcast]]()
+
+  def apply(payload: Any): LocalGpuBroadcast = synchronized {
+    val key = UUID.randomUUID()
+    val owner = new LocalGpuBroadcast(key, payload)
+    owners.put(key, WeakReference(owner))
+    owner
+  }
+
+  private def lookup(key: UUID): Any = synchronized {
+    Option(owners.get(key)).flatMap(_.get).getOrElse {
+      throw new IllegalStateException(s"Local GPU broadcast $key is no longer available")
+    }.value
+  }
+
+  private def remove(key: UUID): Unit = synchronized {
+    owners.remove(key)
+  }
+}
+
 /**
  * Class that is used to broadcast results (a contiguous host batch) to executors.
  *
@@ -652,8 +691,13 @@ abstract class GpuBroadcastExchangeExecBase(
       }
       val broadcasted =
         NvtxIdWithMetrics(NvtxRegistry.BROADCAST, broadcastTime) {
-          // Broadcast the relation
-          sparkContext.broadcast(broadcastResult)
+          // DPP and non-join consumers can need host data even in local mode. Keep
+          // that representation but avoid a second serialization through TorrentBroadcast.
+          if (sparkContext.isLocal && RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(conf)) {
+            LocalGpuBroadcast(broadcastResult)
+          } else {
+            sparkContext.broadcast(broadcastResult)
+          }
       }
       broadcasted
     }

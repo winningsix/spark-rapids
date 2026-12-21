@@ -148,6 +148,17 @@ class ThreadSafeShuffleWriteMetricsReporter(val wrapped: ShuffleWriteMetricsRepo
 }
 
 object RapidsShuffleInternalManagerBase extends Logging {
+  // An initial executor count alone cannot rule out remote readers. In standalone mode
+  // the application-wide core ceiling must also prevent a second executor from starting.
+  private[rapids] def inProcess(conf: SparkConf): Boolean = {
+    val cores = conf.getInt("spark.executor.cores", 0)
+    Utils.isLocalMaster(conf) || (
+      conf.get("spark.master", "").startsWith("spark://") &&
+      !conf.getBoolean("spark.dynamicAllocation.enabled", false) &&
+      conf.getInt("spark.executor.instances", 0) == 1 &&
+      cores > 0 && conf.getInt("spark.cores.max", 0) == cores)
+  }
+
   def unwrapHandle(handle: ShuffleHandle): ShuffleHandle = handle match {
     case gh: GpuShuffleHandle[_, _] => gh.wrapped
     case other => other
@@ -1929,9 +1940,9 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
       val numReadThreads = rapidsConf.shuffleMultiThreadedReaderThreads
       s"Multi-threaded shuffle mode " +
         s"(write threads=$numWriteThreads, read threads=$numReadThreads)"
-    } else if (isDriver && Utils.isLocalMaster(conf)) {
+    } else if (RapidsShuffleInternalManagerBase.inProcess(conf)) {
       // a local master's tasks run in the driver, which builds no transport
-      "Transport not started (a local master reads every block locally)"
+      "Transport not started (all shuffle blocks are local)"
     } else {
       s"Transport enabled (remote fetches will use ${rapidsConf.shuffleTransportClassName})"
     }
@@ -2037,7 +2048,8 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
     }
 
   private[this] lazy val transport: Option[RapidsShuffleTransport] = {
-    if (rapidsConf.isUCXShuffleManagerMode && !isDriver) {
+    if (rapidsConf.isUCXShuffleManagerMode && !isDriver &&
+        !RapidsShuffleInternalManagerBase.inProcess(conf)) {
       Some(RapidsShuffleTransport.makeTransport(blockManager.shuffleServerId, rapidsConf))
     } else {
       None
@@ -2045,7 +2057,8 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   }
 
   private[this] lazy val server: Option[RapidsShuffleServer] = {
-    if (rapidsConf.isUCXShuffleManagerMode && !isDriver) {
+    if (rapidsConf.isUCXShuffleManagerMode && !isDriver &&
+        !RapidsShuffleInternalManagerBase.inProcess(conf)) {
       val catalog = getCatalogOrThrow
       val requestHandler = new CatalogShuffleRequestHandler(catalog)
       val server = transport.get.makeServer(requestHandler)
