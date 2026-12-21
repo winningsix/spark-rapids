@@ -1614,6 +1614,11 @@ object RapidsPipelinedExchangeUtils {
 
     def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
+      // Each group inherits its key from at least one input row. Trace only
+      // unchanged grouping attributes, never aggregate results or global totals.
+      case a: Aggregate if a.groupingExpressions.exists(_.semanticEquals(key)) &&
+          a.aggregateExpressions.exists(_.semanticEquals(key)) =>
+        lookup(a.child, key)
       case Join(l, r, Inner | LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)),
           JoinHint.NONE) =>
         val (probe, build) = if (l.outputSet.contains(key)) (l, r) else (r, l)

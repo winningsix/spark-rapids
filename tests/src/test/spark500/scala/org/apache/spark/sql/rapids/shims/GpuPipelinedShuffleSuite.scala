@@ -2690,6 +2690,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Max
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
 
     val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
@@ -2716,6 +2717,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val result = prune(facts)
         assert(result == facts.copy(right = semi))
         assert(prune(result) == result)
+        // Duplicate lookup rows contribute to the sum before the composite
+        // join. The extra membership test must not multiply either input.
+        val total = Alias(Sum(j).toAggregateExpression(), "total")()
+        val groups = Aggregate(Seq(i, j), Seq(i, j, total), facts.left)
+        val grouped = facts.copy(left = groups)
+        assert(prune(grouped) == grouped.copy(right = semi))
+        assert(prune(prune(grouped)) == prune(grouped))
+        val derived = Alias(Max(i).toAggregateExpression(), "id")()
+        val byValue = facts.copy(left = Aggregate(Seq(j), Seq(derived, j), facts.left),
+          condition = Some(And(EqualTo(j, l), EqualTo(k, derived.toAttribute))))
+        assert(prune(byValue) == byValue)
         // Preserve the value bounds as well as the list. The bounds exclude
         // one of the two rows with the same lookup key.
         val bounds = And(GreaterThanOrEqual(v, Literal(8)), LessThanOrEqual(v, Literal(9)))
@@ -2813,7 +2825,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedRange == Map(Row(1, 2, 8, 1, 2, 7) -> 1))
         val expectedTriple = counts(triple)
         assert(expectedTriple == Map(Row(1, 2, 7, 1, 2, 7) -> 1))
+        val expectedGrouped = counts(grouped)
+        assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(grouped)) == expectedGrouped)
         assert(counts(prune(ranged)) == expectedRange)
         assert(counts(prune(triple)) == expectedTriple)
         assert(counts(prune(listed)) == expectedListed)
