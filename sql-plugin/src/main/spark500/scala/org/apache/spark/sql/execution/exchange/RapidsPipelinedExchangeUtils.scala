@@ -2583,7 +2583,7 @@ object RapidsPipelinedExchangeUtils {
 
   private def replaceBoundedCounts(agg: Aggregate): Aggregate = {
     import org.apache.spark.sql.catalyst.expressions.If
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
     agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
       case a @ Alias(test @ PresenceTest(PresenceCount(count)), _) =>
@@ -2595,6 +2595,14 @@ object RapidsPipelinedExchangeUtils {
         val lo = Min(x).toAggregateExpression()
         val hi = Max(x).toAggregateExpression()
         val count = If(IsNotNull(lo), If(EqualTo(lo, hi), Literal(1L), Literal(2L)), Literal(0L))
+        out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
+          out.nonInheritableMetadataKeys)
+      case out @ Alias(a @ AggregateExpression(Count(Seq(x: Attribute)), Complete,
+          true, Some(predicate), _), _) =>
+        // COUNT ignores nulls. Masking the key lets Spark deduplicate it directly
+        // without expanding rows to track which duplicates passed the filter.
+        val key = If(predicate, x, Literal.create(null, x.dataType))
+        val count = a.copy(aggregateFunction = Count(Seq(key)), filter = None)
         out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
           out.nonInheritableMetadataKeys)
       case other => other
@@ -2618,19 +2626,17 @@ object RapidsPipelinedExchangeUtils {
             case a: AggregateExpression => a.isDistinct
             case _ => false
           })
-          if (distinct.size <= 1) {
-            agg
-          } else {
-            val remaining = distinct.filterNot {
-              case Alias(BooleanCount(_), _) | Alias(PresenceTest(PresenceCount(_)), _) => true
-              case _ => false
-            }
-            remaining match {
-              case Seq() => replaceBoundedCounts(agg)
-              case Seq(Alias(AggregateExpression(Count(Seq(_: Attribute)), Complete,
-                  true, None, _), _)) => replaceBoundedCounts(agg)
-              case _ => agg
-            }
+          val remaining = distinct.filterNot {
+            case Alias(BooleanCount(_), _) | Alias(PresenceTest(PresenceCount(_)), _) => true
+            case _ => false
+          }
+          remaining match {
+            case Seq() if distinct.size > 1 => replaceBoundedCounts(agg)
+            case Seq(Alias(AggregateExpression(Count(Seq(_: Attribute)), Complete,
+                true, filter, _), _)) if (distinct.size > 1 || filter.nonEmpty) &&
+                filter.forall(safeCountInput) =>
+              replaceBoundedCounts(agg)
+            case _ => agg
           }
       }
     }

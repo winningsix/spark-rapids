@@ -2360,7 +2360,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark =>
           spark.conf.set("spark.cudf.sql.enabled", "false")
           val path = dir.resolve("input").toString
-          spark.sql("SELECT * FROM VALUES (1,1,2), (1,1,2), (1,2,NULL), (2,NULL,3), " +
+          spark.sql("SELECT * FROM VALUES (1,1,2), (1,1,2), (1,2,2), (1,2,NULL), (2,NULL,3), " +
             "(3,NULL,NULL), (NULL,1,2), (NULL,1,3) AS t(k,x,y)").write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView("flags")
           val fields = "SELECT k, count(*) AS n, count(DISTINCT x = 1) AS a, " +
@@ -2371,11 +2371,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           def expanded(p: LogicalPlan): Boolean = p.exists(_.isInstanceOf[Expand])
           val mixed = presence + ", count(DISTINCT x = 1) AS states"
           val exact = ", count(DISTINCT y) AS cardinality"
+          val filtered = ", count(DISTINCT y) FILTER (WHERE x = 1) AS accepted"
           val filteredFlags = "SELECT k, count(*) AS n, " +
             "count(DISTINCT x = 1) FILTER (WHERE y > 1) AS states, " +
             "count(DISTINCT x, y) FILTER (WHERE y > 2) = 0 AS absent"
           Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact,
-            filteredFlags, filteredFlags + exact).foreach {
+            filteredFlags, filteredFlags + exact, filteredFlags + filtered,
+            "SELECT k, count(*) AS n" + filtered).foreach {
             select =>
               val sql = select + from
               spark.conf.set("spark.cudf.sql.enabled", "false")
@@ -2393,8 +2395,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }
           val twoKeys = spark.sql(mixed + exact + ", count(DISTINCT x)" + from)
           assert(expanded(twoKeys.queryExecution.optimizedPlan))
-          val filtered = spark.sql(fields + ", count(DISTINCT y) FILTER (WHERE x > 0)" + from)
-          assert(expanded(filtered.queryExecution.optimizedPlan))
+          val twoFilters = spark.sql(fields + filtered +
+            ", count(DISTINCT x) FILTER (WHERE y > 0)" + from)
+          assert(expanded(twoFilters.queryExecution.optimizedPlan))
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
