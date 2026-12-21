@@ -2371,7 +2371,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           def expanded(p: LogicalPlan): Boolean = p.exists(_.isInstanceOf[Expand])
           val mixed = presence + ", count(DISTINCT x = 1) AS states"
           val exact = ", count(DISTINCT y) AS cardinality"
-          Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact).foreach {
+          val filteredFlags = "SELECT k, count(*) AS n, " +
+            "count(DISTINCT x = 1) FILTER (WHERE y > 1) AS states, " +
+            "count(DISTINCT x, y) FILTER (WHERE y > 2) = 0 AS absent"
+          Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact,
+            filteredFlags, filteredFlags + exact).foreach {
             select =>
               val sql = select + from
               spark.conf.set("spark.cudf.sql.enabled", "false")

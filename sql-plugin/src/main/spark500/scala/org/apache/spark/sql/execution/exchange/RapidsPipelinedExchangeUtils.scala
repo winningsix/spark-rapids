@@ -2529,6 +2529,9 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def safeCountInput(x: Expression): Boolean =
+    x.deterministic && !x.throwable && !SubqueryExpression.hasSubquery(x)
+
   // Duplicates cannot change a zero test. Count complete rows with a single
   // nullable marker so even wide tuples need no distinct keys in the shuffle.
   private object PresenceCount {
@@ -2536,11 +2539,11 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
 
     def unapply(e: Expression): Option[AggregateExpression] = e match {
-      case AggregateExpression(Count(xs), Complete, true, None, _) if xs.nonEmpty &&
-          xs.forall(x => x.deterministic && !x.throwable &&
-            !SubqueryExpression.hasSubquery(x)) =>
+      case AggregateExpression(Count(xs), Complete, true, filter, _) if xs.nonEmpty &&
+          xs.forall(safeCountInput) && filter.forall(safeCountInput) =>
         val complete = xs.map(x => IsNotNull(x): Expression).reduceLeft(And)
-        val marker = If(complete, Literal(1), Literal.create(null, IntegerType))
+        val eligible = filter.fold(complete)(And(_, complete))
+        val marker = If(eligible, Literal(1), Literal.create(null, IntegerType))
         Some(Count(Seq(marker)).toAggregateExpression())
       case _ => None
     }
@@ -2565,12 +2568,15 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private object BooleanCount {
+    import org.apache.spark.sql.catalyst.expressions.If
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
+    import org.apache.spark.sql.types.BooleanType
 
     def unapply(e: Expression): Option[Expression] = e match {
-      case AggregateExpression(Count(Seq(x)), Complete, true, None, _)
-          if x.dataType == org.apache.spark.sql.types.BooleanType && x.deterministic &&
-            !x.throwable && !SubqueryExpression.hasSubquery(x) => Some(x)
+      case AggregateExpression(Count(Seq(x)), Complete, true, filter, _)
+          if x.dataType == BooleanType && safeCountInput(x) && filter.forall(safeCountInput) =>
+        // Mask rejected rows before both extrema. A null filter also rejects the row.
+        Some(filter.fold(x)(If(_, x, Literal.create(null, BooleanType))))
       case _ => None
     }
   }
