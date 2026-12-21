@@ -391,6 +391,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT city, count(DISTINCT k) FROM places GROUP BY city UNION ALL
         |SELECT city, count(DISTINCT bucket) FROM places GROUP BY city
         |ORDER BY 1, 2""".stripMargin, scans = 2)
+      // Reversing a pair preserves distinctness. Either null field excludes
+      // the pair, even when another branch sees a complete pair in that group.
+      val tuplePath = dir.resolve("tuples").toString
+      spark.sql("""SELECT * FROM VALUES (1, 2, 3), (1, 2, 3), (1, 2, NULL),
+        |(1, NULL, 3), (2, 2, NULL), (NULL, 4, 5), (NULL, 5, 4) AS t(g, x, y)"""
+        .stripMargin).write.parquet(tuplePath)
+      spark.read.parquet(tuplePath).createOrReplaceTempView("tuples")
+      check("""SELECT g, count(DISTINCT x, y) n FROM tuples WHERE x = 2 GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT y, x) n FROM tuples GROUP BY g HAVING n > 0
+        |UNION ALL SELECT g, count(DISTINCT x, y) FROM tuples WHERE y IS NULL GROUP BY g
+        |ORDER BY 1, 2""".stripMargin)
+      check("""SELECT 1 tag, count(DISTINCT x, y) n FROM tuples WHERE x > 9
+        |UNION ALL SELECT 2, count(DISTINCT y, x) FROM tuples ORDER BY tag""".stripMargin)
+      check("""SELECT count(DISTINCT x) FROM tuples WHERE x > 9
+        |UNION ALL SELECT count(DISTINCT x) FROM tuples WHERE x < 0""".stripMargin)
+      check("""SELECT count(DISTINCT x, y) FROM tuples UNION ALL
+        |SELECT count(DISTINCT g, y) FROM tuples ORDER BY 1""".stripMargin, scans = 2)
       val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
         |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 2)

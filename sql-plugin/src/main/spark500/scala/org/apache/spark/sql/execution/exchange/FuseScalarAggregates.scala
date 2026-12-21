@@ -1133,7 +1133,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       labels: Map[Int, Literal],
       branch: Branch,
       projection: Option[Seq[Expression]],
-      distinctOrdinal: Option[Int]) {
+      distinctOrdinals: Seq[Int]) {
     val source: LogicalPlan = summarySource(branch.base)
 
     // HAVING can lift a grand total's labels into the final projection.
@@ -1188,23 +1188,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val cols = a.aggregateExpressions.zipWithIndex.collect {
         case (col, index) if !constants.contains(index) && !keys.contains(source(col)) => col
       }
-      // For a single COUNT(DISTINCT x), first count non-null values within
-      // each (group, x). Keep the independent row count even for null x.
+      // Deduplicate the same integral tuple once across branches. A pair
+      // counts only when both fields are non-null. Keep this test on the
+      // measure so null tuples still establish the presence of a group.
       val distinct = cols match {
-        case Seq(alias @ Alias(ae @ AggregateExpression(Count(Seq(x: Attribute)),
-            Complete, true, _, _), _)) if keys.nonEmpty && !keys.contains(x) &&
-            x.dataType.isInstanceOf[IntegralType] =>
-          Some(x -> Alias(ae.copy(isDistinct = false), alias.name)())
+        case Seq(alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _))
+            if args.nonEmpty && args.size <= 2 && args.forall {
+              case x: Attribute => x.dataType.isInstanceOf[IntegralType] && !keys.contains(x)
+              case _ => false
+            } =>
+          val filter = (ae.filter.toSeq ++ args.tail.map(IsNotNull(_))).reduceLeftOption(And)
+          val count = Count(Seq(args.head)).toAggregateExpression(isDistinct = false, filter)
+          Some(args.distinct -> Alias(count, alias.name)())
         case _ => None
       }
+      val measures = distinct.map(d => Seq(d._2)).getOrElse(cols)
       val candidate = if (a.groupingExpressions.isEmpty) {
         // A global summary emits one row even on empty input. Only HAVING
         // can suppress that row, so it needs no extra presence aggregate.
-        val measures = a.copy(aggregateExpressions = cols)
-        input(a.child).filter(_ => eligible(measures, summary = true))
-          .map(i => Branch(Nil, Nil, measures, i.base))
+        val total = a.copy(aggregateExpressions = measures)
+        input(a.child).filter(_ => eligible(total, summary = true))
+          .map(i => Branch(Nil, Nil, total, i.base))
       } else {
-        val measures = distinct.map(d => Seq(d._2)).getOrElse(cols)
         branch(a.copy(aggregateExpressions = keys ++ measures))
       }
       candidate.filterNot(_.ordinals.contains(-1)).filter { _ =>
@@ -1217,10 +1222,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // position across UNION branches, keeping the original aggregate for
         // Expand to restore each branch's output order and hidden HAVING keys.
         val (ordinals, aligned) = b.ordinals.zip(b.keys).sortBy(_._1).unzip
-        val value = distinct.map { case (x, _) => b.base.output.indexWhere(_.semanticEquals(x)) }
+        val values = distinct.toSeq.flatMap(_._1).map { x =>
+          b.base.output.indexWhere(_.semanticEquals(x))
+        }.sorted
         Summary(a, condition, constants, b.copy(keys = aligned, ordinals = ordinals),
-          projection, value)
-      }.filterNot(_.distinctOrdinal.contains(-1))
+          projection, values)
+      }.filterNot(_.distinctOrdinals.contains(-1))
     }
   }
 
@@ -1236,7 +1243,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val grouped = original.flatten
       grouped.indices.groupBy { i =>
         val s = grouped(i)
-        (s.source.canonicalized, s.branch.ordinals, s.labels.keySet, s.distinctOrdinal)
+        (s.source.canonicalized, s.branch.ordinals, s.labels.keySet, s.distinctOrdinals)
       }.values.toSeq.sortBy(_.head).flatten
     } else original.indices
     val summaries = order.map(original)
@@ -1249,7 +1256,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val limit = if (first.branch.keys.isEmpty) maxMeasures else maxMeasures / 2
           i - start < limit && measures + width <= maxMeasures &&
             first.branch.ordinals == next.branch.ordinals &&
-            first.distinctOrdinal == next.distinctOrdinal &&
+            first.distinctOrdinals == next.distinctOrdinals &&
             first.labelPositions == next.labelPositions && first.source.sameResult(next.source)
         case _ => false
       }
@@ -1278,13 +1285,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val groups = summaries.map(_.group)
     val labels = summaries.map(_.labels)
     val conditions = summaries.map(_.condition)
-    val value = summaries.head.distinctOrdinal.map(first.base.output)
-    merge(branches.map(_.measures), Some(first.keys ++ value)).map { partial =>
+    val values = summaries.head.distinctOrdinals.map(first.base.output)
+    merge(branches.map(_.measures), Some(first.keys ++ values)).map { partial =>
       // Each positive count now contributes once per distinct value. Apply
       // the same reduction to presence so an all-null group survives with
       // count zero, while an absent group is discarded after Expand.
-      val merged = if (value.isEmpty) partial else {
-        val counts = partial.output.drop(first.keys.size + 1).map { n =>
+      val merged = if (values.isEmpty) partial else {
+        val counts = partial.output.drop(first.keys.size + values.size).map { n =>
           val positive = GreaterThan(n, Literal(0L))
           Alias(Count(Seq(Literal(1))).toAggregateExpression(
             isDistinct = false, filter = Some(positive)), n.name)()
