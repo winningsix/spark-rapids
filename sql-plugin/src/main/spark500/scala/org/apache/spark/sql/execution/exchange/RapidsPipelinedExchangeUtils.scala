@@ -1559,6 +1559,83 @@ object RapidsPipelinedExchangeUtils {
    * them in later lookups (e.g. both dates must map to the same week). Attach
    * each lookup to its fact and include the shared key in the fact join.
    */
+  // In (D join A on d = a) join B on (a, x) = (b, y), every surviving b
+  // must occur in D. Reuse a selective broadcast as a semi join before B's
+  // shuffle. Retain the original join so duplicate dimension rows still count.
+  private[sql] def filterCompositeInputs(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.Contains
+
+    val broadcastLimit = SQLConf.get.autoBroadcastJoinThreshold
+
+    def parquet(scan: LogicalRelation): Boolean = scan.relation match {
+      case fs: HadoopFsRelation => fs.fileFormat.isInstanceOf[ParquetFileFormat]
+      case _ => false
+    }
+
+    def nullChecks(e: Expression): Boolean = e match {
+      case And(l, r) => nullChecks(l) && nullChecks(r)
+      case IsNotNull(_: Attribute) => true
+      case _ => false
+    }
+
+    // Only add work on the other side for multi-GiB, otherwise unfiltered scans.
+    def largeInput(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => largeInput(child)
+      case Filter(cond, child) if nullChecks(cond) => largeInput(child)
+      case scan: LogicalRelation => parquet(scan) && scan.stats.sizeInBytes >= (2L << 30)
+      case _ => false
+    }
+
+    def selective(e: Expression): Boolean = e match {
+      case And(l, r) => (nullChecks(l) || selective(l)) && (nullChecks(r) || selective(r))
+      case EqualTo(_: Attribute, _: Literal) | Contains(_: Attribute, _: Literal) => true
+      case _ => false
+    }
+
+    def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
+      case Join(l, r, Inner, Some(EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE) =>
+        val (probe, build) = if (l.outputSet.contains(key)) (l, r) else (r, l)
+        val other = if (a.semanticEquals(key)) b else a
+        build match {
+          case Project(Seq(k: Attribute), Filter(cond, scan: LogicalRelation))
+              if (a.semanticEquals(key) || b.semanticEquals(key)) &&
+                k.semanticEquals(other) && parquet(scan) && !nullChecks(cond) &&
+                selective(cond) && build.stats.sizeInBytes <= broadcastLimit =>
+            Some(build)
+          case _ => lookup(probe, key)
+        }
+      case _ => None
+    }
+
+    def prune(probe: LogicalPlan, target: LogicalPlan, pair: And): Option[LogicalPlan] = {
+      if (!largeInput(target) || probe.stats.sizeInBytes <= broadcastLimit) {
+        None
+      } else {
+        pair.children.iterator.flatMap {
+          case EqualTo(a: Attribute, b: Attribute) if isIntegralOrDateType(a.dataType) =>
+            val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
+            if (probe.outputSet.contains(src) && target.outputSet.contains(dst)) {
+              lookup(probe, src).filter(_.outputSet.intersect(target.outputSet).isEmpty).map {
+                keys => Join(target, keys, LeftSemi, Some(EqualTo(dst, keys.output.head)),
+                  JoinHint.NONE)
+              }
+            } else {
+              None
+            }
+          case _ => None
+        }.nextOption()
+      }
+    }
+
+    plan.transformUp {
+      case j @ Join(l, r, Inner, Some(pair @ And(EqualTo(_: Attribute, _: Attribute),
+          EqualTo(_: Attribute, _: Attribute))), JoinHint.NONE) if j.duplicateResolved =>
+        prune(l, r, pair).map(next => j.copy(right = next))
+          .orElse(prune(r, l, pair).map(next => j.copy(left = next))).getOrElse(j)
+    }
+  }
+
   private def constrainFactPairs(plan: LogicalPlan): LogicalPlan = {
     lazy val enabled = {
       val conf = new RapidsConf(SQLConf.get)
@@ -2524,7 +2601,8 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(constrained))
+        val pruned = filterCompositeInputs(constrained)
+        val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(pruned))
         val shared = mergeDisjointScans(restricted)
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))

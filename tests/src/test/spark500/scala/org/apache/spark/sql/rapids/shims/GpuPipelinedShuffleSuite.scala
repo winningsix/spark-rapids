@@ -2689,6 +2689,55 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
   }
 
+  test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
+    val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
+    try {
+      withCustomSession(baseGpuConf("local[2]")) { spark =>
+        def input(name: String, rows: String, size: Long): LogicalRelation = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          scanWithSize(spark, path, size)
+        }
+        val a = input("a", "(1,2), (1,3), (2,1), (NULL,1) AS t(i,j)", 3L << 30)
+        val b = input("b", "(1,2), (1,2), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
+        val dim = input("dim", "(1,1), (1,1), (2,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val Seq(i, j) = a.output
+        val Seq(k, l) = b.output
+        val Seq(id, flag) = dim.output
+        val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
+        val probe = Join(keys, a, Inner, Some(EqualTo(id, i)), JoinHint.NONE)
+        val facts = Join(Project(a.output, probe), b, Inner,
+          Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
+        val semi = Join(b, keys, LeftSemi, Some(EqualTo(k, id)), JoinHint.NONE)
+        def prune(p: LogicalPlan) = RapidsPipelinedExchangeUtils.filterCompositeInputs(p)
+        val result = prune(facts)
+        assert(result == facts.copy(right = semi))
+        assert(prune(result) == result)
+        val swapped = facts.copy(left = b, right = facts.left)
+        assert(prune(swapped) == swapped.copy(left = semi))
+        val outer = facts.copy(joinType = LeftOuter)
+        assert(prune(outer) == outer)
+        val nullable = facts.copy(condition = Some(And(EqualTo(j, l), EqualNullSafe(i, k))))
+        assert(prune(nullable) == nullable)
+        val limited = facts.copy(left = probe.copy(left = LocalLimit(Literal(1), keys)))
+        assert(prune(limited) == limited)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expected = frame(facts).collect().toList
+        assert(expected == List.fill(4)(Row(1, 2, 1, 2)))
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        val df = frame(result)
+        assert(df.collect().toList == expected)
+        assert(collect(df.queryExecution.executedPlan) {
+          case j: org.apache.spark.sql.rapids.execution.GpuHashJoin => j
+        }.nonEmpty)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Composite fact joins filter each input independently and preserve duplicate lookups") {
     val dir = Files.createTempDirectory(tmpRoot, "fact-lookups")
     try {
