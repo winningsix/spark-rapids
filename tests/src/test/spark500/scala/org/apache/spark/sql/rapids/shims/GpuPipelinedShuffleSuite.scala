@@ -2270,7 +2270,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val visible = Project(agg.output, Filter(one, agg))
         assert(rewrite(visible) == visible)
         val zero = Project(Seq(k), Filter(EqualTo(n.toAttribute, Literal(0L)), agg))
-        assert(rewrite(zero) == zero)
+        assert(rewrite(zero) != zero)
+        val visibleZero = Project(agg.output, Filter(EqualTo(n.toAttribute, Literal(0L)), agg))
+        assert(rewrite(visibleZero) == visibleZero)
         Seq(distinct.copy(isDistinct = false), distinct.copy(filter = Some(IsNotNull(k))),
             distinct.copy(aggregateFunction = Count(Seq(k, v, k)))).foreach { other =>
           val changed = agg.copy(aggregateExpressions = Seq(k, Alias(other, "n")(n.exprId)))
@@ -2306,14 +2308,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val summary = Aggregate(Seq(k), Seq(k, n, rows), input)
           val having = Project(Seq(k, rows.toAttribute),
             Filter(GreaterThan(n.toAttribute, Literal(1L)), summary))
+          val empty = Alias(EqualTo(pairs, Literal(0L)), "empty")()
+          val present = Alias(GreaterThan(pairs, Literal(0L)), "present")()
+          val presence = Aggregate(Seq(k), Seq(k, empty, present, rows), input)
+          val missing = Project(Seq(k, rows.toAttribute),
+            Filter(EqualTo(n.toAttribute, Literal(0L)), summary))
+          val exists = Project(Seq(k, rows.toAttribute),
+            Filter(GreaterThanOrEqual(n.toAttribute, Literal(1L)), summary))
           def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
           assert(rewrite(summary) == summary)
+          val exact = presence.copy(aggregateExpressions = Seq(k, empty, n))
+          assert(rewrite(exact) == exact)
           val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
           def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
-          Seq(flags, having).foreach { original =>
+          Seq(flags, having, presence, missing, exists).foreach { original =>
             val optimized = rewrite(original)
             assert(optimized != original && rewrite(optimized) == optimized)
             assert(optimized.output == original.output)
+            assert(!optimized.exists(_.expressions.exists(_.exists {
+              case a: org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression =>
+                a.isDistinct
+              case _ => false
+            })))
             spark.conf.set("spark.cudf.sql.enabled", "false")
             val cpu = frame(original).collect().toList.sortBy(_.toString)
             spark.conf.set("spark.cudf.sql.enabled", "true")

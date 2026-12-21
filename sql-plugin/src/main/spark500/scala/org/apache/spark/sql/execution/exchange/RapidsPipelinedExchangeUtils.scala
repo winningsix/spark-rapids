@@ -2767,6 +2767,29 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // Duplicates cannot change a zero test. Count complete rows with a single
+    // nullable marker so even wide tuples need no distinct keys in the shuffle.
+    object PresenceCount {
+      def unapply(e: Expression): Option[AggregateExpression] = e match {
+        case AggregateExpression(Count(xs), Complete, true, None, _) if xs.nonEmpty &&
+            xs.forall(x => x.deterministic && !x.throwable &&
+              !SubqueryExpression.hasSubquery(x)) =>
+          val complete = xs.map(x => IsNotNull(x): Expression).reduceLeft(And)
+          val marker = If(complete, Literal(1), Literal.create(null, IntegerType))
+          Some(Count(Seq(marker)).toAggregateExpression())
+        case _ => None
+      }
+    }
+
+    object PresenceTest {
+      def unapply(e: Expression): Option[Expression] = e match {
+        case EqualTo(n, Literal(0L, _)) => Some(n)
+        case GreaterThan(n, Literal(0L, _)) => Some(n)
+        case GreaterThanOrEqual(n, Literal(1L, _)) => Some(n)
+        case _ => None
+      }
+    }
+
     object CardinalityTest {
       // A nonempty set of pairs is a singleton iff both components are constant.
       type Bounds = Seq[(Expression, Expression)]
@@ -2786,6 +2809,13 @@ object RapidsPipelinedExchangeUtils {
 
     def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
       (cond, distinctCandidates(agg)) match {
+        case (PresenceTest(a: Attribute), Seq(out @ Alias(PresenceCount(count), _)))
+            if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
+          val fields = agg.aggregateExpressions.map {
+            case e if e.exprId == out.exprId => Alias(count, out.name)(out.exprId)
+            case e => e
+          }
+          p.copy(child = Filter(cond, agg.copy(aggregateExpressions = fields)))
         case (CardinalityTest(a: Attribute, compare), Seq(out @ Alias(DistinctInput(xs), _)))
             if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
           val bounds = xs.map { x =>
@@ -2803,6 +2833,17 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
+      case tests if tests.nonEmpty && tests.forall {
+          case Alias(PresenceTest(PresenceCount(_)), _) => true
+          case _ => false
+        } =>
+        agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+          case a @ Alias(test @ PresenceTest(PresenceCount(count)), _) =>
+            val flag = test.withNewChildren(Seq(count, test.children.last))
+            a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
+              a.nonInheritableMetadataKeys)
+          case other => other
+        })
       // Share the same reductions across all tests of this input. Retain
       // the original plan if another output still needs the distinct shuffle.
       case Alias(CardinalityTest(DistinctInput(xs), _), _) +: rest if rest.forall {
