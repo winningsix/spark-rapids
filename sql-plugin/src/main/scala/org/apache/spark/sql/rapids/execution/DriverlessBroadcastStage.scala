@@ -18,6 +18,7 @@ package org.apache.spark.sql.rapids.execution
 import java.util.concurrent.Future
 
 import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuMetric, GpuSinglePartitioning, RapidsConf}
+import com.nvidia.spark.rapids.shims.SparkShimImpl
 
 import org.apache.spark.{MapOutputStatistics, SparkContext}
 import org.apache.spark.broadcast.Broadcast
@@ -136,7 +137,8 @@ object DriverlessBroadcastStage {
       }.flatten
       original.foreach {
         case build: BroadcastExchangeExec
-            if candidates.exists(_.fastEquals(build.canonicalized)) =>
+            if candidates.exists(_.fastEquals(build.canonicalized)) &&
+              !SparkShimImpl.requiresBroadcastPayload(build) =>
           build.setTagValue(eligible, true)
         case _ =>
       }

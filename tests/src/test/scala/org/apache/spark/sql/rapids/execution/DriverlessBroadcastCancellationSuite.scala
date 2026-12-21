@@ -116,7 +116,9 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
           validator.assertIsOnTheGpu(reused,
             new RapidsConf(Map("spark.rapids.sql.test.allowedNonGpu" -> "RangeExec")))
         }
-        assert(disabledError.getMessage.contains("ReusedExchangeExec"))
+        // GPU exchange reuse is also valid for pipelined shuffles. Without driverless
+        // broadcast, validation must still reject the CPU codegen wrapper underneath.
+        assert(disabledError.getMessage.contains(child.getClass.getSimpleName))
       }
     }
   }

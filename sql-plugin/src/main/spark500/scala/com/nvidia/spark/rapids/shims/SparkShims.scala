@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
 import org.apache.spark.sql.execution.{EmptyRelationExec, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{GpuPipelinedShuffleResultExec, RapidsPipelinedExchangeUtils}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, GpuPipelinedShuffleResultExec, RapidsPipelinedExchangeUtils}
 
 object SparkShimImpl extends Spark420PlusShims {
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
@@ -55,6 +55,9 @@ object SparkShimImpl extends Spark420PlusShims {
   override def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     RapidsPipelinedExchangeUtils.prepareAqeQueryStagePrep(plan)
   }
+
+  override def requiresBroadcastPayload(build: BroadcastExchangeExec): Boolean =
+    RapidsPipelinedExchangeUtils.requiresBroadcastPayload(build)
 
   override def applyPostOverrideShimRules(
       originalPlan: SparkPlan,
