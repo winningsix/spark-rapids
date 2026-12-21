@@ -21,7 +21,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.sql.catalyst.expressions.ExprId
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
 import org.apache.spark.sql.types.{Decimal, DecimalType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -49,7 +49,7 @@ class ExactReductionSuite extends AnyFunSuite {
         }
       }
       withResource(batch) { cb =>
-        assert(ExactReduction.rangeMask(GpuOr(lower, upper), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuOr(lower, GpuIsNull(y)), cb).isEmpty)
         val (mixed, rejectsNulls) = ExactReduction.rangeMask(condition, cb).get
         withResource(mixed) { mask =>
           assert(rejectsNulls)
@@ -70,6 +70,59 @@ class ExactReductionSuite extends AnyFunSuite {
             withResource(mask.any())(v => assert(!v.getBoolean))
           }
         }
+      }
+    }
+  }
+
+  test("nested range filters keep rows when another branch passes a null operand") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, IntegerType, nullable = true)(ExprId(1), "y")
+    val n = 65539
+    val values = Array.tabulate[java.lang.Long](n)(i =>
+      if (i % 7 == 0) null else Long.box(i % 13))
+    val flags = Array.tabulate[Integer](n)(i => if (i % 5 == 0) null else Int.box(i % 3))
+    val range = GpuAnd(GpuGreaterThan(x, GpuLiteral(3L)), GpuLessThan(x, GpuLiteral(7L)))
+    val either = GpuOr(range, GpuEqualTo(y, GpuLiteral(1)))
+    val condition = GpuOr(GpuAnd(either, GpuLessThan(y, GpuLiteral(2))),
+      GpuEqualTo(x, GpuLiteral(10L)))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedLongs(values: _*)) { a =>
+        closeOnExcept(ColumnVector.fromBoxedInts(flags: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, LongType),
+            GpuColumnVector.from(b, IntegerType)), n)
+        }
+      }
+      withResource(batch) { cb =>
+        def keep(i: Int): Boolean = {
+          val matched = i % 7 != 0 && i % 13 > 3 && i % 13 < 7
+          (i % 5 != 0 && i % 3 < 2 && (matched || i % 3 == 1)) ||
+            (i % 7 != 0 && i % 13 == 10)
+        }
+        val (mask, rejectsNulls) = ExactReduction.rangeMask(condition, cb).get
+        withResource(mask) { m =>
+          assert(!rejectsNulls)
+          withResource(m.copyToHost()) { host =>
+            assert(values.indices.forall(i => host.getBoolean(i) == keep(i)))
+          }
+        }
+        val project = new GpuTieredProject(Seq(Seq(condition))) {
+          override def project(batch: ColumnarBatch): ColumnarBatch =
+            fail("expected a fused range filter")
+        }
+        withResource(GpuFilter(cb, project)) { filtered =>
+          assert(filtered.numRows() == values.indices.count(keep))
+        }
+        // A right-deep tree needs one stack bit per leaf. The first is the only match.
+        val miss = GpuEqualTo(y, GpuLiteral(-1))
+        val full = (1 until 32).foldLeft[Expression](
+          miss)((acc, i) => GpuOr(if (i == 31) GpuIsNotNull(x) else miss, acc))
+        withResource(ExactReduction.rangeMask(full, cb).get._1) { m =>
+          withResource(m.copyToHost()) { host =>
+            assert(values.indices.forall(i => host.getBoolean(i) == (i % 7 != 0)))
+          }
+        }
+        assert(ExactReduction.rangeMask(GpuOr(miss, full), cb).isEmpty)
       }
     }
   }

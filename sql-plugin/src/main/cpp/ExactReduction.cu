@@ -282,6 +282,10 @@ Java_com_nvidia_spark_rapids_ExactReduction_runs(
 namespace {
 // A conjunction of signed integer ranges needs just one byte per row. A zero
 // width represents IS NOT NULL with no value predicate.
+// A binary expression with 63 postfix instructions has at most 32 leaves.
+// Its descriptors fit in the kernel argument space and its stack in one register.
+constexpr int max_instructions = 63;
+template <int capacity>
 struct ranges {
   struct bound {
     int64_t data;
@@ -289,16 +293,27 @@ struct ranges {
     int64_t width;
     int64_t lower;
     int64_t upper;
-  } columns[max_terms];
+  } columns[capacity];
 };
 
-__global__ void filter_ranges(ranges input, int count, int rows, int8_t* mask)
+template <int capacity>
+__global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_t* mask)
 {
   int const row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= rows) return;
+  uint32_t stack = 0;
   bool keep = true;
   for (int i = 0; i < count; ++i) {
     auto const& col = input.columns[i];
+    if constexpr (capacity == max_instructions) {
+      if (col.width < 0) {
+        auto const pair = stack & 3u;
+        bool const result = col.width == -1 ? pair == 3u : pair != 0;
+        stack = ((stack >> 2) << 1) | result;
+        continue;
+      }
+      keep = true;
+    }
     if (col.validity) {
       auto const* bits = reinterpret_cast<uint32_t const*>(col.validity);
       keep &= (bits[row / 32] & (1u << (row % 32))) != 0;
@@ -308,25 +323,25 @@ __global__ void filter_ranges(ranges input, int count, int rows, int8_t* mask)
                                            : reinterpret_cast<int32_t const*>(col.data)[row];
       keep &= value >= col.lower && value <= col.upper;
     }
+    if constexpr (capacity == max_instructions) stack = (stack << 1) | keep;
   }
-  mask[row] = keep;
-}
+  mask[row] = capacity == max_instructions ? (stack & 1u) : keep;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_nvidia_spark_rapids_ExactReduction_filterRanges(
-  JNIEnv* env, jobject, jlong stream_ptr, jint rows, jlongArray descriptors, jlong output)
+template <int capacity>
+void launch_filter(
+  JNIEnv* env, jlong stream_ptr, jint rows, jlongArray descriptors, jlong output)
 {
-  static_assert(sizeof(ranges::bound) == 5 * sizeof(jlong));
+  static_assert(sizeof(typename ranges<capacity>::bound) == 5 * sizeof(jlong));
   int const size = env->GetArrayLength(descriptors);
-  if (rows <= 0 || !output || size <= 0 || size % 5 != 0 || size > 5 * max_terms) {
+  if (rows <= 0 || !output || size <= 0 || size % 5 != 0 || size > 5 * capacity) {
     env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid range filter");
     return;
   }
-  jlong data[5 * max_terms];
+  jlong data[5 * capacity];
   env->GetLongArrayRegion(descriptors, 0, size, data);
   if (env->ExceptionCheck()) return;
-  ranges input{};
+  ranges<capacity> input{};
   std::memcpy(&input, data, size * sizeof(jlong));
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   filter_ranges<<<1 + (rows - 1) / 256, 256, 0, stream>>>(
@@ -335,4 +350,19 @@ Java_com_nvidia_spark_rapids_ExactReduction_filterRanges(
   if (status != cudaSuccess) {
     env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));
   }
+}
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_filterRanges(
+  JNIEnv* env, jobject, jlong stream_ptr, jint rows, jlongArray descriptors, jlong output)
+{
+  launch_filter<max_terms>(env, stream_ptr, rows, descriptors, output);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_filterRangeTree(
+  JNIEnv* env, jobject, jlong stream_ptr, jint rows, jlongArray descriptors, jlong output)
+{
+  launch_filter<max_instructions>(env, stream_ptr, rows, descriptors, output);
 }

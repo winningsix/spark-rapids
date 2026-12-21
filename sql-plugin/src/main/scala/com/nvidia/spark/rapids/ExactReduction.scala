@@ -33,6 +33,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColu
 
 private[rapids] class ExactReduction {
   @native def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit
+  @native def filterRangeTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit
   @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
       output: Long, stride: Long): Int
   @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
@@ -125,23 +126,77 @@ private[rapids] object ExactReduction {
       col.getRowCount == cb.numRows() && (b.width == 0 ||
         (col.getType.getSizeInBytes == b.width && col.getData != null))
     }
-    if (cb.numRows() == 0 || !collect(expr) || bounds.size > MaxTerms ||
-        !bounds.forall { case (index, b) => compatible(index, b) }) {
-      None
+    def collectGroup(e: Expression): Boolean = {
+      bounds.clear()
+      collect(e) && bounds.size <= MaxTerms &&
+        bounds.forall { case (index, b) => compatible(index, b) }
+    }
+
+    def descriptor(index: Int, b: Bounds): Iterator[Long] = {
+      val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
+      val data = if (b.width == 0) 0L else col.getData.getAddress
+      val valid = Option(col.getValid).fold(0L)(_.getAddress)
+      Iterator(data, valid, b.width, b.lo, b.hi)
+    }
+
+    // In a filter made only of AND and OR, mapping UNKNOWN leaves to false preserves
+    // exactly the TRUE rows. Merge bounds within a conjunction, never across an OR.
+    // Negative widths are postfix operators, matching filter_ranges in ExactReduction.cu.
+    def program(): Option[Array[Long]] = {
+      val maxInstructions = 63
+      val fieldsPerInstruction = 5
+      val limit = maxInstructions * fieldsPerInstruction
+      val andOp = -1L
+      val orOp = -2L
+      val code = scala.collection.mutable.ArrayBuffer.empty[Long]
+      def emit(op: Long): Unit = code ++= Seq(0L, 0L, op, 0L, 0L)
+
+      def compile(e: Expression): Boolean = {
+        def binary(l: Expression, r: Expression, op: Long): Boolean = {
+          val ok = compile(l) && compile(r)
+          if (ok) emit(op)
+          ok
+        }
+
+        if (code.size >= limit) {
+          false
+        } else {
+          e match {
+            case GpuOr(l, r) => binary(l, r, orOp)
+            case GpuAnd(l, r) if e.exists(_.isInstanceOf[GpuOr]) => binary(l, r, andOp)
+            case _ if collectGroup(e) =>
+              bounds.iterator.zipWithIndex.foreach { case ((index, b), i) =>
+                code ++= descriptor(index, b)
+                if (i > 0) emit(andOp)
+              }
+              true
+            case _ => false
+          }
+        }
+      }
+      if (compile(expr) && code.size <= limit) Some(code.toArray) else None
+    }
+
+    val conjunction = cb.numRows() > 0 && collectGroup(expr)
+    val descriptors = if (conjunction) {
+      Some(bounds.iterator.flatMap { case (index, b) => descriptor(index, b) }.toArray)
+    } else if (cb.numRows() > 0 && expr.exists(_.isInstanceOf[GpuOr])) {
+      program()
     } else {
+      None
+    }
+    descriptors.flatMap { args =>
       kernel.filter(_ => Cuda.getComputeCapabilityMajor >= 8).map { impl =>
-        val args = bounds.iterator.flatMap { case (index, b) =>
-          val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
-          val data = if (b.width == 0) 0L else col.getData.getAddress
-          val valid = Option(col.getValid).fold(0L)(_.getAddress)
-          Iterator(data, valid, b.width, b.lo, b.hi)
-        }.toArray
-        // Every accepted conjunct rejects nulls. A null in any referenced column
-        // proves the mask cannot be all true, even if that column is not projected.
-        val rejectsNulls = bounds.keysIterator.exists(i => cb.column(i).hasNull)
+        // A null disproves a conjunction, but another branch of an OR may still pass.
+        val rejectsNulls = conjunction && bounds.keysIterator.exists(i => cb.column(i).hasNull)
         val rows = cb.numRows()
         val mask = closeOnExcept(DeviceMemoryBuffer.allocate(rows.toLong)) { buffer =>
-          impl.filterRanges(Cuda.DEFAULT_STREAM.getStream, rows, args, buffer.getAddress)
+          val stream = Cuda.DEFAULT_STREAM.getStream
+          if (conjunction) {
+            impl.filterRanges(stream, rows, args, buffer.getAddress)
+          } else {
+            impl.filterRangeTree(stream, rows, args, buffer.getAddress)
+          }
           new ColumnVector(DType.BOOL8, rows, java.util.Optional.of(Long.box(0L)),
             buffer, null, null)
         }

@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitio
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1396,7 +1396,7 @@ object GpuFilter extends ShimPredicateHelper {
     boundCondition.exprTiers match {
       case Seq(Seq(expr)) if passesNullChecks(expr, cb) => None
       // Amortize descriptor setup over a large batch, only for single-tier predicates.
-      case Seq(Seq(expr: GpuAnd)) if cb.numRows() >= 65536 &&
+      case Seq(Seq(expr @ (_: GpuAnd | _: GpuOr))) if cb.numRows() >= 65536 &&
           ExactReduction.kernel.isDefined =>
         ExactReduction.rangeMask(expr, cb) match {
           case Some((mask, true)) => Some(mask)
