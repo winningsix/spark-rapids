@@ -23,8 +23,9 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuNot, GpuOr}
-import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType}
+import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 class ExactReductionSuite extends AnyFunSuite {
   test("range selection preserves order and rejects nulls across validity words") {
@@ -70,6 +71,58 @@ class ExactReductionSuite extends AnyFunSuite {
             withResource(mask.any())(v => assert(!v.getBoolean))
           }
         }
+      }
+    }
+  }
+
+  test("string sets compare exact UTF-8 bytes and lengths in compound filters") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, StringType, nullable = true)(ExprId(0), "x")
+    val y = GpuBoundReference(1, IntegerType, nullable = false)(ExprId(1), "y")
+    val full = "12345678éééé"
+    val keys = Seq("", "a", "a\u0000b", "12345678", full)
+    val samples = keys ++ Seq(null, "a\u0000", "A", full + "x", "12345678éééa", "é")
+    val n = 65539
+    val values = Array.tabulate(n)(i => samples(i % samples.size))
+    val flags = Array.tabulate(n)(_ % 7)
+    val in = GpuInSet(x, keys.map(UTF8String.fromString) :+ null)
+    val eq = GpuEqualTo(x, GpuLiteral("é"))
+    val expr = GpuOr(GpuAnd(in, GpuLessThan(y, GpuLiteral(4))),
+      GpuOr(eq, GpuEqualTo(y, GpuLiteral(6))))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromStrings(values: _*)) { a =>
+        closeOnExcept(ColumnVector.fromInts(flags: _*)) { b =>
+          new ColumnarBatch(Array(GpuColumnVector.from(a, StringType),
+            GpuColumnVector.from(b, IntegerType)), n)
+        }
+      }
+      withResource(batch) { cb =>
+        withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+          withResource(mask.copyToHost()) { host =>
+            assert(values.indices.forall { i =>
+              val keep = (keys.contains(values(i)) && flags(i) < 4) ||
+                values(i) == "é" || flags(i) == 6
+              host.getBoolean(i) == keep
+            })
+          }
+        }
+        val member = GpuAlias(in, "member")()
+        val single = GpuAlias(eq, "single")()
+        val shared = GpuOr(
+          GpuBoundReference(1, BooleanType, nullable = true)(member.exprId, "member"),
+          GpuBoundReference(0, BooleanType, nullable = true)(single.exprId, "single"))
+        val project = new GpuTieredProject(Seq(Seq(single, member), Seq(shared))) {
+          override def project(batch: ColumnarBatch): ColumnarBatch =
+            fail("expected fused string membership")
+        }
+        withResource(GpuFilter(cb, project)) { filtered =>
+          assert(filtered.numRows() == values.count(v => keys.contains(v) || v == "é"))
+        }
+        val tooLong = GpuEqualTo(x, GpuLiteral(full + "x"))
+        assert(ExactReduction.rangeMask(GpuAnd(in, tooLong), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuNot(in), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuInSet(x, Seq.fill(63)(UTF8String.EMPTY_UTF8)), cb)
+          .isEmpty)
       }
     }
   }

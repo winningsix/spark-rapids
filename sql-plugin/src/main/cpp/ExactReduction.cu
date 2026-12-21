@@ -294,6 +294,7 @@ constexpr int64_t less = 64;
 constexpr int64_t equal = 128;
 constexpr int64_t greater = 256;
 constexpr int64_t relations = less | equal | greater;
+constexpr int64_t string_set = 512;
 
 // Match Spark's ordering without floating-point arithmetic. The magnitude
 // increases up to infinity, then every NaN payload sorts at the same key.
@@ -349,7 +350,30 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       keep = true;
     }
     keep &= valid_at(col.validity, row);
-    if (col.width) {
+    if (capacity == max_instructions && col.width == string_set) {
+      // Load this row once for all the needles. Never read across a string
+      // boundary, including for empty strings with a null chars buffer.
+      auto const* offsets = reinterpret_cast<int32_t const*>(col.data);
+      auto const* chars = reinterpret_cast<uint8_t const*>(col.lower);
+      int const begin = offsets[row];
+      int const size = offsets[row + 1] - begin;
+      uint64_t lo = 0;
+      uint64_t hi = 0;
+      if (keep && size <= 16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (j < size) lo |= uint64_t{chars[begin + j]} << (8 * j);
+          if (j + 8 < size) hi |= uint64_t{chars[begin + j + 8]} << (8 * j);
+        }
+      }
+      bool found = false;
+      for (int j = 0; j < col.upper; ++j) {
+        auto const& key = input.columns[++i];
+        found |= size == key.width && lo == static_cast<uint64_t>(key.lower) &&
+                 hi == static_cast<uint64_t>(key.upper);
+      }
+      keep &= found;
+    } else if (col.width) {
       auto const value = key_at(col.data, col.width, row);
       if (capacity == max_instructions && (col.width & relations)) {
         auto const rhs = key_at(col.lower, col.width, row);
@@ -383,9 +407,22 @@ void launch_filter(
   if (env->ExceptionCheck()) return;
   ranges<capacity> input{};
   std::memcpy(&input, data, size * sizeof(jlong));
+  int const count = size / 5;
+  if constexpr (capacity == max_instructions) {
+    for (int i = 0; i < count; ++i) {
+      auto const& col = input.columns[i];
+      if (col.width == string_set) {
+        if (col.upper <= 0 || col.upper >= count - i) {
+          env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid string set");
+          return;
+        }
+        i += static_cast<int>(col.upper);
+      }
+    }
+  }
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
   filter_ranges<<<1 + (rows - 1) / 256, 256, 0, stream>>>(
-    input, size / 5, rows, reinterpret_cast<int8_t*>(output));
+    input, count, rows, reinterpret_cast<int8_t*>(output));
   auto const status = cudaGetLastError();
   if (status != cudaSuccess) {
     env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));

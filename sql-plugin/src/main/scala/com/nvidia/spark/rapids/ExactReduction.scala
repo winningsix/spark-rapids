@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.io.IOException
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, StandardCopyOption}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, DType}
@@ -30,6 +31,7 @@ import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuBasicSum, GpuCount}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
+import org.apache.spark.unsafe.types.UTF8String
 
 private[rapids] class ExactReduction {
   @native def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit
@@ -71,6 +73,8 @@ private[rapids] object ExactReduction {
   def rangePredicate(tiers: Seq[Seq[GpuExpression]]): Option[Expression] = {
     def simple(e: Expression): Boolean = e match {
       case _: GpuBoundReference => true
+      case GpuAlias(GpuInSet(_: GpuBoundReference, _, _), _) => true
+      case GpuAlias(GpuEqualTo(_: GpuBoundReference, _: GpuLiteral), _) => true
       case GpuAlias(c: CudfBinaryComparison, _) =>
         c.children.forall(_.isInstanceOf[GpuBoundReference])
       case _ => false
@@ -175,6 +179,8 @@ private[rapids] object ExactReduction {
 
     def needsProgram(e: Expression): Boolean = e.exists {
       case _: GpuOr | _: GpuInSet => true
+      case GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral) if ref.dataType == StringType =>
+        true
       case c: CudfBinaryComparison => c.right.isInstanceOf[GpuBoundReference]
       case _ => false
     }
@@ -218,6 +224,32 @@ private[rapids] object ExactReduction {
         case _ => false
       }
 
+      // Binary UTF-8 equality only. Each set uses one header followed by one
+      // descriptor per literal. Include byte lengths so trailing zeros are significant.
+      def strings(ref: GpuBoundReference, list: Seq[Any]): Boolean = {
+        val stringSet = 512L // Shared with filter_ranges in ExactReduction.cu.
+        val maxBytes = 2 * java.lang.Long.BYTES
+        val col = cb.column(ref.ordinal).asInstanceOf[GpuColumnVector].getBase
+        val offsets = col.getOffsets
+        val keys = list.collect { case v: UTF8String if v.numBytes() <= maxBytes => v }
+        if (keys.isEmpty || keys.size != list.count(_ != null) ||
+            code.size + (1 + keys.size) * fieldsPerInstruction > limit ||
+            col.getType != DType.STRING || col.getRowCount != cb.numRows() ||
+            offsets == null || offsets.getLength != (col.getRowCount + 1) * Integer.BYTES) {
+          false
+        } else {
+          code ++= Seq(offsets.getAddress, Option(col.getValid).fold(0L)(_.getAddress),
+            stringSet, Option(col.getData).fold(0L)(_.getAddress), keys.size.toLong)
+          keys.foreach { key =>
+            val bytes = ByteBuffer.allocate(maxBytes).order(ByteOrder.LITTLE_ENDIAN)
+            bytes.put(key.getBytes)
+            code ++= Seq(0L, 0L, key.numBytes().toLong, bytes.getLong(0),
+              bytes.getLong(java.lang.Long.BYTES))
+          }
+          true
+        }
+      }
+
       // Compile consecutive literal values into one inclusive interval. A null
       // needle can only turn a miss into UNKNOWN, which still fails this filter.
       // Bound sorting work per batch even for sets that collapse to a single run.
@@ -225,6 +257,8 @@ private[rapids] object ExactReduction {
         val maxLiterals = 256
         if (list.size > maxLiterals) {
           false
+        } else if (ref.dataType == StringType) {
+          strings(ref, list)
         } else {
           val literals = list.filterNot(_ == null)
           val values = ref.dataType match {
@@ -287,6 +321,8 @@ private[rapids] object ExactReduction {
             case GpuOr(l, r) => binary(l, r, orOp)
             case GpuAnd(l, r) if needsProgram(e) => binary(l, r, andOp)
             case GpuInSet(ref: GpuBoundReference, list, _) => membership(ref, list)
+            case GpuEqualTo(ref: GpuBoundReference, GpuLiteral(v, StringType))
+                if ref.dataType == StringType => strings(ref, Seq(v))
             case _ if collectGroup(e) =>
               bounds.iterator.zipWithIndex.foreach { case ((index, b), i) =>
                 code ++= descriptor(index, b)
