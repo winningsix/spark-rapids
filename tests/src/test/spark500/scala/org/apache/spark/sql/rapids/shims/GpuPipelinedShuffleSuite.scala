@@ -2700,10 +2700,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         val a = input("a", "(1,2), (1,3), (2,1), (NULL,1) AS t(i,j)", 3L << 30)
         val b = input("b", "(1,2), (1,2), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
-        val dim = input("dim", "(1,1), (1,1), (2,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val dim = input("dim",
+          "(1,1,7), (1,1,8), (2,0,9), (NULL,1,0) AS t(id,flag,v)", 1L << 20)
         val Seq(i, j) = a.output
         val Seq(k, l) = b.output
-        val Seq(id, flag) = dim.output
+        val Seq(id, flag, v) = dim.output
         val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
         val probe = Join(keys, a, Inner, Some(EqualTo(id, i)), JoinHint.NONE)
         val facts = Join(Project(a.output, probe), b, Inner,
@@ -2721,12 +2722,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(nullable) == nullable)
         val limited = facts.copy(left = probe.copy(left = LocalLimit(Literal(1), keys)))
         assert(prune(limited) == limited)
+        val payload = Project(Seq(v, id), keys.child)
+        val wide = facts.copy(left = Project(a.output :+ v, probe.copy(left = payload)))
+        val pruned = prune(wide)
+        assert(pruned == wide.copy(right = semi))
+        assert(prune(pruned) == pruned)
+        val computed = Project(Seq(Alias(SparkPartitionID(), "pid")(), id), keys.child)
+        val unsafe = facts.copy(left = probe.copy(left = computed))
+        assert(prune(unsafe) == unsafe)
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(facts).collect().toList
         assert(expected == List.fill(4)(Row(1, 2, 1, 2)))
+        val expectedWide = frame(wide).collect().toList.sortBy(_.getInt(2))
+        assert(expectedWide == List(7, 7, 8, 8).map(n => Row(1, 2, n, 1, 2)))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(pruned).collect().toList.sortBy(_.getInt(2)) == expectedWide)
         val df = frame(result)
         assert(df.collect().toList == expected)
         assert(collect(df.queryExecution.executedPlan) {

@@ -1598,11 +1598,14 @@ object RapidsPipelinedExchangeUtils {
         val (probe, build) = if (l.outputSet.contains(key)) (l, r) else (r, l)
         val other = if (a.semanticEquals(key)) b else a
         build match {
-          case Project(Seq(k: Attribute), Filter(cond, scan: LogicalRelation))
+          case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
-                k.semanticEquals(other) && parquet(scan) && !nullChecks(cond) &&
-                selective(cond) && build.stats.sizeInBytes <= broadcastLimit =>
-            Some(build)
+                cols.forall(_.isInstanceOf[Attribute]) && build.outputSet.contains(other) &&
+                parquet(scan) && !nullChecks(cond) && selective(cond) &&
+                build.stats.sizeInBytes <= broadcastLimit =>
+            // The inner join still needs the lookup payload. Only send its key
+            // to the opposite input, even when the key is not the first column.
+            Some(Project(Seq(other), filtered))
           case _ => lookup(probe, key)
         }
       case _ => None
