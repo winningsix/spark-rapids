@@ -2733,7 +2733,46 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // A hidden COUNT(DISTINCT x) used only to test whether a group has one or
+    // several values needs just two partial extrema, not a shuffle by (key, x).
+    // Both extrema ignore nulls. For an all-null group both comparisons return
+    // unknown, which HAVING rejects just as it rejects a distinct count of zero.
+    def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
+      import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+
+      val metrics = agg.aggregateExpressions.filterNot {
+        case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
+        case _ => false
+      }
+      metrics match {
+        case Seq(out @ Alias(AggregateExpression(Count(Seq(x: Attribute)),
+            Complete, true, None, _), _)) if isIntegralOrDateType(x.dataType) &&
+            !p.references.contains(out.toAttribute) =>
+          val lo = Alias(Min(x).toAggregateExpression(), "lo")()
+          val hi = Alias(Max(x).toAggregateExpression(), "hi")()
+          val test = cond match {
+            case EqualTo(a: Attribute, Literal(1L, _)) if a.exprId == out.exprId =>
+              Some(EqualTo(lo.toAttribute, hi.toAttribute))
+            case GreaterThan(a: Attribute, Literal(1L, _)) if a.exprId == out.exprId =>
+              Some(GreaterThan(hi.toAttribute, lo.toAttribute))
+            case GreaterThanOrEqual(a: Attribute, Literal(2L, _)) if a.exprId == out.exprId =>
+              Some(GreaterThan(hi.toAttribute, lo.toAttribute))
+            case _ => None
+          }
+          test.map { predicate =>
+            val keys = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
+            val summary = agg.copy(aggregateExpressions = keys ++ Seq(lo, hi))
+            p.copy(child = Filter(predicate, summary))
+          }.getOrElse(p)
+        case _ => p
+      }
+    }
+
     plan.transformUp {
+      case p @ Project(fields, Filter(cond, agg: Aggregate))
+          if agg.groupingExpressions.nonEmpty && fields.forall(_.isInstanceOf[Attribute]) =>
+        testDistinctValues(p, cond, agg)
+
       case agg: Aggregate if agg.groupingExpressions.isEmpty => restrictContributors(agg)
 
       // A shared aggregate can have a different HAVING test for each requested key.

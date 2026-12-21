@@ -2139,6 +2139,60 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(rewrite(agg) == agg)
   }
 
+  test("Grouped distinct count tests use extrema only for hidden single-column counts") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
+
+    val dir = Files.createTempDirectory(tmpRoot, "distinct")
+    try {
+      val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        spark.sql("SELECT * FROM VALUES (1,1), (1,1), (1,NULL), (2,NULL), " +
+          "(3,1), (3,2), (3,3), (NULL,-1), (NULL,0) AS t(k,v)").write.parquet(path)
+        val input = spark.read.parquet(path).queryExecution.analyzed
+        val Seq(k, v) = input.output
+        val distinct = Count(Seq(v)).toAggregateExpression(isDistinct = true)
+        val n = Alias(distinct, "n")()
+        val agg = Aggregate(Seq(k), Seq(k, n), input)
+        val one = EqualTo(n.toAttribute, Literal(1L))
+        def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+
+        Seq(one, GreaterThan(n.toAttribute, Literal(1L)),
+            GreaterThanOrEqual(n.toAttribute, Literal(2L))).foreach { cond =>
+          val original = Project(Seq(k), Filter(cond, agg))
+          val optimized = rewrite(original)
+          assert(optimized.output == original.output && rewrite(optimized) == optimized)
+          val Project(_, Filter(_, summary: Aggregate)) = optimized
+          assert(summary.expressions.exists(_.exists(_.isInstanceOf[Min])))
+          assert(summary.expressions.exists(_.exists(_.isInstanceOf[Max])))
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val cpu = frame(original).collect().toList.sortBy(_.toString)
+          spark.conf.set("spark.cudf.sql.enabled", "true")
+          val gpu = frame(optimized)
+          assert(gpu.collect().toList.sortBy(_.toString) == cpu)
+          val plan = gpu.queryExecution.executedPlan
+          assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
+        }
+
+        val visible = Project(agg.output, Filter(one, agg))
+        assert(rewrite(visible) == visible)
+        val zero = Project(Seq(k), Filter(EqualTo(n.toAttribute, Literal(0L)), agg))
+        assert(rewrite(zero) == zero)
+        Seq(distinct.copy(isDistinct = false), distinct.copy(filter = Some(IsNotNull(k))),
+            distinct.copy(aggregateFunction = Count(Seq(k, v)))).foreach { other =>
+          val changed = agg.copy(aggregateExpressions = Seq(k, Alias(other, "n")(n.exprId)))
+          val original = Project(Seq(k), Filter(one, changed))
+          assert(rewrite(original) == original)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped conditional ranges preserve overlapping contributions and nulls") {
     import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, LessThan, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Min}
