@@ -150,8 +150,31 @@ class ExactReductionSuite extends AnyFunSuite {
           }
         }
         assert(ExactReduction.rangeMask(GpuInSet(y, Seq(null)), cb).isEmpty)
-        assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 64 by 2), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 2048 by 64), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 256), cb).isEmpty)
+      }
+    }
+  }
+
+  test("sparse membership bitmaps handle sign boundaries, bit 63 and multiple words") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, LongType, nullable = true)(ExprId(0), "x")
+    val keys = Seq(Long.MinValue, Long.MinValue + 63, -31L, 32L, Long.MaxValue - 63,
+      Long.MaxValue) ++ (100L to 300L by 2)
+    val values = (keys.flatMap(k => Seq(k - 1, k, k + 1)) ++ Seq(0L, -1L)).map(Long.box) :+ null
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedLongs(values: _*)) { col =>
+        new ColumnarBatch(Array(GpuColumnVector.from(col, LongType)), values.size)
+      }
+      withResource(batch) { cb =>
+        val expr = GpuInSet(x, keys.reverse ++ Seq[Any](null, -31L))
+        withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+          withResource(mask.copyToHost()) { host =>
+            assert(values.indices.forall { i =>
+              host.getBoolean(i) == (values(i) != null && keys.contains(values(i).longValue()))
+            })
+          }
+        }
       }
     }
   }

@@ -33,7 +33,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColu
 
 private[rapids] class ExactReduction {
   @native def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit
-  @native def filterRangeTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit
+  @native def filterPredicateTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit
   @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
       output: Long, stride: Long): Int
   @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
@@ -175,20 +175,38 @@ private[rapids] object ExactReduction {
               !compatible(ref.ordinal, Bounds(width))) {
             false
           } else {
-            val sorted = values.sorted.iterator.buffered
-            var first = true
-            while (sorted.hasNext && code.size < limit) {
-              val lo = sorted.next()
-              var hi = lo
-              while (sorted.hasNext && (sorted.head == hi ||
-                  (hi != Long.MaxValue && sorted.head == hi + 1))) {
-                hi = sorted.next()
+            // Pack nearby runs into a single 64-bit set. Keep long contiguous
+            // runs as ranges. Unsigned distance handles the full signed domain.
+            val bitmapFlag = 16L // Above both byte widths, shared with filter_ranges.
+            val sorted = values.distinct.sorted.toArray
+            var start = 0
+            while (start < sorted.length && code.size < limit) {
+              val lo = sorted(start)
+              var end = start + 1
+              while (end < sorted.length && sorted(end) == sorted(end - 1) + 1) {
+                end += 1
               }
-              code ++= descriptor(ref.ordinal, Bounds(width, lo, hi))
-              if (!first) emit(orOp)
-              first = false
+              val runEnd = end
+              while (end < sorted.length &&
+                  java.lang.Long.compareUnsigned(sorted(end) - lo, java.lang.Long.SIZE) < 0) {
+                end += 1
+              }
+              val bound = if (end == runEnd) {
+                Bounds(width, lo, sorted(end - 1))
+              } else {
+                var bits = 0L
+                var i = start
+                while (i < end) {
+                  bits |= 1L << (sorted(i) - lo).toInt
+                  i += 1
+                }
+                Bounds(width | bitmapFlag, lo, bits)
+              }
+              code ++= descriptor(ref.ordinal, bound)
+              if (start > 0) emit(orOp)
+              start = end
             }
-            !sorted.hasNext
+            start == sorted.length
           }
         }
       }
@@ -238,7 +256,7 @@ private[rapids] object ExactReduction {
           if (conjunction) {
             impl.filterRanges(stream, rows, args, buffer.getAddress)
           } else {
-            impl.filterRangeTree(stream, rows, args, buffer.getAddress)
+            impl.filterPredicateTree(stream, rows, args, buffer.getAddress)
           }
           new ColumnVector(DType.BOOL8, rows, java.util.Optional.of(Long.box(0L)),
             buffer, null, null)

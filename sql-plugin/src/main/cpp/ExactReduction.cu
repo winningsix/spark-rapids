@@ -285,6 +285,8 @@ namespace {
 // A binary expression with 63 postfix instructions has at most 32 leaves.
 // Its descriptors fit in the kernel argument space and its stack in one register.
 constexpr int max_instructions = 63;
+// Bitmap descriptors use lower as the base and upper as the membership bits.
+constexpr int64_t bitmap_flag = 16;
 template <int capacity>
 struct ranges {
   struct bound {
@@ -319,9 +321,16 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       keep &= (bits[row / 32] & (1u << (row % 32))) != 0;
     }
     if (col.width) {
-      int64_t const value = col.width == 8 ? reinterpret_cast<int64_t const*>(col.data)[row]
-                                           : reinterpret_cast<int32_t const*>(col.data)[row];
-      keep &= value >= col.lower && value <= col.upper;
+      auto const width = col.width & ~bitmap_flag;
+      int64_t const value = width == 8 ? reinterpret_cast<int64_t const*>(col.data)[row]
+                                       : reinterpret_cast<int32_t const*>(col.data)[row];
+      if (capacity == max_instructions && (col.width & bitmap_flag)) {
+        // Unsigned subtraction rejects values below the base without signed overflow.
+        auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);
+        keep &= offset < 64 && ((static_cast<uint64_t>(col.upper) >> offset) & 1u);
+      } else {
+        keep &= value >= col.lower && value <= col.upper;
+      }
     }
     if constexpr (capacity == max_instructions) stack = (stack << 1) | keep;
   }
@@ -361,7 +370,7 @@ Java_com_nvidia_spark_rapids_ExactReduction_filterRanges(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_nvidia_spark_rapids_ExactReduction_filterRangeTree(
+Java_com_nvidia_spark_rapids_ExactReduction_filterPredicateTree(
   JNIEnv* env, jobject, jlong stream_ptr, jint rows, jlongArray descriptors, jlong output)
 {
   launch_filter<max_instructions>(env, stream_ptr, rows, descriptors, output);
