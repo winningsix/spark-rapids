@@ -3726,7 +3726,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val first = "(k,v) IN (SELECT k,v FROM items WHERE w <= 1)"
           val second = "(v,k) IN (SELECT v,k FROM items WHERE w >= 1)"
           val third = "(k,v) IN (SELECT k,v FROM items WHERE w >= 0)"
+          val present = "EXISTS (SELECT 1 FROM items a WHERE a.v = p.v AND p.k = a.k AND a.w >= 1)"
+          val absent = "NOT EXISTS (SELECT 1 FROM items b WHERE b.k = p.k AND p.v = b.v " +
+            "AND b.w = 2)"
           val cases = Seq(
+            Seq(present) -> true,
+            Seq(absent) -> true,
+            Seq(absent, present) -> true,
+            Seq(absent, first, present) -> true,
+            Seq(first, absent, second) -> true,
+            Seq(absent, "NOT " + present) -> true,
+            Seq(first, present.replace("a.v = p.v", "a.v = p.k")) -> false,
+            Seq(first, absent.replace("p.v = b.v AND ", "")) -> false,
+            Seq(first, absent.replace("b.w = 2", "b.w > p.w")) -> false,
+            Seq(first, present.replace("p.k = a.k", "p.k <=> a.k")) -> false,
             Seq(first, second, third) -> true,
             Seq(first, second, third.replace(">= 0", "> 2")) -> true,
             Seq(first, second) -> true,
@@ -3736,7 +3749,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Seq(first, second.replace("SELECT v,k", "SELECT k,v"), third) -> false,
             Seq(first, second, third.replace(" IN ", " NOT IN ")) -> false)
           cases.foreach { case (terms, shared) =>
-            val sql = "SELECT k,v,count(*),min(w),max(w) FROM items WHERE " +
+            val sql = "SELECT k,v,count(*),min(w),max(w) FROM items p WHERE " +
               terms.mkString(" AND ") + " GROUP BY k,v"
             spark.conf.set("spark.cudf.sql.enabled", "false")
             val expected = spark.sql(sql).collect().toList.sortBy(_.toString)

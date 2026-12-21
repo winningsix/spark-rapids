@@ -1335,30 +1335,51 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      // An IN on the entire grouping key keeps or rejects the whole group.
+      // Membership on the entire grouping key keeps or rejects the whole group.
       // When the lookup reads the same rows, track its matches in the existing
       // aggregate. Different rows may witness different predicates.
       def grouped(agg: Aggregate, filter: Filter, scan: LogicalRelation): LogicalPlan = {
-        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If}
+        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If, Not}
 
         val terms = splitConjunctivePredicates(filter.condition)
         val groups = AttributeSet(agg.groupingExpressions)
-        def matches(in: InSubquery): Option[Expression] = in.query.plan match {
-          case Project(keys, Filter(test, inner: LogicalRelation))
-              if in.query.outerAttrs.isEmpty && in.query.joinCond.isEmpty &&
-                in.query.hint.isEmpty && (scan.relation eq inner.relation) &&
-                scan.sameResult(inner) && test.deterministic && !test.throwable &&
-                !SubqueryExpression.hasSubquery(test) &&
-                test.references.subsetOf(inner.outputSet) && keys.size == in.values.size &&
-                keys.size == groups.size =>
+        def alignedTest(
+            source: LogicalPlan,
+            build: Seq[Expression],
+            probe: Seq[Expression]): Option[Expression] = source match {
+          case Filter(test, inner: LogicalRelation)
+              if (scan.relation eq inner.relation) && scan.sameResult(inner) &&
+                test.deterministic && !test.throwable && !SubqueryExpression.hasSubquery(test) &&
+                test.references.subsetOf(inner.outputSet) && build.size == probe.size &&
+                build.size == groups.size =>
             val mapping = AttributeMap(inner.output.zip(scan.output))
-            val aligned = keys.zip(in.values).forall {
+            val aligned = build.zip(probe).forall {
               case (k: Attribute, p: Attribute) =>
                 mapping.get(k).exists(_.semanticEquals(p)) && isIntegralOrDateType(p.dataType)
               case _ => false
             }
-            Option.when(aligned && AttributeSet(in.values) == groups) {
+            Option.when(aligned && AttributeSet(probe) == groups) {
               test.transform { case a: Attribute => mapping(a) }
+            }
+          case _ => None
+        }
+
+        def matches(term: Expression): Option[Expression] = term match {
+          case in: InSubquery if in.query.outerAttrs.isEmpty && in.query.joinCond.isEmpty &&
+              in.query.hint.isEmpty =>
+            in.query.plan match {
+              case Project(cols, source) => alignedTest(source, cols, in.values)
+              case _ => None
+            }
+          case e: Exists =>
+            keys(e, scan.outputSet).flatMap { case (probe, build) =>
+              e.plan match {
+                case Project(cols, source) if cols.forall {
+                    case _: Attribute | Alias(_: Literal, _) => true
+                    case _ => false
+                  } => alignedTest(source, build, probe)
+                case _ => None
+              }
             }
           case _ => None
         }
@@ -1370,7 +1391,13 @@ object RapidsPipelinedExchangeUtils {
         if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE || !canPruneGroups(agg)) {
           agg
         } else {
-          val tests = terms.collect { case in: InSubquery => in }.flatMap(matches)
+          // Put forbidden matches in the high bits. NOT IN is null-aware and
+          // cannot be treated as a negated equality-based EXISTS.
+          val (required, forbidden) = terms.partitionMap {
+            case Not(e: Exists) => Right(e)
+            case other => Left(other)
+          }
+          val tests = (required ++ forbidden).flatMap(matches)
           if (tests.size != terms.size) {
             agg
           } else {
@@ -1380,11 +1407,16 @@ object RapidsPipelinedExchangeUtils {
               If(test, Literal(1 << i), Literal(0))
             }
             val rowMask = buildBalancedPredicate(bits, BitwiseOr.apply)
-            val mask = Alias(BitOrAgg(rowMask).toAggregateExpression(), "_matches")()
             val valid = buildBalancedPredicate(agg.groupingExpressions.map(IsNotNull(_)), And.apply)
-            val grouped = Aggregate(agg.groupingExpressions, agg.aggregateExpressions :+ mask,
-              Filter(valid, scan))
-            val complete = EqualTo(mask.toAttribute, Literal(((1L << tests.size) - 1).toInt))
+            // NULL keys cannot match an equality. With only exclusions, retain
+            // these groups and count their rows with an empty match mask.
+            val exclusionsOnly = required.isEmpty
+            val input = if (exclusionsOnly) scan else Filter(valid, scan)
+            val value = if (exclusionsOnly) If(valid, rowMask, Literal(0)) else rowMask
+            val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
+            val grouped = Aggregate(
+              agg.groupingExpressions, agg.aggregateExpressions :+ mask, input)
+            val complete = EqualTo(mask.toAttribute, Literal(((1L << required.size) - 1).toInt))
             Project(agg.output, Filter(complete, grouped))
           }
         }
