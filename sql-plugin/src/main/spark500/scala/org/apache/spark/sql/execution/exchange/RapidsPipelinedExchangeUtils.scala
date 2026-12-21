@@ -1322,23 +1322,29 @@ object RapidsPipelinedExchangeUtils {
         val input = child.outputSet
         val terms = splitDisjunctivePredicates(or)
         val lists = terms.collect {
-          case InSubquery(Seq(key: Attribute), q) if input.contains(key) &&
-              isIntegralOrDateType(key.dataType) && q.outerAttrs.isEmpty &&
+          case in @ InSubquery(values, q) if values.nonEmpty && q.outerAttrs.isEmpty &&
               q.joinCond.isEmpty && q.hint.isEmpty && q.plan.deterministic &&
-              q.plan.output.size == 1 && q.plan.output.head.dataType == key.dataType &&
-              q.plan.outputSet.intersect(input).isEmpty => (key, q)
-        }
-        if (lists.size == terms.size && lists.forall(_._1.semanticEquals(lists.head._1))) {
-          val (key, first) = lists.head
-          val plans = lists.map(_._2.plan)
-          val tests = terms.collect { case in: InSubquery => in }.flatMap {
-            selfTest(_, child, Nil)
-          }
-          if (tests.size == plans.size) {
+              q.plan.output.size == values.size && q.plan.outputSet.intersect(input).isEmpty =>
+            // Keep each list column paired with its probe when tuple order varies.
+            val pairs = values.zip(q.plan.output).collect {
+              case (a: Attribute, b) if input.contains(a) && isIntegralOrDateType(a.dataType) &&
+                  a.dataType == b.dataType => (a, b)
+            }
+            val (probe, build) = pairs.sortBy(_._1.exprId.id).unzip
+            Option.when(AttributeSet(probe).size == values.size &&
+              AttributeSet(build).size == values.size)((in, probe, build))
+        }.flatten
+        if (lists.size == terms.size && lists.forall(l => sameKeys(l._2, lists.head._2))) {
+          val (first, probe, _) = lists.head
+          val tests = lists.flatMap { case (in, _, _) => selfTest(in, child, Nil) }
+          if (tests.size == lists.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
-            val source = sharedKeys(plans.map(p => (p, p.output))).getOrElse(Union(plans))
-            InSubquery(Seq(key), first.copy(plan = source, exprId = NamedExpression.newExprId))
+            val plans = lists.map { case (in, _, keys) => (in.query.plan, keys) }
+            val source = sharedKeys(plans).getOrElse {
+              Union(plans.map { case (p, k) => if (sameKeys(p.output, k)) p else Project(k, p) })
+            }
+            InSubquery(probe, first.query.copy(plan = source, exprId = NamedExpression.newExprId))
           }
         } else {
           or

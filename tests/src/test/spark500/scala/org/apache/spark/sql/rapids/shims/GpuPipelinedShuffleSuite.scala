@@ -3720,8 +3720,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark =>
           spark.conf.set("spark.cudf.sql.enabled", "false")
           val path = dir.resolve("input").toString
-          spark.sql("SELECT * FROM VALUES (1,1), (1,1), (1,2), (2,1), (3,2), (4,NULL), " +
-            "(5,3), (NULL,1), (NULL,2) t(k,v)").write.parquet(path)
+          spark.sql("SELECT * FROM VALUES (1,1,1), (1,1,0), (1,2,0), (2,1,2), (3,2,0), " +
+            "(4,NULL,1), (5,3,2), (NULL,1,1), (NULL,2,2) t(k,v,w)").write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView("items")
           Seq("p.k", "p.v").foreach { key =>
             val exists = s"""EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)
@@ -3742,7 +3742,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               |WHERE p.v = b.v AND $key = b.k AND b.v >= 2)""".stripMargin
             val swapped = pair.replace("p.v = b.v AND " + key + " = b.k",
               "p.v = b.k AND " + key + " = b.v")
-            Seq(exists, chain, mixed, lists, self, other, pair, swapped).foreach { predicate =>
+            val tuples = s"""(p.k,p.v) IN (SELECT k,v FROM items WHERE v = 1)
+              |OR (p.v,$key) IN (SELECT v,k FROM items WHERE v >= 2)""".stripMargin
+            val reversed = tuples.replace("SELECT v,k", "SELECT k,v")
+            val filtered = tuples.replace("WHERE v", "WHERE w")
+            val predicates = Seq(exists, chain, mixed, lists, self, other, pair, swapped,
+              tuples, reversed, filtered)
+            predicates.foreach { predicate =>
               val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
               spark.conf.set("spark.cudf.sql.enabled", "false")
               val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
@@ -3751,13 +3757,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               val plan = result.queryExecution.optimizedPlan
               val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
               val sameProbe = key == "p.k"
-              val local = sameProbe && predicate == self
+              val local = sameProbe && (predicate == self || predicate == tuples)
               assert(semi.size == (if (sameProbe && !local) 1 else 0), plan)
               if (local) {
                 assert(plan.collect { case j: Join => j }.isEmpty, plan)
               } else if (sameProbe) {
                 val scans = plan.collect { case r: LogicalRelation => r }
-                val differentKeys = predicate == mixed || predicate == swapped
+                val differentKeys = Seq(mixed, swapped, reversed).contains(predicate)
                 assert(scans.size == (if (differentKeys) 3 else 2), plan)
               }
               assert(result.collect().toList.sortBy(_.toString) == expected)
