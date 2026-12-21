@@ -3675,7 +3675,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.read.parquet(path).createOrReplaceTempView("items")
           val first = "NOT EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)"
           val second = "NOT EXISTS (SELECT 1 FROM items b WHERE p.k = b.k AND b.v = 2)"
+          val pair = "NOT EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = p.v " +
+            "AND a.v = 1)"
+          val reversed = "NOT EXISTS (SELECT 1 FROM items b WHERE p.v = b.v AND p.k = b.k " +
+            "AND b.v = 2)"
           val cases = Seq(
+            (s"$pair AND $reversed", 1, 2),
+            (s"$pair AND $second", 2, 3),
+            (s"$pair AND " + reversed.replace("p.v = b.v", "p.v > b.v"), 2, 3),
             (s"$first AND p.v IS NOT NULL AND $second", 1, 2),
             (s"$first AND $second AND " +
               "NOT EXISTS (SELECT 1 FROM items c WHERE c.k = p.k AND c.v > 5)", 1, 2),
@@ -3729,7 +3736,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               |OR $key IN (SELECT k FROM items WHERE k >= 2 AND k < 4)""".stripMargin
             val other = s"""p.k IN (SELECT v FROM items WHERE v = 1)
               |OR $key IN (SELECT v FROM items WHERE v = 3)""".stripMargin
-            Seq(exists, chain, mixed, lists, self, other).foreach { predicate =>
+            val pair = s"""EXISTS (SELECT 1 FROM items a
+              |WHERE a.k = p.k AND a.v = p.v AND a.v = 1)
+              |OR EXISTS (SELECT 1 FROM items b
+              |WHERE p.v = b.v AND $key = b.k AND b.v >= 2)""".stripMargin
+            val swapped = pair.replace("p.v = b.v AND " + key + " = b.k",
+              "p.v = b.k AND " + key + " = b.v")
+            Seq(exists, chain, mixed, lists, self, other, pair, swapped).foreach { predicate =>
               val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
               spark.conf.set("spark.cudf.sql.enabled", "false")
               val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
@@ -3744,7 +3757,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                 assert(plan.collect { case j: Join => j }.isEmpty, plan)
               } else if (sameProbe) {
                 val scans = plan.collect { case r: LogicalRelation => r }
-                assert(scans.size == (if (predicate == mixed) 3 else 2), plan)
+                val differentKeys = predicate == mixed || predicate == swapped
+                assert(scans.size == (if (differentKeys) 3 else 2), plan)
               }
               assert(result.collect().toList.sortBy(_.toString) == expected)
               assert(collect(result.queryExecution.executedPlan) {

@@ -1201,18 +1201,27 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 
     object Membership extends PredicateHelper {
-      def keys(e: Exists, input: AttributeSet): Option[(Attribute, Attribute)] = {
+      private type Keys = Seq[Attribute]
+
+      private def keys(e: Exists, input: AttributeSet): Option[(Keys, Keys)] = {
         def pair(a: Attribute, b: Attribute): Option[(Attribute, Attribute)] =
           Option.when(input.contains(a) && e.plan.outputSet.contains(b) &&
             a.dataType == b.dataType && isIntegralOrDateType(a.dataType))((a, b))
 
-        e.joinCond match {
-          case Seq(EqualTo(a: Attribute, b: Attribute)) if e.hint.isEmpty &&
-              e.plan.deterministic && e.plan.outputSet.intersect(input).isEmpty =>
-            pair(a, b).orElse(pair(b, a))
+        // Canonicalize the equality order without separating a probe from its
+        // build key. A residual predicate or repeated key needs the original join.
+        val pairs = e.joinCond.flatMap {
+          case EqualTo(a: Attribute, b: Attribute) => pair(a, b).orElse(pair(b, a))
           case _ => None
         }
+        val (probe, build) = pairs.sortBy(_._1.exprId.id).unzip
+        Option.when(pairs.nonEmpty && pairs.size == e.joinCond.size && e.hint.isEmpty &&
+          AttributeSet(probe).size == pairs.size && AttributeSet(build).size == pairs.size &&
+          e.plan.deterministic && e.plan.outputSet.intersect(input).isEmpty)((probe, build))
       }
+
+      private def sameKeys(left: Keys, right: Keys): Boolean =
+        left.corresponds(right)(_.semanticEquals(_))
 
       def selfTest(
           in: InSubquery,
@@ -1328,7 +1337,7 @@ object RapidsPipelinedExchangeUtils {
           if (tests.size == plans.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
-            val source = sharedKeys(plans.map(p => (p, p.output.head))).getOrElse(Union(plans))
+            val source = sharedKeys(plans.map(p => (p, p.output))).getOrElse(Union(plans))
             InSubquery(Seq(key), first.copy(plan = source, exprId = NamedExpression.newExprId))
           }
         } else {
@@ -1339,19 +1348,24 @@ object RapidsPipelinedExchangeUtils {
       // For membership, duplicates in the union of matching keys do not matter.
       // When every branch filters the same Parquet key, read the table once.
       private def sharedKeys(
-          branches: Seq[(LogicalPlan, Attribute)]): Option[LogicalPlan] = {
+          branches: Seq[(LogicalPlan, Keys)]): Option[LogicalPlan] = {
         import org.apache.spark.sql.catalyst.expressions.AttributeMap
 
-        val scans = branches.flatMap {
-          case (plan, key) => plan match {
-            case Project(cols, Filter(test, scan: LogicalRelation))
-                if cols.exists(_.semanticEquals(key)) && scan.outputSet.contains(key) &&
-                  cols.forall {
-                    case _: Attribute | Alias(_: Literal, _) => true
-                    case _ => false
-                  } && !test.throwable && !SubqueryExpression.hasSubquery(test) &&
+        val scans = branches.flatMap { case (plan, keys) =>
+          // Spark can drop the project when the key covers the entire scan.
+          val source = plan match {
+            case Project(cols, child) if cols.forall {
+              case _: Attribute | Alias(_: Literal, _) => true
+              case _ => false
+            } => child
+            case _ => plan
+          }
+          source match {
+            case Filter(test, scan: LogicalRelation)
+                if keys.forall(scan.outputSet.contains) && !test.throwable &&
+                  !SubqueryExpression.hasSubquery(test) &&
                   test.references.subsetOf(scan.outputSet) =>
-              Some((scan, test, key))
+              Some((scan, test, keys))
             case _ => None
           }
         }
@@ -1360,28 +1374,30 @@ object RapidsPipelinedExchangeUtils {
             case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
             case _ => false
           }
-          val tests = scans.collect {
+          val tests = scans.flatMap {
             case (scan, test, k) if parquet && (scan.relation eq first.relation) &&
-                scan.sameResult(first) && scan.output.zip(first.output).exists {
-                  case (a, b) => a.semanticEquals(k) && b.semanticEquals(key)
-                } =>
+                scan.sameResult(first) =>
               val mapping = AttributeMap(scan.output.zip(first.output))
-              test.transform { case a: Attribute => mapping(a) }
+              Option.when(sameKeys(k.map(mapping), key)) {
+                test.transform { case a: Attribute => mapping(a) }
+              }
+            case _ => None
           }
           Option.when(tests.size == branches.size) {
-            Project(Seq(key), Filter(buildBalancedPredicate(tests, Or.apply), first))
+            Project(key, Filter(buildBalancedPredicate(tests, Or.apply), first))
           }
         }
       }
 
       private def mergeExists(
-          probe: Attribute,
-          branches: Seq[(Exists, Attribute)]): Exists = {
+          probe: Keys,
+          branches: Seq[(Exists, Keys)]): Exists = {
         val plans = branches.map { case (e, key) => (e.plan, key) }
         val source = sharedKeys(plans).getOrElse {
-          Union(plans.map { case (p, k) => Project(Seq(k), p) })
+          Union(plans.map { case (p, k) => Project(k, p) })
         }
-        branches.head._1.copy(plan = source, joinCond = Seq(EqualTo(probe, source.output.head)))
+        val conditions = probe.zip(source.output).map { case (a, b) => EqualTo(a, b) }
+        branches.head._1.copy(plan = source, joinCond = conditions)
       }
 
       def combine(cond: Expression, child: LogicalPlan): Expression = {
@@ -1395,7 +1411,8 @@ object RapidsPipelinedExchangeUtils {
             keys(e, child.outputSet).map { case (probe, k) => (probe, (e, k)) }.toRight(term)
           case term => Left(term)
         }
-        if (exclusions.size >= 2 && exclusions.forall(_._1.semanticEquals(exclusions.head._1))) {
+        if (exclusions.size >= 2 &&
+            exclusions.forall(b => sameKeys(b._1, exclusions.head._1))) {
           val merged = mergeExists(exclusions.head._1, exclusions.map(_._2))
           buildBalancedPredicate(rest.map(combine(_, child, terms)) :+ Not(merged), And.apply)
         } else {
@@ -1413,8 +1430,9 @@ object RapidsPipelinedExchangeUtils {
             keys(e, child.outputSet).map { case (probe, k) => (probe, (e, k)) }
           }
           if (branches.size == terms.size &&
-              branches.forall(_._1.semanticEquals(branches.head._1)) &&
-              branches.map(_._2._2.exprId).distinct.size == branches.size) {
+              branches.forall(b => sameKeys(b._1, branches.head._1)) &&
+              branches.flatMap(_._2._2).map(_.exprId).distinct.size ==
+                branches.size * branches.head._1.size) {
             mergeExists(branches.head._1, branches.map(_._2))
           } else {
             combineLists(or, child)
