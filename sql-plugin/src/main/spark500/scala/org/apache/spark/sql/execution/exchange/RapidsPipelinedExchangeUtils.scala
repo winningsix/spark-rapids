@@ -2833,6 +2833,20 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
+      // Boolean extrema encode the exact distinct count without shuffling
+      // (group, predicate) pairs. Both extrema ignore nulls just like COUNT.
+      case Seq(out @ Alias(AggregateExpression(Count(Seq(x)), Complete, true, None, _), _))
+          if x.dataType == org.apache.spark.sql.types.BooleanType && x.deterministic &&
+            !x.throwable && !SubqueryExpression.hasSubquery(x) =>
+        val lo = Min(x).toAggregateExpression()
+        val hi = Max(x).toAggregateExpression()
+        val count = If(IsNotNull(lo), If(EqualTo(lo, hi), Literal(1L), Literal(2L)), Literal(0L))
+        agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+          case a if a.exprId == out.exprId =>
+            out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
+              out.nonInheritableMetadataKeys)
+          case other => other
+        })
       case tests if tests.nonEmpty && tests.forall {
           case Alias(PresenceTest(PresenceCount(_)), _) => true
           case _ => false

@@ -2285,7 +2285,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Grouped distinct count of pairs ignores partially null rows") {
+  test("Grouped distinct counts ignore null predicates and incomplete pairs") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 
     val dir = Files.createTempDirectory(tmpRoot, "distinct-pairs")
@@ -2295,11 +2295,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.conf.set("spark.cudf.sql.enabled", "false")
           val path = dir.resolve("input").toString
           spark.sql("SELECT * FROM VALUES (1,1,2), (1,1,2), (1,3,NULL), (1,NULL,4), " +
-            "(2,NULL,1), (2,2,NULL), (3,1,2), (3,1,3), (NULL,1,2), (NULL,3,2) " +
+            "(2,NULL,1), (2,2,NULL), (3,1,2), (3,1,3), (4,1,NULL), " +
+            "(NULL,1,2), (NULL,3,2) " +
             "AS t(k,x,y)").write.parquet(path)
           val input = spark.read.parquet(path).queryExecution.analyzed
           val Seq(k, x, y) = input.output
           val pairs = Count(Seq(x, y)).toAggregateExpression(isDistinct = true)
+          val states = Count(Seq(EqualTo(y, Literal(2)))).toAggregateExpression(isDistinct = true)
           val n = Alias(pairs, "n")()
           val one = Alias(EqualTo(pairs, Literal(1L)), "one")()
           val many = Alias(GreaterThanOrEqual(pairs, Literal(2L)), "many")()
@@ -2321,7 +2323,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(rewrite(exact) == exact)
           val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
           def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
-          Seq(flags, having, presence, missing, exists).foreach { original =>
+          val booleans = Aggregate(Seq(k), Seq(k, Alias(states, "states")(), rows), input)
+          val mixed = booleans.copy(aggregateExpressions = booleans.aggregateExpressions :+ n)
+          assert(rewrite(mixed) == mixed)
+          Seq(flags, having, presence, missing, exists, booleans).foreach { original =>
             val optimized = rewrite(original)
             assert(optimized != original && rewrite(optimized) == optimized)
             assert(optimized.output == original.output)
