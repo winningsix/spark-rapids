@@ -1194,7 +1194,7 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // Positive membership tests on the same probe key need just one semi join.
+  // Membership tests on the same probe key can share a semi or anti join.
   // Duplicates, including matches in multiple branches, cannot multiply probe rows.
   private def combineExistenceTests(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Exists, NamedExpression, Or, PredicateHelper}
@@ -1336,8 +1336,65 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      def combine(cond: Expression, child: LogicalPlan): Expression =
-        combine(cond, child, splitConjunctivePredicates(cond))
+      // A match in any exclusion list rejects the probe. When all lists filter
+      // the same Parquet column, read it once and OR the row predicates instead.
+      private def exclusionKeys(branches: Seq[(Exists, Attribute)]): LogicalPlan = {
+        import org.apache.spark.sql.catalyst.expressions.AttributeMap
+
+        val scans = branches.flatMap {
+          case (e, key) => e.plan match {
+            case Project(cols, Filter(test, scan: LogicalRelation))
+                if cols.exists(_.semanticEquals(key)) && scan.outputSet.contains(key) &&
+                  cols.forall {
+                    case _: Attribute | Alias(_: Literal, _) => true
+                    case _ => false
+                  } && !test.throwable && !SubqueryExpression.hasSubquery(test) &&
+                  test.references.subsetOf(scan.outputSet) =>
+              Some((scan, test, key))
+            case _ => None
+          }
+        }
+        val shared = scans.headOption.flatMap { case (first, _, key) =>
+          val parquet = first.relation match {
+            case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
+            case _ => false
+          }
+          val tests = scans.collect {
+            case (scan, test, k) if parquet && (scan.relation eq first.relation) &&
+                scan.sameResult(first) && scan.output.zip(first.output).exists {
+                  case (a, b) => a.semanticEquals(k) && b.semanticEquals(key)
+                } =>
+              val mapping = AttributeMap(scan.output.zip(first.output))
+              test.transform { case a: Attribute => mapping(a) }
+          }
+          Option.when(tests.size == branches.size) {
+            Project(Seq(key), Filter(buildBalancedPredicate(tests, Or.apply), first))
+          }
+        }
+        shared.getOrElse(Union(branches.map { case (e, k) => Project(Seq(k), e.plan) }))
+      }
+
+      def combine(cond: Expression, child: LogicalPlan): Expression = {
+        import org.apache.spark.sql.catalyst.expressions.Not
+
+        val terms = splitConjunctivePredicates(cond)
+        // Only top-level NOT EXISTS is two-valued here. NOT IN has different
+        // null semantics, and no exclusion may be pulled out of a disjunction.
+        val (rest, exclusions) = terms.partitionMap {
+          case term @ Not(e: Exists) =>
+            keys(e, child.outputSet).map { case (probe, k) => (probe, (e, k)) }.toRight(term)
+          case term => Left(term)
+        }
+        if (exclusions.size >= 2 && exclusions.forall(_._1.semanticEquals(exclusions.head._1))) {
+          val branches = exclusions.map(_._2)
+          val source = exclusionKeys(branches)
+          val merged = branches.head._1.copy(plan = source,
+            joinCond = Seq(EqualTo(exclusions.head._1, source.output.head)))
+          buildBalancedPredicate(rest.map(combine(_, child, terms)) :+ Not(merged), And.apply)
+        } else {
+          combine(cond, child, terms)
+        }
+      }
 
       private def combine(
           cond: Expression,

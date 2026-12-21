@@ -3660,6 +3660,50 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Conjunctive exclusions share one anti join only on a common probe key") {
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.execution.datasources.LogicalRelation
+
+    val dir = Files.createTempDirectory(tmpRoot, "exclusions")
+    try {
+      withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
+        spark =>
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val path = dir.resolve("input").toString
+          spark.sql("SELECT * FROM VALUES (1,1), (1,2), (2,1), (3,2), (4,NULL), " +
+            "(5,3), (5,3), (NULL,1), (NULL,2) t(k,v)").write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView("items")
+          val first = "NOT EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)"
+          val second = "NOT EXISTS (SELECT 1 FROM items b WHERE p.k = b.k AND b.v = 2)"
+          val cases = Seq(
+            (s"$first AND p.v IS NOT NULL AND $second", 1, 2),
+            (s"$first AND $second AND " +
+              "NOT EXISTS (SELECT 1 FROM items c WHERE c.k = p.k AND c.v > 5)", 1, 2),
+            (s"$first AND " + second.replace("b.k", "b.v"), 1, 3),
+            (s"$first AND " + second.replace("p.k", "p.v"), 2, 3),
+            (s"$first AND " + second.replace("b.v = 2", "b.v > p.v"), 2, 3),
+            (s"$first AND p.k NOT IN (SELECT k FROM items WHERE v = 2)", 2, 3))
+          cases.foreach { case (predicate, joins, scans) =>
+            val sql = s"SELECT * FROM items p WHERE $predicate"
+            spark.conf.set("spark.cudf.sql.enabled", "false")
+            val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+            spark.conf.set("spark.cudf.sql.enabled", "true")
+            val result = spark.sql(sql)
+            val plan = result.queryExecution.optimizedPlan
+            assert(plan.collect { case j: Join if j.joinType == LeftAnti => j }.size == joins,
+              plan)
+            assert(plan.collect { case r: LogicalRelation => r }.size == scans, plan)
+            assert(result.collect().toList.sortBy(_.toString) == expected, predicate)
+            assert(collect(result.queryExecution.executedPlan) {
+              case s: GpuFileSourceScanExec => s
+            }.nonEmpty)
+          }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Disjunctive membership uses one semi join for EXISTS or IN on a common key") {
     val dir = Files.createTempDirectory(tmpRoot, "membership-union")
     try {
