@@ -1214,31 +1214,42 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      // A non-null probe is its own witness when the list selects the same
-      // Parquet key and only filters on that key. All rows with this key agree
-      // on the predicate, so no other row can rescue a failed test. Only use
-      // this equivalence in positive filters, where UNKNOWN also drops the row.
-      def selfTest(probe: Attribute, list: LogicalPlan, child: LogicalPlan): Option[Expression] = {
-        import org.apache.spark.sql.catalyst.expressions.BinaryComparison
+      // A probe with no null components witnesses its own membership if the
+      // list selects the same Parquet columns and filters only on those columns.
+      // Every equal tuple agrees on the filter, even when keys are duplicated.
+      // This holds in positive filters only, where UNKNOWN also drops the row.
+      def selfTest(in: InSubquery, child: LogicalPlan): Option[Expression] = {
+        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison}
 
-        (child, list) match {
+        val q = in.query
+        (child, q.plan) match {
           case (outer: LogicalRelation,
-              Project(Seq(key: Attribute), Filter(cond, inner: LogicalRelation)))
-              if (outer.relation eq inner.relation) && outer.sameResult(inner) =>
+              Project(keys, Filter(cond, inner: LogicalRelation)))
+              if q.outerAttrs.isEmpty && q.joinCond.isEmpty && q.hint.isEmpty &&
+                (outer.relation eq inner.relation) && outer.sameResult(inner) &&
+                keys.size == in.values.size && keys.nonEmpty =>
             val parquet = outer.relation match {
               case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
               case _ => false
             }
-            val index = outer.output.indexWhere(_.semanticEquals(probe))
+            val pairs = keys.zip(in.values).collect {
+              case (key: Attribute, probe: Attribute) if isIntegralOrDateType(key.dataType) &&
+                  key.dataType == probe.dataType && outer.output.zip(inner.output).exists {
+                    case (a, b) => a.semanticEquals(probe) && b.semanticEquals(key)
+                  } => (key, probe)
+            }
+            val mapping = AttributeMap(pairs)
             val simple = splitConjunctivePredicates(cond).forall {
-              case IsNotNull(a: Attribute) => a.semanticEquals(key)
-              case c: BinaryComparison => c.left.semanticEquals(key) &&
-                c.right.isInstanceOf[Literal] && c.right.dataType == key.dataType
+              case IsNotNull(a: Attribute) => mapping.contains(a)
+              case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
+                c.right.isInstanceOf[Literal] && c.right.dataType == c.left.dataType
               case _ => false
             }
-            Option.when(parquet && simple && index >= 0 &&
-                inner.output(index).semanticEquals(key)) {
-              And(IsNotNull(probe), cond.transform { case _: Attribute => probe })
+            Option.when(parquet && pairs.size == keys.size && simple &&
+                cond.references.forall(mapping.contains)) {
+              val required = pairs.map { case (_, probe) => IsNotNull(probe) }
+              And(buildBalancedPredicate(required, And.apply),
+                cond.transform { case a: Attribute => mapping(a) })
             }
           case _ => None
         }
@@ -1259,7 +1270,7 @@ object RapidsPipelinedExchangeUtils {
         if (lists.size == terms.size && lists.forall(_._1.semanticEquals(lists.head._1))) {
           val (key, first) = lists.head
           val plans = lists.map(_._2.plan)
-          val tests = plans.flatMap(selfTest(key, _, child))
+          val tests = terms.collect { case in: InSubquery => in }.flatMap(selfTest(_, child))
           if (tests.size == plans.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
@@ -1282,6 +1293,7 @@ object RapidsPipelinedExchangeUtils {
             l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
           }
           merged.getOrElse(cond)
+        case in: InSubquery => selfTest(in, child).getOrElse(in)
         case or: Or => combineLists(or, child)
         case And(l, r) => And(combine(l, child), combine(r, child))
         case _ => cond

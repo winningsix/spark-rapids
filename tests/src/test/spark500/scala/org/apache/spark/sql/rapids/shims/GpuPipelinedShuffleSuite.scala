@@ -3612,6 +3612,42 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Parquet tuple membership requires every matching key in a positive filter") {
+    val dir = Files.createTempDirectory(tmpRoot, "tuple-membership")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val path = dir.resolve("input").toString
+        spark.sql("SELECT * FROM VALUES (1,2,0), (1,2,1), (2,1,0), (3,2,0), " +
+          "(NULL,2,1), (1,NULL,1) t(k,v,w)").write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("items")
+        val cases = Seq(
+          "(k,v) IN (SELECT k,v FROM items WHERE k >= 1 AND v = 2)" -> true,
+          "(v,k) IN (SELECT v,k FROM items WHERE k = 1)" -> true,
+          "k IN (SELECT k FROM items WHERE k > 1)" -> true,
+          "(k,v) IN (SELECT v,k FROM items WHERE k = 1)" -> false,
+          "(k,v) IN (SELECT k,v FROM items WHERE w = 1)" -> false,
+          "(k,v) NOT IN (SELECT k,v FROM items WHERE k = 1)" -> false)
+        cases.foreach { case (predicate, local) =>
+          val sql = s"SELECT * FROM items WHERE $predicate"
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+          spark.conf.set("spark.cudf.sql.enabled", "true")
+          val result = spark.sql(sql)
+          val plan = result.queryExecution.optimizedPlan
+          assert(plan.collect { case j: Join => j }.isEmpty == local, plan)
+          assert(result.collect().toList.sortBy(_.toString) == expected, predicate)
+          assert(collect(result.queryExecution.executedPlan) {
+            case s: GpuFileSourceScanExec => s
+          }.nonEmpty)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Disjunctive membership uses one semi join for EXISTS or IN on a common key") {
     val dir = Files.createTempDirectory(tmpRoot, "membership-union")
     try {
