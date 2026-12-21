@@ -2596,9 +2596,10 @@ object RapidsPipelinedExchangeUtils {
   }
 
   // Spark expands one row per distinct input before the pre-CBO rules run.
-  // If every distinct output is a presence test or a Boolean count, partial
-  // aggregates suffice even when the inputs are unrelated or composite.
+  // After replacing presence tests and Boolean counts with partial aggregates,
+  // Spark can still deduplicate one ordinary COUNT directly, without Expand.
   def pruneBoundedDistinctSets(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
     import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 
     if (!plan.containsPattern(AGGREGATE) || !plan.resolved || plan.isStreaming ||
@@ -2611,13 +2612,19 @@ object RapidsPipelinedExchangeUtils {
             case a: AggregateExpression => a.isDistinct
             case _ => false
           })
-          if (distinct.size > 1 && distinct.forall {
+          if (distinct.size <= 1) {
+            agg
+          } else {
+            val remaining = distinct.filterNot {
               case Alias(BooleanCount(_), _) | Alias(PresenceTest(PresenceCount(_)), _) => true
               case _ => false
-            }) {
-            replaceBoundedCounts(agg)
-          } else {
-            agg
+            }
+            remaining match {
+              case Seq() => replaceBoundedCounts(agg)
+              case Seq(Alias(AggregateExpression(Count(Seq(_: Attribute)), Complete,
+                  true, None, _), _)) => replaceBoundedCounts(agg)
+              case _ => agg
+            }
           }
       }
     }

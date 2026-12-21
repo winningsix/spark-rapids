@@ -2369,7 +2369,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val presence = "SELECT k, count(*) AS n, count(DISTINCT x, y) > 0 AS complete, " +
             "count(DISTINCT CASE WHEN y > 2 THEN x END) = 0L AS absent"
           def expanded(p: LogicalPlan): Boolean = p.exists(_.isInstanceOf[Expand])
-          Seq(fields, presence, presence + ", count(DISTINCT x = 1) AS states").foreach {
+          val mixed = presence + ", count(DISTINCT x = 1) AS states"
+          val exact = ", count(DISTINCT y) AS cardinality"
+          Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact).foreach {
             select =>
               val sql = select + from
               spark.conf.set("spark.cudf.sql.enabled", "false")
@@ -2385,10 +2387,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                 case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
               }.nonEmpty)
           }
-          val exact = spark.sql(presence + ", count(DISTINCT y)" + from)
-          assert(expanded(exact.queryExecution.optimizedPlan))
-          val mixed = spark.sql(fields + ", count(DISTINCT y)" + from)
-          assert(expanded(mixed.queryExecution.optimizedPlan))
+          val twoKeys = spark.sql(mixed + exact + ", count(DISTINCT x)" + from)
+          assert(expanded(twoKeys.queryExecution.optimizedPlan))
+          val filtered = spark.sql(fields + ", count(DISTINCT y) FILTER (WHERE x > 0)" + from)
+          assert(expanded(filtered.queryExecution.optimizedPlan))
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
