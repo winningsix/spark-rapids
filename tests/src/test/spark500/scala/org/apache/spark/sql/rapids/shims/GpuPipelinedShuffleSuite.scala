@@ -3827,6 +3827,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             groupBy = "k", projectKeys = false)
           check(Seq(s"(($first AND $second) OR $absent)", "w = 0"), filtered,
             shared = true, groupBy = "k")
+          // Within k, each eligible (k,v) contributes at most one distinct v.
+          val distinct = "count(distinct v),count(*),max(w)"
+          check(Seq(first, second), distinct, shared = true, groupBy = "k")
+          check(Seq(absent, "NOT " + present), distinct, shared = true, groupBy = "k")
+          check(Seq(first, third, "w = 0"), "count(distinct v) FILTER (WHERE w > 0)",
+            shared = true, groupBy = "k", projectKeys = false)
+          check(Seq(first, third), "count(distinct v) FILTER (WHERE w > 0)",
+            shared = true, groupBy = "k")
+          check(Seq(first, third), "count(distinct v) FILTER (WHERE w DIV (w + 1) = 0)",
+            shared = false, groupBy = "k")
+          check(Seq(first, third), "count(distinct k,v)", shared = true, groupBy = "")
+          check(Seq(absent, "NOT " + present), "count(distinct k,v)", shared = true,
+            groupBy = "")
+          check(Seq(first, third, "w > 100"), "count(distinct k,v)", shared = true,
+            groupBy = "")
+          // The same v can occur under several k values in a global count.
+          check(Seq(first, third), distinct, shared = false, groupBy = "")
+          check(Seq(first, third), "count(distinct k)", shared = false, groupBy = "k")
           check(Seq(first, second), totals, shared = false, groupBy = "w")
           check(Seq(first, second), "count(distinct w)", shared = false, groupBy = "k")
           check(Seq(first, second), "count(*) FILTER (WHERE w DIV (w + 1) = 0)",

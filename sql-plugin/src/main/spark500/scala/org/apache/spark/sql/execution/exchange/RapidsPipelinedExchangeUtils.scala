@@ -1417,13 +1417,44 @@ object RapidsPipelinedExchangeUtils {
           case _ => None
         }
 
+        // Within a requested group, a DISTINCT tuple that completes the lookup
+        // key identifies exactly one partial group. Count non-null inputs there
+        // and count the nonempty partials once each after testing membership.
+        def partialMeasure(out: NamedExpression): NamedExpression = out match {
+          case alias @ Alias(a: AggregateExpression, _) if needsMerge && a.isDistinct =>
+            import org.apache.spark.sql.catalyst.expressions.aggregate.Count
+            // Spark can express a filtered distinct count as COUNT(DISTINCT
+            // IF(predicate, key, NULL)). Recover the filter for canPruneGroups
+            // to validate before evaluating it on any additional rows.
+            val count = a.aggregateFunction match {
+              case Count(Seq(If(test, key: Attribute, Literal(null, _)))) if a.filter.isEmpty =>
+                a.copy(aggregateFunction = Count(Seq(key)), filter = Some(test))
+              case _ => a
+            }
+            count.aggregateFunction match {
+              case c: Count if c.children.nonEmpty &&
+                  c.children.forall(_.isInstanceOf[Attribute]) &&
+                  (requested ++ c.references) == groups =>
+                // GPU COUNT takes one argument. A tuple contributes only if
+                // every other attribute is non-null too.
+                val filters = count.filter.toSeq ++ c.children.tail.map(IsNotNull(_))
+                val partial = count.copy(aggregateFunction = Count(c.children.take(1)),
+                  isDistinct = false, filter = filters.reduceLeftOption(And.apply))
+                alias.copy(child = partial)(alias.exprId, alias.qualifier,
+                  alias.explicitMetadata, alias.nonInheritableMetadataKeys)
+              case _ => out
+            }
+          case _ => out
+        }
+
+        val measures = agg.aggregateExpressions.map(partialMeasure)
         val parquet = scan.relation match {
           case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
           case _ => false
         }
         if (!parquet || groups.isEmpty || !requested.subsetOf(groups) ||
             terms.size >= Integer.SIZE ||
-            !canPruneGroups(agg, allowFilters = true)) {
+            !canPruneGroups(agg.copy(aggregateExpressions = measures), allowFilters = true)) {
           agg
         } else {
           val (lookups, local) = terms.partition(SubqueryExpression.hasSubquery)
@@ -1491,7 +1522,7 @@ object RapidsPipelinedExchangeUtils {
             val value = probe.map { condition =>
               BitwiseOr(lookupMask, If(condition, Literal(probeBit), Literal(0)))
             }.getOrElse(lookupMask)
-            val outputs = agg.aggregateExpressions.map {
+            val outputs = measures.map {
               case alias @ Alias(a: AggregateExpression, _) if probe.isDefined =>
                 // FILTER limits only this measure. A row rejected by every measure
                 // may still establish the group or witness a membership test.
@@ -1529,7 +1560,7 @@ object RapidsPipelinedExchangeUtils {
           agg: Aggregate,
           partials: Seq[Attribute],
           eligible: LogicalPlan): LogicalPlan = {
-        import org.apache.spark.sql.catalyst.expressions.Coalesce
+        import org.apache.spark.sql.catalyst.expressions.{Coalesce, If}
         import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
 
         val merged = agg.aggregateExpressions.zip(partials).flatMap {
@@ -1537,7 +1568,12 @@ object RapidsPipelinedExchangeUtils {
           case (out @ Alias(a: AggregateExpression, _), value) =>
             val result = a.aggregateFunction match {
               case _: Count =>
-                Some(Coalesce(Seq(Sum(value).toAggregateExpression(), Literal(0L))))
+                val contribution = if (a.isDistinct) {
+                  If(GreaterThan(value, Literal(0L)), Literal(1L), Literal(0L))
+                } else {
+                  value
+                }
+                Some(Coalesce(Seq(Sum(contribution).toAggregateExpression(), Literal(0L))))
               case _: Min if isIntegralOrDateType(value.dataType) =>
                 Some(Min(value).toAggregateExpression())
               case _: Max if isIntegralOrDateType(value.dataType) =>
