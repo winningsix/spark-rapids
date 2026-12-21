@@ -1328,21 +1328,22 @@ object RapidsPipelinedExchangeUtils {
           if (tests.size == plans.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
-            val union = Union(plans)
-            InSubquery(Seq(key), first.copy(plan = union, exprId = NamedExpression.newExprId))
+            val source = sharedKeys(plans.map(p => (p, p.output.head))).getOrElse(Union(plans))
+            InSubquery(Seq(key), first.copy(plan = source, exprId = NamedExpression.newExprId))
           }
         } else {
           or
         }
       }
 
-      // A match in any exclusion list rejects the probe. When all lists filter
-      // the same Parquet column, read it once and OR the row predicates instead.
-      private def exclusionKeys(branches: Seq[(Exists, Attribute)]): LogicalPlan = {
+      // For membership, duplicates in the union of matching keys do not matter.
+      // When every branch filters the same Parquet key, read the table once.
+      private def sharedKeys(
+          branches: Seq[(LogicalPlan, Attribute)]): Option[LogicalPlan] = {
         import org.apache.spark.sql.catalyst.expressions.AttributeMap
 
         val scans = branches.flatMap {
-          case (e, key) => e.plan match {
+          case (plan, key) => plan match {
             case Project(cols, Filter(test, scan: LogicalRelation))
                 if cols.exists(_.semanticEquals(key)) && scan.outputSet.contains(key) &&
                   cols.forall {
@@ -1354,7 +1355,7 @@ object RapidsPipelinedExchangeUtils {
             case _ => None
           }
         }
-        val shared = scans.headOption.flatMap { case (first, _, key) =>
+        scans.headOption.flatMap { case (first, _, key) =>
           val parquet = first.relation match {
             case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
             case _ => false
@@ -1371,7 +1372,16 @@ object RapidsPipelinedExchangeUtils {
             Project(Seq(key), Filter(buildBalancedPredicate(tests, Or.apply), first))
           }
         }
-        shared.getOrElse(Union(branches.map { case (e, k) => Project(Seq(k), e.plan) }))
+      }
+
+      private def mergeExists(
+          probe: Attribute,
+          branches: Seq[(Exists, Attribute)]): Exists = {
+        val plans = branches.map { case (e, key) => (e.plan, key) }
+        val source = sharedKeys(plans).getOrElse {
+          Union(plans.map { case (p, k) => Project(Seq(k), p) })
+        }
+        branches.head._1.copy(plan = source, joinCond = Seq(EqualTo(probe, source.output.head)))
       }
 
       def combine(cond: Expression, child: LogicalPlan): Expression = {
@@ -1386,10 +1396,7 @@ object RapidsPipelinedExchangeUtils {
           case term => Left(term)
         }
         if (exclusions.size >= 2 && exclusions.forall(_._1.semanticEquals(exclusions.head._1))) {
-          val branches = exclusions.map(_._2)
-          val source = exclusionKeys(branches)
-          val merged = branches.head._1.copy(plan = source,
-            joinCond = Seq(EqualTo(exclusions.head._1, source.output.head)))
+          val merged = mergeExists(exclusions.head._1, exclusions.map(_._2))
           buildBalancedPredicate(rest.map(combine(_, child, terms)) :+ Not(merged), And.apply)
         } else {
           combine(cond, child, terms)
@@ -1400,19 +1407,20 @@ object RapidsPipelinedExchangeUtils {
           cond: Expression,
           child: LogicalPlan,
           requiredFilters: Seq[Expression]): Expression = cond match {
-        case Or(l: Exists, r: Exists) =>
-          val merged = for {
-            (probe, a) <- keys(l, child.outputSet)
-            (other, b) <- keys(r, child.outputSet)
-            if probe.semanticEquals(other) && !a.semanticEquals(b)
-          } yield {
-            val both = Union(Seq(Project(Seq(a), l.plan), Project(Seq(b), r.plan)))
-            l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
+        case or: Or =>
+          val terms = splitDisjunctivePredicates(or)
+          val branches = terms.collect { case e: Exists => e }.flatMap { e =>
+            keys(e, child.outputSet).map { case (probe, k) => (probe, (e, k)) }
           }
-          merged.getOrElse(cond)
+          if (branches.size == terms.size &&
+              branches.forall(_._1.semanticEquals(branches.head._1)) &&
+              branches.map(_._2._2.exprId).distinct.size == branches.size) {
+            mergeExists(branches.head._1, branches.map(_._2))
+          } else {
+            combineLists(or, child)
+          }
         case e: Exists => selfExists(e, child, requiredFilters).getOrElse(e)
         case in: InSubquery => selfTest(in, child, requiredFilters).getOrElse(in)
-        case or: Or => combineLists(or, child)
         case And(l, r) =>
           And(combine(l, child, requiredFilters), combine(r, child, requiredFilters))
         case _ => cond

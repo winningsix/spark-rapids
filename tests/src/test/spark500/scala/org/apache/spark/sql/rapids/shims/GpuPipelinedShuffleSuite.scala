@@ -3705,6 +3705,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Disjunctive membership uses one semi join for EXISTS or IN on a common key") {
+    import org.apache.spark.sql.execution.datasources.LogicalRelation
+
     val dir = Files.createTempDirectory(tmpRoot, "membership-union")
     try {
       withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
@@ -3717,6 +3719,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           Seq("p.k", "p.v").foreach { key =>
             val exists = s"""EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)
               |OR EXISTS (SELECT 1 FROM items b WHERE $key = b.k AND b.v = 2)""".stripMargin
+            val chain = exists +
+              " OR EXISTS (SELECT 1 FROM items c WHERE c.k = p.k AND c.v >= 2)"
+            val mixed = exists.replace("b.k", "b.v")
             val lists = s"""p.k IN (SELECT k FROM items WHERE v = 1)
               |OR p.k IN (SELECT k FROM items WHERE v = 2)
               |OR $key IN (SELECT k FROM items WHERE v = 3)""".stripMargin
@@ -3724,7 +3729,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               |OR $key IN (SELECT k FROM items WHERE k >= 2 AND k < 4)""".stripMargin
             val other = s"""p.k IN (SELECT v FROM items WHERE v = 1)
               |OR $key IN (SELECT v FROM items WHERE v = 3)""".stripMargin
-            Seq(exists, lists, self, other).foreach { predicate =>
+            Seq(exists, chain, mixed, lists, self, other).foreach { predicate =>
               val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
               spark.conf.set("spark.cudf.sql.enabled", "false")
               val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
@@ -3737,6 +3742,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               assert(semi.size == (if (sameProbe && !local) 1 else 0), plan)
               if (local) {
                 assert(plan.collect { case j: Join => j }.isEmpty, plan)
+              } else if (sameProbe) {
+                val scans = plan.collect { case r: LogicalRelation => r }
+                assert(scans.size == (if (predicate == mixed) 3 else 2), plan)
               }
               assert(result.collect().toList.sortBy(_.toString) == expected)
               assert(collect(result.queryExecution.executedPlan) {
