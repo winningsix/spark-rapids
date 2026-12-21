@@ -20,9 +20,9 @@ import java.util
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, Rmm}
+import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Rmm}
 import com.nvidia.spark.rapids.{NvtxRegistry, RmmRapidsRetryIterator}
-import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -68,7 +68,7 @@ case class FailedTransfer(reason: String, notReceived: Seq[PendingTransferReques
  * Repeated close and late error replies release nothing.
  *
  * @param id - a numeric id that is used in all headers for this `BufferReceiveState`
- * @param bounceBuffer - bounce buffer to use (device memory strictly)
+ * @param bounceBuffer - bounce buffer to use (device or pinned host memory)
  * @param requests - collection of `PendingTransferRequest` as issued by iterators
  *                 currently requesting
  * @param transportOnClose - a callback invoked when the `BufferReceiveState` closes
@@ -259,10 +259,16 @@ class BufferReceiveState(
 
           var contigBuffer: DeviceMemoryBuffer = null
 
-          // Receive buffers are always in the device, and so it is safe to assume
-          // that they are `BaseDeviceMemoryBuffer`s here.
-          val deviceBounceBuffer = bounceBuffer.buffer.asInstanceOf[BaseDeviceMemoryBuffer]
-
+          def copyWindow(target: DeviceMemoryBuffer, offset: Long): Unit = {
+            bounceBuffer.buffer match {
+              case host: HostMemoryBuffer =>
+                target.copyFromHostBufferAsync(offset, host,
+                  bounceBufferByteOffset, b.rangeSize(), stream)
+              case device: BaseDeviceMemoryBuffer =>
+                target.copyFromDeviceBufferAsync(offset, device,
+                  bounceBufferByteOffset, b.rangeSize(), stream)
+            }
+          }
           if (fullSize == b.rangeSize()) {
             // we have the full buffer!
             contigBuffer = RmmRapidsRetryIterator.withRetryNoSplit[DeviceMemoryBuffer] {
@@ -270,12 +276,10 @@ class BufferReceiveState(
             }
             toClose.append(contigBuffer)
 
-            contigBuffer.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
-              bounceBufferByteOffset, b.rangeSize(), stream)
+            copyWindow(contigBuffer, 0)
           } else {
             if (workingOn != null) {
-              workingOn.copyFromDeviceBufferAsync(workingOnOffset, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize(), stream)
+              copyWindow(workingOn, workingOnOffset)
 
               workingOnOffset += b.rangeSize()
               if (workingOnOffset == fullSize) {
@@ -292,14 +296,13 @@ class BufferReceiveState(
                 Rmm.alloc(fullSize, stream)
               }
 
-              workingOn.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize(), stream)
+              copyWindow(workingOn, 0)
 
               workingOnOffset += b.rangeSize()
             }
           }
           bounceBufferByteOffset += b.rangeSize()
-          if (bounceBufferByteOffset >= deviceBounceBuffer.getLength) {
+          if (bounceBufferByteOffset >= bounceBuffer.buffer.getLength) {
             bounceBufferByteOffset = 0
           }
 
@@ -314,7 +317,14 @@ class BufferReceiveState(
         // Sync once, instead of for each copy.
         // We need to synchronize, because we can't ask ucx to overwrite our bounce buffer
         // unless all that data has truly moved to our final buffer in our stream
-        stream.sync()
+        if (bounceBuffer.buffer.isInstanceOf[HostMemoryBuffer]) {
+          withResource(new Cuda.Event()) { done =>
+            done.record(stream)
+            done.sync()
+          }
+        } else {
+          stream.sync()
+        }
 
         results.foreach { result =>
           RmmSpark.poolThreadFinishedForTasks(result.handler.getTaskIds)

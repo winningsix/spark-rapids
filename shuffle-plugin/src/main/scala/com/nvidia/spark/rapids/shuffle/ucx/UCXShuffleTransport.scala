@@ -22,8 +22,9 @@ import java.util.concurrent._
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{BaseDeviceMemoryBuffer, CudaMemoryBuffer, DeviceMemoryBuffer, HostMemoryBuffer, MemoryBuffer}
+import ai.rapids.cudf.{CudaMemoryBuffer, DeviceMemoryBuffer, HostMemoryBuffer, MemoryBuffer, PinnedMemoryPool}
 import com.nvidia.spark.rapids.{GpuDeviceManager, HashedPriorityQueue, RapidsConf}
+import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.ThreadFactoryBuilder
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.shuffle._
@@ -62,9 +63,12 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
   private[this] val deviceNumBuffers = rapidsConf.shuffleUcxDeviceBounceBuffersCount
   private[this] val hostNumBuffers = rapidsConf.shuffleUcxHostBounceBuffersCount
 
-  private[this] var deviceSendBuffMgr: BounceBufferManager[BaseDeviceMemoryBuffer] = null
+  private val pinnedTransport =
+    RapidsStreamingChunkController.usePinnedStaging(sys.env.getOrElse("UCX_TLS", ""))
+
+  private[this] var primarySendBuffMgr: BounceBufferManager[MemoryBuffer] = null
   private[this] var hostSendBuffMgr: BounceBufferManager[HostMemoryBuffer] = null
-  private[this] var deviceReceiveBuffMgr: BounceBufferManager[BaseDeviceMemoryBuffer] = null
+  private[this] var receiveBuffMgr: BounceBufferManager[MemoryBuffer] = null
 
   private[this] val clients = new ConcurrentHashMap[Long, RapidsShuffleClient]()
 
@@ -80,7 +84,7 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
     // NOTE: on error we log and close things, which should fail other parts of the job in a bad
     // way in reality we should take a stab at lowering the requirement, and registering a smaller
     // buffer.
-    val mgrs = Seq(deviceSendBuffMgr, deviceReceiveBuffMgr, hostSendBuffMgr)
+    val mgrs = Seq(primarySendBuffMgr, receiveBuffMgr) ++ Option(hostSendBuffMgr)
     ucxImpl.register(mgrs.map(_.getRootBuffer()), ex => {
       if (ex.isDefined) {
         logError(s"Error registering bounce buffers", ex.get)
@@ -131,40 +135,43 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
       deviceNumBuffers: Int,
       hostNumBuffers: Int): Unit = {
 
-    val deviceAllocator: Long => BaseDeviceMemoryBuffer = (size: Long) => {
-      // CUDA async allocator is not compatible with GPUDirectRDMA, so need to use `cudaMalloc`.
-      // GpuDeviceManager.computeRmmPoolSize reserves this memory beside the pool.
-      if (GpuDeviceManager.ucxDeviceBounceBuffersOutsideRmm(rapidsConf)) {
+    // The primary pair is always acquired together with transfer ownership. On SRD both
+    // sides must be host addresses even if every source packet is resident on the device.
+    val allocator: Long => MemoryBuffer = size => {
+      if (pinnedTransport) {
+        Option(PinnedMemoryPool.tryAllocate(size)).getOrElse {
+          throw new IllegalStateException(s"Cannot reserve $size pinned bytes for SRD")
+        }
+      } else if (GpuDeviceManager.ucxDeviceBounceBuffersOutsideRmm(rapidsConf)) {
         CudaMemoryBuffer.allocate(size)
       } else {
         DeviceMemoryBuffer.allocate(size)
       }
     }
-
-    deviceSendBuffMgr =
-      new BounceBufferManager[BaseDeviceMemoryBuffer](
-        "device-send",
-        bounceBufferSize,
-        deviceNumBuffers,
-        deviceAllocator)
-
-    deviceReceiveBuffMgr =
-      new BounceBufferManager[BaseDeviceMemoryBuffer](
-        "device-receive",
-        bounceBufferSize,
-        deviceNumBuffers,
-        deviceAllocator)
-
-    hostSendBuffMgr =
-      new BounceBufferManager[HostMemoryBuffer](
-        "host-send",
-        bounceBufferSize,
-        hostNumBuffers,
-        (size: Long) => HostMemoryBuffer.allocate(size))
+    val count = if (pinnedTransport) {
+      val cap = (512L << 20) / bounceBufferSize
+      require(cap > 0 && hostNumBuffers > 0, "SRD requires host buffers up to 512 MiB")
+      math.min(hostNumBuffers.toLong, cap).toInt
+    } else {
+      deviceNumBuffers
+    }
+    val kind = if (pinnedTransport) "pinned" else "device"
+    primarySendBuffMgr = new BounceBufferManager[MemoryBuffer](
+      s"$kind-send", bounceBufferSize, count, allocator)
+    closeOnExcept(primarySendBuffMgr) { _ =>
+      receiveBuffMgr = new BounceBufferManager[MemoryBuffer](
+        s"$kind-receive", bounceBufferSize, count, allocator)
+      closeOnExcept(receiveBuffMgr) { _ =>
+        if (!pinnedTransport) {
+          hostSendBuffMgr = new BounceBufferManager[HostMemoryBuffer](
+            "host-send", bounceBufferSize, hostNumBuffers, size => HostMemoryBuffer.allocate(size))
+        }
+      }
+    }
   }
 
   def freeBounceBufferPools(): Unit = {
-    Seq(deviceSendBuffMgr, deviceReceiveBuffMgr, hostSendBuffMgr).foreach(_.close())
+    (Seq(primarySendBuffMgr, receiveBuffMgr) ++ Option(hostSendBuffMgr)).foreach(_.close())
   }
 
   private def getNumBounceBuffers(remaining: Long, totalRequired: Int): Int = {
@@ -176,8 +183,10 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
       remaining: Long,
       totalRequired: Int): Seq[SendBounceBuffers] = {
     val numBuffs = getNumBounceBuffers(remaining, totalRequired)
-    val deviceBuffer = tryAcquireBounceBuffers(deviceSendBuffMgr, numBuffs)
-    if (deviceBuffer.nonEmpty) {
+    val deviceBuffer = tryAcquireBounceBuffers(primarySendBuffMgr, numBuffs)
+    if (pinnedTransport) {
+      deviceBuffer.map(b => SendBounceBuffers(b, None))
+    } else if (deviceBuffer.nonEmpty) {
       val hostBuffer = tryAcquireBounceBuffers(hostSendBuffMgr, numBuffs)
       if (hostBuffer.nonEmpty) {
         deviceBuffer.zip(hostBuffer).map { case (d, h) =>
@@ -194,7 +203,7 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
   override def tryGetReceiveBounceBuffers(
       remaining: Long, totalRequired: Int): Seq[BounceBuffer] = {
     val numBuffs = getNumBounceBuffers(remaining, totalRequired)
-    tryAcquireBounceBuffers(deviceReceiveBuffMgr, numBuffs)
+    tryAcquireBounceBuffers(receiveBuffMgr, numBuffs)
   }
 
   private def tryAcquireBounceBuffers[T <: MemoryBuffer](
@@ -508,9 +517,9 @@ class UCXShuffleTransport(shuffleServerId: BlockManagerId, rapidsConf: RapidsCon
               client.issueBufferReceives(brs)
             }
           } else if (!hasBounceBuffers) {
-            deviceReceiveBuffMgr.synchronized {
-              while (deviceReceiveBuffMgr.numFree() == 0){
-                deviceReceiveBuffMgr.wait(100)
+            receiveBuffMgr.synchronized {
+              while (receiveBuffMgr.numFree() == 0){
+                receiveBuffMgr.wait(100)
               }
             }
           } else if (putBack.isEmpty) {

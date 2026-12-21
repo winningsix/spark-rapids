@@ -246,7 +246,27 @@ final class RapidsStreamingChunkController(
 }
 
 object RapidsStreamingChunkController {
+  // One slot per in-flight DMA or tagged request. Only the UCX worker touches this queue.
+  private[shuffle] final class StagingWindow(val slots: Int) {
+    require(slots > 0)
+    private val free = new java.util.ArrayDeque[Int]()
+    private val waiting = new java.util.ArrayDeque[Int => Unit]()
+    (0 until slots).foreach(i => free.addLast(i))
+
+    def acquire(start: Int => Unit): Unit = {
+      if (free.isEmpty) waiting.addLast(start) else start(free.removeFirst())
+    }
+
+    def release(index: Int): Unit = {
+      if (waiting.isEmpty) free.addLast(index) else waiting.removeFirst()(index)
+    }
+  }
+
+  private[shuffle] def usePinnedStaging(tls: String): Boolean =
+    tls.split(",").exists(_.trim == "srd") && !tls.startsWith("^")
+
   final val CHUNK_ALIGNMENT_BYTES = 256L
+  private[shuffle] final val SRD_SLICE_BYTES = 16L << 20
   final val DEFAULT_MAX_CHUNK_BYTES = 32L << 20
   final val FRAME_FORMAT_VERSION: Byte = 1
   final val FRAME_HEADER_BYTES = 20 + java.lang.Byte.BYTES // format version
