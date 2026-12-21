@@ -1201,7 +1201,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case _: Attribute | _: Literal => true
           case _ => false
         })
-      }.map(Summary(a, condition, constants, _, projection))
+      }.map { b =>
+        // GROUP BY order does not change group membership. Align keys by input
+        // position across UNION branches, keeping the original aggregate for
+        // Expand to restore each branch's output order and hidden HAVING keys.
+        val (ordinals, aligned) = b.ordinals.zip(b.keys).sortBy(_._1).unzip
+        Summary(a, condition, constants, b.copy(keys = aligned, ordinals = ordinals), projection)
+      }
     }
   }
 

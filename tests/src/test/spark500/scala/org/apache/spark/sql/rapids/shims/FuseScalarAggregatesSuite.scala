@@ -342,6 +342,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY v, n, s""".stripMargin)
       check("""SELECT v, k, max(k) FROM fact WHERE k < 12 GROUP BY v, k UNION ALL
         |SELECT v, k, min(k) FROM fact WHERE k > 5 GROUP BY v, k ORDER BY 1, 2, 3""".stripMargin)
+      // Permuting the grouping columns must not permute the visible values.
+      // Include nulls, a repeated key, a hidden key and a branch with no rows.
+      check("""SELECT v, k, count(*) n FROM fact WHERE k < 12 GROUP BY v, k UNION ALL
+        |SELECT k, v, count(v) FROM fact GROUP BY k, v HAVING max(k) > 5 OR v IS NULL
+        |UNION ALL SELECT v, v, sum(k) FROM fact WHERE k < 9 GROUP BY k, v
+        |UNION ALL SELECT k, v, count(*) FROM fact WHERE k > 100 GROUP BY k, v
+        |ORDER BY 1, 2, 3""".stripMargin)
       // Hidden keys still control multiplicity. Branches can use different
       // numbers of measures and reference them in HAVING after projection.
       check("""SELECT count(*) n, v, v FROM fact WHERE k < 12 GROUP BY k, v UNION ALL
