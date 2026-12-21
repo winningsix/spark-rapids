@@ -96,6 +96,8 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
 
+    dataOut.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    PythonWorkerUtils.writeUTF("{}", dataOut)
     dataOut.writeInt(SpecialLengths.METRICS_DATA)
     dataOut.writeInt(metricsBytes.length)
     dataOut.write(metricsBytes)
