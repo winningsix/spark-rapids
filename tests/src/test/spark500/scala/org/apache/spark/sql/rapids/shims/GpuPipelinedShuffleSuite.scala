@@ -2730,14 +2730,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val computed = Project(Seq(Alias(SparkPartitionID(), "pid")(), id), keys.child)
         val unsafe = facts.copy(left = probe.copy(left = computed))
         assert(prune(unsafe) == unsafe)
+        // A membership test filters both facts but never multiplies a matching row.
+        val membership = Join(a, keys, LeftSemi, Some(EqualTo(i, id)), JoinHint.NONE)
+        val memberFacts = facts.copy(left = membership)
+        val filtered = prune(memberFacts)
+        assert(filtered == memberFacts.copy(right = semi))
+        assert(prune(filtered) == filtered)
+        val excluded = memberFacts.copy(left = membership.copy(
+          joinType = org.apache.spark.sql.catalyst.plans.LeftAnti))
+        assert(prune(excluded) == excluded)
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(facts).collect().toList
         assert(expected == List.fill(4)(Row(1, 2, 1, 2)))
+        val expectedMembers = frame(memberFacts).collect().toList
+        assert(expectedMembers == List.fill(2)(Row(1, 2, 1, 2)))
         val expectedWide = frame(wide).collect().toList.sortBy(_.getInt(2))
         assert(expectedWide == List(7, 7, 8, 8).map(n => Row(1, 2, n, 1, 2)))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(filtered).collect().toList == expectedMembers)
         assert(frame(pruned).collect().toList.sortBy(_.getInt(2)) == expectedWide)
         val df = frame(result)
         assert(df.collect().toList == expected)

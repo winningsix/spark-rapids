@@ -1561,7 +1561,8 @@ object RapidsPipelinedExchangeUtils {
    */
   // In (D join A on d = a) join B on (a, x) = (b, y), every surviving b
   // must occur in D. Reuse a selective broadcast as a semi join before B's
-  // shuffle. Retain the original join so duplicate dimension rows still count.
+  // shuffle. The same implication holds for A LEFT SEMI JOIN D. Keep the
+  // original join in either case to preserve its handling of duplicate keys.
   private[sql] def filterCompositeInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.Contains
 
@@ -1594,7 +1595,8 @@ object RapidsPipelinedExchangeUtils {
 
     def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
-      case Join(l, r, Inner, Some(EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE) =>
+      case Join(l, r, Inner | LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)),
+          JoinHint.NONE) =>
         val (probe, build) = if (l.outputSet.contains(key)) (l, r) else (r, l)
         val other = if (a.semanticEquals(key)) b else a
         build match {
