@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.{Cuda, CudaMemoryBuffer, DeviceMemoryBuffer, HostMemoryBuffer}
+import ai.rapids.cudf.{Cuda, CudaMemoryBuffer, DeviceMemoryBuffer, HostMemoryBuffer, PinnedMemoryPool}
 import com.nvidia.spark.rapids.{GpuDeviceManager, RapidsConf, ThreadFactoryBuilder}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -65,8 +65,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     new UcpContext(params)
   }
 
-  private val hasCudaTransport: Boolean = UcsConstants.MEMORY_TYPE.isMemTypeSupported(
-    context.getMemoryTypesMask, UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_CUDA)
+  // CUDA IPC/copy can advertise CUDA support even when the SRD lane only accepts host data.
+  private val pinnedTransport =
+    RapidsStreamingChunkController.usePinnedStaging(sys.env.getOrElse("UCX_TLS", ""))
+  private val hasCudaTransport = !pinnedTransport &&
+    UcsConstants.MEMORY_TYPE.isMemTypeSupported(
+      context.getMemoryTypesMask, UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_CUDA)
 
   private val worker: UcpWorker = {
     val wp = new UcpWorkerParams()
@@ -112,6 +116,31 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   private val progressExecutor = makeGpuThreadPool("rapids-ucx-communicator", 1)
   private val sendPrepExecutor = makeGpuThreadPool("rapids-ucx-send-prep", 3)
   private val recvPrepExecutor = makeGpuThreadPool("rapids-ucx-recv-prep", 3)
+
+  private val sliceBytes = RapidsStreamingChunkController.SRD_SLICE_BYTES
+  private val poolBytes = 512L << 20
+  private val slots = (poolBytes / sliceBytes).toInt
+  private val sendWindow = new RapidsStreamingChunkController.StagingWindow(slots)
+  private val recvWindow = new RapidsStreamingChunkController.StagingWindow(slots)
+  private var pinnedRegion: HostMemoryBuffer = _
+  private val dmaStream = ThreadLocal.withInitial[Cuda.Stream](() => {
+    val stream = new Cuda.Stream(true)
+    createdStreams.add(stream)
+    stream
+  })
+
+  // Wait only on the prep thread. The worker continues driving UCX while DMA runs.
+  private def copyAndFence(copy: Cuda.Stream => Unit): Unit = {
+    val stream = dmaStream.get()
+    withResource(new Cuda.Event()) { done =>
+      try {
+        copy(stream)
+      } finally {
+        done.record(stream)
+        done.sync()
+      }
+    }
+  }
 
   private lazy val (slabBytes, sendSlabsCount, recvSlabsCount): (Long, Int, Int) = {
     GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
@@ -414,6 +443,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       var err: Throwable = null
       enqueueWork(() => {
         try {
+          if (pinnedTransport && pinnedRegion == null) {
+            pinnedRegion = Option(PinnedMemoryPool.tryAllocate(2L * poolBytes)).getOrElse {
+              throw new IllegalStateException("SRD requires 512 MiB pinned per direction")
+            }
+            logInfo(s"SRD staging enabled with $slots pinned slots per direction")
+          }
           val resolvedHost = if (bindHost == null || bindHost.isEmpty) "0.0.0.0" else bindHost
           val lp = new UcpListenerParams()
             .setSockAddr(new InetSocketAddress(resolvedHost, 0))
@@ -516,9 +551,11 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           if (headerSize == 8L) {
             val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
             val srv = serverStreams.get(streamToken)
-            if (srv != null) {
-              srv.onClientRequestNextOnWorker()
-            }
+            if (srv != null) srv.onClientRequestNextOnWorker()
+          } else if (pinnedTransport && headerSize == 16L) {
+            val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
+            val srv = serverStreams.get(streamToken)
+            if (srv != null) srv.cancelStagedStream()
           }
         } catch {
           case NonFatal(e) =>
@@ -617,8 +654,17 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       requestNextFromQueue()
     }
 
+    // In pinned mode each posted receive sends one NEXT credit. Sending metadata first
+    // avoids tying up every send slot behind peers that have no receive credits.
+    private var nextSlice: () => Unit = _
+    private var stagedBatch: RapidsPacketBatch = _
+
     def onClientRequestNextOnWorker(): Unit = {
-      if (!closed.get() && running) {
+      if (!closed.get() && running && nextSlice != null) {
+        val start = nextSlice
+        nextSlice = null
+        start()
+      } else if (!closed.get() && running) {
         clientRequestedNextOnWorker = true
         maybeDispatchNextOnWorker()
       }
@@ -641,7 +687,18 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
+    def cancelStagedStream(): Unit = finishStream()
+
+    def discardStagedBatch(): Unit = {
+      if (stagedBatch != null) {
+        stagedBatch.closeAll()
+        stagedBatch = null
+      }
+      nextSlice = null
+    }
+
     private def finishStream(): Unit = {
+      discardStagedBatch()
       serverStreams.remove(streamToken)
       if (closed.compareAndSet(false, true)) {
         activeStreams.decrementAndGet()
@@ -713,6 +770,19 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       if (alignedTotalBytes == 0L || nonEmptyCount == 0) {
         batch.closeAll()
         enqueueWork(() => sendZeroDataFrameOnWorker(metaBuf, frameLen, currentSeq, isEnd))
+      } else if (pinnedTransport) {
+        metaBuf.putInt(4, baseFlags | FLAG_PINNED_SLICES)
+        enqueueWork(() => {
+          if (closed.get()) {
+            batch.closeAll()
+          } else {
+            stagedBatch = batch
+            val slices = RapidsStreamingChunkController.computeSliceRanges(
+              alignedTotalBytes, sliceBytes)
+            nextSlice = () => sendPinnedSlice(offsets, slices, currentSeq, isEnd)
+            sendZeroDataFrameOnWorker(metaBuf, frameLen, currentSeq, isEnd, metadataOnly = true)
+          }
+        })
       } else if (hasCudaTransport) {
         sendSlabPool.acquirePooledOrHostOverflow(
           neededBytes = alignedTotalBytes,
@@ -743,6 +813,90 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           stageIntoHostAndSend(
             batch, offsets, alignedTotalBytes, metaBuf, frameLen, currentSeq, isEnd)
         })
+      }
+    }
+
+    private def sendPinnedSlice(
+        offsets: Array[Long],
+        slices: Iterator[StreamingSliceRange],
+        seq: Int,
+        isEnd: Boolean): Unit = {
+      val range = slices.next()
+      val last = !slices.hasNext
+      sendWindow.acquire { slot =>
+        val batch = stagedBatch
+        stagedBatch = null
+        if (batch == null || closed.get()) {
+          if (batch != null) batch.closeAll()
+          sendWindow.release(slot)
+        } else {
+          val start = slot * sliceBytes
+          def abort(): Unit = {
+            batch.closeAll()
+            sendWindow.release(slot)
+            finishStream()
+          }
+          sendPrepExecutor.execute(() => {
+            try {
+              withResource(pinnedRegion.slice(start, range.length)) { host =>
+                copyAndFence { stream =>
+                  batch.packets.indices.foreach { i =>
+                    val packet = batch.packets(i)
+                    val from = math.max(offsets(i), range.offset)
+                    val to = math.min(offsets(i) + packet.dataSize, range.offset + range.length)
+                    if (offsets(i) >= 0 && from < to) {
+                      val len = to - from
+                      if (packet.currentDevBuf != null) {
+                        withResource(packet.currentDevBuf.slice(from - offsets(i), len)) { src =>
+                          withResource(host.slice(from - range.offset, len)) { dst =>
+                            dst.copyFromDeviceBufferAsync(src, stream)
+                          }
+                        }
+                      } else {
+                        host.copyFromHostBuffer(from - range.offset, packet.currentHostBuf,
+                          from - offsets(i), len)
+                      }
+                    }
+                  }
+                }
+              }
+              enqueueWork(() => {
+                if (closed.get()) {
+                  abort()
+                } else {
+                  if (last) {
+                    batch.closeAll()
+                  } else {
+                    stagedBatch = batch
+                    nextSlice = () => sendPinnedSlice(offsets, slices, seq, isEnd)
+                  }
+                  try {
+                    endpoint.sendTaggedNonBlocking(pinnedRegion.getAddress + start, range.length,
+                      makeTag(streamToken, OP_DATA, seq), new UcxCallback {
+                        override def onSuccess(request: UcpRequest): Unit = {
+                          sendWindow.release(slot)
+                          if (last) onCurrentSendCompletedOnWorker(isEnd)
+                        }
+                        override def onError(status: Int, message: String): Unit = {
+                          sendWindow.release(slot)
+                          finishStream()
+                        }
+                      }, hostReqParams)
+                  } catch {
+                    case NonFatal(e) =>
+                      sendWindow.release(slot)
+                      finishStream()
+                      logWarning("SRD send failed", e)
+                  }
+                }
+              })
+            } catch {
+              case e @ (_: OutOfMemoryError | NonFatal(_)) =>
+                logWarning("SRD D2H failed", e)
+                enqueueWork(() => abort())
+            }
+          })
+        }
       }
     }
 
@@ -871,7 +1025,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         metaBuf: ByteBuffer,
         frameLen: Int,
         currentSeq: Int,
-        isEnd: Boolean): Unit = {
+        isEnd: Boolean,
+        metadataOnly: Boolean = false): Unit = {
       if (closed.get() || !running) {
         finishStream()
       } else {
@@ -884,7 +1039,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             new UcxCallback {
               private val pinnedMeta = metaBuf
               override def onSuccess(request: UcpRequest): Unit = {
-                if (pinnedMeta != null) {
+                if (pinnedMeta != null && !metadataOnly) {
                   onCurrentSendCompletedOnWorker(isEnd)
                 }
               }
@@ -1064,6 +1219,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     private var pendingSpecs: Array[ChunkMetaSpec] = _
     private var pendingTotalBytes: Long = 0L
     private var pendingAtEnd: Boolean = false
+    private var pendingPinned = false
     private var pendingHostStaged: Boolean = false
     private var pendingCreditReserved: Boolean = false
 
@@ -1274,6 +1430,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             pendingSpecs = specs
             pendingTotalBytes = totalDataBytes
             pendingAtEnd = isEnd
+            pendingPinned = (flags & FLAG_PINNED_SLICES) != 0
             pendingHostStaged = isHostStaged
             tryStartDataReceive()
           }
@@ -1308,7 +1465,13 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             pendingAtEnd = false
             pendingHostStaged = false
 
-            if (hasCudaTransport && !hostStaged) {
+            if (pendingPinned != pinnedTransport) {
+              exchangeQueue.releaseReservedReceive(dataSize)
+              exchangeQueue.fail("Inconsistent SRD staging settings on UCX peers")
+              finishSource()
+            } else if (pendingPinned) {
+              receivePinnedFrame(dataSize, specs, isEnd)
+            } else if (hasCudaTransport && !hostStaged) {
               recvSlabPool.acquirePooledOrHostOverflow(
                 neededBytes = dataSize,
                 onAcquiredSlab = { recvSlab =>
@@ -1485,6 +1648,90 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
+    private def receivePinnedFrame(
+        size: Long,
+        specs: Array[ChunkMetaSpec],
+        isEnd: Boolean): Unit = {
+      val slices = RapidsStreamingChunkController.computeSliceRanges(size, sliceBytes)
+      var destination: DeviceMemoryBuffer = null
+
+      def fail(reason: String): Unit = {
+        if (destination != null) withResource(destination)(_ => ())
+        exchangeQueue.releaseReservedReceive(size)
+        if (!closed.get()) {
+          cancelStagedSend()
+          exchangeQueue.fail(reason)
+        }
+        finishSource()
+      }
+
+      def post(): Unit = recvWindow.acquire { slot =>
+        val range = slices.next()
+        val start = poolBytes + slot * sliceBytes
+        def abort(reason: String): Unit = {
+          recvWindow.release(slot)
+          fail(reason)
+        }
+        if (closed.get() || !running) {
+          abort("SRD receive closed")
+        } else {
+          phase = PHASE_RECV_DATA
+          try {
+            activeReq = worker.recvTaggedNonBlocking(pinnedRegion.getAddress + start, range.length,
+              makeTag(streamToken, OP_DATA, wireSeq), TAG_MASK_FULL, new UcxCallback {
+                override def onError(status: Int, message: String): Unit = {
+                  activeReq = null
+                  abort(s"SRD receive failed ($status) $message")
+                }
+                override def onSuccess(request: UcpRequest): Unit = {
+                  activeReq = null
+                  phase = PHASE_MATERIALIZE
+                  recvPrepExecutor.execute(() => {
+                    try {
+                      if (destination == null) destination = DeviceMemoryBuffer.allocate(size)
+                      copyAndFence { stream =>
+                        destination.copyFromHostBufferAsync(range.offset, pinnedRegion,
+                          start, range.length, stream)
+                      }
+                      enqueueWork(() => {
+                        recvWindow.release(slot)
+                        if (closed.get()) {
+                          fail("SRD receive cancelled")
+                        } else if (slices.hasNext) {
+                          post()
+                        } else {
+                          wireSeq += 1
+                          val data = destination
+                          destination = null
+                          try {
+                            val packets = unpackSuperBuffer(data, specs)
+                            exchangeQueue.enqueueBatch(packets,
+                              isEnd && endDelivered.compareAndSet(false, true), size)
+                            releaseFetchGateIfHeldOnWorker()
+                            if (isEnd) finishSource() else postNextMetadataIfReady()
+                          } catch {
+                            case NonFatal(e) => fail(s"SRD unpack failed: ${e.getMessage}")
+                          }
+                        }
+                      })
+                    } catch {
+                      case e @ (_: OutOfMemoryError | NonFatal(_)) =>
+                        enqueueWork(() => abort(s"SRD H2D failed: ${e.getMessage}"))
+                    }
+                  })
+                }
+              }, hostReqParams)
+          } catch {
+            case NonFatal(e) => abort(s"SRD receive failed: ${e.getMessage}")
+          }
+          if (!closed.get() && !sendBatchNextRequest(outboundEndpoints.get(peer.peerIndex))) {
+            if (activeReq != null) worker.cancelRequest(activeReq)
+          }
+        }
+      }
+      post()
+    }
+
     private def postHostStagedRecvOnWorker(
         dataSize: Long,
         specs: Array[ChunkMetaSpec],
@@ -1585,6 +1832,28 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
+    // A cancelled consumer may never return its next slice credit. Tell the sender
+    // to release the outstanding packet batch. The longer header distinguishes cancel
+    // from a normal eight-byte NEXT, without reusing an in-flight header buffer.
+    private def cancelStagedSend(): Unit = {
+      val ep = outboundEndpoints.get(peer.peerIndex)
+      if (pinnedTransport && handshakeSent && ep != null && running) {
+        val header = ByteBuffer.allocateDirect(16).putLong(streamToken).putLong(0L)
+        header.flip()
+        try {
+          ep.sendAmNonBlocking(AM_BATCH_NEXT, UcxUtils.getAddress(header), 16L, 0L, 0L,
+            UcpConstants.UCP_AM_SEND_FLAG_EAGER, new UcxCallback {
+              private val retained = header
+              override def onSuccess(request: UcpRequest): Unit = retained.clear()
+              override def onError(status: Int, message: String): Unit =
+                logWarning(s"SRD cancel failed ($status) $message")
+            }, hostReqParams)
+        } catch {
+          case NonFatal(e) => logWarning("SRD cancel failed", e)
+        }
+      }
+    }
+
     private def deliverEndOnce(): Unit = {
       if (endDelivered.compareAndSet(false, true)) {
         exchangeQueue.enqueueBatch(Array.empty, atEnd = true, 0L)
@@ -1617,6 +1886,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           phase = PHASE_CLOSED
           releasePendingCreditIfHeldOnWorker()
           releaseFetchGateIfHeldOnWorker()
+          cancelStagedSend()
           if (activeReq != null && !activeReq.isCompleted) {
             try {
               worker.cancelRequest(activeReq)
@@ -1631,6 +1901,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   }
 
   private def shutdownOnWorkerThread(): Unit = {
+    serverStreams.values().forEach(_.discardStagedBatch())
     serverStreams.clear()
     shuffleFetchGates.clear()
     try {
@@ -1707,6 +1978,11 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       recvPrepExecutor.shutdown()
       sendPrepExecutor.awaitTermination(2, TimeUnit.SECONDS)
       recvPrepExecutor.awaitTermination(2, TimeUnit.SECONDS)
+      if (pinnedRegion != null && progressExecutor.isTerminated &&
+          sendPrepExecutor.isTerminated && recvPrepExecutor.isTerminated) {
+        withResource(pinnedRegion)(_ => ())
+        pinnedRegion = null
+      }
       sendSlabPool.closeAndFree()
       recvSlabPool.closeAndFree()
       var hb = deferredCanceledHostBuffers.poll()
@@ -1738,6 +2014,7 @@ object RapidsUcxStreamingCommunicator {
   private val MAGIC: Int = 0x12345678
   private val FLAG_AT_END: Int = 1
   private val FLAG_HOST_STAGED: Int = 2
+  private val FLAG_PINNED_SLICES: Int = 4
   private val META_HEADER_BYTES: Int = 20
   private val MAX_META_FRAME_BYTES: Int = 256 * 1024
 
