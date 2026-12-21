@@ -3711,6 +3711,54 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Conjunctive membership on grouping keys needs only one scan") {
+    import org.apache.spark.sql.execution.datasources.LogicalRelation
+
+    val dir = Files.createTempDirectory(tmpRoot, "membership-intersection")
+    try {
+      withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
+        spark =>
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val path = dir.resolve("input").toString
+          spark.sql("SELECT * FROM VALUES (1,2,0), (1,2,0), (1,2,2), (2,1,1), (3,1,0), " +
+            "(3,2,2), (3,1,NULL), (NULL,2,1), (4,NULL,1) t(k,v,w)").write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView("items")
+          val first = "(k,v) IN (SELECT k,v FROM items WHERE w <= 1)"
+          val second = "(v,k) IN (SELECT v,k FROM items WHERE w >= 1)"
+          val third = "(k,v) IN (SELECT k,v FROM items WHERE w >= 0)"
+          val cases = Seq(
+            Seq(first, second, third) -> true,
+            Seq(first, second, third.replace(">= 0", "> 2")) -> true,
+            Seq(first, second) -> true,
+            Seq(first) -> true,
+            Seq(first, second, "w IS NOT NULL") -> false,
+            Seq(first, second, "k IN (SELECT k FROM items WHERE w >= 0)") -> false,
+            Seq(first, second.replace("SELECT v,k", "SELECT k,v"), third) -> false,
+            Seq(first, second, third.replace(" IN ", " NOT IN ")) -> false)
+          cases.foreach { case (terms, shared) =>
+            val sql = "SELECT k,v,count(*),min(w),max(w) FROM items WHERE " +
+              terms.mkString(" AND ") + " GROUP BY k,v"
+            spark.conf.set("spark.cudf.sql.enabled", "false")
+            val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+            spark.conf.set("spark.cudf.sql.enabled", "true")
+            val result = spark.sql(sql)
+            val plan = result.queryExecution.optimizedPlan
+            val scans = plan.collect { case r: LogicalRelation => r }
+            assert((scans.size == 1) == shared, plan)
+            if (shared) {
+              assert(plan.collect { case j: Join => j }.isEmpty, plan)
+            }
+            assert(result.collect().toList.sortBy(_.toString) == expected, sql)
+            assert(collect(result.queryExecution.executedPlan) {
+              case s: GpuFileSourceScanExec => s
+            }.nonEmpty)
+          }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Disjunctive membership uses one semi join for EXISTS or IN on a common key") {
     import org.apache.spark.sql.execution.datasources.LogicalRelation
 

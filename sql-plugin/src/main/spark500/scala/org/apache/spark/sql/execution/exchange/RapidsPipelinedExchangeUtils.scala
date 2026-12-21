@@ -1194,6 +1194,25 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Changing which groups reach the aggregate must not add or suppress
+  // errors from expressions such as overflowing sums.
+  private def canPruneGroups(a: Aggregate): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+
+    a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+      a.aggregateExpressions.forall {
+        case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
+        case Alias(AggregateExpression(f, Complete, false, None, _), _) => f match {
+          case _: Min | _: Max | _: Count => f.children.forall {
+            case _: Attribute | _: Literal => true
+            case _ => false
+          }
+          case _ => false
+        }
+        case _ => false
+      }
+  }
+
   // Membership tests on the same probe key can share a semi or anti join.
   // Duplicates, including matches in multiple branches, cannot multiply probe rows.
   private def combineExistenceTests(plan: LogicalPlan): LogicalPlan = {
@@ -1313,6 +1332,61 @@ object RapidsPipelinedExchangeUtils {
               buildBalancedPredicate(required ++ keyFilters, And.apply)
             }
           case _ => None
+        }
+      }
+
+      // An IN on the entire grouping key keeps or rejects the whole group.
+      // When the lookup reads the same rows, track its matches in the existing
+      // aggregate. Different rows may witness different predicates.
+      def grouped(agg: Aggregate, filter: Filter, scan: LogicalRelation): LogicalPlan = {
+        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If}
+
+        val terms = splitConjunctivePredicates(filter.condition)
+        val groups = AttributeSet(agg.groupingExpressions)
+        def matches(in: InSubquery): Option[Expression] = in.query.plan match {
+          case Project(keys, Filter(test, inner: LogicalRelation))
+              if in.query.outerAttrs.isEmpty && in.query.joinCond.isEmpty &&
+                in.query.hint.isEmpty && (scan.relation eq inner.relation) &&
+                scan.sameResult(inner) && test.deterministic && !test.throwable &&
+                !SubqueryExpression.hasSubquery(test) &&
+                test.references.subsetOf(inner.outputSet) && keys.size == in.values.size &&
+                keys.size == groups.size =>
+            val mapping = AttributeMap(inner.output.zip(scan.output))
+            val aligned = keys.zip(in.values).forall {
+              case (k: Attribute, p: Attribute) =>
+                mapping.get(k).exists(_.semanticEquals(p)) && isIntegralOrDateType(p.dataType)
+              case _ => false
+            }
+            Option.when(aligned && AttributeSet(in.values) == groups) {
+              test.transform { case a: Attribute => mapping(a) }
+            }
+          case _ => None
+        }
+
+        val parquet = scan.relation match {
+          case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
+          case _ => false
+        }
+        if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE || !canPruneGroups(agg)) {
+          agg
+        } else {
+          val tests = terms.collect { case in: InSubquery => in }.flatMap(matches)
+          if (tests.size != terms.size) {
+            agg
+          } else {
+            // IF treats UNKNOWN as a miss. OR counts overlapping matches and
+            // ignores duplicates without discarding rows from the original counts.
+            val bits = tests.zipWithIndex.map { case (test, i) =>
+              If(test, Literal(1 << i), Literal(0))
+            }
+            val rowMask = buildBalancedPredicate(bits, BitwiseOr.apply)
+            val mask = Alias(BitOrAgg(rowMask).toAggregateExpression(), "_matches")()
+            val valid = buildBalancedPredicate(agg.groupingExpressions.map(IsNotNull(_)), And.apply)
+            val grouped = Aggregate(agg.groupingExpressions, agg.aggregateExpressions :+ mask,
+              Filter(valid, scan))
+            val complete = EqualTo(mask.toAttribute, Literal(((1L << tests.size) - 1).toInt))
+            Project(agg.output, Filter(complete, grouped))
+          }
         }
       }
 
@@ -1460,7 +1534,15 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+    val grouped = plan.transformDownWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case a @ Aggregate(_, _, Project(cols, f @ Filter(_, scan: LogicalRelation)), None)
+          if cols.forall(_.isInstanceOf[Attribute]) && f.containsPattern(PLAN_EXPRESSION) =>
+        Membership.grouped(a, f, scan)
+      case a @ Aggregate(_, _, f @ Filter(_, scan: LogicalRelation), None)
+          if f.containsPattern(PLAN_EXPRESSION) =>
+        Membership.grouped(a, f, scan)
+    }
+    grouped.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
       case f @ Filter(cond, child) if cond.containsPattern(PLAN_EXPRESSION) =>
         f.copy(condition = Membership.combine(cond, child))
     }
@@ -1945,26 +2027,6 @@ object RapidsPipelinedExchangeUtils {
         val keys = terms.collect { case e: EqualTo => e }
         Option.when(keys.size >= 2 && terms.forall(simpleComparison))(keys)
       }
-    }
-
-    // A semi join on an unchanged grouping key keeps or discards a whole group.
-    // Apply it before partial aggregation and shuffle. Avoid skipping evaluation
-    // of expressions that can throw (including overflow in sums).
-    def canPruneGroups(a: Aggregate): Boolean = {
-      import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
-
-      a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-        a.aggregateExpressions.forall {
-          case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
-          case Alias(AggregateExpression(f, Complete, false, None, _), _) => f match {
-            case _: Min | _: Max | _: Count => f.children.forall {
-              case _: Attribute | _: Literal => true
-              case _ => false
-            }
-            case _ => false
-          }
-          case _ => false
-        }
     }
 
     def prune(probe: LogicalPlan, target: LogicalPlan, keys: Seq[EqualTo]): Option[LogicalPlan] = {
