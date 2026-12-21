@@ -2763,6 +2763,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val detail = Aggregate(Seq(sx, sy), Seq(sx, sy), sparse)
         val unmatched = leftSummary.copy(right = detail, condition = Some(EqualTo(i, sx)))
         assert(prune(unmatched) != unmatched)
+        // HAVING must still see every member of each matching group. Dropping
+        // the last group must produce a null-extended row in an outer join.
+        val having = Filter(GreaterThan(n.toAttribute, Literal(1L)), summary)
+        val withHaving = leftSummary.copy(right = having)
+        assert(prune(withHaving) == withHaving.copy(right = having.copy(child = reduced)))
+        assert(prune(prune(withHaving)) == prune(withHaving))
+        val empty = leftSummary.copy(right = Filter(GreaterThan(n.toAttribute, Literal(2L)),
+          summary))
+        assert(prune(empty) != empty)
+        val both = paired.copy(left = Filter(GreaterThan(total.toAttribute, Literal(0L)), groups),
+          right = having)
+        assert(prune(both) == both.copy(right = having.copy(child = reduced)))
+        val unsafeHaving = single.copy(
+          right = Filter(EqualTo(SparkPartitionID(), Literal(0)), summary))
+        assert(prune(unsafeHaving) == unsafeHaving)
         val sameLevel = single.copy(right = Aggregate(Seq(k), Seq(k, n), b))
         assert(prune(sameLevel) == sameLevel)
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
@@ -2869,6 +2884,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedRange == Map(Row(1, 2, 8, 1, 2, 7) -> 1))
         val expectedTriple = counts(triple)
         assert(expectedTriple == Map(Row(1, 2, 7, 1, 2, 7) -> 1))
+        val expectedFiltered = counts(withHaving)
+        assert(expectedFiltered == Map(Row(1, 10L, 1, 2, 2L) -> 1))
+        val expectedBoth = counts(both)
+        val expectedEmpty = counts(empty)
+        assert(expectedEmpty == Map(Row(1, 10L, null, null, null) -> 1))
         val expectedUnmatched = counts(unmatched)
         assert(expectedUnmatched == Map(Row(1, 10L, null, null) -> 1))
         val expectedReverse = counts(rightSummary)
@@ -2879,6 +2899,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(withHaving)) == expectedFiltered)
+        assert(counts(prune(empty)) == expectedEmpty)
+        assert(counts(prune(both)) == expectedBoth)
         assert(counts(prune(unmatched)) == expectedUnmatched)
         assert(counts(prune(rightSummary)) == expectedReverse)
         assert(counts(prune(leftSummary)) == expectedSingle)

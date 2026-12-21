@@ -1612,11 +1612,32 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // A HAVING predicate can only remove groups. Keep it above the aggregate
+    // and avoid skipping any potentially throwing or nondeterministic evaluation.
+    object Grouped {
+      private def simple(e: Expression): Boolean = e match {
+        case And(l, r) => simple(l) && simple(r)
+        case IsNotNull(_: Attribute) => true
+        case _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
+            _: LessThanOrEqual => e.children.forall {
+          case _: Attribute | _: Literal => true
+          case _ => false
+        }
+        case _ => false
+      }
+
+      def unapply(p: LogicalPlan): Option[Aggregate] = p match {
+        case a: Aggregate => Some(a)
+        case Filter(cond, a: Aggregate) if simple(cond) => Some(a)
+        case _ => None
+      }
+    }
+
     def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
       // Each group inherits its key from at least one input row. Trace only
       // unchanged grouping attributes, never aggregate results or global totals.
-      case a: Aggregate if a.groupingExpressions.exists(_.semanticEquals(key)) &&
+      case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
           a.aggregateExpressions.exists(_.semanticEquals(key)) =>
         lookup(a.child, key)
       case Join(l, r, Inner | LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)),
@@ -1676,7 +1697,7 @@ object RapidsPipelinedExchangeUtils {
 
     def prune(probe: LogicalPlan, target: LogicalPlan, keys: Seq[EqualTo]): Option[LogicalPlan] = {
       val grouped = target match {
-        case a: Aggregate if canPruneGroups(a) => Some(a)
+        case Grouped(a) if canPruneGroups(a) => Some(a)
         case _ => None
       }
       val input = grouped.map(_.child).getOrElse(target)
@@ -1694,7 +1715,13 @@ object RapidsPipelinedExchangeUtils {
                 build =>
                   val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
                     JoinHint.NONE)
-                  grouped.map(_.copy(child = semi)).getOrElse(semi)
+                  grouped.map { a =>
+                    val reduced = a.copy(child = semi)
+                    target match {
+                      case f: Filter => f.copy(child = reduced)
+                      case _ => reduced
+                    }
+                  }.getOrElse(semi)
               }
             } else {
               None
@@ -1708,9 +1735,9 @@ object RapidsPipelinedExchangeUtils {
       // A single-key summary can restrict the finer groups on the other side.
       // Keep this separate from composite joins to avoid filtering peer summaries.
       // For outer joins only the non-preserved detail side can lose groups.
-      case j @ Join(l: Aggregate, r: Aggregate, Inner | LeftOuter | RightOuter,
+      case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
           Some(eq: EqualTo), JoinHint.NONE) if j.duplicateResolved =>
-        (l.groupingExpressions.size, r.groupingExpressions.size) match {
+        (left.groupingExpressions.size, right.groupingExpressions.size) match {
           case (1, n) if n > 1 && j.joinType != RightOuter =>
             prune(l, r, Seq(eq)).map(p => j.copy(right = p)).getOrElse(j)
           case (n, 1) if n > 1 && j.joinType != LeftOuter =>
