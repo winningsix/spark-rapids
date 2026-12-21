@@ -1358,18 +1358,15 @@ object RapidsPipelinedExchangeUtils {
         import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseAnd, BitwiseOr, If, Not}
 
         val terms = splitConjunctivePredicates(filter.condition)
-        // For a global reduction, first aggregate by the lookup key. The
-        // alignment checks below must prove every lookup uses that same key.
-        val global = agg.groupingExpressions.isEmpty
-        val grouping = if (global) {
-          filter.condition.collectFirst {
-            case in: InSubquery => in.values
-            case e: Exists => keys(e, scan.outputSet).map(_._1).getOrElse(Seq.empty)
-          }.getOrElse(Seq.empty)
-        } else {
-          agg.groupingExpressions
-        }
+        // Resolve membership on the full lookup key before merging into
+        // coarser groups. Every lookup must agree on the same attributes.
+        val grouping = filter.condition.collectFirst {
+          case in: InSubquery => in.values
+          case e: Exists => keys(e, scan.outputSet).map(_._1).getOrElse(Seq.empty)
+        }.getOrElse(Seq.empty)
         val groups = AttributeSet(grouping)
+        val requested = AttributeSet(agg.groupingExpressions)
+        val needsMerge = requested != groups
         def alignedTest(
             source: LogicalPlan,
             build: Seq[Expression],
@@ -1424,7 +1421,8 @@ object RapidsPipelinedExchangeUtils {
           case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
           case _ => false
         }
-        if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE ||
+        if (!parquet || groups.isEmpty || !requested.subsetOf(groups) ||
+            terms.size >= Integer.SIZE ||
             !canPruneGroups(agg, allowFilters = true)) {
           agg
         } else {
@@ -1463,7 +1461,7 @@ object RapidsPipelinedExchangeUtils {
 
           val checks = lookups.flatMap(compile)
           // A single lookup does not justify adding a grouped reduction.
-          if (tests.isEmpty || (global && tests.size < 2) || tests.size >= Integer.SIZE ||
+          if (tests.isEmpty || (needsMerge && tests.size < 2) || tests.size >= Integer.SIZE ||
               checks.size != lookups.size ||
               local.exists { e =>
               !e.deterministic || e.throwable || !e.references.subsetOf(scan.outputSet)
@@ -1503,15 +1501,20 @@ object RapidsPipelinedExchangeUtils {
               case other => other
             }
             val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
-            val partials = if (global) outputs.map(_.newInstance()) else outputs
-            val grouped = Aggregate(grouping, partials :+ mask, input)
+            // Keep grouping IDs stable, including keys omitted from SELECT.
+            val partials = outputs.map {
+              case a: Alias if needsMerge => a.newInstance()
+              case other => other
+            }
+            val hidden = requested -- AttributeSet(partials.map(_.toAttribute))
+            val grouped = Aggregate(grouping, partials ++ hidden.toSeq :+ mask, input)
             val result = mask.toAttribute
             val hasProbe = probe.map { _ =>
               EqualTo(BitwiseAnd(result, Literal(probeBit)), Literal(probeBit))
             }
             val complete = buildBalancedPredicate(checks.map(_(result)) ++ hasProbe, And.apply)
             val eligible = Filter(complete, grouped)
-            if (global) {
+            if (needsMerge) {
               mergeGroups(agg, partials.map(_.toAttribute), eligible)
             } else {
               Project(agg.output, eligible)
@@ -1530,6 +1533,7 @@ object RapidsPipelinedExchangeUtils {
         import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
 
         val merged = agg.aggregateExpressions.zip(partials).flatMap {
+          case (key: Attribute, _) => Some(key)
           case (out @ Alias(a: AggregateExpression, _), value) =>
             val result = a.aggregateFunction match {
               case _: Count =>

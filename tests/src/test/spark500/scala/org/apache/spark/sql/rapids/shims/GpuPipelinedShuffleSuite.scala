@@ -3778,9 +3778,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               terms: Seq[String],
               measures: String,
               shared: Boolean,
-              global: Boolean = false): Unit = {
-            val keys = if (global) "" else "k,v,"
-            val grouping = if (global) "" else " GROUP BY k,v"
+              groupBy: String = "k,v",
+              projectKeys: Boolean = true): Unit = {
+            val keys = if (groupBy.isEmpty || !projectKeys) "" else groupBy + ","
+            val grouping = if (groupBy.isEmpty) "" else " GROUP BY " + groupBy
             val sql = s"SELECT $keys$measures FROM items p WHERE " +
               terms.mkString(" AND ") + grouping
             spark.conf.set("spark.cudf.sql.enabled", "false")
@@ -3809,15 +3810,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           // Even when all measures reject the row, the group must survive.
           check(Seq(absent, "w = 1"), "count(*) FILTER (WHERE w = 0)", shared = true)
           val totals = "count(*),count(w),min(w),max(w)"
-          check(Seq(first, second), totals, shared = true, global = true)
-          check(Seq(first, second, "w = 0"), filtered, shared = true, global = true)
+          check(Seq(first, second), totals, shared = true, groupBy = "")
+          check(Seq(first, second, "w = 0"), filtered, shared = true, groupBy = "")
           check(Seq(s"(($first AND $second) OR $absent)"), totals, shared = true,
-            global = true)
+            groupBy = "")
           // No probe survives. Global COUNT returns zero and extrema return NULL.
-          check(Seq(first, second, "w > 100"), totals, shared = true, global = true)
-          check(Seq(first), totals, shared = false, global = true)
-          check(Seq(first, second), "count(distinct w)", shared = false, global = true)
-          check(Seq(first, second), "sum(w)", shared = false, global = true)
+          check(Seq(first, second, "w > 100"), totals, shared = true, groupBy = "")
+          check(Seq(first), totals, shared = false, groupBy = "")
+          check(Seq(first, second), "count(distinct w)", shared = false, groupBy = "")
+          check(Seq(first, second), "sum(w)", shared = false, groupBy = "")
+          // Rows with k = 3 witness different tests on different
+          // tuples. Neither tuple qualifies for the conjunction.
+          check(Seq(first, second), totals, shared = true, groupBy = "k")
+          check(Seq(first, third), filtered, shared = true, groupBy = "v")
+          check(Seq(absent, "NOT " + present), totals, shared = true,
+            groupBy = "k", projectKeys = false)
+          check(Seq(s"(($first AND $second) OR $absent)", "w = 0"), filtered,
+            shared = true, groupBy = "k")
+          check(Seq(first, second), totals, shared = false, groupBy = "w")
+          check(Seq(first, second), "count(distinct w)", shared = false, groupBy = "k")
           check(Seq(first, second), "count(*) FILTER (WHERE w DIV (w + 1) = 0)",
             shared = false)
       }
