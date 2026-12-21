@@ -203,6 +203,7 @@ private[rapids] object ExactReduction {
 
     def needsProgram(e: Expression): Boolean = e.exists {
       case _: GpuIsNull | _: GpuOr | _: GpuInSet | _: GpuStartsWith | _: GpuEndsWith => true
+      case GpuNot(_: GpuEqualTo) => true
       case GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral) if ref.dataType == StringType =>
         true
       case c: CudfBinaryComparison => c.right.isInstanceOf[GpuBoundReference]
@@ -255,7 +256,7 @@ private[rapids] object ExactReduction {
       val prefix = 1024L
       val suffix = 2048L
       val negate = 4096L
-      def strings(ref: GpuBoundReference, list: Seq[Any], flags: Long = 0L): Boolean = {
+      def strings(ref: GpuBoundReference, list: Seq[Any], flags: Long): Boolean = {
         val maxBytes = 2 * java.lang.Long.BYTES
         val col = cb.column(ref.ordinal).asInstanceOf[GpuColumnVector].getBase
         val offsets = col.getOffsets
@@ -288,21 +289,20 @@ private[rapids] object ExactReduction {
           strings(ref, Seq(v), flags | prefix)
         case GpuEndsWith(ref: GpuBoundReference, GpuLiteral(v, StringType)) =>
           strings(ref, Seq(v), flags | suffix)
-        case GpuInSet(ref: GpuBoundReference, list, _)
-            if ref.dataType == StringType && list.size < maxInstructions =>
-          strings(ref, list, flags)
         case _ => false
       }
 
       // Compile consecutive literal values into one inclusive interval. A null
       // needle can only turn a miss into UNKNOWN, which still fails this filter.
       // Bound sorting work per batch even for sets that collapse to a single run.
-      def membership(ref: GpuBoundReference, list: Seq[Any]): Boolean = {
+      def membership(ref: GpuBoundReference, list: Seq[Any], exclude: Boolean): Boolean = {
         val maxLiterals = 256
-        if (list.size > maxLiterals) {
+        // A miss with a NULL needle is UNKNOWN. Leave empty lists to Spark's
+        // version-specific handling of NULL IN ().
+        if (list.size > maxLiterals || (exclude && list.contains(null))) {
           false
         } else if (ref.dataType == StringType) {
-          strings(ref, list)
+          strings(ref, list, if (exclude) negate else 0L)
         } else {
           val literals = list.filterNot(_ == null)
           val values = ref.dataType match {
@@ -342,8 +342,11 @@ private[rapids] object ExactReduction {
                 }
                 Bounds(width | bitmapFlag, lo, bits)
               }
-              code ++= descriptor(ref.ordinal, bound)
-              if (start > 0) emit(orOp)
+              // NOT IN must miss every interval and bitmap. Negate each match
+              // before applying validity so a null input never passes.
+              val term = if (exclude) bound.copy(width = bound.width | negate) else bound
+              code ++= descriptor(ref.ordinal, term)
+              if (start > 0) emit(if (exclude) andOp else orOp)
               start = end
             }
             start == sorted.length
@@ -364,7 +367,10 @@ private[rapids] object ExactReduction {
           e match {
             case GpuOr(l, r) => binary(l, r, orOp)
             case GpuAnd(l, r) if needsProgram(e) => binary(l, r, andOp)
-            case GpuInSet(ref: GpuBoundReference, list, _) => membership(ref, list)
+            case GpuInSet(ref: GpuBoundReference, list, _) =>
+              membership(ref, list, exclude = false)
+            case GpuNot(GpuInSet(ref: GpuBoundReference, list, _)) =>
+              membership(ref, list, exclude = true)
             case _ if collectGroup(e) =>
               bounds.iterator.zipWithIndex.foreach { case ((index, b), i) =>
                 code ++= descriptor(index, b)
@@ -383,6 +389,11 @@ private[rapids] object ExactReduction {
             case GpuGreaterThanOrEqual(l, r) => compare(l, r, greater | equal)
             case GpuEqualTo(l, r: GpuBoundReference) => compare(l, r, equal)
             case GpuNot(GpuEqualTo(l, r: GpuBoundReference)) => compare(l, r, less | greater)
+            case GpuNot(eq @ GpuEqualTo(ref: GpuBoundReference, _: GpuLiteral))
+                if collectGroup(eq) =>
+              val bound = bounds(ref.ordinal)
+              code ++= descriptor(ref.ordinal, bound.copy(width = bound.width | negate))
+              true
             case GpuNot(child) => stringTest(child, negate)
             case _ => stringTest(e, 0L)
           }

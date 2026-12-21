@@ -405,9 +405,11 @@ __global__ void filter_ranges(ranges<capacity> input, int count, int rows, int8_
       } else if (capacity == max_instructions && (col.width & bitmap_flag)) {
         // Unsigned subtraction rejects values below the base without signed overflow.
         auto const offset = static_cast<uint64_t>(value) - static_cast<uint64_t>(col.lower);
-        keep &= offset < 64 && ((static_cast<uint64_t>(col.upper) >> offset) & 1u);
+        bool const found = offset < 64 && ((static_cast<uint64_t>(col.upper) >> offset) & 1u);
+        keep &= (col.width & negate) ? !found : found;
       } else {
-        keep &= value >= col.lower && value <= col.upper;
+        bool const found = value >= col.lower && value <= col.upper;
+        keep &= (capacity == max_instructions && (col.width & negate)) ? !found : found;
       }
     }
     if constexpr (capacity == max_instructions) stack = (stack << 1) | keep;

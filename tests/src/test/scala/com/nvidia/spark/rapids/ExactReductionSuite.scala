@@ -314,6 +314,8 @@ class ExactReductionSuite extends AnyFunSuite {
           }
         }
         assert(ExactReduction.rangeMask(GpuInSet(y, Seq(null)), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuNot(GpuInSet(x, keys)), cb).isEmpty)
+        assert(ExactReduction.rangeMask(GpuNot(GpuInSet(y, Seq.empty)), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 2048 by 64), cb).isEmpty)
         assert(ExactReduction.rangeMask(GpuInSet(y, 0 to 256), cb).isEmpty)
       }
@@ -331,12 +333,38 @@ class ExactReductionSuite extends AnyFunSuite {
         new ColumnarBatch(Array(GpuColumnVector.from(col, LongType)), values.size)
       }
       withResource(batch) { cb =>
-        val expr = GpuInSet(x, keys.reverse ++ Seq[Any](null, -31L))
+        val include = GpuInSet(x, keys.reverse ++ Seq[Any](null, -31L))
+        val exclude = GpuNot(GpuInSet(x, keys.reverse :+ -31L))
+        Seq(include -> true, exclude -> false).foreach { case (expr, acceptMatch) =>
+          withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
+            withResource(mask.copyToHost()) { host =>
+              assert(values.indices.forall { i =>
+                val expected = values(i) != null &&
+                  (keys.contains(values(i).longValue()) == acceptMatch)
+                host.getBoolean(i) == expected
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("exclusions require every range and bitmap to miss but allow a null alternative") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val x = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "x")
+    val keys = (10 to 100) ++ Seq(101, 130, 193, 400)
+    val values = Seq[Integer](null, 9, 10, 101, 102, 130, 131, 193, 194, 400, 401)
+    val excluded = GpuNot(GpuInSet(x, keys, useInSetSemantics = false))
+    val expr = GpuOr(GpuIsNull(x), GpuAnd(excluded, GpuNot(GpuEqualTo(x, GpuLiteral(131)))))
+    withRetryNoSplit[Unit] {
+      val batch = closeOnExcept(ColumnVector.fromBoxedInts(values: _*)) { col =>
+        new ColumnarBatch(Array(GpuColumnVector.from(col, IntegerType)), values.size)
+      }
+      withResource(batch) { cb =>
         withResource(ExactReduction.rangeMask(expr, cb).get._1) { mask =>
           withResource(mask.copyToHost()) { host =>
-            assert(values.indices.forall { i =>
-              host.getBoolean(i) == (values(i) != null && keys.contains(values(i).longValue()))
-            })
+            assert(values.indices.filter(i => host.getBoolean(i)) == Seq(0, 1, 4, 8, 10))
           }
         }
       }
@@ -371,6 +399,8 @@ class ExactReductionSuite extends AnyFunSuite {
         }
         check(GpuEqualTo(x, GpuLiteral(-0.0)), 3, 4)
         check(GpuEqualTo(y, GpuLiteral(Float.NaN)), 8, 9)
+        check(GpuNot(GpuEqualTo(x, GpuLiteral(-0.0))), 0, 1, 2, 5, 6, 7, 8, 9)
+        check(GpuNot(GpuEqualTo(y, GpuLiteral(Float.NaN))), 0, 1, 2, 3, 4, 5, 6, 7)
         check(GpuGreaterThan(x, GpuLiteral(Double.NaN)))
         check(GpuGreaterThan(y, GpuLiteral(Float.PositiveInfinity)), 8, 9)
         check(GpuAnd(GpuGreaterThan(x, GpuLiteral(-1.0)), GpuLessThan(y, GpuLiteral(0f))), 2)
