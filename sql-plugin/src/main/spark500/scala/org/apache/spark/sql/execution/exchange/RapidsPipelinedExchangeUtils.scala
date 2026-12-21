@@ -1214,9 +1214,40 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
+      // A non-null probe is its own witness when the list selects the same
+      // Parquet key and only filters on that key. All rows with this key agree
+      // on the predicate, so no other row can rescue a failed test. Only use
+      // this equivalence in positive filters, where UNKNOWN also drops the row.
+      def selfTest(probe: Attribute, list: LogicalPlan, child: LogicalPlan): Option[Expression] = {
+        import org.apache.spark.sql.catalyst.expressions.BinaryComparison
+
+        (child, list) match {
+          case (outer: LogicalRelation,
+              Project(Seq(key: Attribute), Filter(cond, inner: LogicalRelation)))
+              if (outer.relation eq inner.relation) && outer.sameResult(inner) =>
+            val parquet = outer.relation match {
+              case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
+              case _ => false
+            }
+            val index = outer.output.indexWhere(_.semanticEquals(probe))
+            val simple = splitConjunctivePredicates(cond).forall {
+              case IsNotNull(a: Attribute) => a.semanticEquals(key)
+              case c: BinaryComparison => c.left.semanticEquals(key) &&
+                c.right.isInstanceOf[Literal] && c.right.dataType == key.dataType
+              case _ => false
+            }
+            Option.when(parquet && simple && index >= 0 &&
+                inner.output(index).semanticEquals(key)) {
+              And(IsNotNull(probe), cond.transform { case _: Attribute => probe })
+            }
+          case _ => None
+        }
+      }
+
       // For a positive IN filter only matches survive. A NULL in any branch
       // cannot produce a match on its own. Keep NOT and nested predicates intact.
-      def combineLists(or: Or, input: AttributeSet): Expression = {
+      def combineLists(or: Or, child: LogicalPlan): Expression = {
+        val input = child.outputSet
         val terms = splitDisjunctivePredicates(or)
         val lists = terms.collect {
           case InSubquery(Seq(key: Attribute), q) if input.contains(key) &&
@@ -1227,33 +1258,39 @@ object RapidsPipelinedExchangeUtils {
         }
         if (lists.size == terms.size && lists.forall(_._1.semanticEquals(lists.head._1))) {
           val (key, first) = lists.head
-          val union = Union(lists.map(_._2.plan))
-          InSubquery(Seq(key), first.copy(plan = union, exprId = NamedExpression.newExprId))
+          val plans = lists.map(_._2.plan)
+          val tests = plans.flatMap(selfTest(key, _, child))
+          if (tests.size == plans.size) {
+            buildBalancedPredicate(tests, Or.apply)
+          } else {
+            val union = Union(plans)
+            InSubquery(Seq(key), first.copy(plan = union, exprId = NamedExpression.newExprId))
+          }
         } else {
           or
         }
       }
 
-      def combine(cond: Expression, input: AttributeSet): Expression = cond match {
+      def combine(cond: Expression, child: LogicalPlan): Expression = cond match {
         case Or(l: Exists, r: Exists) =>
           val merged = for {
-            (probe, a) <- keys(l, input)
-            (other, b) <- keys(r, input)
+            (probe, a) <- keys(l, child.outputSet)
+            (other, b) <- keys(r, child.outputSet)
             if probe.semanticEquals(other) && !a.semanticEquals(b)
           } yield {
             val both = Union(Seq(Project(Seq(a), l.plan), Project(Seq(b), r.plan)))
             l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
           }
           merged.getOrElse(cond)
-        case or: Or => combineLists(or, input)
-        case And(l, r) => And(combine(l, input), combine(r, input))
+        case or: Or => combineLists(or, child)
+        case And(l, r) => And(combine(l, child), combine(r, child))
         case _ => cond
       }
     }
 
     plan.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
       case f @ Filter(cond, child) if cond.containsPattern(PLAN_EXPRESSION) =>
-        f.copy(condition = Membership.combine(cond, child.outputSet))
+        f.copy(condition = Membership.combine(cond, child))
     }
   }
 

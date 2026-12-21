@@ -3628,7 +3628,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             val lists = s"""p.k IN (SELECT k FROM items WHERE v = 1)
               |OR p.k IN (SELECT k FROM items WHERE v = 2)
               |OR $key IN (SELECT k FROM items WHERE v = 3)""".stripMargin
-            Seq(exists, lists).foreach { predicate =>
+            val self = s"""p.k IN (SELECT k FROM items WHERE k BETWEEN 1 AND 2)
+              |OR $key IN (SELECT k FROM items WHERE k >= 2 AND k < 4)""".stripMargin
+            val other = s"""p.k IN (SELECT v FROM items WHERE v = 1)
+              |OR $key IN (SELECT v FROM items WHERE v = 3)""".stripMargin
+            Seq(exists, lists, self, other).foreach { predicate =>
               val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
               spark.conf.set("spark.cudf.sql.enabled", "false")
               val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
@@ -3636,7 +3640,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               val result = spark.sql(sql)
               val plan = result.queryExecution.optimizedPlan
               val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
-              assert(semi.size == (if (key == "p.k") 1 else 0), plan)
+              val sameProbe = key == "p.k"
+              val local = sameProbe && predicate == self
+              assert(semi.size == (if (sameProbe && !local) 1 else 0), plan)
+              if (local) {
+                assert(plan.collect { case j: Join => j }.isEmpty, plan)
+              }
               assert(result.collect().toList.sortBy(_.toString) == expected)
               assert(collect(result.queryExecution.executedPlan) {
                 case s: GpuFileSourceScanExec => s
