@@ -1339,7 +1339,7 @@ object RapidsPipelinedExchangeUtils {
       // When the lookup reads the same rows, track its matches in the existing
       // aggregate. Different rows may witness different predicates.
       def grouped(agg: Aggregate, filter: Filter, scan: LogicalRelation): LogicalPlan = {
-        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If, Not}
+        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseAnd, BitwiseOr, If, Not}
 
         val terms = splitConjunctivePredicates(filter.condition)
         val groups = AttributeSet(agg.groupingExpressions)
@@ -1400,15 +1400,34 @@ object RapidsPipelinedExchangeUtils {
         if (!parquet || groups.isEmpty || terms.size >= Integer.SIZE || !canPruneGroups(agg)) {
           agg
         } else {
-          // Put forbidden matches in the high bits. NOT IN is null-aware and
-          // cannot be treated as a negated equality-based EXISTS.
+          // An OR containing NOT EXISTS needs one bit per exclusion. Each
+          // exclusion can have a different witness, even in the same group.
+          // NOT IN is null-aware and remains unsupported.
           val (lookups, local) = terms.partition(SubqueryExpression.hasSubquery)
-          val (required, forbidden) = lookups.partitionMap {
+          val (mixed, simple) = lookups.partition {
+            case or: Or => splitDisjunctivePredicates(or).exists {
+              case Not(_: Exists) => true
+              case _ => false
+            }
+            case _ => false
+          }
+          val (required, forbidden) = simple.partitionMap {
             case Not(e: Exists) => Right(e)
             case other => Left(other)
           }
-          val tests = (required ++ forbidden).flatMap(matches)
-          if (tests.isEmpty || tests.size != lookups.size || local.exists { e =>
+          val clauses = mixed.map { or =>
+            val (positive, negative) = splitDisjunctivePredicates(or).partitionMap {
+              case Not(e: Exists) => Right(e)
+              case other => Left(other)
+            }
+            (negative, positive.reduceLeftOption(Or.apply))
+          }
+          val predicates = required ++ forbidden ++ clauses.flatMap {
+            case (negative, positive) => negative ++ positive
+          }
+          val tests = predicates.flatMap(matches)
+          if (tests.isEmpty || tests.size >= Integer.SIZE || tests.size != predicates.size ||
+              local.exists { e =>
               !e.deterministic || e.throwable || !e.references.subsetOf(scan.outputSet)
             }) {
             agg
@@ -1420,11 +1439,11 @@ object RapidsPipelinedExchangeUtils {
             }
             val rowMask = buildBalancedPredicate(bits, BitwiseOr.apply)
             val valid = buildBalancedPredicate(agg.groupingExpressions.map(IsNotNull(_)), And.apply)
-            // NULL keys cannot match an equality. With only exclusions, retain
-            // these groups and count their rows with an empty match mask.
-            val exclusionsOnly = required.isEmpty
-            val input = if (exclusionsOnly) scan else Filter(valid, scan)
-            val lookupMask = if (exclusionsOnly) If(valid, rowMask, Literal(0)) else rowMask
+            // A NULL key misses every equality but can satisfy a clause
+            // via NOT EXISTS. Only a mandatory positive test rules it out.
+            val allowNullKeys = required.isEmpty
+            val input = if (allowNullKeys) scan else Filter(valid, scan)
+            val lookupMask = if (allowNullKeys) If(valid, rowMask, Literal(0)) else rowMask
             // A row outside the probe filter can still witness a lookup. Apply
             // the filter only to the original aggregates and reserve one bit
             // to drop groups with no qualifying probe, even for NULL keys.
@@ -1442,7 +1461,26 @@ object RapidsPipelinedExchangeUtils {
             val mask = Alias(BitOrAgg(value).toAggregateExpression(), "_matches")()
             val grouped = Aggregate(agg.groupingExpressions, outputs :+ mask, input)
             val requiredBits = ((1L << required.size) - 1).toInt | probeBit
-            val complete = EqualTo(mask.toAttribute, Literal(requiredBits))
+            val result = mask.toAttribute
+            val complete = if (clauses.isEmpty) {
+              EqualTo(result, Literal(requiredBits))
+            } else {
+              def lowBits(n: Int): Int = ((1L << n) - 1).toInt
+
+              val mandatory = lowBits(simple.size) | probeBit
+              val base = EqualTo(BitwiseAnd(result, Literal(mandatory)), Literal(requiredBits))
+              val offsets = clauses.scanLeft(simple.size) { case (start, (negative, positive)) =>
+                start + negative.size + positive.size
+              }
+              val checks = clauses.zip(offsets).map { case ((negative, positive), start) =>
+                // The only failing pattern has every excluded key present
+                // and no positive witness. UNKNOWN from IN cannot pass WHERE.
+                val failed = lowBits(negative.size) << start
+                val bits = lowBits(negative.size + positive.size) << start
+                Not(EqualTo(BitwiseAnd(result, Literal(bits)), Literal(failed)))
+              }
+              buildBalancedPredicate(base +: checks, And.apply)
+            }
             Project(agg.output, Filter(complete, grouped))
           }
         }
