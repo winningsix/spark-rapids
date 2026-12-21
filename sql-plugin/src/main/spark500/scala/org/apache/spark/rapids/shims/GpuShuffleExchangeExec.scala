@@ -73,12 +73,14 @@ case class GpuShuffleExchangeExec(
     }
 
   override protected def recordAllocatedShuffle(dependency: ShuffleDependency[_, _, _]): Unit = {
-    allocatedShuffleId = Some(dependency.shuffleId)
-    dependency match {
+    // Recovery must use the membership accepted at allocation, not a stale plan annotation.
+    streamingStageGroup = dependency match {
       case d: GpuPipelinedShuffleDependency[_, _, _] =>
         streamingStageGroup.foreach(d.setStreamingStageGroup)
-      case _ =>
+        d.streamingStageGroup
+      case _ => None
     }
+    allocatedShuffleId = Some(dependency.shuffleId)
   }
 
   private[spark] def initializedShuffleId: Option[Int] = allocatedShuffleId

@@ -35,18 +35,21 @@ import org.apache.spark.{Partitioner, PipelinedShuffleDependency, ShuffleDepende
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, CaseWhen, Cast, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, LogicalPlan, NO_BROADCAST_HASH, Project, Window}
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
-import org.apache.spark.sql.types.{DataType, DoubleType, LongType, StringType}
+import org.apache.spark.sql.types.{ByteType, DataType, DoubleType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object PipelinedShuffleShims {
@@ -146,6 +149,207 @@ object PipelinedShuffleShims {
     }
   }
 
+  // Keep wide payloads out of a shuffle on unrelated keys.
+  private def deferWideLookup(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = {
+    def scan(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => scan(child)
+      case Filter(cond, _: LogicalRelation) => cond.deterministic
+      case _ => false
+    }
+
+    def enabled(j: Join): Boolean = !j.isStreaming && j.deterministic &&
+      j.conf.adaptiveExecutionEnabled && j.conf.pipelinedShuffleFullPlanAQEEnabled &&
+      StreamingStageGroup.enabled(j.conf) && isUcxPipelinedShuffleAvailable(conf)
+
+    def connects(e: EqualTo, left: LogicalPlan, right: LogicalPlan): Boolean =
+      e.children.forall(_.isInstanceOf[Attribute]) &&
+        e.references.intersect(left.outputSet).size == 1 &&
+        e.references.intersect(right.outputSet).size == 1
+
+    // Replanning replaces the dimension with its completed broadcast. Keep
+    // using that stage rather than introducing a second scan of the dimension.
+    def lookupScan(dim: LogicalPlan): Boolean = dim match {
+      case LogicalQueryStage(original, b: BroadcastQueryStageExec) =>
+        b.isMaterialized && scan(original) && original.subqueriesAll.isEmpty
+      case _ => scan(dim) && dim.subqueriesAll.isEmpty
+    }
+
+    plan match {
+      // A semi join retains early filtering but not duplicate build rows.
+      // Reuse the same broadcast after the composite join to restore both
+      // the strings and their original multiplicity.
+      case j @ Join(Project(cols, lookup @ Join(fact, dim, Inner,
+          Some(key: EqualTo), JoinHint.NONE)), peer, Inner,
+          Some(And(a: EqualTo, b: EqualTo)), JoinHint.NONE)
+          if peer.output.size == 2 && peer.output.forall(_.dataType == LongType) &&
+            cols.forall(_.isInstanceOf[Attribute]) && scan(fact) && scan(peer) &&
+            cols.count(c => dim.outputSet.contains(c.toAttribute) &&
+              c.dataType == StringType) >= 2 && connects(key, fact, dim) &&
+            key.references.forall(_.dataType == LongType) && connects(a, fact, peer) &&
+            connects(b, fact, peer) && key.references.intersect(j.references).isEmpty &&
+            lookup.duplicateResolved && lookup.outputSet.intersect(peer.outputSet).isEmpty &&
+            j.conf.exchangeReuseEnabled && enabled(j) && lookupScan(dim) &&
+            dim.stats.sizeInBytes <= j.conf.autoBroadcastJoinThreshold &&
+            peer.stats.sizeInBytes > j.conf.autoBroadcastJoinThreshold =>
+        val filtered = lookup.copy(joinType = LeftSemi)
+        val matched = j.copy(left = filtered)
+        Some(Project(j.output, lookup.copy(left = matched)))
+      // Match a two-key bridge to the grouped input first. This also leaves
+      // the output clustered by the wide key for a downstream aggregation.
+      case j @ Join(Project(cols, Join(wide, bridge, Inner,
+          Some(first: EqualTo), JoinHint.NONE)),
+          groups: Aggregate, Inner, Some(second: EqualTo),
+          JoinHint.NONE) if bridge.output.size == 2 &&
+            cols.count(c => wide.outputSet.contains(c.toAttribute)) >= 5 &&
+            groups.groupingExpressions.size == 1 && groups.output.size == 2 &&
+            second.references.exists(_.semanticEquals(groups.groupingExpressions.head)) &&
+            cols.forall(_.isInstanceOf[Attribute]) && scan(wide) && scan(bridge) &&
+            connects(first, wide, bridge) && connects(second, bridge, groups) &&
+            first.references.intersect(second.references).isEmpty &&
+            wide.outputSet.intersect(bridge.outputSet ++ groups.outputSet).isEmpty &&
+            bridge.outputSet.intersect(groups.outputSet).isEmpty && enabled(j) =>
+        val matched = Join(bridge, groups, Inner, Some(second), JoinHint.NONE)
+        Some(Project(j.output, Join(wide, matched, Inner, Some(first), JoinHint.NONE)))
+      case _ => None
+    }
+  }
+
+  // A later window can request a second alias of the same grouped sum.
+  // Restore it after the ordered window so siblings needing just one copy
+  // can reuse the same shuffle. Plan this before AQE binds the stage output.
+  private def deferDuplicateSum(w: Window): Option[LogicalPlan] = w.child match {
+    case a: Aggregate if a.aggregateExpressions.size == a.groupingExpressions.size + 2 &&
+        a.aggregateExpressions.dropRight(2).forall(_.isInstanceOf[Attribute]) =>
+      a.aggregateExpressions.takeRight(2) match {
+        case Seq(first: Alias, other: Alias) if first.child.deterministic &&
+            first.child.semanticEquals(other.child) && first.child.exists(_.isInstanceOf[Sum]) &&
+            first.dataType == other.dataType && first.nullable == other.nullable &&
+            first.exprId != other.exprId && !w.references.contains(other.toAttribute) =>
+          val narrow = a.copy(aggregateExpressions = a.aggregateExpressions.init)
+          val restored = Alias(first.toAttribute, other.name)(
+            other.exprId, other.qualifier, Some(other.metadata))
+          val result = (narrow.output :+ restored) ++ w.windowExpressions.map(_.toAttribute)
+          Some(Project(result, w.copy(child = narrow)))
+        case _ => None
+      }
+    case _ => None
+  }
+
+  // With a raised adaptive broadcast limit, avoid replicating an already shuffled
+  // build unless it saves a large composite shuffle on a scan that has not run yet.
+  private def keepLargeShuffle(j: Join, conf: RapidsConf): Option[Join] = j match {
+    case Join(left, right, Inner, Some(condition), JoinHint.NONE)
+        if (left.isInstanceOf[LogicalQueryStage] || right.isInstanceOf[LogicalQueryStage]) &&
+          !j.isStreaming && j.conf.adaptiveExecutionEnabled &&
+          j.conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(j.conf) &&
+          isUcxPipelinedShuffleAvailable(conf) =>
+      val threshold = j.conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
+        .getOrElse(-1L)
+      val smallBuild = j.conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES) / 2
+      def equi(e: Expression): Boolean = e match {
+        case And(a, b) => equi(a) && equi(b)
+        case EqualTo(a: Attribute, b: Attribute) =>
+          (left.outputSet.contains(a) && right.outputSet.contains(b)) ||
+            (left.outputSet.contains(b) && right.outputSet.contains(a))
+        case _ => false
+      }
+      // Require a scan large enough to amortize a full wave of build copies.
+      val maxReadersPerWave = 64
+      def largeScan(p: LogicalPlan): Boolean = p match {
+        case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => largeScan(child)
+        case Filter(_, child) => largeScan(child)
+        case rel: LogicalRelation => rel.stats.sizeInBytes > BigInt(threshold) * maxReadersPerWave
+        case _ => false
+      }
+      // With matching hash shuffles, broadcasting saves no writes. Keep small builds
+      // eligible unless processing one copy per partition exceeds the broadcast limit.
+      def keyed(p: LogicalPlan, key: Attribute): Option[Int] = p match {
+        case LogicalQueryStage(_, q: ShuffleQueryStageExec) if q.isMaterialized =>
+          q.outputPartitioning match {
+            case HashPartitioning(Seq(k), n) if n > 1 && k.semanticEquals(key) => Some(n)
+            case _ => None
+          }
+        case _ => None
+      }
+      lazy val alignedPartitions = condition match {
+        case EqualTo(a: Attribute, b: Attribute) =>
+          val (l, r) = if (left.outputSet.contains(a)) (a, b) else (b, a)
+          keyed(left, l).filter(n => keyed(right, r).contains(n))
+        case _ => None
+      }
+      def preserve(input: LogicalPlan, probe: LogicalPlan): Option[HintInfo] = input match {
+        case s @ LogicalQueryStage(_, q: ShuffleQueryStageExec)
+            if q.isMaterialized && s.stats.isRuntime &&
+              s.stats.sizeInBytes <= threshold && (s.stats.sizeInBytes > smallBuild ||
+                alignedPartitions.exists(n => s.stats.sizeInBytes * n > threshold)) &&
+              !(condition.isInstanceOf[And] && largeScan(probe)) =>
+          Some(HintInfo(strategy = Some(NO_BROADCAST_HASH)))
+        case _ => None
+      }
+      if (threshold > smallBuild && equi(condition)) {
+        val hint = JoinHint(preserve(left, right), preserve(right, left))
+        Option.when(hint != JoinHint.NONE)(j.copy(hint = hint))
+      } else {
+        None
+      }
+    case _ => None
+  }
+
+  // SUM of zero/one indicators distributes over an inner equijoin: every matching
+  // peer row contributes the same total, even for duplicate keys on either side.
+  // Other consumers (notably COUNT(*)) could observe the extra rows.
+  private def narrowCounters(a: Aggregate, conf: RapidsConf): Option[LogicalPlan] = {
+    def savesBytes(input: LogicalPlan, key: Attribute, counters: Int): Boolean = {
+      // Statistics price the shuffle only. No assumption of key uniqueness.
+      val stats = input.stats
+      stats.rowCount.exists { rows =>
+        stats.attributeStats.get(key).flatMap(_.distinctCount).exists { groups =>
+          val width = key.dataType.defaultSize
+          rows * (width + counters * ByteType.defaultSize) <
+            groups * (width + counters * LongType.defaultSize)
+        }
+      }
+    }
+
+    a.child match {
+      case p @ Project(cols, j @ Join(Aggregate(Seq(key: Attribute), outputs, input, None),
+          peer, Inner, Some(eq: EqualTo), JoinHint.NONE))
+          if outputs.size >= 3 && outputs.head.semanticEquals(key) && key.dataType == LongType &&
+            cols.forall(_.isInstanceOf[Attribute]) && j.duplicateResolved &&
+            eq.children.forall(_.isInstanceOf[Attribute]) && eq.references.contains(key) &&
+            eq.references.intersect(peer.outputSet).size == 1 &&
+            a.groupingExpressions.forall {
+              case x: Attribute => peer.outputSet.contains(x)
+              case _ => false
+            } && !a.isStreaming && a.deterministic && a.subqueriesAll.isEmpty &&
+            a.conf.cboEnabled && a.conf.adaptiveExecutionEnabled &&
+            a.conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(a.conf) &&
+            isUcxPipelinedShuffleAvailable(conf) =>
+        val flags = outputs.tail.collect {
+          case n @ Alias(AggregateExpression(Sum(c @ CaseWhen(Seq((_, Literal(1, _))),
+              Some(Literal(0, _))), _), Complete, false, None, _), _) =>
+            n.exprId -> Alias(Cast(c, ByteType), n.name)()
+        }.toMap
+        val onlySums = a.aggregateExpressions.forall {
+          case x: Attribute => peer.outputSet.contains(x)
+          case Alias(AggregateExpression(Sum(x: Attribute, _), Complete, false, None, _), _) =>
+            flags.contains(x.exprId)
+          case _ => false
+        }
+        Option.when(flags.size == outputs.size - 1 && onlySums &&
+            savesBytes(input, key, flags.size)) {
+          val projected = Project(key +: outputs.tail.map(x => flags(x.exprId)), input)
+          val restored = cols.map { x =>
+            flags.get(x.exprId).map { flag =>
+              Alias(Cast(flag.toAttribute, LongType), x.name)(x.exprId, x.qualifier)
+            }.getOrElse(x)
+          }
+          a.copy(child = p.copy(projectList = restored, child = j.copy(left = projected)))
+        }
+      case _ => None
+    }
+  }
+
   def localGroups(plan: LogicalPlan, conf: RapidsConf,
       prepare: LogicalPlan => SparkPlan): Option[SparkPlan] = {
     def source(node: LogicalPlan, key: Attribute): Option[HadoopFsRelation] = node match {
@@ -179,6 +383,13 @@ object PipelinedShuffleShims {
         // unspecified: downstream joins must still request their own partitioning.
         Some(HashAggregateExec(None, false, None, Seq(key), functions,
           functions.map(_.resultAttribute), 0, output, prepare(child)))
+      case a: Aggregate => narrowCounters(a, conf).map(prepare)
+      case w: Window if w.orderSpec.nonEmpty && w.partitionSpec.nonEmpty &&
+          w.conf.exchangeReuseEnabled && w.conf.adaptiveExecutionEnabled &&
+          w.conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(w.conf) &&
+          !w.isStreaming && isUcxPipelinedShuffleAvailable(conf) =>
+        deferDuplicateSum(w).map(prepare)
+      case j: Join => deferWideLookup(j, conf).orElse(keepLargeShuffle(j, conf)).map(prepare)
       case _ => None
     }
   }
@@ -294,7 +505,8 @@ object PipelinedShuffleShims {
       multiplicity: Int,
       replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val input: RDD[_ <: Product2[Int, ColumnarBatch]] =
-      if (SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+      if (StreamingStageGroup.enabled(SQLConf.get) &&
+          SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
         new StreamingStageGroupRDD[Product2[Int, ColumnarBatch]](
           rdd.asInstanceOf[RDD[Product2[Int, ColumnarBatch]]])
       } else {

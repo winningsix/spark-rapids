@@ -38,16 +38,22 @@ import org.apache.spark.util.Utils
 
 private[sql] case class StreamingStageGroupBudget(
     device: Long, host: Long, batch: Long, executors: Int) {
+  private val MaxChainedBuilds = 2
+
   // One input and one output per active stage, a build batch per join, plus channel
   // residency. Bound the prediction by the data available, not total scan volume.
-  def fits(exchanges: Int, consumers: Int, joins: Int, bytes: BigInt,
+  def fits(exchanges: Int, consumers: Int, buildsPerStage: Seq[Int], bytes: BigInt,
       observedDevice: Long = 0L, observedHost: Long = 0L): Boolean = {
+    // A narrow join chain can hold several hash tables. Avoid overlapping a third
+    // build across stages, but don't cut a stream for joins in just one stage.
+    val builds = buildsPerStage.sum
+    val overlapping = builds > MaxChainedBuilds && buildsPerStage.count(_ > 0) > 1
     val readers = (consumers.toLong + executors - 1) / executors
     val channels = BigInt(RapidsUcxOutputQueueManager.DEFAULT_MAX_OUTPUT_BUFFER_BYTES) *
       exchanges + BigInt(RapidsUcxExchangeQueue.DefaultCreditBytes) * readers
     val scratch = (BigInt(batch) * 2).max(observedDevice) * (exchanges + 1)
     val staging = BigInt(batch).max(observedHost) * exchanges
-    scratch + BigInt(batch) * joins + channels.min(bytes) <= device &&
+    !overlapping && scratch + BigInt(batch) * builds + channels.min(bytes) <= device &&
       staging + staging.min(bytes) <= host
   }
 }
@@ -72,7 +78,8 @@ private[sql] object StreamingStageGroupPlanning {
   // Count shuffle hops on the final graph, after cuts and reuse rewiring. A join,
   // union or project within a narrow stage does not add a hop.
   def annotate(plan: SparkPlan): SparkPlan = {
-    if (Option(SparkEnv.get).exists(_.pipelinedShuffleManager
+    if (StreamingStageGroup.enabled(plan.conf) &&
+        Option(SparkEnv.get).exists(_.pipelinedShuffleManager
         .isInstanceOf[RapidsPipelinedShuffleManagerLike]) &&
         plan.exists { case g: GpuShuffleExchangeExec => g.pipelined; case _ => false }) {
       val limits = budget(plan)

@@ -21,8 +21,9 @@ package org.apache.spark.sql.rapids.shims
 
 import java.nio.file.Files
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, StrategyRules, StreamingStageGroupPriority}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuSemaphore, GpuShuffleCoalesceExec, GpuStageMemoryEstimator, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, StrategyRules}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.TaskPriority
 import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxPacket}
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
@@ -36,17 +37,36 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, Project, SHUFFLE_HASH}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, NO_BROADCAST_HASH, Project, SHUFFLE_HASH}
 import org.apache.spark.sql.execution.{PlanLater, ReusedSubqueryExec, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, BroadcastQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, BroadcastQueryStageExec, LogicalQueryStage, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.datasources.{FilePartition, HadoopFsRelation, InMemoryFileIndex, LogicalRelation, PartitionedFile}
 import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
-import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{ByteType, DataType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.Utils
+
+object GpuPipelinedShuffleSuite {
+  // Inspect the cold estimate without adding test-only accessors to the shared semaphore.
+  def stageDefault(streaming: Boolean): Long = {
+    def field(obj: AnyRef, suffix: String): AnyRef = {
+      val f = obj.getClass.getDeclaredFields.find(_.getName.endsWith(suffix)).get
+      f.setAccessible(true)
+      f.get(obj)
+    }
+    def estimates(grouped: Boolean) = {
+      val name = if (grouped) "streamingStageEstimators" else "stageEstimators"
+      field(field(GpuSemaphore, "instance"), name)
+        .asInstanceOf[java.util.Map[Int, GpuStageMemoryEstimator]]
+    }
+    val stage = TaskContext.get().stageId()
+    assert(!estimates(!streaming).containsKey(stage))
+    field(estimates(streaming).get(stage), "defaultEstimate").asInstanceOf[Long]
+  }
+}
 
 class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper {
 
@@ -67,11 +87,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("streaming stage group admission checks both memory pools at the exact boundary") {
     val budget = StreamingStageGroupBudget(700, 300, 100, 1)
-    assert(budget.fits(2, 1, 0, 100))
-    assert(!budget.copy(device = 699).fits(2, 1, 0, 100))
-    assert(!budget.copy(host = 299).fits(2, 1, 0, 100))
-    assert(!budget.fits(2, 1, 0, 100, observedDevice = 201))
-    assert(!budget.fits(2, 1, 0, 100, observedHost = 101))
+    assert(budget.fits(2, 1, Seq(0), 100))
+    assert(!budget.copy(device = 699).fits(2, 1, Seq(0), 100))
+    assert(!budget.copy(host = 299).fits(2, 1, Seq(0), 100))
+    assert(!budget.fits(2, 1, Seq(0), 100, observedDevice = 201))
+    assert(!budget.fits(2, 1, Seq(0), 100, observedHost = 101))
+  }
+
+  test("streaming stage group admission limits overlapping builds, not just join stages") {
+    val budget = StreamingStageGroupBudget(1000, 300, 100, 1)
+    assert(budget.fits(2, 2, Seq(1, 1), 100))
+    assert(!budget.fits(2, 2, Seq(1, 2), 100))
+    assert(!budget.fits(2, 2, Seq(2, 1), 100))
+    assert(budget.fits(2, 2, Seq(3, 0), 100))
+    assert(!budget.copy(device = 999).fits(2, 2, Seq(3, 0), 100))
   }
 
   test("AQE cache probes only replace their own pending consumer demand") {
@@ -243,6 +272,82 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(!query("v + 1").queryExecution.optimizedPlan.toString.contains("_set_mask"))
         spark.conf.set("spark.sql.ansi.enabled", "true")
         assert(!query().queryExecution.optimizedPlan.toString.contains("_set_mask"))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Grouped lookup sums preserve membership, duplicates and missing groups") {
+    val dir = Files.createTempDirectory(tmpRoot, "lookup-sums")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("facts", """SELECT d, k, cast(v AS DECIMAL(7,2)) v,
+          |cast(v + 1 AS DECIMAL(7,2)) w FROM VALUES
+          |(1L,1L,2),(1L,1L,2),(2L,1L,3),(3L,1L,-1),(4L,2L,NULL),
+          |(1L,3L,5),(2L,3L,6),(4L,4L,7),(NULL,2L,8) AS t(d,k,v)""".stripMargin)
+        table("members", """SELECT * FROM VALUES (1L,1),(1L,1),(2L,2),(3L,3),
+          |(4L,1),(4L,2),(4L,3),(NULL,3) AS t(id,part)""".stripMargin)
+        table("labels", """SELECT * FROM VALUES (1L,'a'),(1L,'a'),(2L,'b'),
+          |(3L,'c'),(4L,NULL) AS t(fk,label)""".stripMargin)
+        table("anchors", """SELECT * FROM VALUES ('a',0),('a',6),('a',10),
+          |('b',0) AS t(tag,bound)""".stripMargin)
+        def grouped(i: Int, value: String = "v") =
+          s"""(SELECT /*+ BROADCAST(m) */ label, sum($value) total FROM facts
+             |LEFT SEMI JOIN (SELECT id FROM members WHERE part = $i) m ON d = id
+             |JOIN labels ON k = fk GROUP BY label)""".stripMargin
+        def query(last: String) = spark.sql(
+          s"""SELECT a.label, b.label, c.label, a.total, b.total, c.total
+             |FROM ${grouped(1)} a JOIN ${grouped(2)} b ON a.label = b.label
+             |JOIN ${grouped(3, last)} c ON b.label = c.label ORDER BY a.label""".stripMargin)
+        def anchored() = spark.sql(
+          s"""SELECT z.bound, z.tag, a.total, b.total, c.total
+             |FROM anchors z JOIN ${grouped(1)} a ON z.tag = a.label
+             |JOIN ${grouped(2)} b ON a.label = b.label AND coalesce(b.total,0) >= z.bound
+             |JOIN ${grouped(3)} c ON a.label = c.label AND coalesce(c.total,0) + z.bound > 0
+             |ORDER BY z.bound""".stripMargin)
+        val same = query("v").collect().toList
+        val other = query("w").collect().toList
+        val filtered = anchored().collect().toList
+        assert(same.size == 2 && same != other && same.last.isNullAt(5))
+        assert(same.head.getDecimal(3).intValueExact() == 8)
+        assert(filtered.map(_.getInt(0)) == List(6))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        def check(frame: DataFrame, expected: List[Row], merged: Boolean): Unit = {
+          assert(frame.collect().toList == expected)
+          val executed = frame.queryExecution.executedPlan
+          val scans = collect(executed) {
+            case s: GpuFileSourceScanExec if s.output.exists(a =>
+              a.name == "v" || a.name == "w") => s
+          }
+          assert(scans.size == (if (merged) 1 else 3), frame.queryExecution.optimizedPlan)
+          assert(collect(executed) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+                if a.output.exists(_.name == "_seen_sets") => a
+          }.nonEmpty == merged, executed)
+          assert(!executed.toString.contains("GpuCpuBridgeExpression"))
+        }
+        spark.conf.set(StreamingStageGroup.Enabled, "true")
+        check(query("v"), same, merged = true)
+        check(anchored(), filtered, merged = true)
+        check(query("w"), other, merged = false)
+        spark.conf.set(StreamingStageGroup.Enabled, "false")
+        check(query("v"), same, merged = false)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
@@ -740,6 +845,52 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Rank carries one copy of a grouped sum needed again by a later window") {
+    val dir = Files.createTempDirectory(tmpRoot, "window-alias")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.exchange.reuse", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("sales").toString
+        spark.sql("""SELECT * FROM VALUES ('a',1,1,4L,9L),('a',1,1,4L,9L),
+          |('a',1,2,NULL,2L),('a',2,1,7L,1L),(NULL,1,1,5L,NULL)
+          |AS t(k,y,m,v,w)""".stripMargin).repartition(3).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("sales")
+        def query(column: String) = spark.sql(
+          s"""SELECT k,y,m,sum(v) total,
+             |sum(sum($column)) OVER (PARTITION BY k,y) yearly,
+             |rank() OVER (PARTITION BY k ORDER BY y,m) pos
+             |FROM sales GROUP BY k,y,m ORDER BY k,y,m LIMIT 10""".stripMargin)
+        val same = query("v").collect().toList
+        val different = query("w").collect().toList
+        assert(same.size == 4 && same != different && same.contains(Row("a", 1, 2, null, 8L, 2)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for ((enabled, column) <- Seq((false, "v"), (true, "v"), (true, "w"))) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = query(column)
+          assert(df.collect().toList == (if (column == "v") same else different))
+          val plan = df.queryExecution.executedPlan
+          val widths = collect(plan) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a.output.size
+          }
+          assert(widths.nonEmpty && widths.max == (if (enabled && column == "v") 4 else 5), plan)
+          assert(plan.toString.contains("GpuRunningWindow"), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Terminal window shares the group shuffle only for compatible distributions") {
     val dir = Files.createTempDirectory(tmpRoot, "window-groups")
     val conf = baseGpuConf("local[2]")
@@ -777,6 +928,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expected = query().collect().toList
         assert(expected == List(Row(null, 2, 13L, 13L), Row("a", 2, 11L, 12L),
           Row("a", 3, 1L, 12L)))
+        def dimension(name: String, size: Int, columns: String*): Unit = {
+          val path = dir.resolve(name).toString
+          spark.range(size).selectExpr(columns: _*).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        dimension("codes", 256, "id AS ck", "id AS code")
+        dimension("periods", 4096, "id AS pk", "id % 128 AS short_period",
+          "id % 1024 AS long_period", "id AS full_period")
+        def periods(key: String) = spark.sql(
+          s"""SELECT /*+ BROADCAST(codes,periods) */ code, $key, sum(v) AS subtotal,
+             |sum(sum(v)) OVER (PARTITION BY code) AS total
+             |FROM facts JOIN codes ON k = ck JOIN periods ON g = pk
+             |GROUP BY code,$key ORDER BY code,$key LIMIT 10""".stripMargin)
+        val periodsCases = Seq("short_period" -> 4, "long_period" -> 8, "full_period" -> 16)
+        val reference = periodsCases.map { case (key, _) => periods(key).collect().toList }
+        assert(reference.forall(_.nonEmpty))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         spark.conf.set("spark.sql.shuffle.partitions", 16)
         for ((strict, coalesce) <- Seq((false, true), (true, true), (false, false))) {
@@ -797,6 +964,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(widths == (if (strict || !coalesce) Seq(16, 16) else Seq(4)), executed)
           assert(executed.toString.contains("GpuWindow"), executed)
           assert(!executed.toString.contains("GpuCpuBridgeExpression"), executed)
+        }
+        spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", true)
+        for (enabled <- Seq(false, true); ((key, width), rows) <- periodsCases.zip(reference)) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = periods(key)
+          assert(df.collect().toList == rows)
+          val plan = df.queryExecution.executedPlan
+          val widths = collectPipelinedExchanges(plan).map(_.outputPartitioning.numPartitions)
+          assert(widths == Seq(if (enabled) width else 16), plan)
+          assert(plan.toString.contains("GpuWindow"), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
         }
       }
     } finally {
@@ -847,6 +1025,36 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN labels d ON fk = k
             |GROUP BY ROLLUP(cat,shade,tag,k))) WHERE r <= 100""".stripMargin)
         val labelRows = labels().collect().toList.sortBy(_.toString)
+        table("rank_labels", """SELECT k, shade, tag,
+          |IF(k = 3L, NULL, concat(tag, cast(k AS STRING))) AS code FROM labels""".stripMargin)
+        def byLabel(key: String, order: String): DataFrame = spark.sql(
+          s"""SELECT * FROM (SELECT *, rank() OVER (PARTITION BY $key ORDER BY $order) r
+             |FROM (SELECT /*+ BROADCAST(d) */ shade, tag, code,
+             |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN rank_labels d ON fk = k
+             |GROUP BY ROLLUP(shade,tag,code))) WHERE r <= 2""".stripMargin)
+        val partitions = Seq(("shade", "total DESC"), ("tag", "total DESC"),
+          ("shade", "total DESC, shade")).map { case (key, order) =>
+          val df = byLabel(key, order)
+          (key, order, df.schema, df.collect().toList.sortBy(_.toString))
+        }
+        val dictionaries = Seq(
+          ("unique_codes", "id", "id"),
+          ("repeat_key", "if(id = 1299, 1L, id)", "id"),
+          ("repeat_label", "id", "if(id = 2, 1L, id)"),
+          ("wide_key", "if(id = 1299, 2147483648L, id)", "id"))
+        def ranked(name: String) = spark.sql(
+          s"""SELECT * FROM (SELECT *, rank() OVER (PARTITION BY cat ORDER BY total DESC) r
+             |FROM (SELECT /*+ BROADCAST(d) */ cat, descr, small, medium,
+             |sum(coalesce(p * qty, 0.00)) total FROM facts JOIN $name d ON fk = k
+             |GROUP BY ROLLUP(cat,descr,small,medium))) WHERE r <= 100""".stripMargin)
+        val rankedRows = dictionaries.map { case (name, key, label) =>
+          table(name, s"""SELECT $key AS k, IF(id IN (0, 3), NULL,
+            |concat('label', cast($label AS STRING))) AS descr,
+            |id % 4 AS small, id % 5 AS medium FROM range(1300)""".stripMargin)
+          val rows = ranked(name).collect().toList.sortBy(_.toString)
+          assert(rows.exists(_.isNullAt(1)) && rows.exists(!_.isNullAt(1)))
+          name -> rows
+        }
         // Distinct strings with the same Spark hash must not share a group.
         val hashes = spark.sql("SELECT DISTINCT hash(tag) FROM labels").collect()
         assert(hashes.toList == List(Row(-436821531)))
@@ -876,6 +1084,41 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(!encodedPlan.toString.contains("_label_tag"), encodedPlan)
         assert(encodedPlan.toString.contains("GpuWindowGroupLimit"), encodedPlan)
         assert(!encodedPlan.toString.contains("GpuCpuBridgeExpression"), encodedPlan)
+        for ((key, order, schema, rows) <- partitions; enabled <- Seq(false, true)) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = byLabel(key, order)
+          assert(df.schema == schema)
+          assert(df.collect().toList.sortBy(_.toString) == rows)
+          val executed = df.queryExecution.executedPlan
+          val types = collect(executed) {
+            case r: com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec
+                if r.mode == org.apache.spark.sql.execution.window.Partial =>
+              r.gpuPartitionSpec.map(_.dataType)
+          }
+          val compact = enabled && key == "shade" && order == "total DESC"
+          assert(types == Seq(Seq(if (compact) IntegerType else StringType)), executed)
+          val Seq(expanded) = collect(executed) {
+            case e: com.nvidia.spark.rapids.GpuExpandExec => e.output.map(_.name)
+          }
+          assert(expanded.contains("_label_code") == (enabled && order == "total DESC"), executed)
+          assert(!expanded.contains("_label_tag"), executed)
+          assert(!executed.toString.contains("GpuCpuBridgeExpression"), executed)
+        }
+        for ((name, rows) <- rankedRows; enabled <- Seq(false, true)) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = ranked(name)
+          assert(df.collect().toList.sortBy(_.toString) == rows)
+          val executed = df.queryExecution.executedPlan
+          val useKey = enabled && name == "unique_codes"
+          val expandedKeys = collect(executed) {
+            case e: com.nvidia.spark.rapids.GpuExpandExec => e.output.map(_.name)
+          }
+          assert(expandedKeys.size == 1, executed)
+          assert(expandedKeys.head.contains("_surrogate_descr") == useKey, executed)
+          val joins = collect(executed) { case b: GpuBroadcastHashJoinExecBase => b }
+          assert(joins.size == (if (useKey) 2 else 1), executed)
+          assert(!executed.toString.contains("GpuCpuBridgeExpression"), executed)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
@@ -1340,6 +1583,63 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Sparse broadcast ranges use existing probe statistics without proving membership") {
+    val dir = Files.createTempDirectory(tmpRoot, "sparse-broadcast")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.cbo.enabled", "true")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("probe").toString
+        val build = dir.resolve("keys").toString
+        spark.range(0, 72, 1, 9).write.parquet(path)
+        spark.range(56).filter("id <> 7").toDF("k").write.parquet(build)
+        val rel = spark.read.parquet(path).queryExecution.analyzed.collectFirst {
+          case lr: LogicalRelation => lr
+        }.get
+        val fs = rel.relation.asInstanceOf[HadoopFsRelation]
+        // Eight sampled files cover 0..63, but the logical statistics cover 0..71.
+        // The broadcast spans 56 keys, crossing the 85% selectivity threshold.
+        val index = new InMemoryFileIndex(spark, fs.location.rootPaths, fs.options, None) {
+          override def inputFiles: Array[String] = super.inputFiles.sorted
+        }
+        val ordered = fs.copy(location = index)(fs.sparkSession)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def query() = {
+          val probe = org.apache.spark.sql.classic.Dataset.ofRows(session,
+            rel.copy(relation = ordered))
+          val keys = spark.read.parquet(build).hint("broadcast")
+          probe.join(keys, probe("id") === keys("k"), "left_semi")
+        }
+        val expected = query().collect().map(_.getLong(0)).sorted.toList
+        assert(expected == (0L until 56L).filterNot(_ == 7L).toList)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for ((enabled, cbo) <- Seq((true, true), (false, true), (true, false))) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          spark.conf.set("spark.sql.cbo.enabled", cbo)
+          val df = query()
+          assert(df.collect().map(_.getLong(0)).sorted.toList == expected)
+          val plan = df.queryExecution.executedPlan
+          val Seq(scan) = collect(plan) {
+            case s: GpuFileSourceScanExec if s.output.exists(_.name == "id") => s
+          }
+          val pushed = scan.dataFilters.exists(_.exists {
+            case LessThanOrEqual(_, Literal(55L, LongType)) => true
+            case _ => false
+          })
+          assert(pushed == (enabled && cbo), plan)
+          assert(collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftSemi => j
+          }.nonEmpty, plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("An unsampled Parquet file can contain an unmatched fact key") {
     val dir = Files.createTempDirectory(tmpRoot, "sampled-bounds")
     val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
@@ -1366,6 +1666,209 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(df.collect().map(_.getLong(0)).sorted.toList == (0L to 31L).toList)
         val plan = df.queryExecution.executedPlan
         assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Large adaptive builds stay shuffled unless a composite scan benefits") {
+    val dir = Files.createTempDirectory(tmpRoot, "adaptive-build")
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "false")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("probe", "SELECT id, id % 2 AS part FROM range(262144)")
+        table("dim", "SELECT id % 64 AS k, id % 3 AS p FROM range(128)")
+        def query(extra: String) = spark.sql(
+          s"SELECT id, p FROM probe JOIN dim ON id = k $extra ORDER BY id, p")
+        val cases = Seq("", "AND part = p").map(e => e -> query(e).collect().toList)
+        assert(cases.head._2.size == 128 && cases.last._2.size < 128)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val build = spark.table("dim").repartition(2)
+        assert(build.collect().length == 128)
+        val Seq(stage) = collect(build.queryExecution.executedPlan) {
+          case s: ShuffleQueryStageExec => s
+        }
+        val right = LogicalQueryStage(build.queryExecution.optimizedPlan, stage)
+        val left = spark.table("probe").queryExecution.optimizedPlan
+        val bytes = right.stats.sizeInBytes.toLong
+        assert(right.stats.isRuntime && bytes > 0 && left.stats.sizeInBytes > 64 * bytes)
+        spark.conf.set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", bytes.toString)
+        val threshold = "spark.sql.adaptive.autoBroadcastJoinThreshold"
+        spark.conf.set(threshold, bytes.toString)
+        val first = EqualTo(left.output.head, right.output.head)
+        val both = And(first, EqualTo(left.output.last, right.output.last))
+        val rapids = new RapidsConf(spark.sparkContext.conf)
+        def planned(j: Join) = PipelinedShuffleShims.localGroups(j, rapids, PlanLater(_))
+        val single = Join(left, right, Inner, Some(first), JoinHint.NONE)
+        spark.conf.set(StreamingStageGroup.Enabled, "true")
+        val keep = Some(HintInfo(strategy = Some(NO_BROADCAST_HASH)))
+        assert(planned(single).contains(PlanLater(single.copy(hint = JoinHint(None, keep)))))
+        assert(planned(single.copy(condition = Some(both))).isEmpty)
+        assert(planned(single.copy(hint = JoinHint(None, keep))).isEmpty)
+        for ((extra, expected) <- cases) {
+          val df = query(extra)
+          assert(df.collect().toList == expected)
+          val plan = df.queryExecution.executedPlan
+          assert(collect(plan) { case s: GpuFileSourceScanExec => s }.size == 2, plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"))
+        }
+        spark.conf.set(threshold, (bytes - 1).toString)
+        assert(planned(single).isEmpty)
+        spark.conf.set(threshold, bytes.toString)
+        spark.conf.set(StreamingStageGroup.Enabled, "false")
+        assert(planned(single).isEmpty)
+
+        // Materialize real hash shuffles before asking AQE to reconsider the join.
+        spark.conf.set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "false")
+        def keyed(input: DataFrame, key: String, n: Int): LogicalQueryStage = {
+          val df = input.repartition(n, input(key))
+          assert(df.collect().length == 128)
+          val Seq(stage) = collect(df.queryExecution.executedPlan) {
+            case s: ShuffleQueryStageExec => s
+          }
+          assert(stage.outputPartitioning.numPartitions == n, stage)
+          val result = LogicalQueryStage(df.queryExecution.optimizedPlan, stage)
+          assert(result.stats.isRuntime && result.stats.sizeInBytes > 0)
+          result
+        }
+        val smallProbe = spark.table("probe").where("id < 128")
+        val probe = keyed(smallProbe, "id", 2)
+        val dim = keyed(spark.table("dim"), "k", 2)
+        val otherWidth = keyed(smallProbe, "id", 3)
+        spark.conf.set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+        val twoCopies = dim.stats.sizeInBytes.toLong * 2
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", twoCopies.toString)
+        spark.conf.set(threshold, (twoCopies - 1).toString)
+        val eq = EqualTo(probe.output.head, dim.output.head)
+        val aligned = Join(probe, dim, Inner, Some(eq), JoinHint.NONE)
+        def keepsRight(j: Join): Boolean = planned(j).exists {
+          case PlanLater(join: Join) => join.hint.rightHint == keep
+          case _ => false
+        }
+        assert(!keepsRight(aligned))
+        spark.conf.set(StreamingStageGroup.Enabled, "true")
+        assert(keepsRight(aligned))
+        assert(keepsRight(aligned.copy(condition = Some(EqualTo(eq.right, eq.left)))))
+        assert(!keepsRight(aligned.copy(condition = Some(EqualTo(eq.left, dim.output.last)))))
+        assert(!keepsRight(Join(otherWidth, dim, Inner,
+          Some(EqualTo(otherWidth.output.head, dim.output.head)), JoinHint.NONE)))
+        spark.conf.set(threshold, twoCopies.toString)
+        assert(!keepsRight(aligned))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A composite shuffle defers broadcast strings and restores duplicate matches once") {
+    val dir = Files.createTempDirectory(tmpRoot, "deferred-strings")
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "8k")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.shuffle.partitions", "2")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("dim", """SELECT * FROM VALUES (0L,'a','x'),(0L,'a','x'),
+          |(2L,'b',NULL),(NULL,'z','y') AS d(k,label,descr)""".stripMargin)
+        table("fact", """SELECT id, id % 7 AS part, nullif(id % 4, 3L) AS fk
+          |FROM range(8192)""".stripMargin)
+        table("peer", """SELECT id % 8192 AS pk, (id % 8192) % 7 AS p
+          |FROM range(16384)""".stripMargin)
+        def query() = spark.sql(
+          """SELECT id, label, descr FROM fact JOIN dim ON fk = k
+            |JOIN peer ON id = pk AND part = p""".stripMargin)
+        val expected = query().collect().toList.sortBy(_.getLong(0))
+        assert(expected.size == 12288 && expected.count(_.isNullAt(2)) == 4096)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for ((enabled, reuse) <- Seq((false, true), (true, false), (true, true))) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          spark.conf.set("spark.sql.exchange.reuse", reuse)
+          val df = query()
+          assert(df.collect().toList.sortBy(_.getLong(0)) == expected)
+          val plan = df.queryExecution.executedPlan
+          val shuffles = collect(plan) { case g: GpuShuffleExchangeExec => g }
+          assert(shuffles.nonEmpty, plan)
+          val deferred = enabled && reuse
+          assert(shuffles.exists(_.output.exists(_.dataType == StringType)) == !deferred, plan)
+          val joins = collect(plan) { case b: GpuBroadcastHashJoinExecBase => b }
+          assert(joins.size == (if (deferred) 2 else 1), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("A grouped bridge defers wide columns without losing duplicate matches") {
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-bridge")
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.shuffle.partitions", "2")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, rows: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").repartition(2).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("payload", "(1,'a',2,3,4),(1,'b',5,6,7),(2,NULL,8,9,0) AS d(k,a,b,c,d)")
+        table("links", "(1,7),(1,7),(2,8),(NULL,7),(2,9) AS t(fk,ref)")
+        table("items", "(7,3),(7,5),(8,NULL),(NULL,1) AS f(id,v)")
+        def query() = spark.sql(
+          """SELECT k,a,b,c,d,total FROM payload JOIN links ON k = fk
+            |JOIN (SELECT id, sum(v) total FROM items GROUP BY id) ON ref = id""".stripMargin)
+        val expected = query().collect().toList.sortBy(_.toString)
+        assert(expected.size == 5 && expected.count(_.isNullAt(5)) == 1)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        for (enabled <- Seq(false, true)) {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = query()
+          assert(df.collect().toList.sortBy(_.toString) == expected)
+          val plan = df.queryExecution.executedPlan
+          val widths = collect(plan) { case g: GpuShuffleExchangeExec => g.output.size }
+          assert(widths.nonEmpty && widths.contains(5), plan)
+          assert(widths.exists(_ > 5) == !enabled, plan)
+          assert(plan.toString.contains("GpuHashAggregate"), plan)
+          assert(!plan.toString.contains("GpuCpuBridgeExpression"), plan)
+        }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
@@ -1519,6 +2022,106 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val p = untouched.queryExecution.analyzed
           assert(RapidsPipelinedExchangeUtils.groupSharedIntersections(p) == p)
         }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Small final reductions avoid range sampling only within the stage group limit") {
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "false")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    withCustomSession(conf) { spark =>
+      // Each mapper emits 65536 distinct Long keys and Long counts (1 MiB).
+      // Materialize the partials so AQE sees their size before the range exchange.
+      def query(parts: Int) = spark.range(0, parts * 65536L, 1, parts)
+        .selectExpr("id % 65536 AS k").groupBy("k").count().orderBy("k")
+      val expected = Seq(40, 72).map(n => n -> query(n).collect().toList).toMap
+      spark.conf.set("spark.rapids.sql.enabled", "true")
+      for ((n, enabled, pipelined) <- Seq((40, true, true), (40, false, true),
+          (40, true, false), (72, true, true))) {
+        spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", pipelined)
+        spark.conf.set(StreamingStageGroup.Enabled, enabled)
+        val df = query(n)
+        assert(df.collect().toList == expected(n))
+        val plan = df.queryExecution.executedPlan
+        val widths = collect(plan) { case s: GpuShuffleExchangeExec =>
+          s.outputPartitioning.numPartitions
+        }
+        val single = enabled && pipelined && n == 40
+        assert(widths == Seq(if (single) 1 else 2, 2), plan)
+        assert(collect(plan) { case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a }
+          .size == 2, plan)
+      }
+    }
+  }
+
+  test("Conditional counters cross the join as bytes only for additive consumers") {
+    val dir = Files.createTempDirectory(tmpRoot, "conditional-counters")
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.cbo.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+      .set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, rows: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(rows).coalesce(1).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("events", """SELECT * FROM VALUES (1L,1),(1L,1),(1L,2),(2L,NULL),(3L,2),
+          |(4L,1),(5L,2),(6L,1),(NULL,1) AS t(k,v)""".stripMargin)
+        // Five grouped rows at 24 bytes cost exactly twelve indicator rows at 10 bytes.
+        table("repeated", "SELECT id % 5 AS k, id % 3 AS v FROM range(12)")
+        table("labels", """SELECT * FROM VALUES (1L,'x'),(1L,'x'),(2L,'y'),(3L,'x'),
+          |(NULL,'z'),(7L,'w') AS t(id,label)""".stripMargin)
+        def query(source: String, count: Boolean, weight: Int = 1): DataFrame = {
+          val extra = if (count) ", count(*)" else ""
+          spark.sql(s"""SELECT label, sum(first_count), sum(second_count)$extra
+            |FROM (SELECT k, sum(CASE WHEN v = 1 THEN $weight ELSE 0 END) AS first_count,
+            |  sum(CASE WHEN v = 2 THEN 1 ELSE 0 END) AS second_count
+            |  FROM $source GROUP BY k) e JOIN labels ON k = id GROUP BY label""".stripMargin)
+        }
+        def rows(df: DataFrame) = df.collect().toList.sortBy(_.getString(0))
+        val expected = rows(query("events", count = false))
+        assert(expected == List(Row("x", 4L, 3L), Row("y", 0L, 0L)))
+        val counted = rows(query("events", count = true))
+        assert(counted.head.getLong(3) == 3L)
+        val repeated = rows(query("repeated", count = false))
+        val weighted = rows(query("events", count = false, weight = 256))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        def check(source: String, answer: List[Row], narrow: Boolean = false,
+            enabled: Boolean = true, count: Boolean = false, weight: Int = 1): Unit = {
+          spark.conf.set(StreamingStageGroup.Enabled, enabled)
+          val df = query(source, count, weight)
+          assert(rows(df) == answer)
+          val plan = df.queryExecution.executedPlan
+          val shuffles = collect(plan) { case g: GpuShuffleExchangeExec => g }
+          assert(shuffles.nonEmpty && !plan.toString.contains("GpuCpuBridgeExpression"), plan)
+          val schema = Seq(LongType, ByteType, ByteType)
+          assert(shuffles.exists(_.output.map(_.dataType) == schema) == narrow, plan)
+        }
+        check("events", expected, enabled = false)
+        check("events", counted, count = true)
+        check("events", weighted, weight = 256)
+        check("repeated", repeated)
+        check("events", expected, narrow = true)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
@@ -2216,6 +2819,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expMulti = runMultiJoin().collect()
 
         spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        assert(spark.conf.getOption(StreamingStageGroup.Enabled).isEmpty)
+        val ungrouped = runMultiJoin()
+        assert(ungrouped.collect().sameElements(expMulti))
+        val plain = collectPipelinedExchanges(ungrouped.queryExecution.executedPlan)
+        assert(plain.nonEmpty && plain.forall(_.streamingStageGroup.isEmpty))
+
+        spark.conf.set(StreamingStageGroup.Enabled, "true")
         val multiDf = runMultiJoin()
         val actMulti = multiDf.collect()
         assert(actMulti.sameElements(expMulti))
@@ -2240,9 +2850,61 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           StreamingStageGroupPlanning.annotate(copy)
           copy
         }
+        val manager = SparkEnv.get.pipelinedShuffleManager
+        val pool = GpuDeviceManager.getMemorySize
+        assert(pool > 0)
+        // The session can disable groups between annotation and dependency allocation.
+        // Use the original multi-stage budget so it differs from the normal two-task share.
+        val disabled = leaf.copy()(leaf.outputPartitioning)
+        disabled.copyPipelinedStateFrom(leaf)
+        spark.conf.set(StreamingStageGroup.Enabled, "false")
+        try {
+          val dep = disabled.shuffleDependencyColumnar
+            .asInstanceOf[GpuPipelinedShuffleDependency[_, _, _]]
+          assert(dep.streamingStageGroup.isEmpty)
+          val lost = new PipelinedGroupLostException(dep.shuffleId, "ungrouped shuffle")
+          var attempts = 0
+          assert(intercept[PipelinedGroupLostException] {
+            StreamingStageGroupRecovery.run(disabled) { _ =>
+              attempts += 1
+              throw lost
+            }
+          } eq lost)
+          assert(attempts == 1, "An ungrouped shuffle must not be retried")
+          assert(manager.holdsShuffle(dep.shuffleId))
+          assert(!StreamingStageGroupRecovery.containsGroup(disabled))
+          val estimates = disabled.executeColumnar().mapPartitions { batches =>
+            batches.foreach(b => withResource(b)(_ => ()))
+            Iterator(GpuPipelinedShuffleSuite.stageDefault(streaming = false))
+          }.collect()
+          assert(estimates.nonEmpty && estimates.forall(_ == pool / 2))
+        } finally {
+          spark.conf.set(StreamingStageGroup.Enabled, "true")
+          disabled.initializedShuffleId.foreach(manager.unregisterShuffle)
+        }
+        // Exercise a fresh exchange with the original group's budget, not a consumed queue.
+        val probe = isolated()
+        probe.streamingStageGroup = leaf.streamingStageGroup
+        try {
+          val stages = probe.streamingStageGroup.get
+          assert(stages.stageCount >= 3)
+          val priorities = probe.shuffleDependencyColumnar.rdd.mapPartitions { batches =>
+            val priority = TaskPriority.getTaskPriority(TaskContext.get().taskAttemptId())
+            batches.foreach(pair => withResource(pair._2)(_ => ()))
+            Iterator(priority)
+          }.collect()
+          val ceiling = Long.MaxValue - (stages.upstreamDepth.toLong << 40)
+          assert(priorities.nonEmpty && priorities.forall(_ < ceiling))
+          val estimates = probe.executeColumnar().mapPartitions { batches =>
+            batches.foreach(b => withResource(b)(_ => ()))
+            Iterator(GpuPipelinedShuffleSuite.stageDefault(streaming = true))
+          }.collect()
+          assert(estimates.nonEmpty && estimates.forall(_ == pool / stages.stageCount))
+        } finally {
+          manager.unregisterShuffle(probe.shuffleId)
+        }
         val sibling = isolated()
         val failed = isolated()
-        val manager = SparkEnv.get.pipelinedShuffleManager
         val siblingId = sibling.shuffleId
         val failedId = failed.shuffleId
         try {
@@ -2251,8 +2913,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             val g = p.asInstanceOf[GpuShuffleExchangeExec]
             if (g.pipelined) {
               g.executeColumnar().mapPartitions[Int] { _ =>
-                val tc = TaskContext.get()
-                assert(tc.getLocalProperty(StreamingStageGroupPriority.StageCount) == "2")
+                assert(GpuPipelinedShuffleSuite.stageDefault(streaming = true) == pool / 2)
                 throw new PipelinedGroupLostException(failedId, "lost peer")
               }.collect()
               fail("Lost group returned a result")
@@ -2260,8 +2921,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(!manager.holdsShuffle(failedId) && manager.holdsShuffle(siblingId))
             assert(g.shuffleId != failedId)
             g.executeColumnar().mapPartitions { batches =>
-              val tc = TaskContext.get()
-              assert(tc.getLocalProperty(StreamingStageGroupPriority.StageCount) == null)
+              GpuSemaphore.acquireIfNecessary(TaskContext.get())
+              assert(GpuPipelinedShuffleSuite.stageDefault(streaming = false) == pool / 2)
               batches.map(b => withResource(b)(_.numRows()))
             }.collect()
           }

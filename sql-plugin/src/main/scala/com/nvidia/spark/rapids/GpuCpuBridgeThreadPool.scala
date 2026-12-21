@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.Comparator
 import java.util.concurrent.{Callable, FutureTask, PriorityBlockingQueue, RunnableFuture, ThreadFactory, ThreadPoolExecutor, TimeUnit}
 
-import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.jni.{RmmSpark, TaskPriority}
 
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
@@ -33,12 +33,10 @@ case class PrioritizedCpuBridgeTask[T](
     taskContext: TaskContext,
     submitTime: Long = System.nanoTime()) extends Callable[T] with CpuBridgeTaskPriority {
   
-  override def upstreamDepth: Int =
-    if (taskContext == null) 0 else StreamingStageGroupPriority.depth(taskContext)
-
+  // Higher priority = lower value (processed first)
   def priority: Long = {
     if (taskContext != null) {
-      StreamingStageGroupPriority.get(taskContext)
+      TaskPriority.getTaskPriority(taskContext.taskAttemptId())
     } else {
       Long.MaxValue // Default priority for tasks without context
     }
@@ -72,12 +70,8 @@ object CpuBridgeTaskComparator extends Comparator[Runnable] {
   override def compare(r1: Runnable, r2: Runnable): Int = {
     (r1, r2) match {
       case (t1: CpuBridgeTaskPriority, t2: CpuBridgeTaskPriority) =>
-        // This is a min-heap, unlike GPU admission. Retain its original within-tier order.
-        val tier = Integer.compare(t1.upstreamDepth, t2.upstreamDepth)
         val priorityComparison = java.lang.Long.compare(t1.priority, t2.priority)
-        if (tier != 0) {
-          tier
-        } else if (priorityComparison != 0) {
+        if (priorityComparison != 0) {
           priorityComparison
         } else {
           // If priorities are equal, FIFO order (earlier submitted first)
@@ -96,7 +90,6 @@ object CpuBridgeTaskComparator extends Comparator[Runnable] {
  */
 private[rapids] class ComparableFutureTask[T](prioritized: PrioritizedCpuBridgeTask[T])
     extends FutureTask[T](prioritized) with CpuBridgeTaskPriority {
-  override def upstreamDepth: Int = prioritized.upstreamDepth
   override def priority: Long = prioritized.priority
   override def submitTime: Long = prioritized.submitTime
 }

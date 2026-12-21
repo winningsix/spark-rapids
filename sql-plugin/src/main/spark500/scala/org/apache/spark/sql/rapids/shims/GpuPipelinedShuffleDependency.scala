@@ -24,7 +24,8 @@ import java.io.ObjectInputStream
 
 import scala.reflect.ClassTag
 
-import com.nvidia.spark.rapids.StreamingStageGroupPriority
+import com.nvidia.spark.rapids.StreamingStageGroupAdmission
+import com.nvidia.spark.rapids.jni.TaskPriority
 import com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager
 
 import org.apache.spark.{Aggregator, Partition, Partitioner, PipelinedShuffleDependency, SparkEnv, TaskContext}
@@ -33,14 +34,21 @@ import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.ShuffleWriteProcessor
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
+
+private[spark] object StreamingStageGroup {
+  val Enabled = "spark.cudf.sql.streamingStageGroup.enabled"
+
+  def enabled(conf: SQLConf): Boolean = conf.getConfString(Enabled, "false").toBoolean
+}
 
 private[spark] case class StreamingStageGroup(
     keys: Set[Int], upstreamDepth: Int, hostBytesPerExchange: Long, leafBatchBytes: Long) {
   val stageCount: Int = keys.size + 1
 
-  // Local scans already have UCX credit backpressure. Only remote reads need a
-  // startup reservation and the separate bounded async reader pool.
+  // Local scans already have UCX credit backpressure. Only remote reads need
+  // a startup reservation.
   def remoteScanBytes(split: Partition): Long = split match {
     case files: FilePartition if leafBatchBytes > 0 =>
       files.files.foldLeft(0L) { (bytes, file) =>
@@ -63,15 +71,12 @@ private[shims] final class StreamingStageGroupRDD[T: ClassTag](parent: RDD[T])
 
   override def compute(split: Partition, context: TaskContext): Iterator[T] = {
     group.foreach { case (g, shuffleId, partitions) =>
-      context.getLocalProperties.setProperty(StreamingStageGroupPriority.UpstreamDepth,
-        g.upstreamDepth.toString)
-      StreamingStageGroupPriority.registerProducer(context, g.upstreamDepth)
+      StreamingStageGroupAdmission.seed(context, g.keys)
+      TaskPriority.registerTaskTopologyDepth(context.taskAttemptId(), g.upstreamDepth)
       val scanBytes = g.remoteScanBytes(split)
       if (scanBytes > 0) {
-        context.getLocalProperties.setProperty(StreamingStageGroupPriority.ScanBudget,
-          (g.hostBytesPerExchange * g.keys.size).toString)
-        RapidsUcxOutputQueueManager.getOrCreate(shuffleId, partitions)
-          .admitStreamingStageGroupLeaf(context, scanBytes, g.hostBytesPerExchange)
+        val queue = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, partitions)
+        StreamingStageGroupAdmission.admitLeaf(queue, context, scanBytes, g.hostBytesPerExchange)
       }
     }
     super.compute(split, context)
@@ -102,9 +107,13 @@ class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
   private[spark] var streamingStageGroup: Option[StreamingStageGroup] = None
 
   private[spark] def setStreamingStageGroup(group: StreamingStageGroup): Unit = {
-    streamingStageGroup = Some(group)
-    super.rdd.asInstanceOf[StreamingStageGroupRDD[_]].group =
-      Some((group, shuffleId, partitioner.numPartitions))
+    // An exchange may have been annotated before the session disabled groups.
+    super.rdd match {
+      case input: StreamingStageGroupRDD[_] =>
+        streamingStageGroup = Some(group)
+        input.group = Some((group, shuffleId, partitioner.numPartitions))
+      case _ =>
+    }
   }
 
   // Both reader and writer task binaries carry the dependency. Do not use the job's
@@ -113,8 +122,7 @@ class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     in.defaultReadObject()
     streamingStageGroup.foreach { g =>
       Option(TaskContext.get()).foreach { tc =>
-        tc.getLocalProperties.setProperty(StreamingStageGroupPriority.StageCount,
-          g.stageCount.toString)
+        StreamingStageGroupAdmission.seed(tc, g.keys)
       }
     }
   }
