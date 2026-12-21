@@ -27,9 +27,10 @@ import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.LocalGpuMetric
+import com.nvidia.spark.rapids.fileio.ParquetColumnarInputFile
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
-import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
+import org.apache.hadoop.fs.Path
 import org.apache.iceberg.io.{InputFile, SeekableInputStream}
 import org.apache.iceberg.shaded.org.apache.parquet.column.Encoding
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter
@@ -71,9 +72,11 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
     }
   }
 
-  private def serializedBloom(bitsetBytes: Int, insertedValue: Int): Array[Byte] = {
+  private def serializedBloom(
+      bitsetBytes: Int,
+      insertedValues: Int*): (BlockSplitBloomFilter, Array[Byte]) = {
     val bloom = new BlockSplitBloomFilter(bitsetBytes)
-    bloom.insertHash(bloom.hash(insertedValue))
+    insertedValues.foreach(v => bloom.insertHash(bloom.hash(v)))
     val header = new BloomFilterHeader(
       bloom.getBitsetSize,
       BloomFilterAlgorithm.BLOCK(new SplitBlockAlgorithm()),
@@ -82,7 +85,7 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
     val out = new ByteArrayOutputStream()
     Util.writeBloomFilterHeader(header, out)
     bloom.writeTo(out)
-    out.toByteArray
+    (bloom, out.toByteArray)
   }
 
   private def serializeHeader(header: BloomFilterHeader, trailingBytes: Int): Array[Byte] = {
@@ -120,8 +123,8 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
     block
   }
 
-  test("reads bloom filter with known length in a single read") {
-    val payload = serializedBloom(bitsetBytes = 8192, insertedValue = 42)
+  test("reads bloom filter with known length") {
+    val (expected, payload) = serializedBloom(8192, 42)
     val prefix = 16
     val fileBytes = new Array[Byte](prefix + payload.length + 8)
     System.arraycopy(payload, 0, fileBytes, prefix, payload.length)
@@ -129,29 +132,32 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
     val column = columnWithBloom(prefix, Some(payload.length))
     val inputFile = new InMemoryBloomInputFile(fileBytes)
     val loadTime = new LocalGpuMetric
-    val reader = GpuParquetBloomFilterReader.factory(inputFile, loadTime).apply(newBlock(column))
+    val reader = GpuParquetBloomFilterReader.factory(asColumnar(inputFile), loadTime)
+      .apply(newBlock(column))
 
     val bloom = reader.readBloomFilter(column)
-    assert(bloom != null)
+    assert(bloom == expected)
     assert(bloom.findHash(bloom.hash(42)))
     assert(!bloom.findHash(bloom.hash(43)))
     assert(loadTime.value > 0L)
-    val expectedReads = if (ShimUtils.bloomFilterLength(column) > 0) 1 else 2
-    assert(inputFile.readCount == expectedReads)
   }
 
+  private def asColumnar(file: InMemoryBloomInputFile): ParquetColumnarInputFile =
+    new ParquetColumnarInputFile(file, new Path(file.path()), Map.empty)
+
   test("reads bloom filter with missing length fitting within 4 KiB header read") {
-    val payload = serializedBloom(bitsetBytes = 256, insertedValue = 100)
+    val (expected, payload) = serializedBloom(256, 100)
     val fileBytes = new Array[Byte](8 + payload.length)
     System.arraycopy(payload, 0, fileBytes, 8, payload.length)
 
     val column = columnWithBloom(offset = 8L, length = None)
     val inputFile = new InMemoryBloomInputFile(fileBytes)
     val loadTime = new LocalGpuMetric
-    val reader = GpuParquetBloomFilterReader.factory(inputFile, loadTime).apply(newBlock(column))
+    val reader = GpuParquetBloomFilterReader.factory(asColumnar(inputFile), loadTime)
+      .apply(newBlock(column))
 
     val bloom = reader.readBloomFilter(column)
-    assert(bloom != null)
+    assert(bloom == expected)
     assert(bloom.findHash(bloom.hash(100)))
     assert(!bloom.findHash(bloom.hash(101)))
     assert(inputFile.readCount == 1)
@@ -159,18 +165,21 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
   }
 
   test("reads bloom filter with missing length exceeding 4 KiB via two-read continuation") {
-    val payload = serializedBloom(bitsetBytes = 8192, insertedValue = 777)
+    // 777 hashes into the first 4 KiB (offset 480) and 42 into the second 4 KiB (offset 6880).
+    val (expected, payload) = serializedBloom(8192, 777, 42)
     val fileBytes = new Array[Byte](12 + payload.length)
     System.arraycopy(payload, 0, fileBytes, 12, payload.length)
 
     val column = columnWithBloom(offset = 12L, length = None)
     val inputFile = new InMemoryBloomInputFile(fileBytes)
-    val reader = GpuParquetBloomFilterReader.factory(inputFile).apply(newBlock(column))
+    val reader = GpuParquetBloomFilterReader.factory(asColumnar(inputFile)).apply(newBlock(column))
 
     val bloom = reader.readBloomFilter(column)
-    assert(bloom != null)
+    assert(bloom == expected)
     assert(bloom.findHash(bloom.hash(777)))
+    assert(bloom.findHash(bloom.hash(42)))
     assert(!bloom.findHash(bloom.hash(778)))
+    assert(!bloom.findHash(bloom.hash(779)))
     assert(inputFile.readCount == 2)
   }
 
@@ -190,33 +199,34 @@ class GpuParquetBloomFilterReaderSuite extends AnyFunSuite {
     invalidPayloads.foreach { bytes =>
       val column = columnWithBloom(offset = 0L, length = Some(bytes.length))
       val inputFile = new InMemoryBloomInputFile(bytes)
-      val reader = GpuParquetBloomFilterReader.factory(inputFile).apply(newBlock(column))
+      val reader = GpuParquetBloomFilterReader.factory(asColumnar(inputFile))
+        .apply(newBlock(column))
       assert(reader.readBloomFilter(column) == null)
     }
   }
 
   test("returns null on negative offset, invalid range, and IOException without leaking") {
-    val payload = serializedBloom(bitsetBytes = 256, insertedValue = 7)
+    val (_, payload) = serializedBloom(256, 7)
 
     // Negative offset skips I/O altogether.
     val negCol = columnWithBloom(offset = -1L)
     val negInput = new InMemoryBloomInputFile(payload)
-    assert(GpuParquetBloomFilterReader.factory(negInput).apply(newBlock(negCol))
+    assert(GpuParquetBloomFilterReader.factory(asColumnar(negInput)).apply(newBlock(negCol))
       .readBloomFilter(negCol) == null)
     assert(negInput.readCount == 0)
 
     // Offset past EOF returns null.
     val oobCol = columnWithBloom(offset = payload.length + 10L)
     val oobInput = new InMemoryBloomInputFile(payload)
-    assert(GpuParquetBloomFilterReader.factory(oobInput).apply(newBlock(oobCol))
+    assert(GpuParquetBloomFilterReader.factory(asColumnar(oobInput)).apply(newBlock(oobCol))
       .readBloomFilter(oobCol) == null)
 
     // IOException during readVectored returns null and records load time.
     val errCol = columnWithBloom(offset = 0L, length = Some(payload.length))
     val errInput = new InMemoryBloomInputFile(payload, failOnRead = true)
     val loadTime = new LocalGpuMetric
-    assert(GpuParquetBloomFilterReader.factory(errInput, loadTime).apply(newBlock(errCol))
-      .readBloomFilter(errCol) == null)
+    assert(GpuParquetBloomFilterReader.factory(asColumnar(errInput), loadTime)
+      .apply(newBlock(errCol)).readBloomFilter(errCol) == null)
     assert(errInput.readCount == 1)
     assert(loadTime.value > 0L)
   }

@@ -21,9 +21,7 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.fs.RawLocalFileSystem;
 
 import java.io.IOException;
 import java.util.List;
@@ -38,22 +36,35 @@ import java.util.OptionalLong;
  */
 public class HadoopInputFile implements RapidsInputFile {
     private static final String PARQUET_READ_ALLOCATION_SIZE = "parquet.read.allocation.size";
-    private static final String HIVE_LOCAL_FS = "org.apache.hadoop.hive.ql.io.ProxyLocalFileSystem";
 
     private final Path filePath;
     private final FileSystem fs;
     private final int copyBufferSize;
+    private final long length;
 
     public static HadoopInputFile create(Path filePath, Configuration conf) throws IOException {
+        return createInternal(filePath, conf, -1L);
+    }
+
+    public static HadoopInputFile create(Path filePath, Configuration conf, long length)
+            throws IOException {
+        if (length < 0) {
+            throw new IllegalArgumentException("File length must be non-negative: " + length);
+        }
+        return createInternal(filePath, conf, length);
+    }
+
+    private static HadoopInputFile createInternal(Path filePath, Configuration conf, long length)
+            throws IOException {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(conf, "Hadoop conf can't be null");
         FileSystem fs = filePath.getFileSystem(conf);
         int copyBufferSize = conf.getInt(PARQUET_READ_ALLOCATION_SIZE,
                 RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE);
-        return new HadoopInputFile(filePath, fs, copyBufferSize);
+        return new HadoopInputFile(filePath, fs, copyBufferSize, length);
     }
 
-    private HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize) {
+    private HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize, long length) {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(fs, "FileSystem can't be null");
         if (copyBufferSize <= 0) {
@@ -62,6 +73,7 @@ public class HadoopInputFile implements RapidsInputFile {
         this.filePath = filePath;
         this.fs = fs;
         this.copyBufferSize = copyBufferSize;
+        this.length = length;
     }
 
     @Override
@@ -69,21 +81,9 @@ public class HadoopInputFile implements RapidsInputFile {
         return filePath.toString();
     }
 
-    /** Custom file: implementations may transform the data or redirect the path. */
-    public boolean usesStandardLocalFileSystem() {
-        if (fs.getClass() == RawLocalFileSystem.class) {
-            return true;
-        }
-        // Hive's optional local provider changes rename, not reads.
-        return fs instanceof LocalFileSystem &&
-                (fs.getClass() == LocalFileSystem.class ||
-                        fs.getClass().getName().equals(HIVE_LOCAL_FS)) &&
-                ((LocalFileSystem) fs).getRawFileSystem().getClass() == RawLocalFileSystem.class;
-    }
-
     @Override
     public long getLength() throws IOException {
-        return fs.getFileStatus(this.filePath).getLen();
+        return length >= 0 ? length : fs.getFileStatus(this.filePath).getLen();
     }
 
     @Override

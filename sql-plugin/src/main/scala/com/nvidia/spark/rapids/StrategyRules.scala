@@ -64,10 +64,11 @@ class StrategyRules extends SparkStrategy {
   }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
-    val rapidsConf = new RapidsConf(plan.conf)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU) {
+    if (RapidsConf.SQL_ENABLED.get(plan.conf) &&
+        RapidsConf.isSqlExecuteOnGPU(plan.conf)) {
       // Using view since the strategies are first fit.
       strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse {
+        val rapidsConf = new RapidsConf(plan.conf)
         PipelinedShuffleShims.compressSumJoin(plan, rapidsConf) match {
           case Some(weighted) => Seq(planLater(weighted))
           case None =>
