@@ -3612,7 +3612,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Disjunctive membership uses one semi join only for a common probe key") {
+  test("Disjunctive membership uses one semi join for EXISTS or IN on a common key") {
     val dir = Files.createTempDirectory(tmpRoot, "membership-union")
     try {
       withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
@@ -3620,24 +3620,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.conf.set("spark.cudf.sql.enabled", "false")
           val path = dir.resolve("input").toString
           spark.sql("SELECT * FROM VALUES (1,1), (1,1), (1,2), (2,1), (3,2), (4,NULL), " +
-            "(NULL,1), (NULL,2) t(k,v)").write.parquet(path)
+            "(5,3), (NULL,1), (NULL,2) t(k,v)").write.parquet(path)
           spark.read.parquet(path).createOrReplaceTempView("items")
           Seq("p.k", "p.v").foreach { key =>
-            val sql = s"""SELECT p.k, p.v FROM items p WHERE
-              |EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)
-              |OR EXISTS (SELECT 1 FROM items b WHERE $key = b.k AND b.v = 2)
-              |""".stripMargin
-            spark.conf.set("spark.cudf.sql.enabled", "false")
-            val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
-            spark.conf.set("spark.cudf.sql.enabled", "true")
-            val result = spark.sql(sql)
-            val plan = result.queryExecution.optimizedPlan
-            val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
-            assert(semi.size == (if (key == "p.k") 1 else 0), plan)
-            assert(result.collect().toList.sortBy(_.toString) == expected)
-            assert(collect(result.queryExecution.executedPlan) {
-              case s: GpuFileSourceScanExec => s
-            }.nonEmpty)
+            val exists = s"""EXISTS (SELECT 1 FROM items a WHERE a.k = p.k AND a.v = 1)
+              |OR EXISTS (SELECT 1 FROM items b WHERE $key = b.k AND b.v = 2)""".stripMargin
+            val lists = s"""p.k IN (SELECT k FROM items WHERE v = 1)
+              |OR p.k IN (SELECT k FROM items WHERE v = 2)
+              |OR $key IN (SELECT k FROM items WHERE v = 3)""".stripMargin
+            Seq(exists, lists).foreach { predicate =>
+              val sql = s"SELECT p.k, p.v FROM items p WHERE $predicate"
+              spark.conf.set("spark.cudf.sql.enabled", "false")
+              val expected = spark.sql(sql).collect().toList.sortBy(_.toString)
+              spark.conf.set("spark.cudf.sql.enabled", "true")
+              val result = spark.sql(sql)
+              val plan = result.queryExecution.optimizedPlan
+              val semi = plan.collect { case j: Join if j.joinType == LeftSemi => j }
+              assert(semi.size == (if (key == "p.k") 1 else 0), plan)
+              assert(result.collect().toList.sortBy(_.toString) == expected)
+              assert(collect(result.queryExecution.executedPlan) {
+                case s: GpuFileSourceScanExec => s
+              }.nonEmpty)
+            }
           }
       }
     } finally {

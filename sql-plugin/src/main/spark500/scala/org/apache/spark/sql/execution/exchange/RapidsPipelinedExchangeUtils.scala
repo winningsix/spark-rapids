@@ -1194,13 +1194,13 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // Two existence tests on the same probe key need just one semi join.
-  // Duplicates, including matches in both branches, cannot multiply probe rows.
+  // Positive membership tests on the same probe key need just one semi join.
+  // Duplicates, including matches in multiple branches, cannot multiply probe rows.
   private def combineExistenceTests(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{Exists, Or}
+    import org.apache.spark.sql.catalyst.expressions.{Exists, NamedExpression, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 
-    object Membership {
+    object Membership extends PredicateHelper {
       def keys(e: Exists, input: AttributeSet): Option[(Attribute, Attribute)] = {
         def pair(a: Attribute, b: Attribute): Option[(Attribute, Attribute)] =
           Option.when(input.contains(a) && e.plan.outputSet.contains(b) &&
@@ -1211,6 +1211,26 @@ object RapidsPipelinedExchangeUtils {
               e.plan.deterministic && e.plan.outputSet.intersect(input).isEmpty =>
             pair(a, b).orElse(pair(b, a))
           case _ => None
+        }
+      }
+
+      // For a positive IN filter only matches survive. A NULL in any branch
+      // cannot produce a match on its own. Keep NOT and nested predicates intact.
+      def combineLists(or: Or, input: AttributeSet): Expression = {
+        val terms = splitDisjunctivePredicates(or)
+        val lists = terms.collect {
+          case InSubquery(Seq(key: Attribute), q) if input.contains(key) &&
+              isIntegralOrDateType(key.dataType) && q.outerAttrs.isEmpty &&
+              q.joinCond.isEmpty && q.hint.isEmpty && q.plan.deterministic &&
+              q.plan.output.size == 1 && q.plan.output.head.dataType == key.dataType &&
+              q.plan.outputSet.intersect(input).isEmpty => (key, q)
+        }
+        if (lists.size == terms.size && lists.forall(_._1.semanticEquals(lists.head._1))) {
+          val (key, first) = lists.head
+          val union = Union(lists.map(_._2.plan))
+          InSubquery(Seq(key), first.copy(plan = union, exprId = NamedExpression.newExprId))
+        } else {
+          or
         }
       }
 
@@ -1225,6 +1245,7 @@ object RapidsPipelinedExchangeUtils {
             l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
           }
           merged.getOrElse(cond)
+        case or: Or => combineLists(or, input)
         case And(l, r) => And(combine(l, input), combine(r, input))
         case _ => cond
       }
