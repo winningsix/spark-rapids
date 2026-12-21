@@ -2534,8 +2534,14 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Count, Max, Min, StddevSamp}
 
     object Predicates extends PredicateHelper {
-      def contains(condition: Expression, domain: In): Boolean =
+      def contains(condition: Expression, domain: Expression): Boolean =
         splitConjunctivePredicates(condition).exists(_.semanticEquals(domain))
+
+      def extremumBounds(cond: Expression, outputs: AttributeSet): Seq[Expression] =
+        splitConjunctivePredicates(cond).filterNot {
+          case IsNotNull(a: Attribute) => outputs.contains(a)
+          case _ => false
+        }
 
       private def commonDomain(branches: Seq[Seq[Expression]], key: Attribute): Option[In] = {
         val values = branches.map { branch =>
@@ -2649,36 +2655,49 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    // MAX(x) >= c holds exactly when some x >= c. Filtering first leaves
-    // the maximum unchanged in every surviving group, including ties. The
-    // converse direction works for MIN. This cannot preserve other metrics
-    // or a global aggregate, which emits a row even on empty input.
-    def pushExtremum(cond: Expression, agg: Aggregate): Option[Aggregate] = {
+    // Each required MAX lower bound or MIN upper bound must have a witness
+    // in every surviving group. Keep the union of those rows so that different
+    // rows can supply different extrema. Recheck HAVING for groups that only
+    // satisfy some bounds. Other metrics could depend on discarded rows.
+    def pushExtrema(cond: Expression, agg: Aggregate): Option[LogicalPlan] = {
       import org.apache.spark.sql.catalyst.expressions.BinaryComparison
       import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 
-      val bound = cond match {
-        case And(IsNotNull(a: Attribute), c: BinaryComparison) if a.semanticEquals(c.left) => c
-        case And(c: BinaryComparison, IsNotNull(a: Attribute)) if a.semanticEquals(c.left) => c
-        case other => other
-      }
       val metrics = agg.aggregateExpressions.filterNot {
         case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
         case _ => false
       }
-      (metrics, bound) match {
-        case (Seq(out @ Alias(AggregateExpression(fn, Complete, false, None, _), _)),
-            c: BinaryComparison) if c.left.semanticEquals(out.toAttribute) &&
-              c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) =>
-          val input = (fn, c) match {
-            case (Max(x: Attribute), _: GreaterThan | _: GreaterThanOrEqual) => Some(x)
-            case (Min(x: Attribute), _: LessThan | _: LessThanOrEqual) => Some(x)
-            case _ => None
-          }
-          input.map { x =>
-            agg.copy(child = Filter(c.withNewChildren(Seq(x, c.right)), agg.child))
+      val bounds = Predicates.extremumBounds(cond, AttributeSet(metrics.map(_.toAttribute)))
+      def inputBound(e: Expression): Option[Expression] = e match {
+        case out @ Alias(AggregateExpression(fn, Complete, false, None, _), _)
+            if isIntegralOrDateType(out.dataType) =>
+          bounds.collectFirst {
+            case c: BinaryComparison if c.left.semanticEquals(out.toAttribute) &&
+                c.right.isInstanceOf[Literal] => c
+          }.flatMap { c =>
+            (fn, c) match {
+              case (Max(x: Attribute), _: GreaterThan | _: GreaterThanOrEqual) =>
+                Some(c.withNewChildren(Seq(x, c.right)))
+              case (Min(x: Attribute), _: LessThan | _: LessThanOrEqual) =>
+                Some(c.withNewChildren(Seq(x, c.right)))
+              case _ => None
+            }
           }
         case _ => None
+      }
+      val inputs = metrics.flatMap(inputBound)
+      if (inputs.nonEmpty && inputs.size == metrics.size && inputs.size == bounds.size) {
+        val keep = inputs.reduceLeft(Or)
+        val alreadyFiltered = agg.child match {
+          case Filter(existing, _) => Predicates.contains(existing, keep)
+          case _ => false
+        }
+        Option.unless(alreadyFiltered) {
+          val pruned = agg.copy(child = Filter(keep, agg.child))
+          if (inputs.size == 1) pruned else Filter(cond, pruned)
+        }
+      } else {
+        None
       }
     }
 
@@ -2724,7 +2743,7 @@ object RapidsPipelinedExchangeUtils {
           agg.groupingExpressions.forall(e => e.isInstanceOf[Attribute] &&
             isIntegralOrDateType(e.dataType)) &&
           cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) =>
-        pushExtremum(cond, agg).getOrElse {
+        pushExtrema(cond, agg).getOrElse {
           if (rejectsEmpty(cond, agg)) f.copy(child = restrictContributors(agg)) else f
         }
     }

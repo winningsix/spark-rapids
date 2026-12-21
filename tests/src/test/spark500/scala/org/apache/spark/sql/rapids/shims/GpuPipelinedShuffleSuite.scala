@@ -2140,7 +2140,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Grouped conditional extrema push only bounds that preserve the winning row") {
-    import org.apache.spark.sql.catalyst.expressions.LessThan
+    import org.apache.spark.sql.catalyst.expressions.{LessThan, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 
     val dir = Files.createTempDirectory(tmpRoot, "extrema")
@@ -2158,14 +2158,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val low = Alias(Min(v).toAggregateExpression(), "low")()
         val upper = Aggregate(Seq(k), Seq(k, high), input)
         val lower = Aggregate(Seq(k), Seq(k, low), input)
+        val both = Aggregate(Seq(k), Seq(k, high, low), input)
         val ge = GreaterThanOrEqual(high.toAttribute, Literal(3))
         val lt = LessThan(low.toAttribute, Literal(2))
+        // The two winning values occur on separate rows. The null key group
+        // passes only the upper-tail test and must still fail HAVING.
+        val bounds = And(And(IsNotNull(low.toAttribute), lt), ge)
+        val keep = Or(GreaterThanOrEqual(v, Literal(3)), LessThan(v, Literal(2)))
         def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
 
         Seq(Filter(And(IsNotNull(high.toAttribute), ge), upper) ->
           upper.copy(child = Filter(GreaterThanOrEqual(v, Literal(3)), input)),
+          Filter(bounds, both) -> Filter(bounds, both.copy(child = Filter(keep, input))),
           Filter(lt, lower) -> lower.copy(child = Filter(LessThan(v, Literal(2)), input)),
           Filter(GreaterThan(high.toAttribute, Literal(4)), upper) ->
             upper.copy(child = Filter(GreaterThan(v, Literal(4)), input))
@@ -2184,7 +2190,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         Seq(Filter(LessThanOrEqual(high.toAttribute, Literal(3)), upper),
           Filter(GreaterThan(low.toAttribute, Literal(1)), lower),
           Filter(And(IsNotNull(k), ge), upper),
-          Filter(ge, upper.copy(aggregateExpressions = Seq(k, high, low))),
+          Filter(ge, both),
+          Filter(Or(ge, lt), both),
+          Filter(And(ge, GreaterThan(low.toAttribute, Literal(1))), both),
           Filter(ge, Aggregate(Nil, Seq(high), input))).foreach { p =>
           assert(rewrite(p) == p)
         }
