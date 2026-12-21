@@ -2139,7 +2139,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(rewrite(agg) == agg)
   }
 
-  test("Grouped distinct count tests use extrema only for hidden single-column counts") {
+  test("Grouped distinct count tests use extrema for single-column comparisons") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min}
 
     val dir = Files.createTempDirectory(tmpRoot, "distinct")
@@ -2196,6 +2196,31 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(gpu.collect().toList == expected)
         val plan = gpu.queryExecution.executedPlan
         assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
+
+        // A projected comparison must return false for the all-null group.
+        Seq(EqualTo(distinct, Literal(1L)), GreaterThan(distinct, Literal(1L)),
+            GreaterThanOrEqual(distinct, Literal(2L))).foreach { test =>
+          val flag = Alias(test, "flag")()
+          val flags = agg.copy(aggregateExpressions = Seq(k, flag, rows))
+          val rewritten = rewrite(flags)
+          assert(rewritten.output == flags.output && !rewritten.output(1).nullable)
+          assert(rewrite(rewritten) == rewritten)
+          assert(rewritten.expressions.exists(_.exists(_.isInstanceOf[Min])))
+          assert(rewritten.expressions.exists(_.exists(_.isInstanceOf[Max])))
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val cpu = frame(flags).collect().toList.sortBy(_.toString)
+          assert(cpu.contains(Row(2, false, 1L)))
+          spark.conf.set("spark.cudf.sql.enabled", "true")
+          val result = frame(rewritten)
+          assert(result.collect().toList.sortBy(_.toString) == cpu)
+          val executed = result.queryExecution.executedPlan
+          assert(collect(executed) { case s: GpuFileSourceScanExec => s }.nonEmpty, executed)
+          val exact = flags.copy(aggregateExpressions = Seq(k, flag, n))
+          assert(rewrite(exact) == exact)
+        }
+        val larger = Alias(GreaterThan(distinct, Literal(2L)), "larger")()
+        val unsupported = agg.copy(aggregateExpressions = Seq(k, larger))
+        assert(rewrite(unsupported) == unsupported)
 
         val second = Alias(Count(Seq(k)).toAggregateExpression(isDistinct = true), "m")()
         val multiple = agg.copy(aggregateExpressions = Seq(k, n, second))

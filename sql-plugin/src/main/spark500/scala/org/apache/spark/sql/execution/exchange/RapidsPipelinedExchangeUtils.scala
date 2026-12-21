@@ -2530,8 +2530,8 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def pruneAggregateKeys(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, If, In, Or, PredicateHelper}
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Count, Max, Min, StddevSamp}
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Coalesce, If, In, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Complete, Count, Max, Min, StddevSamp}
 
     object Predicates extends PredicateHelper {
       def contains(condition: Expression, domain: Expression): Boolean =
@@ -2733,43 +2733,66 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    // A hidden COUNT(DISTINCT x) used only to test whether a group has one or
-    // several values needs just two partial extrema, not a shuffle by (key, x).
-    // Both extrema ignore nulls. For an all-null group both comparisons return
-    // unknown, which HAVING rejects just as it rejects a distinct count of zero.
-    def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
-      import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
-
-      // Ordinary counts and extrema can share the same partial aggregate.
-      // Keep their original aliases so projections still bind to the same outputs.
-      val candidates = agg.aggregateExpressions.filterNot {
+    // Testing for one or several distinct values only needs partial extrema,
+    // avoiding the shuffle by (key, value). Keep ordinary counts and extrema
+    // with their original aliases in the same partial aggregate.
+    def distinctCandidate(agg: Aggregate): Option[Alias] = {
+      agg.aggregateExpressions.filterNot {
         case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
         case Alias(AggregateExpression(f @ (_: Count | _: Min | _: Max),
             Complete, false, None, _), _) => f.children.forall(simple)
         case _ => false
+      } match {
+        case Seq(out: Alias) => Some(out)
+        case _ => None
       }
-      candidates match {
-        case Seq(out @ Alias(AggregateExpression(Count(Seq(x: Attribute)),
-            Complete, true, None, _), _)) if isIntegralOrDateType(x.dataType) &&
-            !p.references.contains(out.toAttribute) =>
+    }
+
+    object DistinctColumn {
+      def unapply(e: Expression): Option[Attribute] = e match {
+        case AggregateExpression(Count(Seq(x: Attribute)),
+            Complete, true, None, _)
+            if isIntegralOrDateType(x.dataType) => Some(x)
+        case _ => None
+      }
+    }
+
+    object CardinalityTest {
+      def unapply(e: Expression): Option[(Expression, (Expression, Expression) => Expression)] =
+        e match {
+          case EqualTo(n, Literal(1L, _)) => Some((n, EqualTo.apply))
+          case GreaterThan(n, Literal(1L, _)) => Some((n, GreaterThan.apply))
+          case GreaterThanOrEqual(n, Literal(2L, _)) => Some((n, GreaterThan.apply))
+          case _ => None
+        }
+    }
+
+    def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
+      (cond, distinctCandidate(agg)) match {
+        case (CardinalityTest(a: Attribute, compare), Some(out @ Alias(DistinctColumn(x), _)))
+            if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
           val lo = Alias(Min(x).toAggregateExpression(), "lo")()
           val hi = Alias(Max(x).toAggregateExpression(), "hi")()
-          val test = cond match {
-            case EqualTo(a: Attribute, Literal(1L, _)) if a.exprId == out.exprId =>
-              Some(EqualTo(lo.toAttribute, hi.toAttribute))
-            case GreaterThan(a: Attribute, Literal(1L, _)) if a.exprId == out.exprId =>
-              Some(GreaterThan(hi.toAttribute, lo.toAttribute))
-            case GreaterThanOrEqual(a: Attribute, Literal(2L, _)) if a.exprId == out.exprId =>
-              Some(GreaterThan(hi.toAttribute, lo.toAttribute))
-            case _ => None
-          }
-          test.map { predicate =>
-            val retained = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
-            val summary = agg.copy(aggregateExpressions = retained ++ Seq(lo, hi))
-            p.copy(child = Filter(predicate, summary))
-          }.getOrElse(p)
+          val retained = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
+          val summary = agg.copy(aggregateExpressions = retained ++ Seq(lo, hi))
+          p.copy(child = Filter(compare(hi.toAttribute, lo.toAttribute), summary))
         case _ => p
       }
+    }
+
+    def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidate(agg) match {
+      case Some(out @ Alias(CardinalityTest(DistinctColumn(x), compare), _)) =>
+        // All-null groups have zero distinct values. HAVING discards unknown,
+        // but a projected count comparison must return a non-null false.
+        val test = compare(Max(x).toAggregateExpression(), Min(x).toAggregateExpression())
+        val flag = Coalesce(Seq(test, Literal(false)))
+        agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+          case a: Alias if a eq out =>
+            a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
+              a.nonInheritableMetadataKeys)
+          case other => other
+        })
+      case _ => agg
     }
 
     plan.transformUp {
@@ -2778,6 +2801,7 @@ object RapidsPipelinedExchangeUtils {
         testDistinctValues(p, cond, agg)
 
       case agg: Aggregate if agg.groupingExpressions.isEmpty => restrictContributors(agg)
+      case agg: Aggregate => projectDistinctTest(agg)
 
       // A shared aggregate can have a different HAVING test for each requested key.
       // Keep those tests above the aggregate, but discard groups that cannot pass any
