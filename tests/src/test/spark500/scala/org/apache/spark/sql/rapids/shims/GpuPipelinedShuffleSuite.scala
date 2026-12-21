@@ -2690,7 +2690,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
-    import org.apache.spark.sql.catalyst.plans.{FullOuter, RightOuter}
+    import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
 
     val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
     try {
@@ -2720,12 +2720,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(swapped) == swapped.copy(left = semi))
         val outer = facts.copy(joinType = LeftOuter)
         val right = swapped.copy(joinType = RightOuter)
+        val exists = facts.copy(joinType = LeftSemi)
+        val missing = facts.copy(joinType = LeftAnti)
+        Seq(exists, missing).foreach { p =>
+          assert(prune(p) == p.copy(right = semi))
+          assert(prune(prune(p)) == prune(p))
+        }
         assert(prune(outer) == outer.copy(right = semi))
         assert(prune(right) == right.copy(left = semi))
         assert(prune(prune(outer)) == prune(outer))
         // Reversing preservation would filter away unmatched fact rows.
         Seq(facts.copy(joinType = RightOuter), swapped.copy(joinType = LeftOuter),
-          facts.copy(joinType = FullOuter)).foreach(p => assert(prune(p) == p))
+          swapped.copy(joinType = LeftAnti), facts.copy(joinType = FullOuter))
+          .foreach(p => assert(prune(p) == p))
         val nullable = facts.copy(condition = Some(And(EqualTo(j, l), EqualNullSafe(i, k))))
         assert(prune(nullable) == nullable)
         val limited = facts.copy(left = probe.copy(left = LocalLimit(Literal(1), keys)))
@@ -2759,6 +2766,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedOuter == Map(Row(1, 2, 1, 2) -> 4, Row(1, 3, null, null) -> 2,
           Row(1, null, null, null) -> 2))
         val expectedRight = counts(right)
+        val expectedExists = counts(exists)
+        val expectedMissing = counts(missing)
+        assert(expectedExists == Map(Row(1, 2) -> 2))
+        assert(expectedMissing == Map(Row(1, 3) -> 2, Row(1, null) -> 2))
         val expectedMembers = frame(memberFacts).collect().toList
         assert(expectedMembers == List.fill(2)(Row(1, 2, 1, 2)))
         val expectedWide = frame(wide).collect().toList.sortBy(_.getInt(2))
@@ -2766,6 +2777,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counts(prune(outer)) == expectedOuter)
         assert(counts(prune(right)) == expectedRight)
+        assert(counts(prune(exists)) == expectedExists)
+        assert(counts(prune(missing)) == expectedMissing)
         assert(frame(filtered).collect().toList == expectedMembers)
         assert(frame(pruned).collect().toList.sortBy(_.getInt(2)) == expectedWide)
         val df = frame(result)

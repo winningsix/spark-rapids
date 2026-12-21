@@ -1565,7 +1565,7 @@ object RapidsPipelinedExchangeUtils {
   // original join in either case to preserve its handling of duplicate keys.
   private[sql] def filterCompositeInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.Contains
-    import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
     val broadcastLimit = SQLConf.get.autoBroadcastJoinThreshold
 
@@ -1635,14 +1635,15 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
-      case j @ Join(l, r, Inner | LeftOuter | RightOuter,
+      case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
           Some(pair @ And(EqualTo(_: Attribute, _: Attribute),
             EqualTo(_: Attribute, _: Attribute))), JoinHint.NONE) if j.duplicateResolved =>
-        // An outer join can discard impossible matches only on its non-preserved side.
+        // For semi and anti joins only the existence of a match matters. Removing
+        // impossible matches on the right preserves that test even for null left keys.
         def pruneRight = prune(l, r, pair).map(next => j.copy(right = next))
         def pruneLeft = prune(r, l, pair).map(next => j.copy(left = next))
         j.joinType match {
-          case LeftOuter => pruneRight.getOrElse(j)
+          case LeftOuter | LeftSemi | LeftAnti => pruneRight.getOrElse(j)
           case RightOuter => pruneLeft.getOrElse(j)
           case _ => pruneRight.orElse(pruneLeft).getOrElse(j)
         }
