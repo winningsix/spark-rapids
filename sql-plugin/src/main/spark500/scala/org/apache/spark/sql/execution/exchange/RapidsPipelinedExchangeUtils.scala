@@ -2529,6 +2529,60 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private object BooleanCount {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
+
+    def unapply(e: Expression): Option[Expression] = e match {
+      case AggregateExpression(Count(Seq(x)), Complete, true, None, _)
+          if x.dataType == org.apache.spark.sql.types.BooleanType && x.deterministic &&
+            !x.throwable && !SubqueryExpression.hasSubquery(x) => Some(x)
+      case _ => None
+    }
+  }
+
+  private def replaceBooleanCounts(agg: Aggregate): Aggregate = {
+    import org.apache.spark.sql.catalyst.expressions.If
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+
+    agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
+      case out @ Alias(BooleanCount(x), _) =>
+        // Both extrema ignore nulls. Equal non-null extrema mean one state.
+        val lo = Min(x).toAggregateExpression()
+        val hi = Max(x).toAggregateExpression()
+        val count = If(IsNotNull(lo), If(EqualTo(lo, hi), Literal(1L), Literal(2L)), Literal(0L))
+        out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
+          out.nonInheritableMetadataKeys)
+      case other => other
+    })
+  }
+
+  // Spark expands one row per distinct input before the pre-CBO rules run.
+  // Handle multiple Boolean counts before that expansion, leaving mixed sets alone.
+  def pruneBooleanDistinctSets(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+
+    if (!plan.containsPattern(AGGREGATE) || !plan.resolved || plan.isStreaming ||
+        !new RapidsConf(SQLConf.get).isSqlEnabled) {
+      plan
+    } else {
+      plan.transformUpWithPruning(_.containsPattern(AGGREGATE)) {
+        case agg: Aggregate if agg.groupingExpressions.nonEmpty =>
+          val distinct = agg.aggregateExpressions.filter(_.exists {
+            case a: AggregateExpression => a.isDistinct
+            case _ => false
+          })
+          if (distinct.size > 1 && distinct.forall {
+              case Alias(BooleanCount(_), _) => true
+              case _ => false
+            }) {
+            replaceBooleanCounts(agg)
+          } else {
+            agg
+          }
+      }
+    }
+  }
+
   private[sql] def pruneAggregateKeys(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Coalesce, If, In, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Complete, Count, Max, Min, StddevSamp}
@@ -2833,20 +2887,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
-      // Boolean extrema encode the exact distinct count without shuffling
-      // (group, predicate) pairs. Both extrema ignore nulls just like COUNT.
-      case Seq(out @ Alias(AggregateExpression(Count(Seq(x)), Complete, true, None, _), _))
-          if x.dataType == org.apache.spark.sql.types.BooleanType && x.deterministic &&
-            !x.throwable && !SubqueryExpression.hasSubquery(x) =>
-        val lo = Min(x).toAggregateExpression()
-        val hi = Max(x).toAggregateExpression()
-        val count = If(IsNotNull(lo), If(EqualTo(lo, hi), Literal(1L), Literal(2L)), Literal(0L))
-        agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
-          case a if a.exprId == out.exprId =>
-            out.copy(child = count)(out.exprId, out.qualifier, out.explicitMetadata,
-              out.nonInheritableMetadataKeys)
-          case other => other
-        })
+      case Seq(Alias(BooleanCount(_), _)) => replaceBooleanCounts(agg)
       case tests if tests.nonEmpty && tests.forall {
           case Alias(PresenceTest(PresenceCount(_)), _) => true
           case _ => false

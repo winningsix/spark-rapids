@@ -2351,6 +2351,42 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped distinct counts avoid expansion for multiple Boolean inputs") {
+    import org.apache.spark.sql.catalyst.plans.logical.Expand
+
+    val dir = Files.createTempDirectory(tmpRoot, "distinct-flags")
+    try {
+      withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
+        spark =>
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val path = dir.resolve("input").toString
+          spark.sql("SELECT * FROM VALUES (1,1,2), (1,1,2), (1,2,NULL), (2,NULL,3), " +
+            "(3,NULL,NULL), (NULL,1,2), (NULL,1,3) AS t(k,x,y)").write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView("flags")
+          val fields = "SELECT k, count(*) AS n, count(DISTINCT x = 1) AS a, " +
+            "count(DISTINCT CASE WHEN x IS NOT NULL THEN y > 2 END) AS b"
+          val from = " FROM flags GROUP BY k"
+          val sql = fields + from
+          val original = spark.sql(sql)
+          def expanded(p: LogicalPlan): Boolean = p.exists(_.isInstanceOf[Expand])
+          assert(expanded(original.queryExecution.optimizedPlan))
+          val cpu = original.collect().toList.sortBy(_.toString)
+          spark.conf.set("spark.cudf.sql.enabled", "true")
+          val result = spark.sql(sql)
+          assert(result.schema == original.schema)
+          assert(!expanded(result.queryExecution.optimizedPlan))
+          assert(result.collect().toList.sortBy(_.toString) == cpu)
+          assert(collect(result.queryExecution.executedPlan) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+          }.nonEmpty)
+          val mixed = spark.sql(fields + ", count(DISTINCT y)" + from)
+          assert(expanded(mixed.queryExecution.optimizedPlan))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped conditional ranges preserve overlapping contributions and nulls") {
     import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, LessThan, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Min}

@@ -84,7 +84,8 @@ object SparkShimImpl extends Spark420PlusShims {
   override def applyShimPostHocResolutionRule(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
-    RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(plan)
+    val pruned = RapidsPipelinedExchangeUtils.pruneBooleanDistinctSets(plan)
+    RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(pruned)
   }
 
   override def skipAssertIsOnTheGpu(plan: SparkPlan): Boolean = plan match {
