@@ -1563,7 +1563,7 @@ object RapidsPipelinedExchangeUtils {
   // must occur in D. Reuse a selective broadcast as a semi join before B's
   // shuffle. The same implication holds for A LEFT SEMI JOIN D. Keep the
   // original join in either case to preserve its handling of duplicate keys.
-  private[sql] def filterCompositeInputs(plan: LogicalPlan): LogicalPlan = {
+  private[sql] def pruneJoinInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Contains, In, InSet, PredicateHelper}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -1680,7 +1680,9 @@ object RapidsPipelinedExchangeUtils {
         case _ => None
       }
       val input = grouped.map(_.child).getOrElse(target)
-      if (!largeInput(input) || probe.stats.sizeInBytes <= broadcastLimit) {
+      // With a single summary key the savings come from the detail
+      // aggregation shuffle, even when the summary itself can be broadcast.
+      if (!largeInput(input) || (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
       } else {
         keys.iterator.flatMap {
@@ -1703,6 +1705,15 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
+      // A single-key summary can restrict the finer groups on the other side.
+      // Keep this separate from composite joins to avoid filtering peer summaries.
+      case j @ Join(l: Aggregate, r: Aggregate, Inner, Some(eq: EqualTo), JoinHint.NONE)
+          if j.duplicateResolved =>
+        (l.groupingExpressions.size, r.groupingExpressions.size) match {
+          case (1, n) if n > 1 => prune(l, r, Seq(eq)).map(p => j.copy(right = p)).getOrElse(j)
+          case (n, 1) if n > 1 => prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
+          case _ => j
+        }
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
           Some(CompositeKeys(keys)), JoinHint.NONE) if j.duplicateResolved =>
         // For semi and anti joins only the existence of a match matters. Removing
@@ -2682,7 +2693,7 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val pruned = filterCompositeInputs(constrained)
+        val pruned = pruneJoinInputs(constrained)
         val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(pruned))
         val shared = mergeDisjointScans(restricted)
         // Try scan sharing before combining shuffles across distinct sources.

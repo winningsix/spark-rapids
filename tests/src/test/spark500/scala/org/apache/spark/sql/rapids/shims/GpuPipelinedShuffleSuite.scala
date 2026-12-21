@@ -2692,6 +2692,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
+    import org.apache.spark.sql.internal.SQLConf
 
     val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
     try {
@@ -2702,7 +2703,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           scanWithSize(spark, path, size)
         }
         val a = input("a", "(1,2), (1,3), (2,1), (NULL,1), (1,NULL) AS t(i,j)", 3L << 30)
-        val b = input("b", "(1,2), (1,2), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
+        val b = input("b", "(1,2), (1,2), (1,NULL), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
         val dim = input("dim",
           "(1,1,7), (1,1,8), (2,0,9), (NULL,1,0) AS t(id,flag,v)", 1L << 20)
         val Seq(i, j) = a.output
@@ -2713,7 +2714,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val facts = Join(Project(a.output, probe), b, Inner,
           Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
         val semi = Join(b, keys, LeftSemi, Some(EqualTo(k, id)), JoinHint.NONE)
-        def prune(p: LogicalPlan) = RapidsPipelinedExchangeUtils.filterCompositeInputs(p)
+        def prune(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneJoinInputs(p)
         val result = prune(facts)
         assert(result == facts.copy(right = semi))
         assert(prune(result) == result)
@@ -2735,6 +2736,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val paired = grouped.copy(right = summary)
         assert(prune(paired) == paired.copy(right = summary.copy(child = semi)))
         assert(prune(prune(paired)) == prune(paired))
+        // Joining on just the summary key must keep every finer group,
+        // including the null detail key and duplicates in the lookup.
+        val rollup = Aggregate(Seq(i), Seq(i, total), facts.left)
+        val single = facts.copy(left = rollup, right = summary, condition = Some(EqualTo(i, k)))
+        val reduced = summary.copy(child = semi)
+        val broadcast = new SQLConf
+        broadcast.setConfString("spark.sql.autoBroadcastJoinThreshold",
+          rollup.stats.sizeInBytes.toString)
+        SQLConf.withExistingConf(broadcast) {
+          assert(prune(single) == single.copy(right = reduced))
+        }
+        assert(prune(prune(single)) == prune(single))
+        val reverse = single.copy(left = summary, right = rollup)
+        assert(prune(reverse) == reverse.copy(left = reduced))
+        val preserved = single.copy(joinType = RightOuter)
+        assert(prune(preserved) == preserved)
+        val sameLevel = single.copy(right = Aggregate(Seq(k), Seq(k, n), b))
+        assert(prune(sameLevel) == sameLevel)
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
         val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
           condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
@@ -2839,11 +2858,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedRange == Map(Row(1, 2, 8, 1, 2, 7) -> 1))
         val expectedTriple = counts(triple)
         assert(expectedTriple == Map(Row(1, 2, 7, 1, 2, 7) -> 1))
+        val expectedSingle = counts(single)
+        assert(expectedSingle == Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1))
         val expectedPaired = counts(paired)
         assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(single)) == expectedSingle)
         assert(counts(prune(paired)) == expectedPaired)
         assert(counts(prune(grouped)) == expectedGrouped)
         assert(counts(prune(ranged)) == expectedRange)
