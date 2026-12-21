@@ -2740,11 +2740,15 @@ object RapidsPipelinedExchangeUtils {
     def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
       import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 
-      val metrics = agg.aggregateExpressions.filterNot {
+      // Ordinary counts and extrema can share the same partial aggregate.
+      // Keep their original aliases so projections still bind to the same outputs.
+      val candidates = agg.aggregateExpressions.filterNot {
         case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
+        case Alias(AggregateExpression(f @ (_: Count | _: Min | _: Max),
+            Complete, false, None, _), _) => f.children.forall(simple)
         case _ => false
       }
-      metrics match {
+      candidates match {
         case Seq(out @ Alias(AggregateExpression(Count(Seq(x: Attribute)),
             Complete, true, None, _), _)) if isIntegralOrDateType(x.dataType) &&
             !p.references.contains(out.toAttribute) =>
@@ -2760,8 +2764,8 @@ object RapidsPipelinedExchangeUtils {
             case _ => None
           }
           test.map { predicate =>
-            val keys = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
-            val summary = agg.copy(aggregateExpressions = keys ++ Seq(lo, hi))
+            val retained = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
+            val summary = agg.copy(aggregateExpressions = retained ++ Seq(lo, hi))
             p.copy(child = Filter(predicate, summary))
           }.getOrElse(p)
         case _ => p

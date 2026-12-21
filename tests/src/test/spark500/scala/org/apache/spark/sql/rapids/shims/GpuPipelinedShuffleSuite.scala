@@ -2177,6 +2177,30 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
         }
 
+        // Duplicates and nulls must still contribute to COUNT(*) even when the
+        // distinct value test can be evaluated from the extrema.
+        val rows = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "rows")()
+        val low = Alias(Min(v).toAggregateExpression(), "low")()
+        val high = Alias(Max(v).toAggregateExpression(), "high")()
+        val mixed = agg.copy(aggregateExpressions = Seq(k, rows, n, low, high))
+        val fields = Seq(k, high.toAttribute, rows.toAttribute, low.toAttribute)
+        val report = Project(fields, Filter(one, mixed))
+        val optimized = rewrite(report)
+        assert(optimized.output == report.output && rewrite(optimized) == optimized)
+        val Project(_, Filter(_, summary: Aggregate)) = optimized
+        assert(!summary.outputSet.contains(n.toAttribute))
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expected = frame(report).collect().toList
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        val gpu = frame(optimized)
+        assert(gpu.collect().toList == expected)
+        val plan = gpu.queryExecution.executedPlan
+        assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
+
+        val second = Alias(Count(Seq(k)).toAggregateExpression(isDistinct = true), "m")()
+        val multiple = agg.copy(aggregateExpressions = Seq(k, n, second))
+        val both = Project(Seq(k, second.toAttribute), Filter(one, multiple))
+        assert(rewrite(both) == both)
         val visible = Project(agg.output, Filter(one, agg))
         assert(rewrite(visible) == visible)
         val zero = Project(Seq(k), Filter(EqualTo(n.toAttribute, Literal(0L)), agg))
