@@ -2599,6 +2599,9 @@ object RapidsPipelinedExchangeUtils {
         None
     }
 
+  private def isPartitionKey(scan: FileSourceScanExec, attr: Attribute): Boolean =
+    scan.relation.partitionSchema.exists(field => scan.conf.resolver(field.name, attr.name))
+
   private def buildScanDomainPredicates(
       scan: FileSourceScanExec,
       attr: Attribute,
@@ -2624,7 +2627,7 @@ object RapidsPipelinedExchangeUtils {
         LessThanOrEqual(attr, toIntegralOrDateLiteral(domain.maxLong, dt)))
       (rangePreds, rangePreds)
     } else {
-      val admitRange = scan.relation match {
+      val admitRange = isPartitionKey(scan, attr) || (scan.relation match {
         case fs: org.apache.spark.sql.execution.datasources.HadoopFsRelation =>
           // Use existing column statistics to decide whether a range is selective.
           // Both predicate endpoints still come from the completed broadcast.
@@ -2651,7 +2654,7 @@ object RapidsPipelinedExchangeUtils {
               }
             }
         case _ => false
-      }
+      })
       val rangePreds = if (admitRange) {
         Seq(
           GreaterThanOrEqual(attr, toIntegralOrDateLiteral(domain.minLong, dt)),
@@ -2921,6 +2924,7 @@ object RapidsPipelinedExchangeUtils {
         if ((nl eq smj.left) && (nr eq smj.right)) smj else smj.copy(left = nl, right = nr)
       case scan: FileSourceScanExec if active.nonEmpty =>
         val already = scan.getTagValue(pushedBcBoundsTag).getOrElse(Set.empty)
+        val partitionPreds = mutable.ArrayBuffer.empty[Expression]
         val addedScanPreds = mutable.ArrayBuffer.empty[Expression]
         val addedFilterPreds = mutable.ArrayBuffer.empty[Expression]
         var nextTags = already
@@ -2930,7 +2934,10 @@ object RapidsPipelinedExchangeUtils {
             scan.output.find(_.exprId == c.targetExprId).foreach { attr =>
               val (sPreds, fPreds) = buildScanDomainPredicates(scan, attr, c.domain)
               if (fPreds.nonEmpty) {
-                addedScanPreds ++= sPreds
+                // FileIndex prunes directories before the reader sees data filters.
+                // Use the full exact set here even when too large for Parquet pushdown.
+                if (isPartitionKey(scan, attr)) partitionPreds ++= fPreds
+                else addedScanPreds ++= sPreds
                 addedFilterPreds ++= fPreds
                 nextTags = nextTags + tagKey
               }
@@ -2940,9 +2947,9 @@ object RapidsPipelinedExchangeUtils {
         if (addedFilterPreds.isEmpty) {
           scan
         } else {
-          val updatedScan =
-            if (addedScanPreds.nonEmpty) scan.copy(dataFilters = scan.dataFilters ++ addedScanPreds)
-            else scan
+          val updatedScan = scan.copy(
+            partitionFilters = scan.partitionFilters ++ partitionPreds,
+            dataFilters = scan.dataFilters ++ addedScanPreds)
           updatedScan.copyTagsFrom(scan)
           updatedScan.setTagValue(pushedBcBoundsTag, nextTags)
           val combined = addedFilterPreds.reduceLeft(org.apache.spark.sql.catalyst.expressions.And)
