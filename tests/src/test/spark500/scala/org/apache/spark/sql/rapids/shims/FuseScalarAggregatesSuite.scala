@@ -416,6 +416,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val mixedCounts = "SELECT count(DISTINCT x) d, count(*), count(y) FROM tuples"
       check(s"$mixedCounts WHERE g > 8 UNION ALL $mixedCounts WHERE g < 0")
       check(s"$mixedCounts WHERE g > 8 UNION ALL $mixedCounts ORDER BY 1")
+      // Extrema see rows with incomplete tuples. A measure filter can leave
+      // an existing group with no values, independently of HAVING.
+      check("""SELECT g, count(DISTINCT x, y), min(x), max(y), count(*) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT y, x), max(x) FILTER (WHERE y > 3), min(y),
+        |count(y) FROM tuples WHERE x = 2 GROUP BY g HAVING min(x) IS NOT NULL
+        |ORDER BY 1, 2, 3, 4, 5""".stripMargin)
+      val priceBounds = "SELECT count(DISTINCT v), min(price), max(price) FROM fact"
+      check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 25 ORDER BY 1")
+      check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 0")
+      val approx = "SELECT count(DISTINCT v), min(cast(price AS DOUBLE)) FROM fact"
+      check(s"$approx WHERE k < 20 UNION ALL $approx WHERE k > 50 ORDER BY 2", scans = 2)
       val unsupportedSum = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
       check(s"""$unsupportedSum GROUP BY g UNION ALL
         |$unsupportedSum WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin, scans = 2)

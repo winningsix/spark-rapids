@@ -21,7 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union}
@@ -1134,7 +1134,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       branch: Branch,
       projection: Option[Seq[Expression]],
       distinctOrdinals: Seq[Int],
-      ordinaryCounts: Seq[Int]) {
+      ordinary: Map[Int, AggregateFunction]) {
     val source: LogicalPlan = summarySource(branch.base)
 
     // HAVING can lift a grand total's labels into the final projection.
@@ -1192,13 +1192,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Deduplicate the same integral tuple once across branches. A pair
       // counts only when both fields are non-null. Keep this test on the
       // measure so null tuples still establish the presence of a group.
-      // Ordinary counts can share the tuple groups, but their partial counts
-      // must be added back together, including those for null tuples.
-      val (ordinary, other) = cols.zipWithIndex.partition {
-        case (Alias(AggregateExpression(_: Count, Complete, false, _, _), _), _) => true
-        case _ => false
-      }
-      val distinct = other match {
+      // Keep the reduction for each ordinary measure. Extrema over exact numeric
+      // types can be combined without changing tie or floating-point semantics.
+      val ordinary = cols.zipWithIndex.collect {
+        case (Alias(AggregateExpression(f: Count, Complete, false, _, _), _), i) => i -> f
+        case (Alias(AggregateExpression(f @ (_: Min | _: Max), Complete, false, _, _), _), i)
+            if f.dataType.isInstanceOf[IntegralType] || f.dataType.isInstanceOf[DecimalType] =>
+          i -> f
+      }.toMap
+      val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
         case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
             if args.nonEmpty && args.size <= 2 && args.forall {
               case x: Attribute => x.dataType.isInstanceOf[IntegralType] && !keys.contains(x)
@@ -1233,7 +1235,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           b.base.output.indexWhere(_.semanticEquals(x))
         }.sorted
         Summary(a, condition, constants, b.copy(keys = aligned, ordinals = ordinals),
-          projection, values, ordinary.map(_._2))
+          projection, values, ordinary)
       }.filterNot(_.distinctOrdinals.contains(-1))
     }
   }
@@ -1298,22 +1300,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // the same reduction to presence so an all-null group survives with
       // count zero, while an absent group is discarded after Expand.
       val merged = if (values.isEmpty) partial else {
-        val additive = summaries.zip(offsets).flatMap { case (summary, start) =>
-          summary.ordinaryCounts.map(start + _)
-        }.toSet
+        val reductions = summaries.zip(offsets).flatMap { case (summary, start) =>
+          summary.ordinary.map { case (i, f) => (start + i) -> f }
+        }.toMap
         val partials = partial.output.drop(first.keys.size + values.size)
-        val counts = partials.zipWithIndex.map { case (n, i) =>
-          val result = if (additive.contains(i)) {
-            // Match COUNT's wrapping addition and zero on empty input.
-            val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
-            Coalesce(Seq(sum, Literal(0L)))
-          } else {
-            Count(Seq(Literal(1))).toAggregateExpression(
-              isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
+        val results = partials.zipWithIndex.map { case (n, i) =>
+          // Branch and measure filters already ran on the tuple groups. Include
+          // null tuples for ordinary measures, even when the distinct count is zero.
+          val result = reductions.get(i) match {
+            case Some(_: Min) => Min(n).toAggregateExpression()
+            case Some(_: Max) => Max(n).toAggregateExpression()
+            case Some(_: Count) =>
+              // Match COUNT's wrapping addition and zero on empty input.
+              val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
+              Coalesce(Seq(sum, Literal(0L)))
+            case None =>
+              Count(Seq(Literal(1))).toAggregateExpression(
+                isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
+            case Some(f) => throw new IllegalStateException(s"Unexpected partial aggregate $f")
           }
           Alias(result, n.name)()
         }
-        Aggregate(first.keys, first.keys ++ counts, partial)
+        Aggregate(first.keys, first.keys ++ results, partial)
       }
       // Give Expand fresh inputs even when a key also names a union output.
       val agg = merged.copy(aggregateExpressions = merged.aggregateExpressions.map {
