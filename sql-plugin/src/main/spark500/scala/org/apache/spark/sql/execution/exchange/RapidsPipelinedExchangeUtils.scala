@@ -2649,6 +2649,39 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // MAX(x) >= c holds exactly when some x >= c. Filtering first leaves
+    // the maximum unchanged in every surviving group, including ties. The
+    // converse direction works for MIN. This cannot preserve other metrics
+    // or a global aggregate, which emits a row even on empty input.
+    def pushExtremum(cond: Expression, agg: Aggregate): Option[Aggregate] = {
+      import org.apache.spark.sql.catalyst.expressions.BinaryComparison
+      import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
+
+      val bound = cond match {
+        case And(IsNotNull(a: Attribute), c: BinaryComparison) if a.semanticEquals(c.left) => c
+        case And(c: BinaryComparison, IsNotNull(a: Attribute)) if a.semanticEquals(c.left) => c
+        case other => other
+      }
+      val metrics = agg.aggregateExpressions.filterNot {
+        case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
+        case _ => false
+      }
+      (metrics, bound) match {
+        case (Seq(out @ Alias(AggregateExpression(fn, Complete, false, None, _), _)),
+            c: BinaryComparison) if c.left.semanticEquals(out.toAttribute) &&
+              c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) =>
+          val input = (fn, c) match {
+            case (Max(x: Attribute), _: GreaterThan | _: GreaterThanOrEqual) => Some(x)
+            case (Min(x: Attribute), _: LessThan | _: LessThanOrEqual) => Some(x)
+            case _ => None
+          }
+          input.map { x =>
+            agg.copy(child = Filter(c.withNewChildren(Seq(x, c.right)), agg.child))
+          }
+        case _ => None
+      }
+    }
+
     // Removing the last row of a group is safe only when HAVING rejects the
     // result for no contributors. COUNT returns zero and extrema return null.
     def rejectsEmpty(cond: Expression, agg: Aggregate): Boolean = {
@@ -2690,9 +2723,10 @@ object RapidsPipelinedExchangeUtils {
       case f @ Filter(cond, agg: Aggregate) if agg.groupingExpressions.nonEmpty &&
           agg.groupingExpressions.forall(e => e.isInstanceOf[Attribute] &&
             isIntegralOrDateType(e.dataType)) &&
-          cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) &&
-          rejectsEmpty(cond, agg) =>
-        f.copy(child = restrictContributors(agg))
+          cond.deterministic && !cond.throwable && !SubqueryExpression.hasSubquery(cond) =>
+        pushExtremum(cond, agg).getOrElse {
+          if (rejectsEmpty(cond, agg)) f.copy(child = restrictContributors(agg)) else f
+        }
     }
   }
 
