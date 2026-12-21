@@ -2736,15 +2736,12 @@ object RapidsPipelinedExchangeUtils {
     // Testing for one or several distinct values only needs partial extrema,
     // avoiding the shuffle by (key, value). Keep ordinary counts and extrema
     // with their original aliases in the same partial aggregate.
-    def distinctCandidate(agg: Aggregate): Option[Alias] = {
+    def distinctCandidates(agg: Aggregate): Seq[Expression] = {
       agg.aggregateExpressions.filterNot {
         case a: Attribute => agg.groupingExpressions.exists(_.semanticEquals(a))
         case Alias(AggregateExpression(f @ (_: Count | _: Min | _: Max),
             Complete, false, None, _), _) => f.children.forall(simple)
         case _ => false
-      } match {
-        case Seq(out: Alias) => Some(out)
-        case _ => None
       }
     }
 
@@ -2772,8 +2769,8 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
-      (cond, distinctCandidate(agg)) match {
-        case (CardinalityTest(a: Attribute, compare), Some(out @ Alias(DistinctInput(x), _)))
+      (cond, distinctCandidates(agg)) match {
+        case (CardinalityTest(a: Attribute, compare), Seq(out @ Alias(DistinctInput(x), _)))
             if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
           val lo = Alias(Min(x).toAggregateExpression(), "lo")()
           val hi = Alias(Max(x).toAggregateExpression(), "hi")()
@@ -2784,14 +2781,19 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidate(agg) match {
-      case Some(out @ Alias(CardinalityTest(DistinctInput(x), compare), _)) =>
-        // All-null groups have zero distinct values. HAVING discards unknown,
-        // but a projected count comparison must return a non-null false.
-        val test = compare(Max(x).toAggregateExpression(), Min(x).toAggregateExpression())
-        val flag = Coalesce(Seq(test, Literal(false)))
+    def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
+      // Share the same two reductions across all tests of this input. Retain
+      // the original plan if another output still needs the distinct shuffle.
+      case Alias(CardinalityTest(DistinctInput(x), _), _) +: rest if rest.forall {
+          case Alias(CardinalityTest(DistinctInput(y), _), _) => x.semanticEquals(y)
+          case _ => false
+        } =>
+        val hi = Max(x).toAggregateExpression()
+        val lo = Min(x).toAggregateExpression()
         agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
-          case a: Alias if a eq out =>
+          case a @ Alias(CardinalityTest(DistinctInput(_), compare), _) =>
+            // All-null groups have zero distinct values, so both tests are false.
+            val flag = Coalesce(Seq(compare(hi, lo), Literal(false)))
             a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
               a.nonInheritableMetadataKeys)
           case other => other

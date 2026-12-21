@@ -2227,10 +2227,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val conditional = Count(Seq(x)).toAggregateExpression(isDistinct = true)
           val varied = Alias(GreaterThan(conditional, Literal(1L)), "varied")()
           val flags = agg.copy(aggregateExpressions = Seq(k, varied, rows))
+          val repeated = Count(Seq(x)).toAggregateExpression(isDistinct = true)
+          val single = Alias(EqualTo(repeated, Literal(1L)), "single")()
+          val paired = agg.copy(aggregateExpressions = Seq(k, varied, rows, single))
+          val different = Alias(EqualTo(distinct, Literal(1L)), "other")()
+          val mixedInputs = agg.copy(aggregateExpressions = Seq(k, varied, different))
+          assert(rewrite(mixedInputs) == mixedInputs)
           val hidden = Alias(conditional, "n")(n.exprId)
           val having = Project(Seq(k, rows.toAttribute),
             Filter(one, agg.copy(aggregateExpressions = Seq(k, hidden, rows))))
-          Seq(flags, having).foreach { original =>
+          Seq(flags, paired, having).foreach { original =>
             val rewritten = rewrite(original)
             assert(rewritten != original && rewrite(rewritten) == rewritten)
             assert(rewritten.output == original.output)
