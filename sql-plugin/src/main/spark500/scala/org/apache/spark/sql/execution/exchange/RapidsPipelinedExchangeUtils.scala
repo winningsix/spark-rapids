@@ -1365,6 +1365,15 @@ object RapidsPipelinedExchangeUtils {
         }
 
         def matches(term: Expression): Option[Expression] = term match {
+          // For a positive OR, any witness on the complete grouping key suffices.
+          // OR the row predicates before aggregation so all alternatives share
+          // one bit. UNKNOWN alone cannot satisfy a WHERE clause.
+          case or: Or =>
+            val alternatives = splitDisjunctivePredicates(or)
+            val tests = alternatives.flatMap(matches)
+            Option.when(tests.size == alternatives.size) {
+              buildBalancedPredicate(tests, Or.apply)
+            }
           case in: InSubquery if in.query.outerAttrs.isEmpty && in.query.joinCond.isEmpty &&
               in.query.hint.isEmpty =>
             in.query.plan match {
