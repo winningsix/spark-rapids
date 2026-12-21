@@ -2748,11 +2748,15 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    object DistinctColumn {
-      def unapply(e: Expression): Option[Attribute] = e match {
-        case AggregateExpression(Count(Seq(x: Attribute)),
-            Complete, true, None, _)
-            if isIntegralOrDateType(x.dataType) => Some(x)
+    object DistinctInput {
+      // Preserve the conditional inside both extrema so groups with no
+      // qualifying rows still contribute to other aggregates. The predicate
+      // may run twice, so only duplicate deterministic, subquery-free tests.
+      def unapply(e: Expression): Option[Expression] = e match {
+        case a @ AggregateExpression(Count(Seq(x)), Complete, true, None, _)
+            if isIntegralOrDateType(x.dataType) && (x.isInstanceOf[Attribute] ||
+              conditionalFilter(a).exists(c => c.deterministic &&
+                !SubqueryExpression.hasSubquery(c))) => Some(x)
         case _ => None
       }
     }
@@ -2769,7 +2773,7 @@ object RapidsPipelinedExchangeUtils {
 
     def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
       (cond, distinctCandidate(agg)) match {
-        case (CardinalityTest(a: Attribute, compare), Some(out @ Alias(DistinctColumn(x), _)))
+        case (CardinalityTest(a: Attribute, compare), Some(out @ Alias(DistinctInput(x), _)))
             if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
           val lo = Alias(Min(x).toAggregateExpression(), "lo")()
           val hi = Alias(Max(x).toAggregateExpression(), "hi")()
@@ -2781,7 +2785,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidate(agg) match {
-      case Some(out @ Alias(CardinalityTest(DistinctColumn(x), compare), _)) =>
+      case Some(out @ Alias(CardinalityTest(DistinctInput(x), compare), _)) =>
         // All-null groups have zero distinct values. HAVING discards unknown,
         // but a projected count comparison must return a non-null false.
         val test = compare(Max(x).toAggregateExpression(), Min(x).toAggregateExpression())

@@ -2218,6 +2218,41 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val exact = flags.copy(aggregateExpressions = Seq(k, flag, n))
           assert(rewrite(exact) == exact)
         }
+        // Keep rows failing the condition in COUNT(*), including the group
+        // whose null key makes the predicate unknown for every row.
+        import org.apache.spark.sql.catalyst.expressions.{CaseWhen, If}
+        val positive = GreaterThan(k, Literal(0))
+        val missing = Literal.create(null, v.dataType)
+        Seq(CaseWhen(Seq(positive -> v)), If(positive, v, missing)).foreach { x =>
+          val conditional = Count(Seq(x)).toAggregateExpression(isDistinct = true)
+          val varied = Alias(GreaterThan(conditional, Literal(1L)), "varied")()
+          val flags = agg.copy(aggregateExpressions = Seq(k, varied, rows))
+          val hidden = Alias(conditional, "n")(n.exprId)
+          val having = Project(Seq(k, rows.toAttribute),
+            Filter(one, agg.copy(aggregateExpressions = Seq(k, hidden, rows))))
+          Seq(flags, having).foreach { original =>
+            val rewritten = rewrite(original)
+            assert(rewritten != original && rewrite(rewritten) == rewritten)
+            assert(rewritten.output == original.output)
+            spark.conf.set("spark.cudf.sql.enabled", "false")
+            val cpu = frame(original).collect().toList.sortBy(_.toString)
+            spark.conf.set("spark.cudf.sql.enabled", "true")
+            val result = frame(rewritten)
+            assert(result.collect().toList.sortBy(_.toString) == cpu)
+            val executed = result.queryExecution.executedPlan
+            assert(collect(executed) {
+              case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+            }.nonEmpty, executed)
+          }
+        }
+        val unstable = If(EqualTo(SparkPartitionID(), Literal(0)), v, missing)
+        Seq(unstable, If(positive, v, Literal(0))).foreach { x =>
+          val count = Count(Seq(x)).toAggregateExpression(isDistinct = true)
+          val flag = Alias(EqualTo(count, Literal(1L)), "flag")()
+          val unchanged = agg.copy(aggregateExpressions = Seq(k, flag))
+          assert(rewrite(unchanged) == unchanged)
+        }
+
         val larger = Alias(GreaterThan(distinct, Literal(2L)), "larger")()
         val unsupported = agg.copy(aggregateExpressions = Seq(k, larger))
         assert(rewrite(unsupported) == unsupported)
