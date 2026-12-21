@@ -2139,6 +2139,57 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(rewrite(agg) == agg)
   }
 
+  test("Grouped conditional ranges preserve overlapping contributions and nulls") {
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, LessThan, Or}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Min}
+
+    val dir = Files.createTempDirectory(tmpRoot, "ranges")
+    try {
+      val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("input").toString
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        spark.sql("SELECT * FROM VALUES (1,1), (1,2), (1,3), (2,1), (3,NULL), " +
+          "(NULL,4), (NULL,NULL) AS t(k,v)").write.parquet(path)
+        val input = spark.read.parquet(path).queryExecution.analyzed
+        val Seq(k, v) = input.output
+        val high = GreaterThanOrEqual(v, Literal(2))
+        val n = Alias(Count(Seq(Literal(1))).toAggregateExpression()
+          .copy(filter = Some(high)), "n")()
+        val having = GreaterThan(n.toAttribute, Literal(0L))
+        def summary(low: Expression) = {
+          val first = Alias(Min(CaseWhen(Seq(low -> v))).toAggregateExpression(), "first")()
+          Aggregate(Seq(k), Seq(k, n, first), input)
+        }
+        def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+
+        Seq(LessThan(v, Literal(3)), LessThan(v, Literal(1)), high).foreach { low =>
+          val agg = summary(low)
+          val original = Filter(having, agg)
+          val keep = if (high == low) high else Or(high, low)
+          val expected = Filter(having, agg.copy(child = Filter(keep, input)))
+          assert(rewrite(original) == expected && rewrite(expected) == expected)
+          assert(rewrite(agg) == agg)
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val cpu = frame(original).collect().toList.sortBy(_.toString)
+          spark.conf.set("spark.cudf.sql.enabled", "true")
+          val gpu = frame(expected)
+          assert(gpu.collect().toList.sortBy(_.toString) == cpu)
+          val plan = gpu.queryExecution.executedPlan
+          assert(collect(plan) { case s: GpuFileSourceScanExec => s }.nonEmpty, plan)
+        }
+        Seq(LessThan(k, Literal(3)), LessThan(SparkPartitionID(), Literal(3))).foreach { low =>
+          val original = Filter(having, summary(low))
+          assert(rewrite(original) == original)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped conditional extrema push only bounds that preserve the winning row") {
     import org.apache.spark.sql.catalyst.expressions.{LessThan, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}

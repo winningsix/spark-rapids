@@ -2562,7 +2562,7 @@ object RapidsPipelinedExchangeUtils {
       // original predicates to distinguish overlapping branches and residuals.
       // Only simple comparisons can be skipped without hiding errors or changing
       // the evaluation of nondeterministic expressions.
-      def contributorDomain(filters: Seq[Expression]): Option[In] = {
+      def contributorDomain(filters: Seq[Expression]): Option[Expression] = {
         import org.apache.spark.sql.catalyst.expressions.BinaryComparison
 
         val branches = filters.flatMap(splitDisjunctivePredicates).map(splitConjunctivePredicates)
@@ -2575,7 +2575,18 @@ object RapidsPipelinedExchangeUtils {
         if (safe) {
           branches.headOption.iterator.flatten.collect {
             case EqualTo(key: Attribute, _: Literal) => key
-          }.flatMap(commonDomain(branches, _)).nextOption()
+          }.flatMap(commonDomain(branches, _)).nextOption().orElse {
+            // For one or two simple ranges on the same column, filter by their
+            // union. Each metric still applies its own condition, including on
+            // rows in the overlap. Avoid duplicating complex predicates.
+            val ranges = filters.distinct
+            val bounded = ranges.size <= 2 && ranges.forall {
+              case _: GreaterThan | _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual =>
+                true
+              case _ => false
+            }
+            Option.when(bounded && AttributeSet(ranges).size == 1)(ranges.reduceLeft(Or))
+          }
         } else {
           None
         }
@@ -2601,7 +2612,7 @@ object RapidsPipelinedExchangeUtils {
 
     // This rule runs after predicate pushdown. Reach the dimension side of
     // an inner equijoin so its broadcast can also restrict the fact scan.
-    def restrict(p: LogicalPlan, domain: In): LogicalPlan = p match {
+    def restrict(p: LogicalPlan, domain: Expression): LogicalPlan = p match {
       case pr: Project if pr.projectList.forall(_.isInstanceOf[Attribute]) =>
         pr.copy(child = restrict(pr.child, domain))
       case j @ Join(l, r, Inner, Some(EqualTo(_: Attribute, _: Attribute)), _) =>
