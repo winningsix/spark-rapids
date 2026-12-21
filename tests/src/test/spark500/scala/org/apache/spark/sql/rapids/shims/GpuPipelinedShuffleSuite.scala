@@ -2272,11 +2272,58 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val zero = Project(Seq(k), Filter(EqualTo(n.toAttribute, Literal(0L)), agg))
         assert(rewrite(zero) == zero)
         Seq(distinct.copy(isDistinct = false), distinct.copy(filter = Some(IsNotNull(k))),
-            distinct.copy(aggregateFunction = Count(Seq(k, v)))).foreach { other =>
+            distinct.copy(aggregateFunction = Count(Seq(k, v, k)))).foreach { other =>
           val changed = agg.copy(aggregateExpressions = Seq(k, Alias(other, "n")(n.exprId)))
           val original = Project(Seq(k), Filter(one, changed))
           assert(rewrite(original) == original)
         }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("Grouped distinct count of pairs ignores partially null rows") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Count
+
+    val dir = Files.createTempDirectory(tmpRoot, "distinct-pairs")
+    try {
+      withCustomSession(baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")) {
+        spark =>
+          spark.conf.set("spark.cudf.sql.enabled", "false")
+          val path = dir.resolve("input").toString
+          spark.sql("SELECT * FROM VALUES (1,1,2), (1,1,2), (1,3,NULL), (1,NULL,4), " +
+            "(2,NULL,1), (2,2,NULL), (3,1,2), (3,1,3), (NULL,1,2), (NULL,3,2) " +
+            "AS t(k,x,y)").write.parquet(path)
+          val input = spark.read.parquet(path).queryExecution.analyzed
+          val Seq(k, x, y) = input.output
+          val pairs = Count(Seq(x, y)).toAggregateExpression(isDistinct = true)
+          val n = Alias(pairs, "n")()
+          val one = Alias(EqualTo(pairs, Literal(1L)), "one")()
+          val many = Alias(GreaterThanOrEqual(pairs, Literal(2L)), "many")()
+          val rows = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "rows")()
+          val flags = Aggregate(Seq(k), Seq(k, one, many, rows), input)
+          val summary = Aggregate(Seq(k), Seq(k, n, rows), input)
+          val having = Project(Seq(k, rows.toAttribute),
+            Filter(GreaterThan(n.toAttribute, Literal(1L)), summary))
+          def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneAggregateKeys(p)
+          assert(rewrite(summary) == summary)
+          val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+          def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+          Seq(flags, having).foreach { original =>
+            val optimized = rewrite(original)
+            assert(optimized != original && rewrite(optimized) == optimized)
+            assert(optimized.output == original.output)
+            spark.conf.set("spark.cudf.sql.enabled", "false")
+            val cpu = frame(original).collect().toList.sortBy(_.toString)
+            spark.conf.set("spark.cudf.sql.enabled", "true")
+            val result = frame(optimized)
+            assert(result.collect().toList.sortBy(_.toString) == cpu)
+            val plan = result.queryExecution.executedPlan
+            assert(collect(plan) {
+              case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+            }.nonEmpty, plan)
+          }
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

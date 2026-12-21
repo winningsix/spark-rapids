@@ -2749,51 +2749,74 @@ object RapidsPipelinedExchangeUtils {
       // Preserve the conditional inside both extrema so groups with no
       // qualifying rows still contribute to other aggregates. The predicate
       // may run twice, so only duplicate deterministic, subquery-free tests.
-      def unapply(e: Expression): Option[Expression] = e match {
+      def unapply(e: Expression): Option[Seq[Expression]] = e match {
         case a @ AggregateExpression(Count(Seq(x)), Complete, true, None, _)
             if isIntegralOrDateType(x.dataType) && (x.isInstanceOf[Attribute] ||
               conditionalFilter(a).exists(c => c.deterministic &&
-                !SubqueryExpression.hasSubquery(c))) => Some(x)
+                !SubqueryExpression.hasSubquery(c))) => Some(Seq(x))
+        // COUNT(DISTINCT x, y) ignores the entire pair if either field is null.
+        // Mask just the opposite field, since each extremum already ignores nulls.
+        case AggregateExpression(Count(Seq(x: Attribute, y: Attribute)), Complete,
+            true, None, _)
+            if isIntegralOrDateType(x.dataType) && isIntegralOrDateType(y.dataType) =>
+          def masked(value: Attribute, other: Attribute): Expression =
+            if (other.nullable) If(IsNotNull(other), value, Literal.create(null, value.dataType))
+            else value
+          Some(Seq(masked(x, y), masked(y, x)))
         case _ => None
       }
     }
 
     object CardinalityTest {
-      def unapply(e: Expression): Option[(Expression, (Expression, Expression) => Expression)] =
+      // A nonempty set of pairs is a singleton iff both components are constant.
+      type Bounds = Seq[(Expression, Expression)]
+      private def singleton(bounds: Bounds): Expression =
+        bounds.map { case (hi, lo) => EqualTo(hi, lo): Expression }.reduceLeft(And)
+      private def varied(bounds: Bounds): Expression =
+        bounds.map { case (hi, lo) => GreaterThan(hi, lo): Expression }.reduceLeft(Or)
+
+      def unapply(e: Expression): Option[(Expression, Bounds => Expression)] =
         e match {
-          case EqualTo(n, Literal(1L, _)) => Some((n, EqualTo.apply))
-          case GreaterThan(n, Literal(1L, _)) => Some((n, GreaterThan.apply))
-          case GreaterThanOrEqual(n, Literal(2L, _)) => Some((n, GreaterThan.apply))
+          case EqualTo(n, Literal(1L, _)) => Some((n, singleton))
+          case GreaterThan(n, Literal(1L, _)) => Some((n, varied))
+          case GreaterThanOrEqual(n, Literal(2L, _)) => Some((n, varied))
           case _ => None
         }
     }
 
     def testDistinctValues(p: Project, cond: Expression, agg: Aggregate): LogicalPlan = {
       (cond, distinctCandidates(agg)) match {
-        case (CardinalityTest(a: Attribute, compare), Seq(out @ Alias(DistinctInput(x), _)))
+        case (CardinalityTest(a: Attribute, compare), Seq(out @ Alias(DistinctInput(xs), _)))
             if a.exprId == out.exprId && !p.references.contains(out.toAttribute) =>
-          val lo = Alias(Min(x).toAggregateExpression(), "lo")()
-          val hi = Alias(Max(x).toAggregateExpression(), "hi")()
+          val bounds = xs.map { x =>
+            val lo = Alias(Min(x).toAggregateExpression(), "lo")()
+            val hi = Alias(Max(x).toAggregateExpression(), "hi")()
+            (hi, lo)
+          }
           val retained = agg.aggregateExpressions.filterNot(_.exprId == out.exprId)
-          val summary = agg.copy(aggregateExpressions = retained ++ Seq(lo, hi))
-          p.copy(child = Filter(compare(hi.toAttribute, lo.toAttribute), summary))
+          val extrema = bounds.flatMap { case (hi, lo) => Seq(lo, hi) }
+          val summary = agg.copy(aggregateExpressions = retained ++ extrema)
+          val attrs = bounds.map { case (hi, lo) => (hi.toAttribute, lo.toAttribute) }
+          p.copy(child = Filter(compare(attrs), summary))
         case _ => p
       }
     }
 
     def projectDistinctTest(agg: Aggregate): Aggregate = distinctCandidates(agg) match {
-      // Share the same two reductions across all tests of this input. Retain
+      // Share the same reductions across all tests of this input. Retain
       // the original plan if another output still needs the distinct shuffle.
-      case Alias(CardinalityTest(DistinctInput(x), _), _) +: rest if rest.forall {
-          case Alias(CardinalityTest(DistinctInput(y), _), _) => x.semanticEquals(y)
+      case Alias(CardinalityTest(DistinctInput(xs), _), _) +: rest if rest.forall {
+          case Alias(CardinalityTest(DistinctInput(ys), _), _) =>
+            xs.corresponds(ys)(_.semanticEquals(_))
           case _ => false
         } =>
-        val hi = Max(x).toAggregateExpression()
-        val lo = Min(x).toAggregateExpression()
+        val bounds = xs.map { x =>
+          (Max(x).toAggregateExpression(), Min(x).toAggregateExpression())
+        }
         agg.copy(aggregateExpressions = agg.aggregateExpressions.map {
           case a @ Alias(CardinalityTest(DistinctInput(_), compare), _) =>
             // All-null groups have zero distinct values, so both tests are false.
-            val flag = Coalesce(Seq(compare(hi, lo), Literal(false)))
+            val flag = Coalesce(Seq(compare(bounds), Literal(false)))
             a.copy(child = flag)(a.exprId, a.qualifier, a.explicitMetadata,
               a.nonInheritableMetadataKeys)
           case other => other
