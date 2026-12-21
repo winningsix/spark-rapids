@@ -2690,7 +2690,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
-    import org.apache.spark.sql.catalyst.expressions.aggregate.Max
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
 
     val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
@@ -2728,6 +2728,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val byValue = facts.copy(left = Aggregate(Seq(j), Seq(derived, j), facts.left),
           condition = Some(And(EqualTo(j, l), EqualTo(k, derived.toAttribute))))
         assert(prune(byValue) == byValue)
+        // Prune the input to the opposite aggregate only on a grouping key.
+        // Both duplicate rows must reach the count, even with duplicate lookup keys.
+        val n = Alias(Count(Seq(l)).toAggregateExpression(), "n")()
+        val summary = Aggregate(Seq(k, l), Seq(k, l, n), b)
+        val paired = grouped.copy(right = summary)
+        assert(prune(paired) == paired.copy(right = summary.copy(child = semi)))
+        assert(prune(prune(paired)) == prune(paired))
+        val maximum = Alias(Max(k).toAggregateExpression(), "k")()
+        val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
+          condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
+        assert(prune(byMax) == byMax)
+        val sum = Alias(Sum(l).toAggregateExpression(), "s")()
+        val unsafeSum = paired.copy(right = summary.copy(aggregateExpressions = Seq(k, l, sum)))
+        assert(prune(unsafeSum) == unsafeSum)
         // Preserve the value bounds as well as the list. The bounds exclude
         // one of the two rows with the same lookup key.
         val bounds = And(GreaterThanOrEqual(v, Literal(8)), LessThanOrEqual(v, Literal(9)))
@@ -2825,9 +2839,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedRange == Map(Row(1, 2, 8, 1, 2, 7) -> 1))
         val expectedTriple = counts(triple)
         assert(expectedTriple == Map(Row(1, 2, 7, 1, 2, 7) -> 1))
+        val expectedPaired = counts(paired)
+        assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prune(paired)) == expectedPaired)
         assert(counts(prune(grouped)) == expectedGrouped)
         assert(counts(prune(ranged)) == expectedRange)
         assert(counts(prune(triple)) == expectedTriple)

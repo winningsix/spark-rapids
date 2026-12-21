@@ -1654,17 +1654,45 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // A semi join on an unchanged grouping key keeps or discards a whole group.
+    // Apply it before partial aggregation and shuffle. Avoid skipping evaluation
+    // of expressions that can throw (including overflow in sums).
+    def canPruneGroups(a: Aggregate): Boolean = {
+      import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+
+      a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+        a.aggregateExpressions.forall {
+          case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
+          case Alias(AggregateExpression(f, Complete, false, None, _), _) => f match {
+            case _: Min | _: Max | _: Count => f.children.forall {
+              case _: Attribute | _: Literal => true
+              case _ => false
+            }
+            case _ => false
+          }
+          case _ => false
+        }
+    }
+
     def prune(probe: LogicalPlan, target: LogicalPlan, keys: Seq[EqualTo]): Option[LogicalPlan] = {
-      if (!largeInput(target) || probe.stats.sizeInBytes <= broadcastLimit) {
+      val grouped = target match {
+        case a: Aggregate if canPruneGroups(a) => Some(a)
+        case _ => None
+      }
+      val input = grouped.map(_.child).getOrElse(target)
+      if (!largeInput(input) || probe.stats.sizeInBytes <= broadcastLimit) {
         None
       } else {
         keys.iterator.flatMap {
           case EqualTo(a: Attribute, b: Attribute) if isIntegralOrDateType(a.dataType) =>
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
-            if (probe.outputSet.contains(src) && target.outputSet.contains(dst)) {
-              lookup(probe, src).filter(_.outputSet.intersect(target.outputSet).isEmpty).map {
-                build => Join(target, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
-                  JoinHint.NONE)
+            if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
+                grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
+              lookup(probe, src).filter(_.outputSet.intersect(input.outputSet).isEmpty).map {
+                build =>
+                  val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
+                    JoinHint.NONE)
+                  grouped.map(_.copy(child = semi)).getOrElse(semi)
               }
             } else {
               None
