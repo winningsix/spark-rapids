@@ -2375,7 +2375,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val filteredFlags = "SELECT k, count(*) AS n, " +
             "count(DISTINCT x = 1) FILTER (WHERE y > 1) AS states, " +
             "count(DISTINCT x, y) FILTER (WHERE y > 2) = 0 AS absent"
+          val tuple = ", count(DISTINCT y, k) FILTER (WHERE x = 1) AS accepted"
           Seq(fields, presence, mixed, fields + exact, presence + exact, mixed + exact,
+            fields + ", count(DISTINCT k, x) AS entries", filteredFlags + tuple,
+            "SELECT k, count(*) AS n" + tuple,
             filteredFlags, filteredFlags + exact, filteredFlags + filtered,
             "SELECT k, count(*) AS n" + filtered).foreach {
             select =>
@@ -2393,6 +2396,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                 case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
               }.nonEmpty)
           }
+          val varying = spark.sql(fields + ", count(DISTINCT x, y)" + from)
+          assert(expanded(varying.queryExecution.optimizedPlan))
           val twoKeys = spark.sql(mixed + exact + ", count(DISTINCT x)" + from)
           assert(expanded(twoKeys.queryExecution.optimizedPlan))
           val twoFilters = spark.sql(fields + filtered +

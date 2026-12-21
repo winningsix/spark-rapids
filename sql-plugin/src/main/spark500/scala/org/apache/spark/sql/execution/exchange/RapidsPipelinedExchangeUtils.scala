@@ -2636,6 +2636,27 @@ object RapidsPipelinedExchangeUtils {
                 true, filter, _), _)) if (distinct.size > 1 || filter.nonEmpty) &&
                 filter.forall(safeCountInput) =>
               replaceBoundedCounts(agg)
+            case Seq(out @ Alias(a @ AggregateExpression(Count(xs), Complete,
+                true, filter, _), _)) if xs.size > 1 && xs.forall(_.isInstanceOf[Attribute]) &&
+                filter.forall(safeCountInput) =>
+              // Grouping columns cannot distinguish tuples within a group. A null in
+              // any of them still disqualifies the entire tuple from COUNT.
+              val (fixed, varying) = xs.partition(x => agg.groupingExpressions.exists {
+                case key: Attribute => key.semanticEquals(x)
+                case _ => false
+              })
+              varying match {
+                case Seq(value) =>
+                  val eligible = fixed.foldLeft(filter) { (cond, key) =>
+                    Some(cond.fold[Expression](IsNotNull(key))(And(_, IsNotNull(key))))
+                  }
+                  val count = a.copy(aggregateFunction = Count(Seq(value)), filter = eligible)
+                  val narrowed = out.copy(child = count)(out.exprId, out.qualifier,
+                    out.explicitMetadata, out.nonInheritableMetadataKeys)
+                  replaceBoundedCounts(agg.copy(aggregateExpressions =
+                    agg.aggregateExpressions.map(e => if (e eq out) narrowed else e)))
+                case _ => agg
+              }
             case _ => agg
           }
       }
