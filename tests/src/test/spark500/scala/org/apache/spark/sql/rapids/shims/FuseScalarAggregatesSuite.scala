@@ -376,13 +376,31 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         " ORDER BY 1, 2", scans = 4)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
         |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+      // Distinct counts share the (key, value) groups across overlapping
+      // filters. Null-only groups produce zero and absent groups produce no row.
+      val cardinality = "SELECT k, count(DISTINCT v) n FROM fact"
+      check(s"""$cardinality WHERE k < 10 GROUP BY k UNION ALL
+        |$cardinality WHERE k > 3 GROUP BY k HAVING n = 0 UNION ALL
+        |$cardinality WHERE k > 100 GROUP BY k ORDER BY k, n""".stripMargin)
+      check("""SELECT 1 tag, count(DISTINCT k) n FROM fact WHERE k < 20 GROUP BY v
+        |UNION ALL SELECT 2, count(DISTINCT k) FROM fact WHERE k > 5 GROUP BY v
+        |ORDER BY tag, n""".stripMargin)
+      check("""SELECT city, count(DISTINCT bucket) FROM places WHERE k < 75 GROUP BY city
+        |UNION ALL SELECT city, count(DISTINCT bucket) FROM places WHERE k > 25
+        |GROUP BY city ORDER BY 1, 2""".stripMargin)
+      check("""SELECT city, count(DISTINCT k) FROM places GROUP BY city UNION ALL
+        |SELECT city, count(DISTINCT bucket) FROM places GROUP BY city
+        |ORDER BY 1, 2""".stripMargin, scans = 2)
+      val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
+      check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
+        |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 2)
       // Totals survive empty input. An unsupported branch between runs
       // must retain its own scan and must not prevent either run from sharing.
       val total = "SELECT cast(null AS BIGINT) v, count(*) n FROM fact WHERE k > 100"
-      val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
+      val unsupported = "SELECT v, count(DISTINCT price) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $total UNION ALL $total
         |ORDER BY v, n""".stripMargin, scans = 2)
-      check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
+      check(s"""$byValue UNION ALL $byValue UNION ALL $unsupported UNION ALL
         |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 3)
       val late = "SELECT count(*) n, sum(v) s FROM fact WHERE k >= 20"
       check(s"""$summary UNION ALL $summary AND k > 5 UNION ALL SELECT 1L, 2L UNION ALL
