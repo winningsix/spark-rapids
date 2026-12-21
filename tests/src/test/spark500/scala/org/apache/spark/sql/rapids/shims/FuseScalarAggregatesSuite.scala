@@ -639,6 +639,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |CROSS JOIN (SELECT sum(k) t FROM other WHERE flag = 0)""".stripMargin
       check(interleaved, scans = 2)
       check(interleaved.replace("max(k) m", "max(k) m, min(flag) f"), scans = 2)
+      // HAVING may suppress the only row, even if all other totals pass.
+      // Exercise a hidden count, an unknown comparison and a null sum.
+      val crossHaving = """SELECT * FROM (SELECT sum(v) s FROM fact WHERE k < 10
+        |HAVING count(*) > 0) a CROSS JOIN (SELECT max(k) m FROM other) b
+        |CROSS JOIN (SELECT sum(k) t FROM fact WHERE k > 200 HAVING t IS NULL) c""".stripMargin
+      check(crossHaving, scans = 2)
+      check(crossHaving.replace("count(*) > 0", "count(*) > 20"), scans = 2)
+      check(crossHaving.replace("t IS NULL", "t > 0"), scans = 2)
+      check(crossHaving.replace("t IS NULL", "100 DIV t > 1"), scans = 3)
+      check("""SELECT * FROM (SELECT sum(v) s FROM fact HAVING s > 0) a
+        |CROSS JOIN (SELECT count(*) n FROM fact WHERE k < 0 HAVING n = 0) b""".stripMargin)
       // A grouped relation can multiply rows. Leave the join tree intact.
       check("""SELECT * FROM (SELECT sum(k) s FROM fact)
         |CROSS JOIN (SELECT flag, max(k) m FROM other GROUP BY flag)

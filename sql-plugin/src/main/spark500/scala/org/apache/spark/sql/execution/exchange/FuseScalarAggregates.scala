@@ -664,17 +664,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // A report can alternate totals from several inputs. Only regroup global
-  // aggregates, which produce exactly one row even on empty input. Keep the
-  // original output order when bringing nonadjacent columns together.
-  private def mergeTotals(root: Join): LogicalPlan = {
-    val parts = branches(root)
-    merge(parts).getOrElse {
+  // aggregates, which produce exactly one row even on empty input.
+  private def mergeTotals(parts: Seq[LogicalPlan]): Option[LogicalPlan] = {
+    merge(parts).orElse {
       val sources = parts.flatMap {
         case a: Aggregate if eligible(a) => input(a.child).map(i => summarySource(i.base))
         case _ => None
       }
       if (parts.size < 3 || sources.size != parts.size) {
-        root
+        None
       } else {
         val groups = parts.indices.groupBy(i => sources(i).canonicalized)
         val totals = groups.values.toSeq.sortBy(_.head).flatMap { indices =>
@@ -682,11 +680,34 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           if (group.size == 1 || groups.size == 1) group
           else merge(group).map(Seq(_)).getOrElse(group)
         }
-        if (totals.size == parts.size) root else {
-          val joined = totals.reduceLeft((l, r) => Join(l, r, Cross, None, JoinHint.NONE))
-          Project(root.output, joined)
+        Option.when(totals.size < parts.size) {
+          totals.reduceLeft((l, r) => Join(l, r, Cross, None, JoinHint.NONE))
         }
       }
+    }
+  }
+
+  private def mergeTotals(root: Join): LogicalPlan = {
+    // A cross join of filtered totals has one row iff every HAVING is true.
+    // Keep hidden measures through the filter, then restore the original
+    // column order. Only move predicates that are safe to evaluate eagerly.
+    val parts = branches(root).map {
+      case Project(cols, f: Filter) if cols.forall(_.isInstanceOf[Attribute]) => f
+      case other => other
+    }
+    val inputs = parts.map {
+      case Filter(cond, a: Aggregate) if safe(cond) => a
+      case other => other
+    }
+    val outputs = inputs.flatMap(_.output)
+    if (outputs.map(_.exprId).distinct.size != outputs.size) {
+      root
+    } else {
+      mergeTotals(inputs).map { merged =>
+        val conditions = parts.collect { case Filter(cond, _) => cond }
+        val filtered = conditions.reduceLeftOption(And).map(Filter(_, merged)).getOrElse(merged)
+        if (filtered.output == root.output) filtered else Project(root.output, filtered)
+      }.getOrElse(root)
     }
   }
 
