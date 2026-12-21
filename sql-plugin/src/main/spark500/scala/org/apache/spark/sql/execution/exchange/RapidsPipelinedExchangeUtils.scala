@@ -1214,11 +1214,14 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      // A probe with no null components witnesses its own membership if the
-      // list selects the same Parquet columns and filters only on those columns.
-      // Every equal tuple agrees on the filter, even when keys are duplicated.
-      // This holds in positive filters only, where UNKNOWN also drops the row.
-      def selfTest(in: InSubquery, child: LogicalPlan): Option[Expression] = {
+      // Each surviving probe witnesses its own membership when its keys are
+      // non-null and it passes the list filters. Equal tuples agree on key
+      // filters. For other columns, duplicates can disagree, so require the
+      // same predicate as a conjunct of the enclosing positive filter.
+      def selfTest(
+          in: InSubquery,
+          child: LogicalPlan,
+          requiredFilters: Seq[Expression]): Option[Expression] = {
         import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison}
 
         val q = in.query
@@ -1238,18 +1241,28 @@ object RapidsPipelinedExchangeUtils {
                     case (a, b) => a.semanticEquals(probe) && b.semanticEquals(key)
                   } => (key, probe)
             }
-            val mapping = AttributeMap(pairs)
-            val simple = splitConjunctivePredicates(cond).forall {
-              case IsNotNull(a: Attribute) => mapping.contains(a)
-              case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
-                c.right.isInstanceOf[Literal] && c.right.dataType == c.left.dataType
-              case _ => false
+            val mapping = AttributeMap(inner.output.zip(outer.output))
+            val keySet = AttributeSet(pairs.map(_._1))
+            def onProbe(e: Expression): Expression =
+              e.transform { case a: Attribute => mapping(a) }
+            val terms = splitConjunctivePredicates(cond)
+            val simple = terms.forall { term =>
+              val supported = term match {
+                case IsNotNull(_: Attribute) => true
+                case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
+                  c.right.isInstanceOf[Literal] && c.right.dataType == c.left.dataType
+                case _ => false
+              }
+              supported && term.references.forall(a => mapping.contains(a) &&
+                isIntegralOrDateType(a.dataType)) && (term.references.subsetOf(keySet) || {
+                val probeFilter = onProbe(term)
+                requiredFilters.exists(_.semanticEquals(probeFilter))
+              })
             }
-            Option.when(parquet && pairs.size == keys.size && simple &&
-                cond.references.forall(mapping.contains)) {
+            Option.when(parquet && pairs.size == keys.size && simple) {
               val required = pairs.map { case (_, probe) => IsNotNull(probe) }
-              And(buildBalancedPredicate(required, And.apply),
-                cond.transform { case a: Attribute => mapping(a) })
+              val keyFilters = terms.filter(_.references.subsetOf(keySet)).map(onProbe)
+              buildBalancedPredicate(required ++ keyFilters, And.apply)
             }
           case _ => None
         }
@@ -1270,7 +1283,9 @@ object RapidsPipelinedExchangeUtils {
         if (lists.size == terms.size && lists.forall(_._1.semanticEquals(lists.head._1))) {
           val (key, first) = lists.head
           val plans = lists.map(_._2.plan)
-          val tests = terms.collect { case in: InSubquery => in }.flatMap(selfTest(_, child))
+          val tests = terms.collect { case in: InSubquery => in }.flatMap {
+            selfTest(_, child, Nil)
+          }
           if (tests.size == plans.size) {
             buildBalancedPredicate(tests, Or.apply)
           } else {
@@ -1282,7 +1297,13 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
-      def combine(cond: Expression, child: LogicalPlan): Expression = cond match {
+      def combine(cond: Expression, child: LogicalPlan): Expression =
+        combine(cond, child, splitConjunctivePredicates(cond))
+
+      private def combine(
+          cond: Expression,
+          child: LogicalPlan,
+          requiredFilters: Seq[Expression]): Expression = cond match {
         case Or(l: Exists, r: Exists) =>
           val merged = for {
             (probe, a) <- keys(l, child.outputSet)
@@ -1293,9 +1314,10 @@ object RapidsPipelinedExchangeUtils {
             l.copy(plan = both, joinCond = Seq(EqualTo(probe, both.output.head)))
           }
           merged.getOrElse(cond)
-        case in: InSubquery => selfTest(in, child).getOrElse(in)
+        case in: InSubquery => selfTest(in, child, requiredFilters).getOrElse(in)
         case or: Or => combineLists(or, child)
-        case And(l, r) => And(combine(l, child), combine(r, child))
+        case And(l, r) =>
+          And(combine(l, child, requiredFilters), combine(r, child, requiredFilters))
         case _ => cond
       }
     }

@@ -3626,6 +3626,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(k,v) IN (SELECT k,v FROM items WHERE k >= 1 AND v = 2)" -> true,
           "(v,k) IN (SELECT v,k FROM items WHERE k = 1)" -> true,
           "k IN (SELECT k FROM items WHERE k > 1)" -> true,
+          "w = 1 AND (k,v) IN (SELECT k,v FROM items WHERE k >= 1 AND w = 1)" -> true,
+          "k IN (SELECT k FROM items WHERE w = 0) AND w = 0" -> true,
+          "w = 0 AND (k,v) IN (SELECT k,v FROM items WHERE w = 1)" -> false,
+          "(w = 1 OR k = 1) AND k IN (SELECT k FROM items WHERE w = 1)" -> false,
           "(k,v) IN (SELECT v,k FROM items WHERE k = 1)" -> false,
           "(k,v) IN (SELECT k,v FROM items WHERE w = 1)" -> false,
           "(k,v) NOT IN (SELECT k,v FROM items WHERE k = 1)" -> false)
