@@ -201,6 +201,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val exchanges = collectPipelinedExchanges(plan)
       assert(exchanges.size == 1, plan)
       assert(StreamingStageGroupPlanning.demand(exchanges.head) == (1, 3L))
+      // A cache probe can register a group without ever submitting a job epoch.
+      val probe = exchanges.head.copy()(exchanges.head.outputPartitioning)
+      StreamingStageGroupPlanning.annotate(probe)
+      val before = RapidsPipelinedShuffleInternalManager.currentActiveConsumerTaskDemand
+      try {
+        val dep = probe.shuffleDependencyColumnar
+          .asInstanceOf[GpuPipelinedShuffleDependency[_, _, _]]
+        assert(dep.streamingStageGroup.isDefined && dep.rdd.partitions.nonEmpty)
+        assert(SparkEnv.get.pipelinedShuffleManager.holdsShuffle(dep.shuffleId))
+        assert(RapidsPipelinedShuffleInternalManager.currentActiveConsumerTaskDemand == before)
+      } finally {
+        probe.initializedShuffleId.foreach(SparkEnv.get.pipelinedShuffleManager.unregisterShuffle)
+      }
     }
   }
 

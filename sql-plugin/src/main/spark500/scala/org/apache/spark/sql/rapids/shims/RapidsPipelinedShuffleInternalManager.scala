@@ -315,11 +315,15 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
     val it = shuffles.values().iterator()
     while (it.hasNext) {
       val st = it.next()
-      if (st.activeJobEpochs.nonEmpty) {
-        st.hadAnyEpoch = true
+      // AQE can allocate a dependency for a group that is subsequently shed to BSP.
+      // Grouped actions reserve slots at submission, so a registration alone is not
+      // a second starting wave. Keep the startup grace for unleased shuffles.
+      val grouped = st.depOpt.exists {
+        case d: GpuPipelinedShuffleDependency[_, _, _] => d.streamingStageGroup.isDefined
+        case _ => false
       }
-      val isLiveOrStarting =
-        st.activeJobEpochs.nonEmpty || (!st.hadAnyEpoch && (nowMs - st.createdAtMs) < 15000L)
+      val isLiveOrStarting = st.activeJobEpochs.nonEmpty ||
+        (!grouped && !st.hadAnyEpoch && (nowMs - st.createdAtMs) < 15000L)
       if (isLiveOrStarting && !st.allMappersDone) {
         total += st.numPartitions * math.max(1, st.multiplicity)
       }
@@ -356,6 +360,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
 
   private def recordJobEpochLocked(st: ShuffleControlState, jobEpoch: Int): Unit = {
     if (jobEpoch >= 0) {
+      st.hadAnyEpoch = true
       st.activeJobEpochs += jobEpoch
       val set = jobToShuffles.computeIfAbsent(jobEpoch, _ => mutable.HashSet.empty[Int])
       set += st.shuffleId
