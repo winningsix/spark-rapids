@@ -29,7 +29,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin, StreamingStageGroupRecovery}
+import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin, StreamingReplayOwner, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBaseWithMetrics, ShuffledBatchRDD}
 import org.apache.spark.sql.rapids.shims.{GpuPipelinedShuffleDependency, StreamingStageGroup}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -53,7 +53,10 @@ case class GpuShuffleExchangeExec(
 
   override protected def pipelinedMultiplicity: Int = pipelinedReaderRouteMultiplicity
 
-  override protected def pipelinedReplayCount: Int = pipelinedSequentialReplayCount
+  @transient private[spark] var replayOwner: Option[StreamingReplayOwner] = None
+
+  override protected def pipelinedReplayCount: Int =
+    pipelinedSequentialReplayCount + replayOwner.size
 
   @transient private[spark] var streamingStageGroup: Option[StreamingStageGroup] = None
   @transient @volatile private var replacement: Option[GpuShuffleExchangeExec] = None
@@ -69,8 +72,21 @@ case class GpuShuffleExchangeExec(
   override def shuffleDependencyColumnar: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] =
     replacement match {
       case Some(recovered) => recovered.shuffleDependencyColumnar
-      case None => super.shuffleDependencyColumnar
+      case None => sharedDependency
     }
+
+  @transient private lazy val sharedDependency:
+      ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+    val producer = replayOwner.filter(_ => pipelined && streamingStageGroup.isDefined)
+      .map(_.resolve(this)).getOrElse(this)
+    if (producer eq this) {
+      super.shuffleDependencyColumnar
+    } else {
+      val dep = producer.shuffleDependencyColumnar
+      allocatedShuffleId = Some(dep.shuffleId)
+      dep
+    }
+  }
 
   override protected def recordAllocatedShuffle(dependency: ShuffleDependency[_, _, _]): Unit = {
     // Recovery must use the membership accepted at allocation, not a stale plan annotation.
@@ -103,6 +119,7 @@ case class GpuShuffleExchangeExec(
 
   private[spark] def copyPipelinedStateFrom(other: GpuShuffleExchangeExec): Unit = {
     streamingStageGroup = other.streamingStageGroup
+    replayOwner = other.replayOwner
     pipelinedReaderRouteMultiplicity = other.pipelinedReaderRouteMultiplicity
     pipelinedExchangeReuseKey = other.pipelinedExchangeReuseKey
     pipelinedSequentialReplayCount = other.pipelinedSequentialReplayCount

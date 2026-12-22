@@ -585,11 +585,10 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       case exec: GpuShuffleExchangeExecBase if needsHostShuffleCoalesce(exec, useGPUShuffle) =>
         GpuShuffleCoalesceExec(
           exec.withNewChildren(exec.children.map(insertShuffleCoalesce(_, useGPUShuffle))),
-          rapidsConf.gpuTargetBatchSizeBytes).withPipelined(exec.isPipelinedShuffle)
+          rapidsConf.gpuTargetBatchSizeBytes)
       case r @ ReusedExchangeExec(_, exec: GpuShuffleExchangeExecBase)
           if needsHostShuffleCoalesce(exec, useGPUShuffle) =>
         GpuShuffleCoalesceExec(r, rapidsConf.gpuTargetBatchSizeBytes)
-          .withPipelined(exec.isPipelinedShuffle)
       case exec =>
         exec.withNewChildren(plan.children.map(insertShuffleCoalesce(_, useGPUShuffle)))
     }

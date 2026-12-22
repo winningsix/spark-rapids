@@ -27,7 +27,7 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.TaskPriority
-import com.nvidia.spark.rapids.shuffle.RapidsUcxPacket
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsBatchCallback, RapidsPacketBatch, RapidsUcxOutputQueue, RapidsUcxPacket}
 import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework, SpillUnitTestBase}
 
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
@@ -53,13 +53,80 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
     }
   }
 
-  test("blocking FIFO decrements exactly once per task and cleanup forgets depth") {
+  test("a live reader gets the GPU packet but later groups replay only host data") {
+    val output = new RapidsUcxOutputQueue(17, 1, Long.MaxValue)
+    try {
+      val (table, types) = buildTableOfLongs(100)
+      withResource(table) { t =>
+        val size = withResource(RapidsUcxPacket.fromContiguousTable(t))(_.replayBytes)
+        val received = ArrayBuffer.empty[Boolean]
+        val read = new RapidsBatchCallback {
+          override def onBatch(batch: RapidsPacketBatch): Unit = {
+            assert(batch.packets.length == 1)
+            withResource(batch.packets.head) { p =>
+              received += (p.currentDevBuf != null)
+              withResource(p.toColumnarBatch(types)) { cb =>
+                assert(cb.numRows() == 100)
+                withResource(cb.column(0).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+                  host => assert(host.getLong(99) == 99L)
+                }
+              }
+            }
+          }
+        }
+        output.requestBatch(0, false, 0, read)
+        output.enqueueBatch(Array(0), Array(RapidsUcxPacket.fromContiguousTable(t)),
+          isSingleUse = false, hostBudget = size, tee = true)
+        assert(received.toList == List(true))
+        withResource(RapidsUcxPacket.fromContiguousTable(t)) { packet =>
+          val lost = intercept[PipelinedGroupLostException] {
+            output.enqueueBatch(Array(0), Array(packet), false, size, tee = true)
+          }
+          assert(lost.shuffleId == 17)
+        }
+        output.markGlobalAllMappersDone(1)
+        output.requestBatch(0, false, 0, read)
+        output.requestBatch(0, false, 0, read)
+        assert(received.toList == List(true, false, false))
+      }
+    } finally {
+      output.closeAndRelease()
+    }
+  }
+
+  test("executor stage reservations cover late arrivals and repeated dependency reads") {
+    val tasks = (5001L to 5004L).map(new MockTaskContext(_, 0))
+    val groups = Seq(Set(1), Set(2, 3), Set(4))
+    try {
+      val admission = StreamingStageGroupAdmission
+      admission.register(tasks.head, groups.head, 2)
+      admission.register(tasks.head, groups.head, 2)
+      assert(admission.stageShare(groups.head, 1200, 2) == 300)
+      admission.register(tasks(1), groups(1), 2)
+      assert(admission.stageShare(groups(1), 1200, 2) == 200)
+      admission.register(tasks(2), groups(2), 2)
+      assert(groups.map(g => admission.stageShare(g, 1200, 2) * (g.size + 1)).sum <= 1200)
+      tasks.head.markTaskComplete()
+      assert(admission.stageShare(groups(1), 1200, 2) == 200)
+      assert(admission.deviceBudget(tasks.head).isEmpty)
+      admission.register(tasks.last, groups.head, 2)
+      assert(admission.deviceBudget(tasks.last).isDefined)
+    } finally {
+      tasks.filterNot(_.isCompleted()).foreach(_.markTaskComplete())
+      tasks.foreach(tc => TaskPriority.taskDone(tc.taskAttemptId()))
+    }
+  }
+
+  test("streaming admission does not change upstream FIFO task priorities") {
+    val task = new MockTaskContext(1001L, 0)
     try {
       val first = TaskPriority.getTaskPriority(1001L)
       assert(TaskPriority.getTaskPriority(1001L) == first)
       assert(TaskPriority.getTaskPriority(1002L) == first - 1)
-      TaskPriority.registerTaskTopologyDepth(1001L, 2)
+      StreamingStageGroupAdmission.register(task, Set(1), 2)
+      assert(TaskPriority.getTaskPriority(1001L) == first)
       assert(TaskPriority.getTaskPriority(1002L) == first - 1)
+      task.markTaskComplete()
       TaskPriority.taskDone(1001L)
       assert(TaskPriority.getTaskPriority(1001L) == first - 2)
     } finally {
@@ -68,31 +135,32 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
     }
   }
 
-  test("priority windows span active group members but not siblings or later waves") {
+  test("group reservations span active group members but not siblings or later waves") {
     val tasks = (4001L to 4005L).map(new MockTaskContext(_, 0))
     val keys = Set(10, 20)
     try {
-      val first = StreamingStageGroupAdmission.priorityWindow(tasks(0), keys)
-      TaskPriority.registerTaskTopologyDepth(4001L, 2)
-      val blocking = TaskPriority.getTaskPriority(4002L)
-      val sibling = StreamingStageGroupAdmission.priorityWindow(tasks(2), Set(30))
-      assert(first > blocking && blocking > sibling)
-      assert(StreamingStageGroupAdmission.priorityWindow(tasks(3), keys) == first)
+      val admission = StreamingStageGroupAdmission
+      admission.register(tasks(0), keys, 1)
+      assert(admission.deviceBudget(tasks(1)).isEmpty)
+      admission.register(tasks(2), Set(30), 1)
+      admission.register(tasks(3), keys, 1)
       tasks(0).markTaskComplete()
+      assert(admission.stageShare(Set(30), 1200, 1) == 300)
       tasks(3).markTaskComplete()
-      assert(StreamingStageGroupAdmission.priorityWindow(tasks(4), keys) < sibling)
+      assert(admission.stageShare(Set(30), 1200, 1) == 600)
+      admission.register(tasks(4), keys, 1)
+      assert(admission.stageShare(keys, 1200, 1) == 200)
     } finally {
       tasks.filterNot(_.isCompleted()).foreach(_.markTaskComplete())
       tasks.foreach(tc => TaskPriority.taskDone(tc.taskAttemptId()))
     }
   }
 
-  test("the device store spills upstream buffers before the terminal consumer") {
+  test("the device store preserves FIFO priority across streaming stages") {
     def buffer(depth: Int, size: Long): SpillableDeviceBufferHandle = {
       val tc = new MockTaskContext(3003L - depth, 0)
       TrampolineUtil.setTaskContext(tc)
       try {
-        if (depth > 0) TaskPriority.registerTaskTopologyDepth(tc.taskAttemptId(), depth)
         SpillableDeviceBufferHandle(DeviceMemoryBuffer.allocate(size))
       } finally {
         TrampolineUtil.unsetTaskContext()
@@ -102,12 +170,12 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
       withResource(buffer(2, 128)) { leaf =>
         withResource(buffer(1, 256)) { intermediate =>
           withResource(buffer(0, 512)) { consumer =>
-            assert(leaf.taskPriority < intermediate.taskPriority)
-            assert(intermediate.taskPriority < consumer.taskPriority)
+            assert(leaf.taskPriority > intermediate.taskPriority)
+            assert(intermediate.taskPriority > consumer.taskPriority)
             val store = SpillFramework.stores.deviceStore
-            assert(store.spill(1) == 128)
-            assert(store.spill(1) == 256)
             assert(store.spill(1) == 512)
+            assert(store.spill(1) == 256)
+            assert(store.spill(1) == 128)
           }
         }
       }
@@ -116,7 +184,7 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
     }
   }
 
-  test("an earlier leaf producer wakes after the intermediate and terminal consumer") {
+  test("the CPU bridge and semaphore preserve submission order regardless of depth") {
     val semaphore = new PrioritySemaphore[Long](1, 0)
     val pool = Executors.newFixedThreadPool(3)
     val order = ArrayBuffer.empty[Int]
@@ -125,10 +193,7 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
       semaphore.acquire(() => 1, () => false, 0, 0)
       val waiters = tasks.map { case (tc, depth) =>
         val id = tc.taskAttemptId()
-        val fifo = TaskPriority.getTaskPriority(id)
-        if (depth > 0) TaskPriority.registerTaskTopologyDepth(id, depth)
         val priority = TaskPriority.getTaskPriority(id)
-        assert(priority == fifo - (depth.toLong << 40))
         assert(PrioritizedCpuBridgeTask(() => (), tc).priority == priority)
         // computePermits runs under the semaphore lock. Once the latch opens the
         // releasing thread cannot take that lock until this waiter is queued.
@@ -148,7 +213,7 @@ class StreamingStageGroupSuite extends SpillUnitTestBase {
       }
       semaphore.release(1)
       waiters.foreach(_.get(10, TimeUnit.SECONDS))
-      assert(order.toList == List(0, 1, 2))
+      assert(order.toList == List(2, 1, 0))
     } finally {
       pool.shutdownNow()
       tasks.foreach { case (tc, _) => TaskPriority.taskDone(tc.taskAttemptId()) }

@@ -25,7 +25,6 @@ import java.io.ObjectInputStream
 import scala.reflect.ClassTag
 
 import com.nvidia.spark.rapids.StreamingStageGroupAdmission
-import com.nvidia.spark.rapids.jni.TaskPriority
 import com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueueManager
 
 import org.apache.spark.{Aggregator, Partition, Partitioner, PipelinedShuffleDependency, SparkEnv, TaskContext}
@@ -44,7 +43,9 @@ private[spark] object StreamingStageGroup {
 }
 
 private[spark] case class StreamingStageGroup(
-    keys: Set[Int], upstreamDepth: Int, hostBytesPerExchange: Long, leafBatchBytes: Long) {
+    keys: Set[Int], upstreamDepth: Int, hostBytesPerExchange: Long, leafBatchBytes: Long,
+    localReaders: Int = 1, exchangeReuse: Boolean = false,
+    capacity: Int = 1) {
   val stageCount: Int = keys.size + 1
 
   // Local scans already have UCX credit backpressure. Only remote reads need
@@ -71,8 +72,7 @@ private[shims] final class StreamingStageGroupRDD[T: ClassTag](parent: RDD[T])
 
   override def compute(split: Partition, context: TaskContext): Iterator[T] = {
     group.foreach { case (g, shuffleId, partitions) =>
-      StreamingStageGroupAdmission.seed(context, g.keys)
-      TaskPriority.registerTaskTopologyDepth(context.taskAttemptId(), g.upstreamDepth)
+      StreamingStageGroupAdmission.register(context, g.keys, g.capacity)
       val scanBytes = g.remoteScanBytes(split)
       if (scanBytes > 0) {
         val queue = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, partitions)
@@ -106,6 +106,22 @@ class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
 
   private[spark] var streamingStageGroup: Option[StreamingStageGroup] = None
 
+  private[shims] def readerCount: Int = readerRouteMultiplicity + replayReaderRouteCount
+
+  private[shims] def shared: Boolean =
+    streamingStageGroup.exists(_.exchangeReuse) && readerCount > 1
+
+  private[shims] def localFanout: Boolean = readerRouteMultiplicity > 1 &&
+    replayReaderRouteCount == 0 && streamingStageGroup.exists(_.localReaders == readerCount)
+
+  private[shims] def singleDestination: Boolean = readerCount == 1 || localFanout
+
+  // Reserve disjoint halves for the producer tee and the local fanout. A reader
+  // can move to another executor between jobs, so neither can replace the other.
+  private[shims] def queueBudget: Long = streamingStageGroup.fold(Long.MaxValue) { group =>
+    if (shared) group.hostBytesPerExchange / 2 else group.hostBytesPerExchange
+  }
+
   private[spark] def setStreamingStageGroup(group: StreamingStageGroup): Unit = {
     // An exchange may have been annotated before the session disabled groups.
     super.rdd match {
@@ -122,7 +138,7 @@ class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     in.defaultReadObject()
     streamingStageGroup.foreach { g =>
       Option(TaskContext.get()).foreach { tc =>
-        StreamingStageGroupAdmission.seed(tc, g.keys)
+        StreamingStageGroupAdmission.register(tc, g.keys, g.capacity)
       }
     }
   }

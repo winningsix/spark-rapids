@@ -62,6 +62,9 @@ final class RapidsUcxPacket(
 
   def deviceDataSize: Long = if (isInProcess || _devBuf != null) dataSize else 0L
 
+  // Degenerate (row-count-only) packets also occupy replay history.
+  def replayBytes: Long = dataSize + serializedMeta.length + java.lang.Long.BYTES
+
   def needsGpuToMaterialize: Boolean = {
     if (isInProcess) {
       true
@@ -283,17 +286,16 @@ object RapidsUcxPacket {
   }
 }
 
-final case class RapidsPacketBatch(
-    packets: Array[RapidsUcxPacket],
-    nextCursor: Int,
-    atEnd: Boolean) {
-  def closeAll(): Unit = {
-    var i = 0
-    while (i < packets.length) {
-      packets(i).close()
-      i += 1
-    }
-  }
+final case class RapidsPacketBatch(frame: StreamingFrame[RapidsUcxPacket], nextCursor: Int) {
+  val packets: Array[RapidsUcxPacket] = frame.chunks.map(_.payload)
+  def atEnd: Boolean = frame.atEnd
+  def closeAll(): Unit = frame.close()
+}
+
+object RapidsPacketBatch {
+  def end(partition: Int, cursor: Int): RapidsPacketBatch =
+    RapidsPacketBatch(StreamingFrame[RapidsUcxPacket](partition, Array.empty, Array.empty,
+      0L, RapidsStreamingChunkController.FRAME_HEADER_BYTES, atEnd = true), cursor)
 }
 
 trait RapidsBatchCallback {
@@ -309,7 +311,7 @@ trait RapidsBatchCallback {
  * - While an in-flight UCX DMA is active, new map slices naturally accumulate in the queue and
  *   coalesce into multi-megabyte super-packets on the next `requestBatch`.
  */
-final class RapidsUcxDestinationQueue {
+final class RapidsUcxDestinationQueue(partition: Int) {
   import RapidsUcxDestinationQueue._
 
   private val singleUseQueue = new ArrayDeque[RapidsUcxPacket]()
@@ -339,7 +341,8 @@ final class RapidsUcxDestinationQueue {
   def enqueue(
       pkt: RapidsUcxPacket,
       retainForReplay: Boolean,
-      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): (Long, Long) = {
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)],
+      hostTee: RapidsUcxPacket = null): (Long, Long) = {
     if (retainForReplay) {
       switchToRetainModeIfNeeded()
     }
@@ -353,7 +356,15 @@ final class RapidsUcxDestinationQueue {
       singleUseUnreadBytes += pkt.dataSize
     }
     val freedDevBytes = drainWaiters(toFire)
-    (addedDevBytes, freedDevBytes)
+    if (hostTee != null) {
+      // Pending live transfers took their own device refs. Never pin that allocation
+      // in the producer's history for an executor that may not start until the next job.
+      retainedHistory(retainedHistory.length - 1) = hostTee
+      pkt.close()
+      (0L, freedDevBytes)
+    } else {
+      (addedDevBytes, freedDevBytes)
+    }
   }
 
   def markNoMoreData(
@@ -380,73 +391,40 @@ final class RapidsUcxDestinationQueue {
     }
   }
 
-  private def canAppendPacket(
-      currentCount: Int,
-      currentDataBytes: Long,
-      currentMetaBytes: Int,
-      nextPkt: RapidsUcxPacket): Boolean = {
-    val pktMeta = 16 + nextPkt.serializedMeta.length
-    if (currentCount == 0) {
-      true
-    } else {
-      currentCount < MAX_BATCH_CHUNKS &&
-        (currentDataBytes + align256(nextPkt.dataSize)) <= MAX_BATCH_BYTES &&
-        (currentMetaBytes + pktMeta) <= MAX_META_PAYLOAD_BYTES
-    }
-  }
-
   private def tryBuildBatch(
       useDestructive: Boolean,
       cursor: Int): Option[(RapidsPacketBatch, Long)] = {
-    if (!useDestructive) {
-      val totalLen = retainedHistory.length
-      if (cursor >= totalLen) {
-        if (noMoreData) {
-          Some((RapidsPacketBatch(Array.empty, cursor, atEnd = true), 0L))
-        } else {
-          None
-        }
-      } else {
-        val out = new ArrayBuffer[RapidsUcxPacket](math.min(totalLen - cursor, MAX_BATCH_CHUNKS))
-        var cur = cursor
-        var batchAlignedBytes = 0L
-        var batchMetaBytes = 0
-        while (cur < totalLen &&
-            canAppendPacket(out.length, batchAlignedBytes, batchMetaBytes, retainedHistory(cur))) {
-          val cp = retainedHistory(cur).retainCopy()
-          out += cp
-          batchAlignedBytes += align256(cp.dataSize)
-          batchMetaBytes += (16 + cp.serializedMeta.length)
+    var cur = cursor
+    def available: Boolean =
+      if (useDestructive) !singleUseQueue.isEmpty else cur < retainedHistory.length
+    def head: RapidsUcxPacket =
+      if (useDestructive) singleUseQueue.peekFirst() else retainedHistory(cur)
+    if (!available) {
+      if (noMoreData) Some((RapidsPacketBatch.end(partition, cursor), 0L)) else None
+    } else {
+      // A packed table is indivisible at the record layer. An oversized first table gets
+      // its own frame; the transport can still slice the transfer without splitting rows.
+      val limit = math.max(MAX_BATCH_BYTES, RapidsStreamingChunkController.alignUp(head.dataSize))
+      withResource(new StreamingPartitionFrameCoalescer[RapidsUcxPacket](
+          partition, limit, limit, MAX_BATCH_CHUNKS, MAX_META_PAYLOAD_BYTES)) { builder =>
+        var freed = 0L
+        var full: Option[StreamingFrame[RapidsUcxPacket]] = None
+        while (full.isEmpty && available &&
+            (cur == cursor || builder.fits(head.dataSize, head.serializedMeta.length))) {
+          val packet = if (useDestructive) {
+            val p = singleUseQueue.removeFirst()
+            freed += p.deviceDataSize
+            singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - p.dataSize)
+            p
+          } else head.retainCopy()
+          builder.offer(StreamingPayloadChunk(packet.dataSize, packet.serializedMeta, packet)) {
+            frame => full = Some(frame)
+          }
           cur += 1
         }
-        val reachedEnd = noMoreData && cur >= totalLen
-        Some((RapidsPacketBatch(out.toArray, cur, reachedEnd), 0L))
-      }
-    } else {
-      if (singleUseQueue.isEmpty) {
-        if (noMoreData) {
-          Some((RapidsPacketBatch(Array.empty, cursor, atEnd = true), 0L))
-        } else {
-          None
-        }
-      } else {
-        val out = new ArrayBuffer[RapidsUcxPacket](
-          math.min(singleUseQueue.size(), MAX_BATCH_CHUNKS))
-        var batchDevBytes = 0L
-        var batchAlignedBytes = 0L
-        var batchMetaBytes = 0
-        while (!singleUseQueue.isEmpty &&
-            canAppendPacket(
-              out.length, batchAlignedBytes, batchMetaBytes, singleUseQueue.peekFirst())) {
-          val head = singleUseQueue.removeFirst()
-          out += head
-          batchDevBytes += head.deviceDataSize
-          batchAlignedBytes += align256(head.dataSize)
-          batchMetaBytes += (16 + head.serializedMeta.length)
-          singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - head.dataSize)
-        }
-        val reachedEnd = noMoreData && singleUseQueue.isEmpty
-        Some((RapidsPacketBatch(out.toArray, cursor + out.length, reachedEnd), batchDevBytes))
+        val end = noMoreData && !available
+        val frame = full.map(_.copy(atEnd = end)).orElse(builder.flush(end)).get
+        Some((RapidsPacketBatch(frame, cur), freed))
       }
     }
   }
@@ -496,7 +474,7 @@ final class RapidsUcxDestinationQueue {
     retainedPrefixBytes.clear()
     var w = 0
     while (w < waiters.length) {
-      toFire += ((waiters(w)._3, RapidsPacketBatch(Array.empty, waiters(w)._2, atEnd = true)))
+      toFire += ((waiters(w)._3, RapidsPacketBatch.end(partition, waiters(w)._2)))
       w += 1
     }
     waiters.clear()
@@ -506,11 +484,10 @@ final class RapidsUcxDestinationQueue {
 }
 
 object RapidsUcxDestinationQueue {
-  val MAX_BATCH_BYTES: Long = 30L * 1024L * 1024L
+  val MAX_BATCH_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES
   val MAX_BATCH_CHUNKS: Int = 128
   val MAX_META_PAYLOAD_BYTES: Int = 192 * 1024
 
-  @inline private def align256(x: Long): Long = if (x <= 0L) 0L else (x + 255L) & ~255L
 }
 
 /**
@@ -533,12 +510,13 @@ final class RapidsUcxOutputQueue(
   private val activePureProducers = new java.util.concurrent.atomic.AtomicInteger(0)
   private val producerGateLock = new Object()
   private var queues: Array[RapidsUcxDestinationQueue] =
-    Array.fill(math.max(1, initialPartitions))(new RapidsUcxDestinationQueue())
+    Array.tabulate(math.max(1, initialPartitions))(new RapidsUcxDestinationQueue(_))
   private var expectedPartitions: Int = math.max(1, initialPartitions)
   private val connectedPartitions = new java.util.BitSet(math.max(1, initialPartitions))
   @volatile private var queuedBytes: Long = 0L
   private var pendingDeviceBytes = 0L
   private var pendingHostBytes = 0L
+  private var teeBytes = 0L
   private var retainForReplay: Boolean = false
   private var activeLocalWriters: Int = 0
   private var globalAllMappersDone: Boolean = false
@@ -565,7 +543,7 @@ final class RapidsUcxOutputQueue(
       System.arraycopy(queues, 0, grown, 0, queues.length)
       var i = queues.length
       while (i < minParts) {
-        grown(i) = new RapidsUcxDestinationQueue()
+        grown(i) = new RapidsUcxDestinationQueue(i)
         if (publishedNoMoreData) {
           val dummy = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
           grown(i).markNoMoreData(dummy)
@@ -661,11 +639,17 @@ final class RapidsUcxOutputQueue(
       partIds: Array[Int],
       packets: Array[RapidsUcxPacket],
       isSingleUse: Boolean,
-      hostBudget: Long = Long.MaxValue): Unit = {
+      hostBudget: Long = Long.MaxValue,
+      tee: Boolean = false,
+      deviceBudget: Long = Long.MaxValue): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
+    require(!tee || (!isSingleUse && hostBudget != Long.MaxValue))
     var deviceReservation = 0L
     var hostReservation = 0L
     lock.synchronized {
+      if (closed && tee) {
+        throw new PipelinedGroupLostException(shuffleId, "replay queue closed")
+      }
       if (!closed) {
         if (!isSingleUse) {
           retainForReplay = true
@@ -678,8 +662,10 @@ final class RapidsUcxOutputQueue(
           // overflow above maxOutputBufferBytes into a single coalesced HostMemoryBuffer.
           // Local batches count towards backpressure but SpillFramework owns their
           // residency, including spill to disk when the host tier fills.
-          if (!pkt.isInProcess && pkt.deviceDataSize > 0L &&
-              (projected + pkt.deviceDataSize) > maxOutputBufferBytes) {
+          if (tee) {
+            hostReservation += pkt.replayBytes
+          } else if (!pkt.isInProcess && pkt.deviceDataSize > 0L &&
+              projected + pkt.deviceDataSize > math.min(deviceBudget, maxOutputBufferBytes)) {
             toSpill += pkt
             hostReservation += pkt.deviceDataSize
           } else {
@@ -689,7 +675,9 @@ final class RapidsUcxOutputQueue(
           sIdx += 1
         }
         if (hostReservation > 0) {
-          val resident = queues.iterator.map(_.residentBytes).sum - queuedBytes
+          val resident = if (tee) teeBytes else {
+            queues.iterator.map(_.residentBytes).sum - queuedBytes
+          }
           if (hostReservation > hostBudget - resident - pendingHostBytes) {
             throw new PipelinedGroupLostException(shuffleId, "host staging budget exhausted")
           }
@@ -698,7 +686,12 @@ final class RapidsUcxOutputQueue(
         pendingHostBytes += hostReservation
       }
     }
+    val history = if (tee) new ArrayBuffer[RapidsUcxPacket](packets.length) else null
     try {
+      if (tee) {
+        packets.foreach(p => history += p.retainCopy())
+        RapidsUcxPacket.spillBatchToHost(history)
+      }
       if (toSpill.nonEmpty) {
         RapidsUcxPacket.spillBatchToHost(toSpill)
       }
@@ -708,6 +701,7 @@ final class RapidsUcxOutputQueue(
           pendingDeviceBytes -= deviceReservation
           pendingHostBytes -= hostReservation
         }
+        if (tee) history.foreach(_.close())
         throw t
     }
 
@@ -717,16 +711,19 @@ final class RapidsUcxOutputQueue(
       pendingHostBytes -= hostReservation
       if (closed) {
         packets.foreach(_.close())
+        if (tee) history.foreach(_.close())
       } else {
         if (!isSingleUse) {
           retainForReplay = true
         }
+        if (tee) teeBytes += hostReservation
         var idx = 0
         while (idx < partIds.length) {
           val pid = partIds(idx)
           val pkt = packets(idx)
           ensurePartitionsLocked(pid + 1)
-          val (added, freed) = queues(pid).enqueue(pkt, retainForReplay, toFire)
+          val (added, freed) = queues(pid).enqueue(pkt, retainForReplay, toFire,
+            if (tee) history(idx) else null)
           queuedBytes = math.max(0L, queuedBytes + added - freed)
           idx += 1
         }
@@ -764,7 +761,7 @@ final class RapidsUcxOutputQueue(
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
       if (closed) {
-        toFire += ((cb, RapidsPacketBatch(Array.empty, cursor, atEnd = true)))
+        toFire += ((cb, RapidsPacketBatch.end(reduceId, cursor)))
       } else {
         ensurePartitionsLocked(reduceId + 1)
         connectedPartitions.set(reduceId)

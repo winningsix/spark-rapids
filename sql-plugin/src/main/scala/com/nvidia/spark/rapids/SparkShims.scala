@@ -238,6 +238,8 @@ trait SparkShims {
 
   def applyPostShimPlanRules(plan: SparkPlan): SparkPlan = plan
 
+  def collectBroadcastInput[T](plan: SparkPlan)(collect: SparkPlan => T): T = collect(plan)
+
   def applyShimLogicalPlanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = plan

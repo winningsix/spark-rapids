@@ -21,10 +21,11 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.exchange
 
 import scala.collection.mutable
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuDeviceManager, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuDeviceManager, GpuShuffledHashJoinExec, GpuShuffledSizedHashJoinExec, RapidsConf}
+import com.nvidia.spark.rapids.shims.GpuRangePartitioning
 import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxOutputQueueManager}
 
 import org.apache.spark.{MapOutputStatistics, SparkEnv}
@@ -59,7 +60,26 @@ private[sql] case class StreamingStageGroupBudget(
   }
 }
 
-private[sql] object StreamingStageGroupPlanning {
+// Owned by the driver manager, not a session, thread, scheduler pool or SQL execution.
+private[spark] final class StreamingGroupCapacity(val limit: Int) {
+  private var active = 0
+  private var reserved = 0L
+
+  def acquire(groups: Int, slots: Long, available: Long): Option[() => Unit] = synchronized {
+    if (groups > limit - active || slots > available - reserved) {
+      None
+    } else {
+      active += groups
+      reserved += slots
+      Some(() => synchronized {
+        active -= groups
+        reserved -= slots
+      })
+    }
+  }
+}
+
+private[sql] object StreamingStageGroupPlanning extends Logging {
   def budget(plan: SparkPlan): StreamingStageGroupBudget = {
     val conf = new RapidsConf(plan.conf)
     val batch = conf.gpuTargetBatchSizeBytes
@@ -72,8 +92,125 @@ private[sql] object StreamingStageGroupPlanning {
     val host = (capacity.map(_._2).toSeq ++ Seq(conf.multiThreadReadMemoryLimit,
       conf.asyncReadMaxInFlightHostMemoryBytes) ++ conf.offHeapLimit)
       .filter(_ > 0).minOption.getOrElse(math.max(conf.pinnedPoolSize, device))
-    StreamingStageGroupBudget(device, host, batch,
+    // The placement SPI also runs with Spark's native manager, which has no UCX tenants.
+    val groups = SparkEnv.get.pipelinedShuffleManager match {
+      case _: RapidsPipelinedShuffleManagerLike =>
+        RapidsPipelinedShuffleInternalManager.groupCapacity.limit
+      case _ => 1
+    }
+    StreamingStageGroupBudget(device / groups, host / groups, batch,
       math.max(1, SparkEnv.get.conf.getInt("spark.executor.instances", 1)))
+  }
+
+  def demote(plan: SparkPlan, keys: Set[Int]): SparkPlan = {
+    if (keys.isEmpty) {
+      plan
+    } else {
+      val regular = mutable.HashMap.empty[Int, Exchange]
+      val direct = plan.transformUp {
+        case g: GpuShuffleExchangeExec if g.pipelined && keys(g.pipelinedReuseKey) =>
+          regular.getOrElseUpdate(g.pipelinedReuseKey, {
+            val fresh = g.copy(pipelined = false)(g.outputPartitioning)
+            fresh.copyTagsFrom(g)
+            fresh.setPipelinedReuseKey(g.pipelinedReuseKey)
+            fresh
+          })
+        case s: ShuffleExchangeExec if s.pipelined && keys(s.pipelinedReuseKey) =>
+          regular.getOrElseUpdate(s.pipelinedReuseKey, {
+            val fresh = s.copy(pipelined = false)
+            fresh.copyTagsFrom(s)
+            fresh
+          })
+      }
+      direct.transformUp {
+        case r @ ReusedExchangeExec(_, g: GpuShuffleExchangeExec)
+            if regular.contains(g.pipelinedReuseKey) =>
+          r.copy(child = regular(g.pipelinedReuseKey))
+        case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec)
+            if regular.contains(s.pipelinedReuseKey) =>
+          r.copy(child = regular(s.pipelinedReuseKey))
+      }
+    }
+  }
+
+  def blocking(plan: SparkPlan): SparkPlan = {
+    val keys = plan.collect {
+      case g: GpuShuffleExchangeExec if g.pipelined && g.streamingStageGroup.isDefined =>
+        g.pipelinedReuseKey
+    }
+    demote(plan, keys.toSet)
+  }
+
+  // Count a join's reader stage once. All consumers must fit together with one
+  // runnable producer per leaf; UCX can run the other scan partitions in waves.
+  private[sql] def demand(plan: SparkPlan): (Int, Long) = {
+    val groups = mutable.Set.empty[Set[Int]]
+    val producers = mutable.Set.empty[Int]
+    var slots = 0L
+    def stage(root: SparkPlan): Unit = {
+      var readers = 0
+      def input(g: GpuShuffleExchangeExec): Unit = {
+        g.streamingStageGroup.foreach { group =>
+          groups += group.keys
+          readers = math.max(readers, g.outputPartitioning.numPartitions)
+          if (group.leafBatchBytes > 0) producers += g.pipelinedReuseKey
+        }
+      }
+      def visit(node: SparkPlan): Unit = node match {
+        case _: QueryStageExec =>
+        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined => input(g)
+        case g: GpuShuffleExchangeExec =>
+          if (g.pipelined) input(g)
+          stage(g.child)
+        case e: Exchange => stage(e.child)
+        case other => other.children.foreach(visit)
+      }
+      visit(root)
+      if (readers > 0) slots += math.max(readers, root.outputPartitioning.numPartitions)
+    }
+    stage(plan)
+    (groups.size, slots + producers.size)
+  }
+
+  def admit(plan: SparkPlan): (SparkPlan, () => Unit) = {
+    val (groups, slots) = demand(plan)
+    if (groups == 0) {
+      (plan, () => ())
+    } else {
+      val sc = plan.session.sparkContext
+      val total = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+      val running = sc.statusTracker.getExecutorInfos.iterator.map(_.numRunningTasks().toLong).sum
+      val capacity = RapidsPipelinedShuffleInternalManager.groupCapacity
+      capacity.acquire(groups, slots, total - running) match {
+        case Some(release) =>
+          logInfo(s"Admitted $groups streaming groups ($slots slots)")
+          (plan, release)
+        case None =>
+          logInfo(s"Shedding $groups streaming groups to BSP ($slots slots, $running/$total busy)")
+          (blocking(plan), () => ())
+      }
+    }
+  }
+
+  // AQE reads shuffle IDs from the original result plan during cleanup. That can
+  // launch a range sample even after the action ran a blocking copy. Reject oversized
+  // range plans early; ordinary shuffles need only the action-time admission check.
+  def resultPlan(plan: SparkPlan): SparkPlan = {
+    val samplesRange = plan.conf.adaptiveExecutionEnabled && plan.exists {
+      case g: GpuShuffleExchangeExec => g.gpuOutputPartitioning.isInstanceOf[GpuRangePartitioning]
+      case _ => false
+    }
+    def overCapacity: Boolean = {
+      val sc = plan.session.sparkContext
+      val (groups, slots) = demand(plan)
+      val total = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+      groups > RapidsPipelinedShuffleInternalManager.groupCapacity.limit || slots > total
+    }
+    if (samplesRange && overCapacity) {
+      blocking(plan)
+    } else {
+      GpuPipelinedShuffleResultExec(plan, Set.empty)
+    }
   }
 
   // Count shuffle hops on the final graph, after cuts and reuse rewiring. A join,
@@ -85,9 +222,9 @@ private[sql] object StreamingStageGroupPlanning {
         plan.exists { case g: GpuShuffleExchangeExec => g.pipelined; case _ => false }) {
       val limits = budget(plan)
       def component(root: SparkPlan): Unit = {
-        val members = mutable.ArrayBuffer.empty[(GpuShuffleExchangeExec, Int)]
+        val members = mutable.ArrayBuffer.empty[(GpuShuffleExchangeExec, Int, Int)]
         val leaves = mutable.HashSet.empty[Int]
-        def visit(node: SparkPlan, depth: Int): Unit = node match {
+        def visit(node: SparkPlan, depth: Int, reader: Int): Unit = node match {
           case _: QueryStageExec =>
           case j: GpuDriverlessBroadcastHashJoinExec =>
             val (build, probe) = j.buildSide match {
@@ -100,26 +237,35 @@ private[sql] object StreamingStageGroupPlanning {
               case ReusedExchangeExec(_, _: GpuShuffleExchangeExec) =>
               case other => component(other)
             }
-            visit(probe, depth)
+            visit(probe, depth, reader)
           case g: GpuShuffleExchangeExec if g.pipelined =>
-            members += ((g, depth + 1))
+            members += ((g, depth + 1, reader))
             val before = members.size
-            visit(g.child, depth + 1)
+            visit(g.child, depth + 1, g.id)
             if (members.size == before) leaves += g.pipelinedReuseKey
           case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
-            members += ((g, depth + 1))
+            members += ((g, depth + 1, reader))
           case e: Exchange => component(e.child)
-          case other => other.children.foreach(visit(_, depth))
+          // Only a zipped join guarantees that the same task opens all its inputs.
+          case j @ (_: GpuShuffledHashJoinExec | _: GpuShuffledSizedHashJoinExec[_]) =>
+            j.children.foreach(visit(_, depth, reader))
+          case other if other.children.size == 1 => visit(other.children.head, depth, reader)
+          case other => other.children.foreach(c => visit(c, depth, c.id))
         }
-        visit(root, 0)
+        visit(root, 0, -1)
         val keys = members.iterator.map(_._1.pipelinedReuseKey).toSet
         members.groupBy(_._1.pipelinedReuseKey).values.foreach { occurrences =>
           val depth = occurrences.map(_._2).max
           val leafBatch = if (leaves.contains(occurrences.head._1.pipelinedReuseKey)) {
             limits.batch
           } else 0L
-          val group = StreamingStageGroup(keys, depth, limits.host / 2 / keys.size, leafBatch)
-          occurrences.foreach { case (g, _) => g.streamingStageGroup = Some(group) }
+          val localReaders = if (occurrences.forall(_._3 == occurrences.head._3)) {
+            occurrences.size
+          } else 1
+          val group = StreamingStageGroup(keys, depth, limits.host / 2 / keys.size, leafBatch,
+            localReaders, occurrences.size > 1 || occurrences.head._1.replayOwner.nonEmpty,
+            RapidsPipelinedShuffleInternalManager.groupCapacity.limit)
+          occurrences.foreach { case (g, _, _) => g.streamingStageGroup = Some(group) }
         }
       }
       component(plan)
@@ -129,7 +275,7 @@ private[sql] object StreamingStageGroupPlanning {
 }
 
 /** Retry once at a driver action boundary, never after exposing any rows to the caller. */
-private[spark] object StreamingStageGroupRecovery extends Logging {
+object StreamingStageGroupRecovery extends Logging {
   def containsGroup(plan: SparkPlan): Boolean = plan.exists {
     case g: GpuShuffleExchangeExec => g.pipelined && g.streamingStageGroup.isDefined
     case _ => false
@@ -148,33 +294,44 @@ private[spark] object StreamingStageGroupRecovery extends Logging {
     // Only touch the incremental manager. A fresh regular dependency allocates a new
     // shuffle ID; no cached task, handle or map status may be reused for this group.
     ids.foreach(SparkEnv.get.pipelinedShuffleManager.unregisterShuffle)
-    val regular = mutable.HashMap.empty[Int, GpuShuffleExchangeExec]
-    val direct = plan.transformUp {
-      case g: GpuShuffleExchangeExec if g.pipelined && group.keys(g.pipelinedReuseKey) =>
-        regular.getOrElseUpdate(g.pipelinedReuseKey, {
-          val fresh = g.copy(pipelined = false)(g.outputPartitioning)
-          fresh.copyTagsFrom(g)
-          fresh
-        })
-    }
-    direct.transformUp {
-      case ReusedExchangeExec(output, g: GpuShuffleExchangeExec)
-          if g.pipelined && regular.contains(g.pipelinedReuseKey) =>
-        ReusedExchangeExec(output, regular(g.pipelinedReuseKey))
-    }
+    StreamingStageGroupPlanning.demote(plan, group.keys)
   }
 
   def run[T](plan: SparkPlan)(action: SparkPlan => T): T = {
+    val (selected, release) = StreamingStageGroupPlanning.admit(plan)
     try {
-      action(plan)
+      action(selected)
     } catch {
-      case NonFatal(e) => action(recover(plan, e))
+      case NonFatal(e) => action(recover(selected, e))
+    } finally {
+      release()
     }
   }
 
   // A durable AQE map stage can itself consume a streaming stage group. Preserve
   // cancellation and the job's local properties when submitting the replacement.
   def submit(exchange: GpuShuffleExchangeExec,
+      install: GpuShuffleExchangeExec => Unit): Future[MapOutputStatistics] = {
+    val (selected, release) = StreamingStageGroupPlanning.admit(exchange)
+    try {
+      val result = if (selected eq exchange) {
+        submitAdmitted(exchange, install)
+      } else {
+        val regular = selected.asInstanceOf[GpuShuffleExchangeExec]
+        install(regular)
+        val job = exchange.session.sparkContext.submitMapStage(regular.shuffleDependencyColumnar)
+        exchange.futureAction.set(Some(job))
+        job
+      }
+      result.andThen { case _ => release() }(ExecutionContext.parasitic)
+    } catch {
+      case t: Throwable =>
+        release()
+        throw t
+    }
+  }
+
+  private def submitAdmitted(exchange: GpuShuffleExchangeExec,
       install: GpuShuffleExchangeExec => Unit): Future[MapOutputStatistics] = {
     val session = exchange.session
     val sc = session.sparkContext

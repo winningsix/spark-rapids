@@ -61,6 +61,11 @@ final class StreamingPartitionFrameCoalescer[T <: AutoCloseable](
   private def ensureOpen(): Unit =
     if (closed) throw new IllegalStateException(s"Coalescer for partition $partitionId is closed")
 
+  // A pull-based writer must not dequeue a fragment belonging to the next credit.
+  private[shuffle] def fits(dataBytes: Long, metadataBytes: Int): Boolean =
+    pendingAligned + alignUp(dataBytes) <= maxFrameBytes &&
+      pendingMeta.toLong + CHUNK_META_ENTRY_HEADER_BYTES + metadataBytes <= maxMetaPayloadBytes
+
   private def buildAndReset(atEnd: Boolean): StreamingFrame[T] = {
     val chunks = pending.toArray
     var cursor = 0L

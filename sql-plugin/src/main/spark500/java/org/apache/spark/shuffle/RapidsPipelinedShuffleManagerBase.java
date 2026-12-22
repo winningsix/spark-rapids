@@ -99,7 +99,8 @@ public abstract class RapidsPipelinedShuffleManagerBase
 
   @Override
   public boolean usesStreamingShuffleOutputTracker() {
-    return false;
+    // Spark creates the writer directory before the first (possibly CPU) dependency exists.
+    return true;
   }
 
   @Override
