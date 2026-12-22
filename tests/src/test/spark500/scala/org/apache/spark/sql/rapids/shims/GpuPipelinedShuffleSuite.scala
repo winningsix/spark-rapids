@@ -3149,6 +3149,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val autoDistinct = unhintedDistinct.copy(right = semi.copy(right = distinct))
         assert(prune(unhintedDistinct) == autoDistinct)
         assert(prune(autoDistinct) == autoDistinct)
+        val groupSize = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "n")()
+        val sizes = Aggregate(Seq(id), Seq(id, groupSize), keys)
+        def bySize(n: Long) = Project(Seq(id),
+          Filter(EqualTo(groupSize.toAttribute, Literal(n)), sizes))
+        val keptKeys = bySize(2L)
+        val repeatedFacts = hinted(probe.copy(left = keptKeys))
+        val uniqueFacts = hinted(probe.copy(left = bySize(1L)))
+        assert(prune(repeatedFacts) == repeatedFacts.copy(right = semi.copy(right = keptKeys)))
+        val lateRepeated = hinted(probe.copy(left = keptKeys, hint = buildLeft))
+        assert(late(lateRepeated) == lateRepeated.copy(right = hintedSemi.copy(right = keptKeys)))
         val autoMaximum = hinted(probe.copy(left = global,
           condition = Some(EqualTo(maximumId.toAttribute, i))))
         assert(prune(autoMaximum) == autoMaximum)
@@ -3157,6 +3167,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         Seq(noAuto, noReuse).foreach { conf =>
           SQLConf.withExistingConf(conf) {
             assert(prune(unhintedDistinct) == unhintedDistinct)
+            assert(prune(repeatedFacts) == repeatedFacts)
           }
         }
         assert(late(facts) == facts)
@@ -3461,6 +3472,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(excludedByRange) != excludedByRange)
         assert(counts(excludedByRange).isEmpty)
         val expectedDistinct = counts(distinctFacts)
+        assert(counts(repeatedFacts) == expectedDistinct)
+        assert(counts(uniqueFacts).isEmpty)
         assert(expectedDistinct == Map(Row(1, 2, 1, 2) -> 2))
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
@@ -3525,6 +3538,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(counts(late(distinctFacts)) == expectedDistinct)
         assert(counts(prune(unhintedDistinct)) == expectedDistinct)
+        assert(counts(prune(repeatedFacts)) == expectedDistinct)
+        assert(counts(prune(uniqueFacts)).isEmpty)
         assert(counts(late(oneKey)) == expectedOneKey)
         expectedOptional.foreach { case (plan, rows) =>
           assert(counts(late(plan)) == rows)

@@ -2265,6 +2265,13 @@ object RapidsPipelinedExchangeUtils {
               if (hintedOnly || SQLConf.get.exchangeReuseEnabled) &&
                 group.semanticEquals(buildKey) && out.semanticEquals(buildKey) =>
             child
+          // A key-only projection above HAVING is also a membership lookup.
+          // Inspect the scan below it, but only broadcast groups that survived.
+          case Project(Seq(out: Attribute), Grouped(agg))
+              if SQLConf.get.exchangeReuseEnabled && out.semanticEquals(buildKey) &&
+                agg.groupingExpressions.size == 1 &&
+                agg.groupingExpressions.head.semanticEquals(buildKey) && canPruneGroups(agg) =>
+            agg.child
           case _ => source
         }
         lookupInput match {
@@ -2274,11 +2281,10 @@ object RapidsPipelinedExchangeUtils {
                 cols.forall(_.isInstanceOf[Attribute]) &&
                 parquet(scan) && LookupFilter.selective(cond) &&
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
-                   build.outputSet.size == cols.size
+                   build.outputSet.size == build.output.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
-            // Preserve DISTINCT even for automatic broadcasts. Dropping it here would
-            // broadcast the raw duplicates and prevent reuse of the grouped exchange.
-            val relation = if (hintedOnly || source.isInstanceOf[Aggregate]) {
+            // Reuse the complete grouped exchange, including any HAVING filter.
+            val relation = if (hintedOnly || (lookupInput ne source)) {
               build
             } else {
               Project(Seq(buildKey), filtered)
