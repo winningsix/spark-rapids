@@ -761,7 +761,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Independent keys cannot roll up to one another. Expand once per key
   // instead of once per conditional argument list. The branch id keeps
   // padded keys separate from longer keys with real null fields.
-  private def independentCounts(
+  private def independentTotals(
       columns: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan,
@@ -795,12 +795,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       col.transformUp {
         case a: AggregateExpression if !a.isDistinct =>
           reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
-        case a @ AggregateExpression(Count(args), _, true, _, _) =>
+        case a @ AggregateExpression(f, _, true, _, _) =>
+          val args = f.children
           val branch = EqualTo(id, Literal(tuples.indexOf(args)))
-          // COUNT checks the first slot. Only test the other fields of this key.
+          // All supported functions ignore a null first slot. Only tuple
+          // counts need to check additional fields, excluding padding.
           val complete = slots.slice(1, args.size).map(IsNotNull(_))
           val valid = (complete ++ a.filter.map(filters)).foldLeft[Expression](branch)(And)
-          Count(Seq(slots.head)).toAggregateExpression(isDistinct = false, filter = Some(valid))
+          // The branch already contains one row per distinct value. Preserve
+          // the original sum or average mode and its result type.
+          val unary = f match {
+            case _: Count => Count(Seq(slots.head))
+            case sum: Sum => sum.copy(child = slots.head)
+            case avg: Average => avg.copy(child = slots.head)
+          }
+          a.copy(aggregateFunction = unary, isDistinct = false, filter = Some(valid))
       }.asInstanceOf[NamedExpression]
     }
     Aggregate(grouping, grouping ++ totals, grouped)
@@ -985,13 +994,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(Aggregate(grouping, grouping ++ totals, input))
       // FILTER alone already shares distinct arguments in Spark. Require
       // enough different conditional inputs to halve the expansion width.
-      case Some(values) if distinct.size + ordinary.size == columns.size && masks.size >= 2 &&
-          masks.forall(safe) && tuples.size > 1 &&
+      case Some(values) if measuresByKey.size + ordinary.size == columns.size &&
+          masks.size >= 2 && masks.forall(safe) && tuples.size > 1 &&
           tuples.forall(t => values.map(_.dataType).startsWith(t.map(_.dataType))) &&
           measures.collect {
-            case Alias(AggregateExpression(Count(args), _, true, _, _), _) => args.toSet
+            case Alias(AggregateExpression(f, _, true, _, _), _) => f.children.toSet
           }.distinct.size >= 2 * tuples.size =>
-        Some(independentCounts(columns, grouping, child, ordinary, tuples, masks))
+        Some(independentTotals(columns, grouping, child, ordinary, tuples, masks))
       case _ => None
     }
   }

@@ -959,7 +959,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
         |count(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4) FROM bands""".stripMargin
       val ratesPath = dir.resolve("rates").toString
-      spark.sql("""SELECT g, x, cast(v AS decimal(8,2)) rate, cast(v AS decimal(9,2)) wider
+      spark.sql("""SELECT g, x, cast(v AS decimal(8,2)) rate,
+        |cast(v AS decimal(9,2)) wider, cast(x AS decimal(8,2)) amount
         |FROM VALUES (1, 2, 999999.99), (1, 4, 999999.99), (1, 3, 999999.98),
         |(2, 2, 999999.99), (2, 2, 999999.99), (2, 3, NULL), (NULL, 5, -999999.99),
         |(NULL, 4, -0.01) AS t(g, x, v)""".stripMargin)
@@ -1004,6 +1005,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val unrelated = nested.replace("g, rate", "g, x")
         check(unrelated)
         assert(!spark.sql(unrelated).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
+        // Equal slot types do not make independent keys interchangeable.
+        // Only rate values belong in the sum and average, even for null g.
+        val independent = mixed.replace("SELECT ", """SELECT count(DISTINCT amount, g),
+          |count(DISTINCT amount, if(x > 2, g, null)),
+          |count(DISTINCT if(x < 4, amount, null), g), """.stripMargin)
+        Seq(independent, independent + " WHERE x < 0", independent + " WHERE g IS NULL",
+          independent.replace("SELECT ", "SELECT g, ") + " GROUP BY g ORDER BY g").foreach { sql =>
+          check(sql)
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assert(plan.collect { case e: Expand => e.projections.size } == Seq(2), plan)
+          assert(plan.toString.contains("_tuple_id"), plan)
+        }
         // Wider decimals and integral inputs can lose precision in a double accumulator.
         Seq("wider", "x").foreach { key =>
           val sql = averages.replace("rate END", s"$key END").replace("rate)", s"$key)")
@@ -1024,10 +1037,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(!spark.sql(wideSums).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
       }
       val withSum = independentWidths + ", sum(y) FILTER (WHERE g = 1) FROM tuples"
+      val independentSums = withSum.replace("count(DISTINCT x)", "sum(DISTINCT x)")
+        .replace("sum(y)", "sum(DISTINCT x)")
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         checkPrices()
+        check(independentSums)
+        assert(!spark.sql(independentSums).queryExecution.optimizedPlan.toString
+          .contains("_tuple_id"))
         checkAverages()
         check(withSum)
         assert(!spark.sql(withSum).queryExecution.optimizedPlan.toString.contains("_tuple_id"))
@@ -1042,7 +1060,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.conf.set("spark.sql.ansi.enabled", "false")
         checkPrices()
         checkAverages()
-        Seq(withSum, withSum + " WHERE x < 0", groupedBands(withSum, "g")).foreach { sql =>
+        Seq(withSum, withSum + " WHERE x < 0", groupedBands(withSum, "g"),
+          independentSums, groupedBands(independentSums, "g")).foreach { sql =>
           check(sql)
           assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_id"))
         }
