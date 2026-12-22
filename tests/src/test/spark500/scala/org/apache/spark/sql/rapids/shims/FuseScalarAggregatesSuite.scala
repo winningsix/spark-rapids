@@ -451,6 +451,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |UNION ALL SELECT g, count(DISTINCT y, x), max(x) FILTER (WHERE y > 3), min(y),
         |count(y) FROM tuples WHERE x = 2 GROUP BY g HAVING min(x) IS NOT NULL
         |ORDER BY 1, 2, 3, 4, 5""".stripMargin)
+      // Compact decimal keys retain their scale, including values that would
+      // round together as doubles. Decimal128 keys keep separate scans.
+      val amountPath = dir.resolve("amounts").toString
+      spark.sql("""SELECT g, x, cast(v AS decimal(18,2)) price, cast(v AS decimal(19,2)) wide
+        |FROM VALUES (1, 2, 9999999999999999.99), (1, 2, 9999999999999999.98),
+        |(1, 2, 9999999999999999.99), (1, 3, NULL), (2, 3, NULL), (NULL, 4, -0.01)
+        |AS t(g, x, v)""".stripMargin).write.parquet(amountPath)
+      spark.read.parquet(amountPath).createOrReplaceTempView("amounts")
+      check("""SELECT g, count(DISTINCT price) n, count(*) FROM amounts GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT IF(x = 2, price, NULL)) n, count(*) FROM amounts
+        |WHERE x > 2 GROUP BY g HAVING n = 0 ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT count(DISTINCT price, x) FROM amounts WHERE x > 4
+        |UNION ALL SELECT count(DISTINCT x, price) FROM amounts ORDER BY 1""".stripMargin)
+      check("""SELECT count(DISTINCT wide) FROM amounts WHERE x > 3
+        |UNION ALL SELECT count(DISTINCT wide) FROM amounts ORDER BY 1""".stripMargin, scans = 2)
       val priceBounds = "SELECT count(DISTINCT v), min(price), max(price) FROM fact"
       check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 25 ORDER BY 1")
       check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 0")
@@ -465,7 +480,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Totals survive empty input. An unsupported branch between runs
       // must retain its own scan and must not prevent either run from sharing.
       val total = "SELECT cast(null AS BIGINT) v, count(*) n FROM fact WHERE k > 100"
-      val unsupported = "SELECT v, count(DISTINCT price) n FROM fact GROUP BY v"
+      val unsupported = "SELECT v, count(DISTINCT cast(price AS DOUBLE)) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $total UNION ALL $total
         |ORDER BY v, n""".stripMargin, scans = 2)
       check(s"""$byValue UNION ALL $byValue UNION ALL $unsupported UNION ALL

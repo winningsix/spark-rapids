@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, DecimalType, IntegralType, LongType, StringType}
+import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -1161,6 +1161,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case other => other
   }
 
+  // A fixed-scale decimal groups exactly by its unscaled integer. Keep the
+  // original type and limit each extra shuffle key to at most eight bytes.
+  private def compactDistinctKey(e: Expression): Boolean = e.dataType match {
+    case _: IntegralType => true
+    case d: DecimalType => d.precision <= Decimal.MAX_LONG_DIGITS
+    case _ => false
+  }
+
   // A conditional field with a null fallback excludes the whole tuple when
   // its predicate is false or unknown. Test that predicate on the measure,
   // so branches with different conditions can group by the same raw key.
@@ -1222,7 +1230,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }.toMap
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
         case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
-            if args.forall(_.dataType.isInstanceOf[IntegralType]) =>
+            if args.forall(compactDistinctKey) =>
           val inputs = args.flatMap(distinctField)
           // Grouping keys are constant within a group, but a null in any field
           // still excludes the tuple from COUNT. Keep that check on the measure
