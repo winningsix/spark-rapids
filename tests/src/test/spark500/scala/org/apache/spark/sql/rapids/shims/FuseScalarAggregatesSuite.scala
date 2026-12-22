@@ -58,6 +58,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      def rangeQuery(bounds: (Int, Int)*): String = bounds.zipWithIndex.map {
+        case ((lo, hi), i) =>
+          s"""(SELECT count(DISTINCT v) d$i, count(v) c$i, avg(price) p$i FROM fact
+            |WHERE k BETWEEN $lo AND $hi AND (v < 5 OR k = 0)) t$i""".stripMargin
+      }.mkString("SELECT * FROM ", " CROSS JOIN ", "")
+
+      // Include gaps, reversed order, a range with a null key and absent ranges.
+      val buckets = rangeQuery(40 -> 54, 0 -> 0, 120 -> 130, 3 -> 24)
+      check(buckets)
+      assert(spark.sql(buckets).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      check(rangeQuery(101 -> 110, 111 -> 120))
+      val overlapping = rangeQuery(0 -> 29, 29 -> 60)
+      check(overlapping)
+      assert(!spark.sql(overlapping).queryExecution.optimizedPlan.toString.contains("_range_id"))
+
       // The aggregate filter must still distinguish a missing group from a
       // present group whose CASE expression produces only nulls.
       val conditional = """SELECT v, sum(CASE WHEN k < 2 THEN k WHEN k > 28 THEN v END) s

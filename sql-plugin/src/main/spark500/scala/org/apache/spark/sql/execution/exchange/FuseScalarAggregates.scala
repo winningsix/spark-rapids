@@ -548,6 +548,87 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A filtered DISTINCT alongside ordinary measures normally expands every row
+  // into two groups and maintains one set of buffers per predicate. For disjoint
+  // ranges, aggregate once by range number and pivot just the resulting totals.
+  private def rangeTotals(
+      filters: Seq[Expression],
+      columns: Seq[NamedExpression],
+      filtered: LogicalPlan): Option[Aggregate] = {
+    case class Interval(key: Attribute, lower: Long, upper: Literal, mask: Expression) {
+      def end: Long = upper.value.asInstanceOf[Number].longValue()
+    }
+    val masks = filters.distinct
+    val ranges = masks.flatMap { mask =>
+      val terms = splitConjunctivePredicates(mask)
+      terms.collectFirst {
+        case GreaterThanOrEqual(k: Attribute, l @ Literal(n: Number, _))
+            if k.dataType.isInstanceOf[IntegralType] && l.dataType == k.dataType =>
+          (k, n.longValue())
+      }.flatMap { case (key, lo) =>
+        terms.collectFirst {
+          case LessThanOrEqual(k: Attribute, hi @ Literal(_: Number, _))
+              if k.semanticEquals(key) && hi.dataType == key.dataType =>
+            Interval(key, lo, hi, mask)
+        }
+      }
+    }.sortBy(_.lower)
+    val disjoint = ranges.size == masks.size && ranges.forall { range =>
+      range.key.semanticEquals(ranges.head.key) && range.lower <= range.end
+    } && ranges.zip(ranges.tail).forall { case (left, right) =>
+      left.end < right.lower
+    }
+    if (!disjoint) {
+      None
+    } else {
+      // Reuse only measures requested in every range. Keep casts and decimal
+      // average scaling above the pivot, including on empty input.
+      val measures = columns.flatMap(_.collect { case a: AggregateExpression => a })
+      val functions = measures.map(a => (a.aggregateFunction, a.isDistinct)).distinct
+      val distinct = functions.collect { case (f, true) => f }
+      val repeated = filters.zip(measures).groupMap(_._1)(_._2).values.forall { group =>
+        group.map(a => (a.aggregateFunction, a.isDistinct)).distinct.size == functions.size
+      }
+      Option.when(measures.size == columns.size && repeated &&
+          distinct.size == 1 && distinct.head.isInstanceOf[Count] &&
+          functions.forall {
+            case (_: Count, _) => true
+            case (a: Average, false) => a.child.dataType.isInstanceOf[DecimalType] ||
+              a.child.isInstanceOf[UnscaledValue]
+            case _ => false
+          }) {
+        // The scan filter already requires at least one mask. Residual terms
+        // and gaps cannot admit a row outside its unique interval.
+        val byMask = ranges.map(_.mask).zipWithIndex.map { case (mask, i) =>
+          mask -> Literal(i)
+        }.toMap
+        val cases = ranges.init.map { range =>
+          LessThanOrEqual(range.key, range.upper) -> byMask(range.mask)
+        }
+        val branch = Alias(CaseWhen(cases, Some(byMask(ranges.last.mask))), "_range_id")()
+        val id = branch.toAttribute
+        val inputs = Project(filtered.output :+ branch, filtered)
+        val totals = functions.map { case (f, distinct) =>
+          Alias(f.toAggregateExpression(isDistinct = distinct, filter = None), "_total")()
+        }
+        val grouped = Aggregate(Seq(id), id +: totals, inputs)
+        val byFunction = functions.zip(totals.map(_.toAttribute)).toMap
+        val results = columns.zip(filters).map { case (col, mask) =>
+          col.transformUp {
+            case a: AggregateExpression =>
+              val value = byFunction((a.aggregateFunction, a.isDistinct))
+              val result = Max(value).toAggregateExpression(isDistinct = false,
+                filter = Some(EqualTo(id, byMask(mask))))
+              if (a.aggregateFunction.isInstanceOf[Count]) {
+                Coalesce(Seq(result, Literal(0L)))
+              } else result
+          }.asInstanceOf[NamedExpression]
+        }
+        Aggregate(Nil, results, grouped)
+      }
+    }
+  }
+
   // None denotes scalar subqueries or cross joins. A UNION summary has
   // explicit grouping keys, including the empty key list for a grand total.
   private def merge(
@@ -653,7 +734,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               ae.copy(filter = filter, resultId = NamedExpression.newExprId)
           }.asInstanceOf[NamedExpression]
         }
-        Aggregate(keys, keys ++ outputs, projected)
+        val merged = Aggregate(keys, keys ++ outputs, projected)
+        if (summaryKeys.isEmpty && masks.size >= 2 && masks.size <= maxMeasures &&
+            predicates.forall(_.isDefined) && !aligned.exists(x => isCompound(x._2)) &&
+            outputs.exists(_.exists {
+              case a: AggregateExpression => a.isDistinct
+              case _ => false
+            })) {
+          rangeTotals(predicates.flatten, outputs, filtered).getOrElse(merged)
+        } else merged
       }
     }
   }
