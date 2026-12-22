@@ -22,11 +22,11 @@ package com.nvidia.spark.rapids.shims
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
-import com.nvidia.spark.rapids.parquet.HMBInputFile
 import org.apache.parquet.ParquetReadOptions
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
+import org.apache.parquet.io.InputFile
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
@@ -39,7 +39,7 @@ object SparkShimImpl extends Spark420PlusShims {
   private lazy val filteredFooterOptions = ParquetReadOptions.builder()
     .withMetadataFilter(ParquetMetadataConverter.NO_FILTER).build()
 
-  override def readFilteredParquetFooter(file: HMBInputFile): ParquetMetadata =
+  override def readFilteredParquetFooter(file: InputFile): ParquetMetadata =
     withResource(file.newStream()) { stream =>
       ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
     }

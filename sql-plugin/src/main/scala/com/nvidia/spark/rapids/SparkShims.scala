@@ -17,11 +17,11 @@
 package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
-import com.nvidia.spark.rapids.parquet.HMBInputFile
 import org.apache.hadoop.fs.FileStatus
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
+import org.apache.parquet.io.InputFile
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.rdd.RDD
@@ -76,7 +76,7 @@ trait SparkShims {
 
   // Parquet 1.12 does not expose the overload taking explicit read options.
   @scala.annotation.nowarn
-  def readFilteredParquetFooter(file: HMBInputFile): ParquetMetadata =
+  def readFilteredParquetFooter(file: InputFile): ParquetMetadata =
     ParquetFileReader.readFooter(file, ParquetMetadataConverter.NO_FILTER)
 
   def getParquetFilters(
