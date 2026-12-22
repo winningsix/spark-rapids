@@ -2202,14 +2202,21 @@ object RapidsPipelinedExchangeUtils {
       case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
           a.aggregateExpressions.exists(_.semanticEquals(key)) =>
         lookup(a.child, key)
-      case Join(l, r, Inner | LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)),
+      case Join(l, r, kind @ (Inner | LeftSemi), Some(EqualTo(a: Attribute, b: Attribute)),
           hint) if hint == JoinHint.NONE || hintedOnly =>
-        val (probe, build, buildHint) = if (l.outputSet.contains(key)) {
-          (l, r, JoinHint(None, broadcast))
+        // The outer equality can refer to either side of d = a. When the build is
+        // hinted, follow the hint even if the outer join uses d directly.
+        val buildLeft = if (hint == JoinHint.NONE) {
+          !l.outputSet.contains(key)
         } else {
-          (r, l, JoinHint(broadcast, None))
+          kind == Inner && hint.leftHint.isDefined
         }
-        val other = if (a.semanticEquals(key)) b else a
+        val (probe, build, buildHint) = if (buildLeft) {
+          (r, l, JoinHint(broadcast, None))
+        } else {
+          (l, r, JoinHint(None, broadcast))
+        }
+        val (buildKey, probeKey) = if (build.outputSet.contains(a)) (a, b) else (b, a)
         // Adaptive replanning can replace the hinted projection with its materialized
         // stage. Inspect its logical origin, but reuse the stage itself as the build.
         val source = build match {
@@ -2220,15 +2227,16 @@ object RapidsPipelinedExchangeUtils {
         source match {
           case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
-                cols.forall(_.isInstanceOf[Attribute]) && build.outputSet.contains(other) &&
+                build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
+                cols.forall(_.isInstanceOf[Attribute]) &&
                 parquet(scan) && LookupFilter.selective(cond) &&
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
                    build.outputSet.size == cols.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
             // Keep a hinted broadcast intact so both joins can reuse the same exchange.
             // Its key can be anywhere in the payload. For a new build send only the key.
-            val relation = if (hintedOnly) build else Project(Seq(other), filtered)
-            Some((relation, other))
+            val relation = if (hintedOnly) build else Project(Seq(buildKey), filtered)
+            Some((relation, buildKey))
           case _ if hint == JoinHint.NONE => lookup(probe, key)
           case _ => None
         }

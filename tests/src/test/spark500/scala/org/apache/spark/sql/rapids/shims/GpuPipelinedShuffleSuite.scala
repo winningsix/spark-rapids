@@ -3139,7 +3139,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           probe.copy(left = payload, hint = buildLeft)))
         assert(late(wider) == wider.copy(right = hintedSemi.copy(right = payload)))
         assert(late(late(wider)) == late(wider))
+        // The second fact can join on the dimension key itself. The broadcast
+        // still hashes on id, even if the projection puts v before it.
+        val direct = wider.copy(left = Project(Seq(j, v, id),
+          probe.copy(left = payload, hint = buildLeft)),
+          condition = Some(And(EqualTo(j, l), EqualTo(id, k))))
+        val directRight = direct.copy(left = Project(Seq(j, v, id),
+          Join(a, payload, Inner, Some(EqualTo(i, id)), buildRight)))
+        Seq(direct, directRight).foreach { plan =>
+          assert(late(plan) == plan.copy(right = hintedSemi.copy(right = payload)))
+          assert(late(late(plan)) == late(plan))
+          val nonKey = plan.copy(condition = Some(And(EqualTo(j, l), EqualTo(v, k))))
+          assert(late(nonKey) == nonKey)
+        }
         val wideStage = LogicalQueryStage(payload, LocalTableScanExec(payload.output, Nil, None))
+        val directStage = direct.copy(left = Project(Seq(j, v, id),
+          probe.copy(left = wideStage, hint = buildLeft)))
+        assert(late(directStage) == directStage.copy(right = hintedSemi.copy(right = wideStage)))
         val adaptive = hinted(probe.copy(left = wideStage, hint = buildLeft))
         assert(late(adaptive) == adaptive.copy(right = hintedSemi.copy(right = wideStage)))
         val ambiguous = Project(Seq(id, id), keys.child)
@@ -3292,6 +3308,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def counts(p: LogicalPlan) = frame(p).collect().toList.groupBy(identity).map {
           case (row, matches) => row -> matches.size
         }
+        val expectedDirect = counts(direct)
+        assert(expectedDirect == Map(Row(2, 7, 1, 1, 2) -> 2, Row(2, 8, 1, 1, 2) -> 2))
         val expectedListed = counts(listed)
         assert(expectedListed == Map(Row(1, 2, 1, 2) -> 2))
         val expectedOuter = counts(outer)
@@ -3325,6 +3343,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(late(direct)) == expectedDirect)
+        assert(counts(late(directRight)) == expectedDirect)
         assert(frame(late(selected)).collect().toList == expected)
         assert(frame(late(mirrored)).collect().toList == expected)
         assert(counts(prune(withHaving)) == expectedFiltered)
