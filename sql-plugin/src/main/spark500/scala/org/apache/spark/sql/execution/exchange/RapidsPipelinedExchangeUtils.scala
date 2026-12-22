@@ -2262,7 +2262,8 @@ object RapidsPipelinedExchangeUtils {
         // adaptive stage) so the semi join reuses the original broadcast.
         val lookupInput = source match {
           case Aggregate(Seq(group: Attribute), Seq(out: Attribute), child, _)
-              if hintedOnly && group.semanticEquals(buildKey) && out.semanticEquals(buildKey) =>
+              if (hintedOnly || SQLConf.get.exchangeReuseEnabled) &&
+                group.semanticEquals(buildKey) && out.semanticEquals(buildKey) =>
             child
           case _ => source
         }
@@ -2275,9 +2276,13 @@ object RapidsPipelinedExchangeUtils {
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
                    build.outputSet.size == cols.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
-            // Keep a hinted broadcast intact so both joins can reuse the same exchange.
-            // Its key can be anywhere in the payload. For a new build send only the key.
-            val relation = if (hintedOnly) build else Project(Seq(buildKey), filtered)
+            // Preserve DISTINCT even for automatic broadcasts. Dropping it here would
+            // broadcast the raw duplicates and prevent reuse of the grouped exchange.
+            val relation = if (hintedOnly || source.isInstanceOf[Aggregate]) {
+              build
+            } else {
+              Project(Seq(buildKey), filtered)
+            }
             Some((relation, buildKey))
           // An intervening broadcast join can drop or duplicate probe rows, but it
           // cannot introduce new values of a key carried through from the probe.

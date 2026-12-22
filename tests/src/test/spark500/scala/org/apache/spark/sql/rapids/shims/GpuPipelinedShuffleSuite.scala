@@ -3146,6 +3146,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(byMaximum) == byMaximum)
         val unhintedDistinct = hinted(probe.copy(left = distinct))
         assert(late(unhintedDistinct) == unhintedDistinct)
+        val autoDistinct = unhintedDistinct.copy(right = semi.copy(right = distinct))
+        assert(prune(unhintedDistinct) == autoDistinct)
+        assert(prune(autoDistinct) == autoDistinct)
+        val autoMaximum = hinted(probe.copy(left = global,
+          condition = Some(EqualTo(maximumId.toAttribute, i))))
+        assert(prune(autoMaximum) == autoMaximum)
+        val noReuse = new SQLConf
+        noReuse.setConfString("spark.sql.exchange.reuse", "false")
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(unhintedDistinct) == unhintedDistinct)
+          }
+        }
         assert(late(facts) == facts)
         assert(late(hinted(probe.copy(hint = buildRight))) ==
           hinted(probe.copy(hint = buildRight)))
@@ -3511,6 +3524,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(late(distinctFacts)) == expectedDistinct)
+        assert(counts(prune(unhintedDistinct)) == expectedDistinct)
         assert(counts(late(oneKey)) == expectedOneKey)
         expectedOptional.foreach { case (plan, rows) =>
           assert(counts(late(plan)) == rows)
