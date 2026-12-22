@@ -747,10 +747,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val bounds = columns.collect {
       case Alias(AggregateExpression(Count(Seq(value: Attribute)), Complete, true,
           Some(test: BinaryComparison), _), _) if compactNumericKey(value) => test match {
-        case LessThan(key: Attribute, _: Literal) => Some(value -> Min(key))
-        case LessThanOrEqual(key: Attribute, _: Literal) => Some(value -> Min(key))
-        case GreaterThan(key: Attribute, _: Literal) => Some(value -> Max(key))
-        case GreaterThanOrEqual(key: Attribute, _: Literal) => Some(value -> Max(key))
+        case LessThan(key: Attribute, _: Literal) => Some((value, test, Min(key)))
+        case LessThanOrEqual(key: Attribute, _: Literal) => Some((value, test, Min(key)))
+        case GreaterThan(key: Attribute, _: Literal) => Some((value, test, Max(key)))
+        case GreaterThanOrEqual(key: Attribute, _: Literal) => Some((value, test, Max(key)))
         case _ => None
       }
     }.flatten
@@ -758,18 +758,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case col @ Alias(AggregateExpression(_: Count, Complete, false, _, _), _)
           if supported(col) => col
     }
-    bounds.distinct match {
-      case Seq((value, extreme)) if bounds.size >= 2 &&
-          counts.size + bounds.size == columns.size && compactNumericKey(extreme.children.head) =>
+    bounds.map { case (value, test, _) => value -> test.left }.distinct match {
+      case Seq((value, key)) if bounds.size >= 2 &&
+          counts.size + bounds.size == columns.size && compactNumericKey(key) =>
         val keys = (grouping :+ value).distinct
-        // A grouping key already has a single value per tuple, including null.
-        val key = extreme.children.head
-        val limit = Option.unless(keys.contains(key)) {
-          Alias(extreme.toAggregateExpression(), "_tuple_bound")()
+        // Opposite thresholds can match different rows of the same tuple. Keep
+        // one extremum per direction unless the key itself identifies the tuple.
+        val limits = if (keys.contains(key)) Nil else {
+          bounds.map(_._3).distinct.map { extreme =>
+            extreme -> Alias(extreme.toAggregateExpression(), "_tuple_bound")()
+          }
         }
-        val bound = limit.map(_.toAttribute).getOrElse(key)
+        val attributes = limits.toMap
+        val replacements = bounds.map { case (_, test, extreme) =>
+          (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(key)
+        }.toMap
         val partials = counts.map(_.newInstance())
-        val grouped = Aggregate(keys, keys ++ partials ++ limit, child)
+        val grouped = Aggregate(keys, keys ++ partials ++ limits.map(_._2), child)
         val byId = counts.map(_.exprId).zip(partials).toMap
         val results = columns.map { col =>
           col.transformUp {
@@ -779,7 +784,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               // COUNT(value) excludes the null tuple. Ordinary counts above
               // still include its rows, even when all threshold keys are null.
               val filter = a.filter.map { test =>
-                test.withNewChildren(Seq(bound, test.children.last))
+                test.withNewChildren(Seq(replacements(test), test.children.last))
               }
               a.copy(isDistinct = false, filter = filter, resultId = NamedExpression.newExprId)
           }.asInstanceOf[NamedExpression]

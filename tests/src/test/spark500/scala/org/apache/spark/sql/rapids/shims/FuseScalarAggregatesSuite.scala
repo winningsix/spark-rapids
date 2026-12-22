@@ -178,16 +178,26 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(sql)
         assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
       }
-      // A bound on either the distinct value or a grouping key needs no MIN.
+      // The same value can occur on both sides of a gap. Neither extremum
+      // alone is sufficient, and a null key qualifies in neither direction.
+      val mixedBounds = cumulative.replace("k < 60", "k > 60")
+      val sharedRange = cumulative.replace("k <= 20", "k >= 20")
+      val mixedNulls = nullableBound.replace("v < 3", "v > 3")
+      Seq(mixedBounds, sharedRange, mixedBounds + " WHERE k < 0", mixedNulls + " WHERE v IS NULL",
+        groupedBands(mixedBounds, "v"), groupedBands(mixedNulls, "price")).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("min(") && plan.contains("max("))
+      }
+      // A bound on either the distinct value or a grouping key needs no extremum.
       Seq(cumulative.replace("k < 60", "v < 5").replace("k <= 20", "v <= 2"),
-        groupedBands(cumulative, "k")).foreach { sql =>
+        groupedBands(cumulative, "k"), groupedBands(mixedBounds, "k")).foreach { sql =>
         check(sql)
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && !plan.contains("_tuple_bound"))
       }
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
-        cumulative.replace("k < 60", "k > 60"),
         cumulative.replace("k < 60", "v < 4"),
         cumulative.replace("count(*)", "avg(price)"),
         cumulative.replace("if(k < 60, v, null)", "if(k < 60, v, null), k")
