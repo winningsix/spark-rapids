@@ -1131,6 +1131,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       group: Aggregate,
       condition: Option[Expression],
       labels: Map[Int, Literal],
+      keyCounts: Map[Int, Seq[Attribute]],
       branch: Branch,
       projection: Option[Seq[Expression]],
       distinctOrdinals: Seq[Int],
@@ -1186,8 +1187,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // A SELECT may hide, repeat or reorder grouping keys. Keep all keys in
       // the aggregate so distinct groups with identical outputs stay distinct.
       val keys = a.groupingExpressions.collect { case k: Attribute => k }
+      // A tuple of grouping keys has just one value per present group. Derive
+      // its unfiltered distinct count in Expand without an aggregate buffer.
+      val keyCounts = a.aggregateExpressions.zipWithIndex.collect {
+        case (Alias(AggregateExpression(Count(args), Complete, true, None, _), _), i)
+            if args.nonEmpty && args.forall(keys.contains) =>
+          i -> keys.filter(args.contains)
+      }.toMap
       val cols = a.aggregateExpressions.zipWithIndex.collect {
-        case (col, index) if !constants.contains(index) && !keys.contains(source(col)) => col
+        case (col, index) if !constants.contains(index) && !keyCounts.contains(index) &&
+            !keys.contains(source(col)) => col
       }
       // Keep the reduction for each ordinary measure. Extrema over exact numeric
       // types can be combined without changing tie or floating-point semantics.
@@ -1240,7 +1249,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val values = distinct.toSeq.flatMap(_._1).map { x =>
           b.base.output.indexWhere(_.semanticEquals(x))
         }.sorted
-        Summary(a, condition, constants, b.copy(keys = aligned, ordinals = ordinals),
+        Summary(a, condition, constants, keyCounts, b.copy(keys = aligned, ordinals = ordinals),
           projection, values, ordinary)
       }.filterNot(_.distinctOrdinals.contains(-1))
     }
@@ -1341,7 +1350,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val keyMap = AttributeMap(branches(index).keys.zip(keys))
         val values = group.iterator
         val row = groups(index).aggregateExpressions.zipWithIndex.map { case (col, i) =>
-          labels(index).getOrElse(i, keyMap.getOrElse(source(col).toAttribute, values.next()))
+          summaries(index).keyCounts.get(i) match {
+            case Some(fields) =>
+              // Any null field excludes the tuple, even in a nonempty group.
+              val complete = fields.map[Expression](k => IsNotNull(keyMap(k))).reduceLeft(And)
+              If(complete, Literal(1L), Literal(0L))
+            case None =>
+              labels(index).getOrElse(i, keyMap.getOrElse(source(col).toAttribute, values.next()))
+          }
         }
         if (needsFilter) {
           // Bind HAVING to this branch's labels and measures. For grouped

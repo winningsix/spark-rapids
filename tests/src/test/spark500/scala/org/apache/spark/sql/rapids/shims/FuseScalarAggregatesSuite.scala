@@ -418,7 +418,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY 1""".stripMargin)
       check("""SELECT g, count(DISTINCT g) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT g) FROM tuples WHERE x = 2 GROUP BY g
-        |ORDER BY 1, 2""".stripMargin, scans = 2)
+        |ORDER BY 1, 2""".stripMargin)
+      // Counts over grouping keys use the group's values, even for hidden
+      // keys. A missing branch must not emit a row for a matching HAVING.
+      check("""SELECT g, count(DISTINCT g, x) n, count(*) FROM tuples GROUP BY g, x
+        |UNION ALL SELECT g, count(DISTINCT x, g) n, count(*) FROM tuples
+        |WHERE y = 3 GROUP BY x, g HAVING n = 0 ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT g, count(DISTINCT g), count(DISTINCT x) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(*), count(DISTINCT x) FROM tuples WHERE x = 2
+        |GROUP BY g ORDER BY 1, 2, 3""".stripMargin)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
