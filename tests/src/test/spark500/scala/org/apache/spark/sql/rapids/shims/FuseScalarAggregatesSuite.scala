@@ -101,6 +101,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(!spark.sql(unsafe).queryExecution.optimizedPlan.toString.contains("_range_id"))
       }
 
+      def unionTotals(filters: String*): String = filters.zipWithIndex.map {
+        case (filter, i) =>
+          s"""SELECT $i tag, count(DISTINCT v) d, count(v) n, avg(price) p FROM fact
+            |WHERE $filter""".stripMargin
+      }.mkString(" UNION ALL ") + " ORDER BY tag"
+
+      // Restore one row per branch, including empty ranges and all-null measures.
+      val rangeUnion = unionTotals("k >= 100", "k < 1", "k >= 1 AND k < 100 AND v < 4")
+      check(rangeUnion)
+      assert(spark.sql(rangeUnion).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      check(unionTotals("k < 0", "k >= 100"))
+      check(unionTotals("v IN (2, 4)", "v IN (1, 3)", "v = 0"))
+      check(unionTotals("k < 40", "k >= 40").replace(" UNION ALL ",
+        " HAVING count(v) > 0 UNION ALL "))
+      check(unionTotals("k <= 40", "k >= 40"), scans = 2)
+      check(unionTotals("k < 40", "v >= 4"), scans = 2)
+
       def counts(lo: Int, hi: Int): String =
         s"""SELECT count(DISTINCT v) d, count(v) n, count(*) rows_seen,
           |min(k) first_key FROM fact WHERE k BETWEEN $lo AND $hi""".stripMargin
