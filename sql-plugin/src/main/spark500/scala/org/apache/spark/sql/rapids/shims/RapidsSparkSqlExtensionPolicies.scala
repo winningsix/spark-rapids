@@ -54,7 +54,8 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
   }
 
   private def fullPlanUcx(conf: SQLConf): Boolean =
-    conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(conf) &&
+    conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) &&
+      conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(conf) &&
       PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))
 
   // Placement runs before the RAPIDS prep rule; AQE can still have native join nodes even

@@ -154,12 +154,11 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
       var prefixes = 0L
       var branches = 0L
       def input(g: GpuShuffleExchangeExec): Long = {
-        g.streamingStageGroup.foreach { group =>
+        g.streamingStageGroup.fold(0L) { group =>
           groups += group.keys
           readers = math.max(readers, g.outputPartitioning.numPartitions)
+          if (group.leafBatchBytes > 0 && producers.add(g.pipelinedReuseKey)) 1L else 0L
         }
-        if (g.streamingStageGroup.exists(_.leafBatchBytes > 0) &&
-            producers.add(g.pipelinedReuseKey)) 1L else 0L
       }
       def visit(node: SparkPlan): Unit = node match {
         case _: QueryStageExec =>
