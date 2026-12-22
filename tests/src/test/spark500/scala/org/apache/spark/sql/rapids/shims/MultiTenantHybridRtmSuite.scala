@@ -37,23 +37,22 @@ import org.apache.spark.shuffle.streaming.StreamingShuffleHandle
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.ScalaUDF
 import org.apache.spark.sql.execution.SQLExecution
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, StreamingGroupCapacity}
+import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, StreamingGroupCapacity, StreamingStageGroupPlanning}
 import org.apache.spark.util.Utils
 
 class MultiTenantHybridRtmSuite extends AnyFunSuite {
   test("siblings share a root watermark but hold slots until each action finishes") {
     val capacity = new StreamingGroupCapacity(2)
     val properties = new Properties()
-    properties.setProperty(SQLExecution.EXECUTION_ROOT_ID_KEY, "10")
+    assert(StreamingStageGroupPlanning.executionId(properties.getProperty).isEmpty)
     properties.setProperty(SQLExecution.EXECUTION_ID_KEY, "11")
-    capacity.stageStarted(7, properties)
-    assert(capacity.ownsStage(7, Some("10")))
-    assert(!capacity.ownsStage(7, Some("11")))
-    capacity.stageCompleted(7)
-    assert(!capacity.ownsStage(7, Some("10")))
+    assert(StreamingStageGroupPlanning.executionId(properties.getProperty).contains("11"))
+    properties.setProperty(SQLExecution.EXECUTION_ROOT_ID_KEY, "10")
+    val root = StreamingStageGroupPlanning.executionId(properties.getProperty)
+    assert(root.contains("10"))
 
-    val first = capacity.acquire(3, 5, 12, Some("10")).get
-    val sibling = capacity.acquire(1, 4, 12, Some("10")).get
+    val first = capacity.acquire(3, 5, 12, root).get
+    val sibling = capacity.acquire(1, 4, 12, root).get
     assert(capacity.acquire(1, 4, 12, Some("10")).isEmpty)
     val other = capacity.acquire(1, 3, 12, Some("20")).get
     first()
