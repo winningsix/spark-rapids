@@ -2256,17 +2256,20 @@ object RapidsPipelinedExchangeUtils {
     // Every equality is necessary for a match, even with additional range
     // predicates. Leave the full condition on the join. Avoid changing which
     // rows evaluate arbitrary expressions, including casts that can throw.
-    object CompositeKeys extends PredicateHelper {
+    object JoinKeys extends PredicateHelper {
       private def simpleComparison(e: Expression): Boolean = e match {
         case _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
             _: LessThanOrEqual => e.children.forall(_.isInstanceOf[Attribute])
         case _ => false
       }
 
-      def unapply(cond: And): Option[Seq[EqualTo]] = {
-        val terms = splitConjunctivePredicates(cond)
-        val keys = terms.collect { case e: EqualTo => e }
-        Option.when(keys.size >= 2 && terms.forall(simpleComparison))(keys)
+      def unapply(cond: Expression): Option[Seq[EqualTo]] = cond match {
+        case eq @ EqualTo(_: Attribute, _: Attribute) if hintedOnly => Some(Seq(eq))
+        case _: And =>
+          val terms = splitConjunctivePredicates(cond)
+          val keys = terms.collect { case e: EqualTo => e }
+          Option.when(keys.size >= 2 && terms.forall(simpleComparison))(keys)
+        case _ => None
       }
     }
 
@@ -2318,15 +2321,12 @@ object RapidsPipelinedExchangeUtils {
             prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
           case _ => j
         }
-      // A single equality also implies membership. For ordinary fact joins only
-      // reuse an existing broadcast, and only if both sides need a shuffle.
-      case j @ Join(l, r, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
-          if hintedOnly && j.duplicateResolved && l.stats.sizeInBytes > broadcastLimit &&
-            r.stats.sizeInBytes > broadcastLimit =>
-        prune(l, r, Seq(eq)).map(p => j.copy(right = p))
-          .orElse(prune(r, l, Seq(eq)).map(p => j.copy(left = p))).getOrElse(j)
+      // For single-key fact joins only reuse an existing broadcast when both
+      // inputs exceed the broadcast limit. Never prune a preserved outer side.
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
-          Some(CompositeKeys(keys)), JoinHint.NONE) if j.duplicateResolved =>
+          Some(JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
+            (keys.size > 1 || (l.stats.sizeInBytes > broadcastLimit &&
+              r.stats.sizeInBytes > broadcastLimit)) =>
         // For semi and anti joins only the existence of a match matters. Removing
         // impossible matches on the right preserves that test even for null left keys.
         def pruneRight = prune(l, r, keys).map(next => j.copy(right = next))

@@ -30,7 +30,7 @@ import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
-import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
@@ -156,9 +156,9 @@ object PipelinedShuffleShims {
     plan match {
       // Selectivity estimates can trigger a broadcast hint after the logical pruning
       // rule has already run. Reuse that decision before planning the two shuffles.
-      case j @ Join(_, _, Inner, Some(_: And | _: EqualTo), JoinHint.NONE)
-          if !j.isStreaming && j.deterministic && j.conf.adaptiveExecutionEnabled &&
-            j.conf.exchangeReuseEnabled =>
+      case j @ Join(_, _, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
+          Some(_: And | _: EqualTo), JoinHint.NONE) if !j.isStreaming && j.deterministic &&
+            j.conf.adaptiveExecutionEnabled && j.conf.exchangeReuseEnabled =>
         val pruned = RapidsPipelinedExchangeUtils.pruneJoinInputs(j, hintedOnly = true)
         Option.when(pruned ne j)(pruned).orElse(deferWideLookup(j, conf))
       case _: Join => deferWideLookup(plan, conf)

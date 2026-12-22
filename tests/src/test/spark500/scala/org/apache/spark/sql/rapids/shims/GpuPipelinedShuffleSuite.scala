@@ -3166,8 +3166,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(flipped) == flipped.copy(left = chainSemi))
         assert(late(late(oneKey)) == late(oneKey))
         assert(prune(oneKey) == oneKey)
-        val preserved = oneKey.copy(joinType = RightOuter)
-        assert(late(preserved) == preserved)
+        // Only the side supplying possible matches may be filtered.
+        Seq(LeftOuter, LeftSemi, LeftAnti).foreach { kind =>
+          val plan = oneKey.copy(joinType = kind)
+          assert(late(plan) == plan.copy(right = chainSemi))
+          assert(late(late(plan)) == late(plan))
+          val preserved = flipped.copy(joinType = kind)
+          assert(late(preserved) == preserved)
+        }
+        val rightOuter = flipped.copy(joinType = RightOuter)
+        assert(late(rightOuter) == rightOuter.copy(left = chainSemi))
+        Seq(RightOuter, FullOuter).foreach { kind =>
+          val preserved = oneKey.copy(joinType = kind)
+          assert(late(preserved) == preserved)
+        }
         val small = oneKey.copy(right = scanWithSize(spark, dir.resolve("b").toString, 1L << 20))
         val tiny = small.copy(condition = Some(EqualTo(small.right.output.head, id)))
         assert(late(tiny) == tiny)
@@ -3359,6 +3371,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedOneKey = counts(oneKey)
         assert(expectedOneKey.values.sum == 18)
         assert(expectedOneKey(Row(null, 7, 1, 1, null)) == 1)
+        // A range excluding all matches must leave every probe row in the
+        // outer and anti results, including duplicate and null payloads.
+        val noMatch = oneKey.copy(right = excludedByRange.right)
+        val membershipPlans = Seq(oneKey, noMatch).flatMap { plan =>
+          Seq(LeftOuter, LeftSemi, LeftAnti).map(kind => plan.copy(joinType = kind))
+        } :+ rightOuter
+        val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
+        assert(expectedMembership.map(_._2.values.sum) == Seq(18, 6, 0, 6, 0, 6, 18))
         val expectedChained = counts(chained)
         val expectedDirect = counts(direct)
         assert(expectedChained == expectedDirect)
@@ -3397,6 +3417,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        expectedMembership.foreach { case (plan, rows) =>
+          assert(late(plan) != plan)
+          assert(counts(late(plan)) == rows)
+        }
         assert(counts(late(oneKey)) == expectedOneKey)
         assert(counts(late(chained)) == expectedChained)
         assert(counts(late(throughSemi)) == expectedChained)
