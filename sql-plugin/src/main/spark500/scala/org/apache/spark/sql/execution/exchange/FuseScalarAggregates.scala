@@ -815,8 +815,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Only use functions whose partial results can be reduced exactly again.
     val ordinary = columns.filter(col => ordinaryMeasure(col).isDefined && supported(col))
     val extrema = bounds.map(_._2).distinct
-    distinct.map(_._1).distinct match {
-      case Seq(values) if masks.size >= 2 && masks.forall(safe) &&
+    val tuples = distinct.map(_._1).distinct.sortBy(_.size)
+    tuples.lastOption match {
+      case Some(values) if (tuples.size == 1 || (tuples.size == 2 &&
+          tuples.head.size < values.size && tuples.head.forall(values.contains))) &&
+          masks.size >= 2 && masks.forall(safe) &&
           ordinary.size + distinct.size == columns.size =>
         val keys = (grouping ++ values).distinct
         // Prefer a shared minimum or maximum when each alternative is a
@@ -852,16 +855,35 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           col.transformUp {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
-            case a: AggregateExpression =>
+            case a @ AggregateExpression(Count(args), _, true, _, _) =>
               // Keep the GPU count unary. Check the other fields here so
               // incomplete tuples still contribute to ordinary measures.
               val filter = a.filter.map(filters)
-              val valid = filter.toSeq ++ values.tail.map(IsNotNull(_))
-              Count(Seq(values.head)).toAggregateExpression(
+              val valid = filter.toSeq ++ args.tail.map(IsNotNull(_))
+              Count(Seq(args.head)).toAggregateExpression(
                 isDistinct = false, filter = valid.reduceLeftOption(And))
           }.asInstanceOf[NamedExpression]
         }
-        Some(Aggregate(grouping, grouping ++ results, grouped))
+        if (tuples.size == 1) {
+          Some(Aggregate(grouping, grouping ++ results, grouped))
+        } else {
+          // With DISTINCT (x, y) and DISTINCT x, first count matching pairs per x.
+          // Each x contributes once if any row passed its own predicate, even
+          // when the only matching pair had a null y. Pair counts are additive.
+          val narrow = tuples.head
+          val rollupKeys = (grouping ++ narrow).distinct
+          val partialCounts = results.map(_.newInstance())
+          val rollup = Aggregate(rollupKeys, rollupKeys ++ partialCounts, grouped)
+          val totals = columns.zip(partialCounts).map { case (col, partial) =>
+            col.transformUp {
+              case AggregateExpression(Count(args), _, true, _, _) if args == narrow =>
+                reducePartial(partial.toAttribute, None)
+              case a: AggregateExpression =>
+                reducePartial(partial.toAttribute, Some(a.aggregateFunction))
+            }.asInstanceOf[NamedExpression]
+          }
+          Some(Aggregate(grouping, grouping ++ totals, rollup))
+        }
       case _ => None
     }
   }

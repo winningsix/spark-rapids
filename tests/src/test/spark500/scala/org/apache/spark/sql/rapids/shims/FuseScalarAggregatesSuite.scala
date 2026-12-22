@@ -27,7 +27,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 import org.apache.spark.util.Utils
@@ -277,13 +277,30 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && plan.contains("_tuple_mask"))
       }
+      // A matching price can occur only with a null v. It still contributes to
+      // the price count, but never to the pair count. Exercise both key orders.
+      val nestedKeys = """SELECT count(*) n, count(DISTINCT v, price) pairs,
+        |count(DISTINCT if(k BETWEEN 0 AND 10, price, null)) prices,
+        |count(DISTINCT v, price) FILTER (WHERE k BETWEEN 4 AND 12) matched,
+        |min(k), max(price), count(v) FILTER (WHERE k < 8) FROM fact""".stripMargin
+      val nestedBounds = cumulative.replace("if(k < 60, v, null)", "if(k < 60, v, null), k")
+      Seq(nestedKeys, nestedKeys + " WHERE v IS NULL", nestedKeys + " WHERE k < 0",
+        nestedKeys.replace("v, price)", "price, v)"), groupedBands(nestedKeys, "v"),
+        groupedBands(nestedKeys, "price"), nestedBounds,
+        nestedBounds.replace("v, null), k", "v, null), k, price")
+      ).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan
+        assert(!plan.exists(_.isInstanceOf[Expand]))
+        assert(plan.collect { case a: Aggregate => a }.size == 3, plan)
+      }
       val cumulativeSum = mixedMeasures.replace("count(*)", "sum(k) FILTER (WHERE v > 2)")
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
         alternatives.replace("k < 2 OR", "k < 2 AND"),
         alternatives.replace("price > 95.00", "price = 95.00"),
         cumulative.replace("count(*)", "avg(price)"),
-        cumulative.replace("if(k < 60, v, null)", "if(k < 60, v, null), k")
+        nestedBounds.replace("DISTINCT v)", "DISTINCT price)")
       ).foreach { sql =>
         check(sql)
         assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
