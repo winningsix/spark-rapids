@@ -141,35 +141,43 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
     demote(plan, keys.toSet)
   }
 
-  // Count a join's reader stage once. All consumers must fit together with one
-  // runnable producer per leaf; UCX can run the other scan partitions in waves.
+  // Sibling map stages can overlap, but a durable shuffle completes before its reader
+  // wave. Reserve peak slots across that boundary, not the sum of successive waves.
+  // Keep the group watermark independent of slot reuse.
   private[sql] def demand(plan: SparkPlan): (Int, Long) = {
     val groups = mutable.Set.empty[Set[Int]]
     val producers = mutable.Set.empty[Int]
-    var slots = 0L
-    def stage(root: SparkPlan): Unit = {
+    case class Slots(active: Long, peak: Long)
+    def stage(root: SparkPlan, producer: Long = 0L): Slots = {
       var readers = 0
-      def input(g: GpuShuffleExchangeExec): Unit = {
+      var active = producer
+      var prefixes = 0L
+      var branches = 0L
+      def input(g: GpuShuffleExchangeExec): Long = {
         g.streamingStageGroup.foreach { group =>
           groups += group.keys
           readers = math.max(readers, g.outputPartitioning.numPartitions)
-          if (group.leafBatchBytes > 0) producers += g.pipelinedReuseKey
         }
+        if (g.streamingStageGroup.exists(_.leafBatchBytes > 0) &&
+            producers.add(g.pipelinedReuseKey)) 1L else 0L
       }
       def visit(node: SparkPlan): Unit = node match {
         case _: QueryStageExec =>
-        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined => input(g)
-        case g: GpuShuffleExchangeExec =>
-          if (g.pipelined) input(g)
-          stage(g.child)
-        case e: Exchange => stage(e.child)
+        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined => active += input(g)
+        case g: GpuShuffleExchangeExec if g.pipelined =>
+          val child = stage(g.child, input(g))
+          branches += child.peak
+          active += child.active
+        case e: Exchange => prefixes += stage(e.child).peak
         case other => other.children.foreach(visit)
       }
       visit(root)
-      if (readers > 0) slots += math.max(readers, root.outputPartitioning.numPartitions)
+      // Zipped join inputs share a reader task. Only leaf producers can run in waves.
+      if (readers > 0) active += math.max(readers, root.outputPartitioning.numPartitions)
+      Slots(active, math.max(active, math.max(prefixes, branches)))
     }
-    stage(plan)
-    (groups.size, slots + producers.size)
+    val slots = stage(plan)
+    (groups.size, slots.peak)
   }
 
   def admit(plan: SparkPlan): (SparkPlan, () => Unit) = {
