@@ -791,7 +791,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           if s.child.isInstanceOf[Attribute] && canRegroup(s) =>
         Seq(s.child.asInstanceOf[Attribute]) -> filter
     }
-    val measuresByKey = distinct ++ sums
+    // Spark may average unscaled decimals using a double accumulator. At
+    // precision 8 even the sum of every distinct positive value is below
+    // 10^16 / 2 < 2^53. Negative values have the same bound, so any order
+    // of partial sums is exact. Keep Spark's original division and rounding.
+    def exactAverage(key: Attribute): Boolean = key.dataType match {
+      case d: DecimalType => d.precision <= 8
+      case _ => false
+    }
+    val averages = columns.collect {
+      case Alias(AggregateExpression(Average(key: Attribute, _), Complete, true, filter, _), _)
+          if exactAverage(key) =>
+        Seq(key) -> filter
+    }
+    val measuresByKey = distinct ++ sums ++ averages
     // Compute extrema only over rows satisfying the common conjuncts. This
     // keeps the guard and each bound on the same row without filtering out
     // rows needed by ordinary measures or an unfiltered distinct count.
@@ -833,8 +846,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val extrema = bounds.map(_._2).distinct
     val tuples = measuresByKey.map(_._1).distinct.sortBy(_.size)
     tuples.lastOption match {
-      case Some(values) if (tuples.size == 1 || (sums.isEmpty && tuples.size == 2 &&
-          tuples.head.size < values.size && tuples.head.forall(values.contains))) &&
+      case Some(values) if (tuples.size == 1 || (sums.isEmpty && averages.isEmpty &&
+          tuples.size == 2 && tuples.head.size < values.size &&
+          tuples.head.forall(values.contains))) &&
           masks.size >= 2 && masks.forall(safe) &&
           ordinary.size + measuresByKey.size == columns.size =>
         val keys = (grouping ++ values).distinct
@@ -871,7 +885,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           col.transformUp {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
-            case a @ AggregateExpression(_: Sum, _, true, _, _) =>
+            case a @ AggregateExpression(_: Sum | _: Average, _, true, _, _) =>
               a.copy(isDistinct = false, filter = a.filter.map(filters))
             case a @ AggregateExpression(Count(args), _, true, _, _) =>
               // Keep the GPU count unary. Check the other fields here so
@@ -1959,7 +1973,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
-          case Alias(AggregateExpression(c @ (_: Count | _: Sum), Complete, true, filter, _), _) =>
+          case Alias(AggregateExpression(c @ (_: Count | _: Sum | _: Average),
+              Complete, true, filter, _), _) =>
             filter.isDefined || c.children.exists(e => distinctField(e).exists(_._2.isDefined))
           case _ => false
         } && a.resolved && !a.isStreaming =>
