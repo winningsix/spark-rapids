@@ -759,8 +759,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // Independent keys cannot roll up to one another. Expand once per key
-  // instead of once per conditional argument list. Equal field types let
-  // all branches share the same narrow slots without casts or null padding.
+  // instead of once per conditional argument list. The branch id keeps
+  // padded keys separate from longer keys with real null fields.
   private def independentCounts(
       columns: Seq[NamedExpression],
       grouping: Seq[Attribute],
@@ -770,19 +770,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val flags = Alias(tupleFlags(masks), "_row_mask")()
     val input = Project((grouping ++ tuples.flatten).distinct :+ flags, child)
     val id = AttributeReference("_tuple_id", IntegerType, nullable = false)()
-    val slots = tuples.head.map(a => a.newInstance().withNullability(true))
+    val slots = tuples.last.map(a => a.newInstance().withNullability(true))
     val keys = grouping ++ slots :+ id
     val rows = tuples.zipWithIndex.map { case (fields, i) =>
-      grouping ++ fields :+ Literal(i) :+ flags.toAttribute
+      val padding = slots.drop(fields.size).map(a => Literal.create(null, a.dataType))
+      grouping ++ fields ++ padding :+ Literal(i) :+ flags.toAttribute
     }
     val expanded = Expand(rows, keys :+ flags.toAttribute, input)
     val (buffers, filters) = tupleMask(masks, flags.toAttribute)
     val grouped = Aggregate(keys, keys ++ buffers, expanded)
-    val complete = slots.tail.map(IsNotNull(_))
     val totals = columns.map { col =>
       col.transformUp {
         case a @ AggregateExpression(Count(args), _, true, _, _) =>
           val branch = EqualTo(id, Literal(tuples.indexOf(args)))
+          // COUNT checks the first slot. Only test the other fields of this key.
+          val complete = slots.slice(1, args.size).map(IsNotNull(_))
           val valid = (complete ++ a.filter.map(filters)).foldLeft[Expression](branch)(And)
           Count(Seq(slots.head)).toAggregateExpression(isDistinct = false, filter = Some(valid))
       }.asInstanceOf[NamedExpression]
@@ -971,7 +973,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // enough different conditional inputs to halve the expansion width.
       case Some(values) if distinct.size == columns.size && masks.size >= 2 &&
           masks.forall(safe) && tuples.size > 1 &&
-          tuples.forall(_.map(_.dataType) == values.map(_.dataType)) &&
+          tuples.forall(t => values.map(_.dataType).startsWith(t.map(_.dataType))) &&
           measures.collect {
             case Alias(AggregateExpression(Count(args), _, true, _, _), _) => args.toSet
           }.distinct.size >= 2 * tuples.size =>

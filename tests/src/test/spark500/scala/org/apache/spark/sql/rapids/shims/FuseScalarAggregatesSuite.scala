@@ -717,6 +717,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(plan.toString.contains("_tuple_mask"), plan)
       }
       val mixedWidths = independentPairs.replace("g, x)", "x)")
+      // A null in the pair does not exclude the unary key. Neither can
+      // padding satisfy the null checks of a longer key.
+      val independentWidths = """SELECT count(DISTINCT x), count(DISTINCT g, y),
+        |count(DISTINCT g, if(x = 2, y, null)),
+        |count(DISTINCT if(x > 1, g, null), y) FILTER (WHERE y = 3)""".stripMargin
+      val allWidths = independentWidths + """, count(DISTINCT g, y, x),
+        |count(DISTINCT g, y, CASE WHEN g = 1 THEN x END)""".stripMargin
+      Seq(independentWidths -> 2, allWidths -> 3).foreach { case (counts, width) =>
+        val query = counts + " FROM tuples"
+        Seq(query, query + " WHERE g IS NULL", query + " WHERE x < 0",
+          groupedBands(query, "g")).foreach { sql =>
+          check(sql)
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assert(plan.collect { case e: Expand => e.projections.size } == Seq(width), plan)
+          assert(plan.toString.contains("_tuple_id"), plan)
+        }
+      }
       // Unary conditions already share arguments through aggregate filters.
       Seq(singles, groupedBands(singles, "g"), mixedWidths).foreach { sql =>
         check(sql)
