@@ -1161,6 +1161,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case other => other
   }
 
+  // A conditional field with a null fallback excludes the whole tuple when
+  // its predicate is false or unknown. Test that predicate on the measure,
+  // so branches with different conditions can group by the same raw key.
+  private def distinctField(e: Expression): Option[(Attribute, Option[Expression])] = e match {
+    case a: Attribute => Some(a -> None)
+    case If(cond, a: Attribute, Literal(null, _)) if safe(cond) => Some(a -> Some(cond))
+    case CaseWhen(Seq((cond, a: Attribute)), other)
+        if safe(cond) && other.forall {
+          case Literal(null, _) => true
+          case _ => false
+        } => Some(a -> Some(cond))
+    case _ => None
+  }
+
   private def summary(plan: LogicalPlan): Option[Summary] = {
     // Catalyst hides measures used only by HAVING with a projection. Keep
     // them through aggregation and apply that projection when expanding rows.
@@ -1208,19 +1222,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }.toMap
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
         case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
-            if args.forall {
-              case x: Attribute => x.dataType.isInstanceOf[IntegralType]
-              case _ => false
-            } =>
+            if args.forall(_.dataType.isInstanceOf[IntegralType]) =>
+          val inputs = args.flatMap(distinctField)
           // Grouping keys are constant within a group, but a null in any field
           // still excludes the tuple from COUNT. Keep that check on the measure
           // so incomplete tuples contribute to other aggregates and group presence.
-          val fields = args.distinct
+          val fields = inputs.map(_._1).distinct
           val extraKeys = fields.filterNot(keys.contains)
           // Bound the extra shuffle width. With no extra key there is no
           // second reduction to convert a positive count into a single match.
-          Option.when(extraKeys.nonEmpty && extraKeys.size <= 3) {
-            val filter = (ae.filter.toSeq ++ fields.tail.map(IsNotNull(_))).reduceLeftOption(And)
+          Option.when(inputs.size == args.size && extraKeys.nonEmpty && extraKeys.size <= 3) {
+            val conditions = ae.filter.toSeq ++ inputs.flatMap(_._2)
+            val filter = (conditions ++ fields.tail.map(IsNotNull(_))).reduceLeftOption(And)
             val count = Count(Seq(fields.head)).toAggregateExpression(isDistinct = false, filter)
             extraKeys -> cols.updated(i, Alias(count, alias.name)())
           }

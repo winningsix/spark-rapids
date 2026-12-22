@@ -427,6 +427,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT g, count(DISTINCT g), count(DISTINCT x) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(*), count(DISTINCT x) FROM tuples WHERE x = 2
         |GROUP BY g ORDER BY 1, 2, 3""".stripMargin)
+      // Unknown predicates exclude a tuple without suppressing its group.
+      // Repeated fields still require both predicates on the same input row.
+      check("""SELECT g, count(DISTINCT CASE WHEN y > 3 THEN x END) n, count(*) FROM tuples
+        |GROUP BY g HAVING n = 0 UNION ALL
+        |SELECT g, count(DISTINCT if(y = 3, x, NULL)), count(*) FROM tuples WHERE x = 2
+        |GROUP BY g ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT count(DISTINCT if(y = 3, x, NULL), if(g = 1, x, NULL)) FROM tuples
+        |UNION ALL SELECT count(DISTINCT x) FROM tuples WHERE g > 9 ORDER BY 1""".stripMargin)
+      check("""SELECT count(DISTINCT CASE WHEN y = 3 THEN x ELSE g END) FROM tuples
+        |UNION ALL SELECT count(DISTINCT x) FROM tuples ORDER BY 1""".stripMargin, scans = 2)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
