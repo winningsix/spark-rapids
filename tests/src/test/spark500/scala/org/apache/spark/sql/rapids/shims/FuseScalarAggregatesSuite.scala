@@ -262,6 +262,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
       }
+      // The same value occurs both below and above a narrow interval
+      // without necessarily occurring inside it. Never combine two witnesses.
+      val windows = cumulative.replace("k < 60", "k BETWEEN 10 AND 11")
+        .replace("k <= 20", "price BETWEEN 11.00 AND 13.00")
+      val tupleWindows = tupleBounds.replace("k < 60", "k IN (1, 3, 7)")
+        .replace("k <= 20", "k BETWEEN 3 AND 9")
+      val allBits = (0 until 32).map { i =>
+        s"count(DISTINCT if(k BETWEEN $i AND ${i + 1}, v, null))"
+      }.mkString("SELECT ", ", ", " FROM fact")
+      Seq(windows, windows + " WHERE k < 0", groupedBands(windows, "v"),
+        tupleWindows, tupleWindows + " WHERE v IS NULL", allBits).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("_tuple_mask"))
+      }
       val cumulativeSum = mixedMeasures.replace("count(*)", "sum(k) FILTER (WHERE v > 2)")
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),

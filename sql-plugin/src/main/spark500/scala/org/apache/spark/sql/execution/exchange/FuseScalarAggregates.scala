@@ -732,14 +732,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
         rangeTotals(filters, columns, source, grouping)
       } else None
-      ranged.orElse(cumulativeCounts(columns, grouping, a.child))
+      ranged.orElse(conditionalCounts(columns, grouping, a.child))
     } else None
   }
 
-  // For each distinct value, the minimum non-null key satisfies an upper
-  // bound iff some row satisfies it. A maximum does the same for lower bounds.
-  // Compare the extremum once per tuple instead of expanding every input row.
-  private def cumulativeCounts(
+  // For predicates that cannot be summarized by extrema, encode each
+  // match in one bit. OR across duplicate tuples preserves a separate
+  // existence test per predicate, even when the matching rows differ.
+  private def tupleMask(
+      masks: Seq[Expression]): (Seq[Alias], Map[Expression, Expression]) = {
+    require(masks.size <= Integer.SIZE)
+    val bits = masks.zipWithIndex.map { case (mask, i) => mask -> Literal(1 << i) }
+    val flags = bits.map { case (mask, bit) => If(mask, bit, Literal(0)) }
+    val matches = Alias(BitOrAgg(flags.reduceLeft[Expression](BitwiseOr))
+      .toAggregateExpression(), "_tuple_mask")()
+    val tests = bits.map { case (mask, bit) =>
+      mask -> EqualTo(BitwiseAnd(matches.toAttribute, bit), bit)
+    }
+    (Seq(matches), tests.toMap)
+  }
+
+  private def conditionalCounts(
       measures: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan): Option[Aggregate] = {
@@ -803,23 +816,37 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val ordinary = columns.filter(col => ordinaryMeasure(col).isDefined && supported(col))
     val extrema = bounds.map(_._2).distinct
     distinct.map(_._1).distinct match {
-      case Seq(values) if masks.size >= 2 &&
-          guard.forall(safe) && remaining.size == masks.size &&
-          ordinary.size + distinct.size == columns.size && bounds.size == tests.size &&
-          ordinary.size + extrema.size <= maxMeasures &&
-          extrema.forall(e => compactNumericKey(e.child)) =>
+      case Seq(values) if masks.size >= 2 && masks.forall(safe) &&
+          ordinary.size + distinct.size == columns.size =>
         val keys = (grouping ++ values).distinct
-        // Even a grouping key needs a filtered buffer when a guard can
-        // exclude every row of the tuple, leaving a null extremum.
-        val limits = extrema.filterNot(e => guard.isEmpty && keys.contains(e.child)).map { e =>
-          e -> Alias(e.toAggregateExpression().copy(filter = guard), "_tuple_bound")()
+        // Prefer a shared minimum or maximum when each alternative is a
+        // simple threshold. A bounded interval needs a single row witnessing
+        // both ends, so use a bit for the entire predicate in that case.
+        val (buffers, filters) = if (remaining.size == masks.size &&
+            bounds.size == tests.size && ordinary.size + extrema.size <= maxMeasures &&
+            extrema.forall(e => compactNumericKey(e.child))) {
+          // Even a grouping key needs a filtered buffer when a guard can
+          // exclude every row of the tuple, leaving a null extremum.
+          val limits = extrema.filterNot(e => guard.isEmpty && keys.contains(e.child)).map { e =>
+            e -> Alias(e.toAggregateExpression().copy(filter = guard), "_tuple_bound")()
+          }
+          val attributes = limits.toMap
+          val replacements = bounds.map { case (test, extreme) =>
+            (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(test.left)
+          }.toMap
+          val predicates = remaining.map { case (mask, (fixed, testBound)) =>
+            val bound = testBound.transformUp {
+              case test: BinaryComparison =>
+                test.withNewChildren(Seq(replacements(test), test.right))
+            }
+            mask -> fixed.foldRight(bound)(And)
+          }
+          (limits.map(_._2), predicates)
+        } else {
+          tupleMask(masks)
         }
-        val attributes = limits.toMap
-        val replacements = bounds.map { case (test, extreme) =>
-          (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(test.left)
-        }.toMap
         val partials = ordinary.map(_.newInstance())
-        val grouped = Aggregate(keys, keys ++ partials ++ limits.map(_._2), child)
+        val grouped = Aggregate(keys, keys ++ partials ++ buffers, child)
         val byId = ordinary.map(_.exprId).zip(partials).toMap
         val results = columns.map { col =>
           col.transformUp {
@@ -828,14 +855,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case a: AggregateExpression =>
               // Keep the GPU count unary. Check the other fields here so
               // incomplete tuples still contribute to ordinary measures.
-              val filter = a.filter.map { mask =>
-                val (predicates, testBound) = remaining(mask)
-                val bound = testBound.transformUp {
-                  case test: BinaryComparison =>
-                    test.withNewChildren(Seq(replacements(test), test.right))
-                }
-                predicates.foldRight(bound)(And)
-              }
+              val filter = a.filter.map(filters)
               val valid = filter.toSeq ++ values.tail.map(IsNotNull(_))
               Count(Seq(values.head)).toAggregateExpression(
                 isDistinct = false, filter = valid.reduceLeftOption(And))
