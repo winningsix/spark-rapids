@@ -238,6 +238,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
       }
+      val mixedMeasures = cumulative.replace("count(*)",
+        "min(price) FILTER (WHERE v IS NULL), max(v), count(*)")
+      Seq(mixedMeasures, mixedMeasures + " WHERE k < 0", groupedBands(mixedMeasures, "v"))
+        .foreach { sql =>
+          check(sql)
+          assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
+        }
+      val cumulativeSum = mixedMeasures.replace("count(*)", "sum(k) FILTER (WHERE v > 2)")
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
         alternatives.replace("k < 2 OR", "k < 2 AND"),
@@ -841,9 +849,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(cumulativeSum)
+        assert(!spark.sql(cumulativeSum).queryExecution.optimizedPlan.toString
+          .contains("_tuple_bound"))
         check(longUnion, scans = 2)
         check(sumUnion, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        Seq(cumulativeSum, cumulativeSum + " WHERE k < 0", groupedBands(cumulativeSum, "v"))
+          .foreach { sql =>
+            check(sql)
+            assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
+          }
+        Seq("try_sum(k)", "sum(price)", "sum(cast(k AS DOUBLE))").foreach { measure =>
+          val sql = cumulativeSum.replace("sum(k)", measure)
+          check(sql)
+          assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
+        }
         check(longUnion)
         check(sumUnion)
         check(sumUnion.replace("sum(y)", "try_sum(y)"), scans = 2)

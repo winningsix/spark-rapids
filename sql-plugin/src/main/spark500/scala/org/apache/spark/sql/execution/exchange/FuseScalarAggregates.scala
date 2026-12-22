@@ -701,7 +701,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // SQL FILTER clauses can express the same disjoint summaries in a single
   // aggregate. Only discard rows rejected by every measure for global totals.
-  // Cumulative thresholds can also share a tuple aggregate with ordinary counts.
+  // Cumulative thresholds can also share a tuple aggregate with ordinary measures.
   private def filteredTotals(a: Aggregate): Option[Aggregate] = {
     // COUNT and AVG ignore nulls. A single conditional argument with a null
     // fallback therefore has the same effect as a FILTER, even for DISTINCT.
@@ -750,7 +750,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
     // Compute extrema only over rows satisfying the common conjuncts. This
     // keeps the guard and each bound on the same row without filtering out
-    // rows needed by ordinary counts or an unfiltered distinct count.
+    // rows needed by ordinary measures or an unfiltered distinct count.
     val masks = distinct.flatMap(_._2).distinct
     val terms = masks.map(splitConjunctivePredicates)
     val common = if (terms.size >= 2) terms.reduceLeft(_ intersect _) else Seq.empty
@@ -783,16 +783,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case test @ GreaterThan(key: Attribute, _: Literal) => test -> Max(key)
       case test @ GreaterThanOrEqual(key: Attribute, _: Literal) => test -> Max(key)
     }
-    val counts = columns.collect {
-      case col @ Alias(AggregateExpression(_: Count, Complete, false, _, _), _)
-          if supported(col) => col
-    }
+    // Ordinary measures see all rows, including duplicates and null tuple keys.
+    // Only use functions whose partial results can be reduced exactly again.
+    val ordinary = columns.filter(col => ordinaryMeasure(col).isDefined && supported(col))
     val extrema = bounds.map(_._2).distinct
     distinct.map(_._1).distinct match {
       case Seq(value) if distinct.count(_._2.isDefined) >= 2 &&
           guard.forall(safe) && remaining.size == masks.size &&
-          counts.size + distinct.size == columns.size && bounds.size == tests.size &&
-          counts.size + extrema.size <= maxMeasures &&
+          ordinary.size + distinct.size == columns.size && bounds.size == tests.size &&
+          ordinary.size + extrema.size <= maxMeasures &&
           extrema.forall(e => compactNumericKey(e.child)) =>
         val keys = (grouping :+ value).distinct
         // Even a grouping key needs a filtered buffer when a guard can
@@ -804,15 +803,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val replacements = bounds.map { case (test, extreme) =>
           (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(test.left)
         }.toMap
-        val partials = counts.map(_.newInstance())
+        val partials = ordinary.map(_.newInstance())
         val grouped = Aggregate(keys, keys ++ partials ++ limits.map(_._2), child)
-        val byId = counts.map(_.exprId).zip(partials).toMap
+        val byId = ordinary.map(_.exprId).zip(partials).toMap
         val results = columns.map { col =>
           col.transformUp {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
             case a: AggregateExpression =>
-              // COUNT(value) excludes the null tuple. Ordinary counts above
+              // COUNT(value) excludes the null tuple. Ordinary measures
               // still include its rows, even when all threshold keys are null.
               val filter = a.filter.map { mask =>
                 val (predicates, testBound) = remaining(mask)
