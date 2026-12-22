@@ -847,6 +847,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // reduction could otherwise change the chosen value (e.g. signed zero).
   private def ordinaryMeasure(col: NamedExpression): Option[AggregateFunction] = col match {
     case Alias(AggregateExpression(f: Count, Complete, false, _, _), _) => Some(f)
+    // Legacy integral SUM wraps modulo 2^64, so grouping rows by the
+    // distinct tuple cannot change the result. ANSI and TRY can overflow
+    // in a partial group even when the original sum fits.
+    case Alias(AggregateExpression(f: Sum, Complete, false, _, _), _)
+        if f.child.dataType.isInstanceOf[IntegralType] &&
+          f.evalContext.evalMode == EvalMode.LEGACY => Some(f)
     case Alias(AggregateExpression(f @ (_: Min | _: Max), Complete, false, _, _), _)
         if f.dataType.isInstanceOf[IntegralType] || f.dataType.isInstanceOf[DecimalType] =>
       Some(f)
@@ -859,6 +865,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     ordinary match {
       case Some(_: Min) => Min(n).toAggregateExpression()
       case Some(_: Max) => Max(n).toAggregateExpression()
+      // Unlike COUNT, SUM preserves null for empty or all-null inputs.
+      case Some(f: Sum) => f.copy(child = n).toAggregateExpression()
       case Some(_: Count) =>
         // Match COUNT's wrapping addition and zero on empty input.
         val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
@@ -1385,9 +1393,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // A grand total emits one row even on empty input. Never batch it with
     // grouped summaries, or let an unrelated child prevent sharing on either side.
     val original = union.children.map(summary)
-    // Ordinary counts and exact extrema can use a sibling's distinct tuple
-    // as an intermediate grouping key. Never split a sum or an average over
-    // those groups. The last measure of a grouped branch tracks presence.
+    // Only measures that support a second reduction can share a sibling's
+    // distinct tuple. The last measure of a grouped branch tracks presence.
     val candidates = original.flatten
     val tuples = candidates.map(_.distinctOrdinals).filter(_.nonEmpty).distinct
     // Keep the existing buckets intact if a measure needs the original

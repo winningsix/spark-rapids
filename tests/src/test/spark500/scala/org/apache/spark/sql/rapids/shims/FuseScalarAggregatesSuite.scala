@@ -577,9 +577,32 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 0")
       val approx = "SELECT count(DISTINCT v), min(cast(price AS DOUBLE)) FROM fact"
       check(s"$approx WHERE k < 20 UNION ALL $approx WHERE k > 50 ORDER BY 2", scans = 2)
-      val unsupportedSum = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
-      check(s"""$unsupportedSum GROUP BY g UNION ALL
-        |$unsupportedSum WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin, scans = 2)
+      val sumByGroup = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
+      val sumUnion = s"""$sumByGroup GROUP BY g UNION ALL
+        |$sumByGroup WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin
+      val ansi = spark.conf.get("spark.sql.ansi.enabled")
+      try {
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(sumUnion, scans = 2)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(sumUnion)
+        check(sumUnion.replace("sum(y)", "try_sum(y)"), scans = 2)
+        check(sumUnion.replace("sum(y)", "sum(cast(y AS DOUBLE))"), scans = 2)
+        check("""SELECT count(DISTINCT x, y), sum(y) FROM tuples WHERE g > 9
+          |UNION ALL SELECT count(*), sum(y) FROM tuples WHERE y IS NULL ORDER BY 1""".stripMargin)
+        check(s"""SELECT * FROM ($buyers) l LEFT JOIN
+          |(SELECT g, sum(y) FILTER (WHERE x = 2) s FROM tuples GROUP BY g) r
+          |ON l.g <=> r.g ORDER BY l.g""".stripMargin)
+        // Wrap both within one distinct key and across the partial sums.
+        val overflowPath = dir.resolve("overflow").toString
+        spark.sql("""SELECT * FROM VALUES (1, 9223372036854775807L), (1, 1L),
+          |(2, -1L), (NULL, 2L) AS t(k, v)""".stripMargin).write.parquet(overflowPath)
+        spark.read.parquet(overflowPath).createOrReplaceTempView("overflow")
+        check("""SELECT count(DISTINCT k), sum(v) FROM overflow WHERE k IS NOT NULL
+          |UNION ALL SELECT count(*), sum(v) FROM overflow ORDER BY 1""".stripMargin)
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+      }
       val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
         |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin)
