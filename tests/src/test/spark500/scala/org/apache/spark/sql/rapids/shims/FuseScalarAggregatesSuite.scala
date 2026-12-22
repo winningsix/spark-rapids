@@ -127,6 +127,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(unionTotals("price <= 20.00", "price >= 20.00"), scans = 2)
       check(unionTotals("price < 20.01", "price > 19.99"), scans = 2)
 
+      // No single key separates all pairs. The first branch has no price bound,
+      // and rows with a null v can only qualify for that first branch.
+      val regions = Seq("k < 10", "k >= 10 AND price >= 40.00 AND v >= 3",
+        "k >= 10 AND price < 40.00 AND v < 5", "k >= 10 AND price >= 40.00 AND v < 3")
+      Seq(unionTotals(regions: _*), categories(regions.reverse: _*)).foreach { sql =>
+        check(sql)
+        assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+      // The shared corner (40.00, 5) must contribute to both matching summaries.
+      check(unionTotals("price <= 40.00 AND v <= 5", "price > 40.00 AND v < 5",
+        "price >= 40.00 AND v >= 5"), scans = 3)
+
       def counts(lo: Int, hi: Int): String =
         s"""SELECT count(DISTINCT v) d, count(v) n, count(*) rows_seen,
           |min(k) first_key FROM fact WHERE k BETWEEN $lo AND $hi""".stripMargin

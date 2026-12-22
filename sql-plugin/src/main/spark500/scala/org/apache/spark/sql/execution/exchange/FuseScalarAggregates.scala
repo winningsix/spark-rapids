@@ -611,20 +611,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           upper.map(_._2).getOrElse(Literal.TrueLiteral), mask)
       }
     }
-    val keys = splitConjunctivePredicates(masks.head).collect {
+    val keys = masks.flatMap(splitConjunctivePredicates).collect {
       case c: BinaryComparison if c.right.isInstanceOf[Literal] => c.left
     }.collect {
       case a: Attribute if compactNumericKey(a) => a
     }.distinct
-    val ranges = keys.iterator.map { key =>
-      masks.flatMap(interval(key, _)).sortBy(_.lower)
-    }.find { rs =>
+    val intervals = keys.map(key => masks.map(interval(key, _)))
+    val ranges = intervals.iterator.map(_.flatten.sortBy(_.lower)).find { rs =>
       rs.size == masks.size && rs.forall(r => r.lower <= r.end) &&
         rs.zip(rs.tail).forall { case (left, right) => left.end < right.lower }
     }
-    // The scan filter enforces at least one complete mask, including
-    // residual terms. Only the separating test is needed to assign its ID.
+    // Each pair of branches must be separated on at least one key. For example,
+    // price bands can overlap if the quantity bands for that pair are disjoint.
+    // No single comparison identifies a branch in this case. Test the complete
+    // masks on the rows admitted by their disjunction, in original branch order.
+    def disjointBoxes: Boolean = intervals.size > 1 && masks.indices.forall { i =>
+      (0 until i).forall { j =>
+        intervals.exists { bounds =>
+          (bounds(i), bounds(j)) match {
+            case (Some(a), Some(b)) => a.end < b.lower || b.end < a.lower
+            case _ => false
+          }
+        }
+      }
+    }
+    // Prefer a single separating test when possible.
     val groups = ranges.map(_.map(r => r.mask -> r.test)).orElse(disjointLists(masks))
+      .orElse(Option.when(disjointBoxes)(masks.map(m => m -> m)))
     groups.flatMap { ordered =>
       // Reuse only measures requested in every group. Keep casts and decimal
       // average scaling above the pivot, including on empty input.
