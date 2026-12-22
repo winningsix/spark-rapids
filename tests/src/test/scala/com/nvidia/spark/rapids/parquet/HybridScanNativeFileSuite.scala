@@ -32,6 +32,9 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
+import org.apache.parquet.hadoop.ParquetInputFormat
+
+import org.apache.spark.sql.sources.{And, EqualTo, Filter, GreaterThanOrEqual, IsNull, LessThan, Or}
 
 private[parquet] class CustomParquetLocalFileSystem extends LocalFileSystem
 
@@ -117,6 +120,17 @@ class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
         Files.delete(crc)
       }
     }
+  }
+
+  test("footer-only pruning respects dictionary predicates and disabled statistics") {
+    val conf = new Configuration(false)
+    val range = And(GreaterThanOrEqual("k", 10), LessThan("k", 20))
+    val filters = Array[Filter](Or(range, IsNull("k")))
+    assert(GpuParquetFileFilterHandler.useFooterStatsOnly(filters, conf))
+    val mixed = Or(range, EqualTo("k", 42))
+    assert(!GpuParquetFileFilterHandler.useFooterStatsOnly(Array(mixed), conf))
+    conf.setBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, false)
+    assert(!GpuParquetFileFilterHandler.useFooterStatsOnly(filters, conf))
   }
 
   test("pipelined Parquet reads coalesced local chunks at the requested host offsets") {
