@@ -843,6 +843,32 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // Only combine extrema whose ties have an exact representation. A second
+  // reduction could otherwise change the chosen value (e.g. signed zero).
+  private def ordinaryMeasure(col: NamedExpression): Option[AggregateFunction] = col match {
+    case Alias(AggregateExpression(f: Count, Complete, false, _, _), _) => Some(f)
+    case Alias(AggregateExpression(f @ (_: Min | _: Max), Complete, false, _, _), _)
+        if f.dataType.isInstanceOf[IntegralType] || f.dataType.isInstanceOf[DecimalType] =>
+      Some(f)
+    case _ => None
+  }
+
+  // Branch filters have already run on each tuple. Ordinary measures include
+  // the null tuple, while a distinct value contributes once per positive count.
+  private def reducePartial(n: Attribute, ordinary: Option[AggregateFunction]): Expression =
+    ordinary match {
+      case Some(_: Min) => Min(n).toAggregateExpression()
+      case Some(_: Max) => Max(n).toAggregateExpression()
+      case Some(_: Count) =>
+        // Match COUNT's wrapping addition and zero on empty input.
+        val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
+        Coalesce(Seq(sum, Literal(0L)))
+      case None =>
+        Count(Seq(Literal(1))).toAggregateExpression(
+          isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
+      case Some(f) => throw new IllegalStateException(s"Unexpected partial aggregate $f")
+    }
+
   // For joined counts, group once by the shared value as well as the join
   // keys. Keep conditional arguments intact so a null or rejected value
   // contributes to ordinary counts but not to the distinct count.
@@ -859,10 +885,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         for {
           (field, _) <- distinctField(arg)
           b <- branch(counts)
-          if b.measures.aggregateExpressions.forall {
-            case Alias(AggregateExpression(_: Count, Complete, false, _, _), _) => true
-            case _ => false
-          }
           ordinal = b.base.output.indexWhere(_.semanticEquals(field))
           index = b.measures.output.indexWhere(_.exprId == col.exprId)
           if ordinal >= 0 && index >= 0 && !b.ordinals.contains(ordinal)
@@ -875,32 +897,31 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       branches: Seq[Branch],
       inputs: Seq[Aggregate],
       keys: Seq[Attribute]): Option[Aggregate] = {
-    branches.map(_.distinctCount.map(_.inputOrdinal)).distinct match {
-      case Seq(None) => merge(inputs, Some(keys))
-      case Seq(Some(ordinal)) =>
+    branches.flatMap(_.distinctCount.map(_.inputOrdinal)).distinct match {
+      case Seq() => merge(inputs, Some(keys))
+      // An ordinary branch can share the extra grouping key only if all its
+      // measures can be reduced again, including the group-presence count.
+      case Seq(ordinal) if ordinal < branches.head.base.output.size &&
+          inputs.forall(_.aggregateExpressions.forall(c => ordinaryMeasure(c).isDefined)) =>
         val value = branches.head.base.output(ordinal)
         // Use fresh partial IDs. HAVING and outer join predicates refer to
-        // the final counts, including the separate group-presence measure.
+        // the final measures, including the separate group-presence count.
         val partials = inputs.map(a => a.copy(
           aggregateExpressions = a.aggregateExpressions.map(_.newInstance())))
         merge(partials, Some(keys :+ value)).map { partial =>
           val results = inputs.zip(branches).flatMap { case (a, b) =>
-            a.output.zipWithIndex.map { case (col, i) =>
-              col -> b.distinctCount.exists(_.measureIndex == i)
+            a.aggregateExpressions.zipWithIndex.map { case (col, i) =>
+              val ordinary = ordinaryMeasure(col).filterNot(_ =>
+                b.distinctCount.exists(_.measureIndex == i))
+              col -> ordinary
             }
           }
-          val counts = results.zip(partial.output.drop(keys.size + 1)).map {
-            case ((col, distinct), n) =>
-              val count = if (distinct) {
-                Count(Seq(Literal(1))).toAggregateExpression(
-                  isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
-              } else {
-                val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
-                Coalesce(Seq(sum, Literal(0L)))
-              }
-              Alias(count, col.name)(col.exprId, col.qualifier, Some(col.metadata))
+          val measures = results.zip(partial.output.drop(keys.size + 1)).map {
+            case ((col, ordinary), n) =>
+              Alias(reducePartial(n, ordinary), col.name)(
+                col.exprId, col.qualifier, Some(col.metadata))
           }
-          Aggregate(keys, keys ++ counts, partial)
+          Aggregate(keys, keys ++ measures, partial)
         }
       case _ => None
     }
@@ -1296,13 +1317,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case (col, index) if !constants.contains(index) && !keyCounts.contains(index) &&
             !keys.contains(source(col)) => col
       }
-      // Keep the reduction for each ordinary measure. Extrema over exact numeric
-      // types can be combined without changing tie or floating-point semantics.
-      val ordinary = cols.zipWithIndex.collect {
-        case (Alias(AggregateExpression(f: Count, Complete, false, _, _), _), i) => i -> f
-        case (Alias(AggregateExpression(f @ (_: Min | _: Max), Complete, false, _, _), _), i)
-            if f.dataType.isInstanceOf[IntegralType] || f.dataType.isInstanceOf[DecimalType] =>
-          i -> f
+      val ordinary = cols.zipWithIndex.flatMap { case (col, i) =>
+        ordinaryMeasure(col).map(i -> _)
       }.toMap
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
         case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
@@ -1422,20 +1438,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }.toMap
         val partials = partial.output.drop(first.keys.size + values.size)
         val results = partials.zipWithIndex.map { case (n, i) =>
-          // Branch and measure filters already ran on the tuple groups. Include
-          // null tuples for ordinary measures, even when the distinct count is zero.
-          val result = reductions.get(i) match {
-            case Some(_: Min) => Min(n).toAggregateExpression()
-            case Some(_: Max) => Max(n).toAggregateExpression()
-            case Some(_: Count) =>
-              // Match COUNT's wrapping addition and zero on empty input.
-              val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
-              Coalesce(Seq(sum, Literal(0L)))
-            case None =>
-              Count(Seq(Literal(1))).toAggregateExpression(
-                isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
-            case Some(f) => throw new IllegalStateException(s"Unexpected partial aggregate $f")
-          }
+          val result = reducePartial(n, reductions.get(i))
           Alias(result, n.name)()
         }
         Aggregate(first.keys, first.keys ++ results, partial)

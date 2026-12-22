@@ -477,6 +477,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY l.g, r.g, l.n, r.n""".stripMargin)
       check(s"""SELECT * FROM ($buyers) l JOIN ($buyers) r ON l.g <=> r.g
         |ORDER BY l.g""".stripMargin)
+      val rangesByKey = """SELECT g, min(y) lo, max(y) FILTER (WHERE x = 2) hi, count(*) n
+        |FROM tuples GROUP BY g HAVING count(*) > 1""".stripMargin
+      val buyerStats = """SELECT g, count(DISTINCT x) n, max(y) hi, min(x) lo
+        |FROM tuples GROUP BY g""".stripMargin
+      check(s"""SELECT * FROM ($rangesByKey) l JOIN ($buyerStats) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      check(s"""SELECT * FROM ($buyerStats) l LEFT JOIN ($rangesByKey) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      check(s"""SELECT * FROM ($rangesByKey) l FULL JOIN ($buyerStats) r ON l.g = r.g AND l.n > r.n
+        |ORDER BY l.g, r.g, l.n, r.n""".stripMargin)
+      // Neither averages of partial averages nor sums with a different
+      // overflow order are safe reductions over the extra grouping key.
+      for (fn <- Seq("avg", "sum")) {
+        check(s"""SELECT * FROM ($buyers) l JOIN
+          |(SELECT g, $fn(y) m FROM tuples GROUP BY g) r ON l.g <=> r.g
+          |ORDER BY l.g""".stripMargin, scans = 2)
+      }
       val others = buyers.replace("DISTINCT x", "DISTINCT y")
       check(s"""SELECT * FROM ($buyers) l JOIN ($others) r ON l.g <=> r.g
         |ORDER BY l.g""".stripMargin, scans = 2)
