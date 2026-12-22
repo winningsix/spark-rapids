@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.NoSuchElementException;
 
 /**
  * Implements a priority queue based on a heap. Like many priority queue
@@ -70,16 +71,6 @@ public final class HashedPriorityQueue<T> extends AbstractQueue<T> {
     this.comparator = comparator;
     heap = (T[]) new Object[initialHeapSize];
     size = 0;
-  }
-
-  private HashedPriorityQueue(T[] heap, int size, HashMap<T, MutableInt> locationMap,
-                              Comparator<? super T> comparator) {
-    this.comparator = comparator;
-    this.heap = Arrays.copyOf(heap, size);
-    this.size = size;
-    locationMap.forEach((T k, MutableInt v) -> {
-      this.locationMap.put(k, new MutableInt(v.intValue()));
-    });
   }
 
   @Override
@@ -174,16 +165,45 @@ public final class HashedPriorityQueue<T> extends AbstractQueue<T> {
   }
 
   public Iterator<T> priorityIterator() {
-    HashedPriorityQueue<T> copy = new HashedPriorityQueue<>(heap, size, locationMap, comparator);
+    // Spill snapshots only remove the root. No lookup or priority update can
+    // occur on the snapshot, so do not reconstruct the per-element index.
+    return snapshotIterator(Arrays.copyOf(heap, size), comparator);
+  }
+
+  private static <T> Iterator<T> snapshotIterator(T[] snapshot, Comparator<? super T> comparator) {
     return new Iterator<T>() {
+      private int remaining = snapshot.length;
+
       @Override
       public boolean hasNext() {
-        return !copy.isEmpty();
+        return remaining != 0;
       }
 
       @Override
       public T next() {
-        return copy.poll();
+        if (!hasNext()) {
+          throw new NoSuchElementException();
+        }
+        T result = snapshot[0];
+        T last = snapshot[--remaining];
+        snapshot[remaining] = null;
+        if (remaining > 0) {
+          int i = 0;
+          while (i < remaining / 2) {
+            int child = 2 * i + 1;
+            if (child + 1 < remaining &&
+                comparator.compare(snapshot[child], snapshot[child + 1]) > 0) {
+              ++child;
+            }
+            if (comparator.compare(last, snapshot[child]) <= 0) {
+              break;
+            }
+            snapshot[i] = snapshot[child];
+            i = child;
+          }
+          snapshot[i] = last;
+        }
+        return result;
       }
     };
   }
