@@ -1237,13 +1237,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // so incomplete tuples contribute to other aggregates and group presence.
           val fields = inputs.map(_._1).distinct
           val extraKeys = fields.filterNot(keys.contains)
-          // Bound the extra shuffle width. With no extra key there is no
-          // second reduction to convert a positive count into a single match.
-          Option.when(inputs.size == args.size && extraKeys.nonEmpty && extraKeys.size <= 3) {
+          // Bound the extra shuffle width and require every field to be safe.
+          Option.when(fields.nonEmpty && inputs.size == args.size && extraKeys.size <= 3) {
             val conditions = ae.filter.toSeq ++ inputs.flatMap(_._2)
             val filter = (conditions ++ fields.tail.map(IsNotNull(_))).reduceLeftOption(And)
             val count = Count(Seq(fields.head)).toAggregateExpression(isDistinct = false, filter)
-            extraKeys -> cols.updated(i, Alias(count, alias.name)())
+            // If every field is a grouping key, the only possible complete tuple
+            // is the group itself. Test for a qualifying row in this aggregation
+            // instead of shuffling and counting the same tuple a second time.
+            val result = if (extraKeys.isEmpty) {
+              If(GreaterThan(count, Literal(0L)), Literal(1L), Literal(0L))
+            } else count
+            extraKeys -> cols.updated(i, Alias(result, alias.name)())
           }
         case _ => None
       }

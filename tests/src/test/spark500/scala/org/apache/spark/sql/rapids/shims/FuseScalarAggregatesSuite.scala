@@ -437,6 +437,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |UNION ALL SELECT count(DISTINCT x) FROM tuples WHERE g > 9 ORDER BY 1""".stripMargin)
       check("""SELECT count(DISTINCT CASE WHEN y = 3 THEN x ELSE g END) FROM tuples
         |UNION ALL SELECT count(DISTINCT x) FROM tuples ORDER BY 1""".stripMargin, scans = 2)
+      // Conditional grouping keys contribute at most once. Duplicate matches,
+      // unknown conditions and a missing group differ even under HAVING.
+      check("""SELECT g, count(DISTINCT IF(y = 3, g, NULL)) n, count(*) FROM tuples
+        |GROUP BY g UNION ALL
+        |SELECT g, count(DISTINCT CASE WHEN y > 3 THEN g END) n, count(*) FROM tuples
+        |WHERE x = 2 GROUP BY g HAVING n = 0 ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT g, count(DISTINCT IF(y = 3, g, NULL), x) n FROM tuples GROUP BY g, x
+        |UNION ALL SELECT g, count(DISTINCT x, CASE WHEN y IS NULL THEN g END) n
+        |FROM tuples GROUP BY x, g HAVING n > 0 ORDER BY 1, 2""".stripMargin)
+      // Conditions on repeated keys must hold on the same row.
+      check("""SELECT g, count(DISTINCT IF(y = 3, g, NULL), IF(y IS NULL, g, NULL))
+        |FROM tuples GROUP BY g UNION ALL
+        |SELECT g, count(DISTINCT g) FROM tuples GROUP BY g ORDER BY 1, 2""".stripMargin)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
