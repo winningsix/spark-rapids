@@ -467,6 +467,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM ($keyed) l JOIN
         |(SELECT g, count(DISTINCT x) n FROM tuples GROUP BY g) r
         |ON l.g = r.g ORDER BY l.g""".stripMargin, scans = 2)
+      val buyers = """SELECT g, count(DISTINCT x) n, count(*) rows_seen,
+        |count(y) valid FROM tuples GROUP BY g""".stripMargin
+      val buyerSubset = """SELECT g, count(DISTINCT IF(y = 3, x, NULL)) n, count(*) rows_seen
+        |FROM tuples WHERE x IS NOT NULL GROUP BY g HAVING n = 0""".stripMargin
+      check(s"""SELECT * FROM ($buyers) l LEFT JOIN ($buyerSubset) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      check(s"""SELECT * FROM ($buyers) l FULL JOIN ($buyerSubset) r ON l.g = r.g AND l.n > r.n
+        |ORDER BY l.g, r.g, l.n, r.n""".stripMargin)
+      check(s"""SELECT * FROM ($buyers) l JOIN ($buyers) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      val others = buyers.replace("DISTINCT x", "DISTINCT y")
+      check(s"""SELECT * FROM ($buyers) l JOIN ($others) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin, scans = 2)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)

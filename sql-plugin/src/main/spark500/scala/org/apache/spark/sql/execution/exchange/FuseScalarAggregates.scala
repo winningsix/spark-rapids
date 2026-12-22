@@ -772,6 +772,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  private case class DistinctCount(inputOrdinal: Int, measureIndex: Int)
+
   // For grouped summaries, a branch contributes a row only if its WHERE
   // predicate matched some input in that group. A null measure (or even a zero
   // count after a measure-specific FILTER) cannot establish absence.
@@ -780,7 +782,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       ordinals: Seq[Int],
       measures: Aggregate,
       base: LogicalPlan,
-      having: Option[Expression] = None) {
+      having: Option[Expression] = None,
+      distinctCount: Option[DistinctCount] = None) {
     def width: Int = measureWidth(measures)
   }
 
@@ -838,6 +841,69 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       } else None
     case _ => None
+  }
+
+  // For joined counts, group once by the shared value as well as the join
+  // keys. Keep conditional arguments intact so a null or rejected value
+  // contributes to ordinary counts but not to the distinct count.
+  private def countBranch(a: Aggregate): Option[Branch] = {
+    val distinct = a.aggregateExpressions.collect {
+      case col @ Alias(ae @ AggregateExpression(Count(Seq(arg)), Complete, true, _, _), _)
+          if compactNumericKey(arg) => (col, ae, arg)
+    }
+    distinct match {
+      case Seq((col, target, arg)) =>
+        val counts = a.transformExpressionsDown {
+          case ae: AggregateExpression if ae.eq(target) => ae.copy(isDistinct = false)
+        }
+        for {
+          (field, _) <- distinctField(arg)
+          b <- branch(counts)
+          if b.measures.aggregateExpressions.forall {
+            case Alias(AggregateExpression(_: Count, Complete, false, _, _), _) => true
+            case _ => false
+          }
+          ordinal = b.base.output.indexWhere(_.semanticEquals(field))
+          index = b.measures.output.indexWhere(_.exprId == col.exprId)
+          if ordinal >= 0 && index >= 0 && !b.ordinals.contains(ordinal)
+        } yield b.copy(distinctCount = Some(DistinctCount(ordinal, index)))
+      case _ => None
+    }
+  }
+
+  private def mergeJoinedMeasures(
+      branches: Seq[Branch],
+      inputs: Seq[Aggregate],
+      keys: Seq[Attribute]): Option[Aggregate] = {
+    branches.map(_.distinctCount.map(_.inputOrdinal)).distinct match {
+      case Seq(None) => merge(inputs, Some(keys))
+      case Seq(Some(ordinal)) =>
+        val value = branches.head.base.output(ordinal)
+        // Use fresh partial IDs. HAVING and outer join predicates refer to
+        // the final counts, including the separate group-presence measure.
+        val partials = inputs.map(a => a.copy(
+          aggregateExpressions = a.aggregateExpressions.map(_.newInstance())))
+        merge(partials, Some(keys :+ value)).map { partial =>
+          val results = inputs.zip(branches).flatMap { case (a, b) =>
+            a.output.zipWithIndex.map { case (col, i) =>
+              col -> b.distinctCount.exists(_.measureIndex == i)
+            }
+          }
+          val counts = results.zip(partial.output.drop(keys.size + 1)).map {
+            case ((col, distinct), n) =>
+              val count = if (distinct) {
+                Count(Seq(Literal(1))).toAggregateExpression(
+                  isDistinct = false, filter = Some(GreaterThan(n, Literal(0L))))
+              } else {
+                val sum = Sum(n, NumericEvalContext(EvalMode.LEGACY)).toAggregateExpression()
+                Coalesce(Seq(sum, Literal(0L)))
+              }
+              Alias(count, col.name)(col.exprId, col.qualifier, Some(col.metadata))
+          }
+          Aggregate(keys, keys ++ counts, partial)
+        }
+      case _ => None
+    }
   }
 
   // Each distinct predicate adds a mask to every input batch. Bound the
@@ -952,7 +1018,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
                 distinctField(arg).exists(f => a.groupingExpressions.contains(f._1))) =>
             If(GreaterThan(ae.copy(isDistinct = false), Literal(0L)), Literal(1L), Literal(0L))
         }
-        branch(grouped).filter(b => b.width <= budget &&
+        branch(grouped).orElse(countBranch(grouped)).filter(b => b.width <= budget &&
           b.ordinals.forall(_ >= 0)).map(b => Joined(Seq(b), Set.empty))
       case _ => None
     }
@@ -1016,7 +1082,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       }
       val inputs = preserved.map(_.measures) ++ sides.map(_.input)
-      merge(inputs, Some(keys)).map { agg =>
+      mergeJoinedMeasures(joined, inputs, keys).map { agg =>
         val first = present(joined.head, rejectNulls, joined.head.measures.output.init)
         val required = preserved.tail.foldLeft(first) { (cond, b) =>
           And(cond, present(b, Set.empty, b.measures.output.init))
