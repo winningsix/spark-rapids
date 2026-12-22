@@ -577,14 +577,29 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"$priceBounds WHERE k > 100 UNION ALL $priceBounds WHERE k < 0")
       val approx = "SELECT count(DISTINCT v), min(cast(price AS DOUBLE)) FROM fact"
       check(s"$approx WHERE k < 20 UNION ALL $approx WHERE k > 50 ORDER BY 2", scans = 2)
+      // Duplicates contribute once to a distinct sum and still count as rows.
+      // A present group of nulls has a null sum, even when HAVING keeps it.
+      val uniqueValues = "SELECT g, sum(DISTINCT y) s, count(DISTINCT y) n, count(*) FROM tuples"
+      check(s"""$uniqueValues GROUP BY g UNION ALL
+        |$uniqueValues WHERE x = 2 GROUP BY g HAVING n = 0
+        |ORDER BY 1, 2, 3, 4""".stripMargin)
+      val uniqueTotal = "SELECT sum(DISTINCT y) FROM tuples"
+      check(s"$uniqueTotal WHERE x > 9 UNION ALL $uniqueTotal ORDER BY 1")
+      check(s"$uniqueTotal WHERE x > 9 UNION ALL $uniqueTotal WHERE y IS NULL")
+      check(s"""$uniqueTotal UNION ALL SELECT sum(DISTINCT x) FROM tuples
+        |ORDER BY 1""".stripMargin, scans = 2)
+      val uniqueLong = "SELECT sum(DISTINCT v) FROM fact"
+      val longUnion = s"$uniqueLong WHERE k < 5 UNION ALL $uniqueLong ORDER BY 1"
       val sumByGroup = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
       val sumUnion = s"""$sumByGroup GROUP BY g UNION ALL
         |$sumByGroup WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(longUnion, scans = 2)
         check(sumUnion, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(longUnion)
         check(sumUnion)
         check(sumUnion.replace("sum(y)", "try_sum(y)"), scans = 2)
         check(sumUnion.replace("sum(y)", "sum(cast(y AS DOUBLE))"), scans = 2)
@@ -598,6 +613,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.sql("""SELECT * FROM VALUES (1, 9223372036854775807L), (1, 1L),
           |(2, -1L), (NULL, 2L) AS t(k, v)""".stripMargin).write.parquet(overflowPath)
         spark.read.parquet(overflowPath).createOrReplaceTempView("overflow")
+        check("""SELECT sum(DISTINCT v) FROM overflow WHERE k = 1
+          |UNION ALL SELECT sum(DISTINCT v) FROM overflow ORDER BY 1""".stripMargin)
         check("""SELECT count(DISTINCT k), sum(v) FROM overflow WHERE k IS NOT NULL
           |UNION ALL SELECT count(*), sum(v) FROM overflow ORDER BY 1""".stripMargin)
       } finally {

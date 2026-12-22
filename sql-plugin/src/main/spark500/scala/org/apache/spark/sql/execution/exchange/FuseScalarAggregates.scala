@@ -1344,10 +1344,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case (col, index) if !constants.contains(index) && !keyCounts.contains(index) &&
             !keys.contains(source(col)) => col
       }
+      // A distinct integer sum can share the count's extra grouping key.
+      // MAX returns that key once if any row passes the branch and measure
+      // filters, and null otherwise. Even the sum of every positive Int fits
+      // in a Long. Wider keys require wrapping addition to allow reordering.
+      val sums = cols.zipWithIndex.collect {
+        case (Alias(AggregateExpression(s: Sum, Complete, true, filter, _), name), i)
+            if s.child.isInstanceOf[Attribute] && !keys.contains(s.child) &&
+              s.child.dataType.isInstanceOf[IntegralType] &&
+              (s.child.dataType != LongType || s.evalContext.evalMode == EvalMode.LEGACY) =>
+          val value = Max(s.child).toAggregateExpression(isDistinct = false, filter = filter)
+          (i, s, Alias(value, name)())
+      }
       val ordinary = cols.zipWithIndex.flatMap { case (col, i) =>
         ordinaryMeasure(col).map(i -> _)
-      }.toMap
+      }.toMap ++ sums.map { case (i, sum, _) => i -> sum }
+      val partials = sums.foldLeft(cols) { case (values, (i, _, value)) =>
+        values.updated(i, value)
+      }
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
+        case Seq() if sums.nonEmpty =>
+          Some(Seq(sums.head._2.child.asInstanceOf[Attribute]) -> partials)
         case Seq((alias @ Alias(AggregateExpression(Count(args), Complete, true, f, _), _), i)) =>
           partialCount(args, f, keys).map { case (extraKeys, count) =>
             // If every field is a grouping key, the only possible complete tuple
@@ -1356,11 +1373,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             val result = if (extraKeys.isEmpty) {
               If(GreaterThan(count, Literal(0L)), Literal(1L), Literal(0L))
             } else count
-            extraKeys -> cols.updated(i, Alias(result, alias.name)())
+            extraKeys -> partials.updated(i, Alias(result, alias.name)())
           }
         case _ => None
       }
-      val measures = distinct.map(_._2).getOrElse(cols)
+      // Additional grouping fields could count the same summand more than once.
+      val compatible = distinct.filter { case (fields, _) =>
+        sums.forall { case (_, sum, _) => fields == Seq(sum.child) }
+      }
+      val measures = compatible.map(_._2).getOrElse(cols)
       val candidate = if (a.groupingExpressions.isEmpty) {
         // A global summary emits one row even on empty input. Only HAVING
         // can suppress that row, so it needs no extra presence aggregate.
@@ -1380,7 +1401,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // position across UNION branches, keeping the original aggregate for
         // Expand to restore each branch's output order and hidden HAVING keys.
         val (ordinals, aligned) = b.ordinals.zip(b.keys).sortBy(_._1).unzip
-        val values = distinct.toSeq.flatMap(_._1).map { x =>
+        val values = compatible.toSeq.flatMap(_._1).map { x =>
           b.base.output.indexWhere(_.semanticEquals(x))
         }.sorted
         Summary(a, condition, constants, keyCounts, b.copy(keys = aligned, ordinals = ordinals),
