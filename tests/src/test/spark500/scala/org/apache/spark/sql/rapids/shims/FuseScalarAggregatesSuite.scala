@@ -142,6 +142,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
       }
 
+      // A key in the gap still has a result, even if no measure accepts any of
+      // its rows. The null group can also span several qualifying ranges.
+      def groupedBands(sql: String, keys: String): String =
+        sql.replace("SELECT ", s"SELECT $keys, ") + s" GROUP BY $keys ORDER BY $keys"
+      Seq(groupedBands(bandsSql, "v"), groupedBands(filteredRanges, "v, k"),
+        groupedBands(conditionalBands("k < 0", "k >= 100"), "v"),
+        groupedBands(filteredBands("v < 2", "v >= 4"), "v"),
+        groupedBands(bandsSql.replace("FROM fact", "FROM fact WHERE k < 0"), "v")
+      ).foreach { sql =>
+        check(sql)
+        assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+      Seq(groupedBands(conditionalBands("k <= 20", "k >= 20"), "v"),
+        groupedBands(bandsSql.replace("SELECT ", "SELECT count(*), "), "v"),
+        groupedBands(bandsSql, "k + 1")).foreach { sql =>
+        check(sql)
+        assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+
       def unionTotals(filters: String*): String = filters.zipWithIndex.map {
         case (filter, i) =>
           s"""SELECT $i tag, count(DISTINCT v) d, count(v) n, avg(price) p FROM fact

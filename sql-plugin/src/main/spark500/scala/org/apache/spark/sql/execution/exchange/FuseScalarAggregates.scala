@@ -578,7 +578,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def rangeTotals(
       filters: Seq[Expression],
       columns: Seq[NamedExpression],
-      filtered: LogicalPlan): Option[Aggregate] = {
+      filtered: LogicalPlan,
+      grouping: Seq[Attribute] = Nil): Option[Aggregate] = {
     case class Interval(lower: BigInt, end: BigInt, test: Expression, mask: Expression)
     val masks = filters.distinct
     // Normalize strict bounds only for the disjointness proof. BigInt avoids
@@ -658,14 +659,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val byMask = ordered.map(_._1).zipWithIndex.map { case (mask, i) =>
           mask -> Literal(i)
         }.toMap
-        val cases = ordered.init.map { case (mask, test) => test -> byMask(mask) }
-        val branch = Alias(CaseWhen(cases, Some(byMask(ordered.last._1))), "_range_id")()
+        // Global totals already excluded unmatched rows. With GROUP BY, a key may
+        // have no qualifying rows at all. Keep a null bucket for those rows so the
+        // pivot still emits that key with zero counts and null averages.
+        val bucket = if (grouping.isEmpty) {
+          val cases = ordered.init.map { case (mask, test) => test -> byMask(mask) }
+          CaseWhen(cases, Some(byMask(ordered.last._1)))
+        } else {
+          CaseWhen(masks.map(mask => mask -> byMask(mask)))
+        }
+        val branch = Alias(bucket, "_range_id")()
         val id = branch.toAttribute
         val inputs = Project(filtered.output :+ branch, filtered)
         val totals = functions.map { case (f, distinct) =>
-          Alias(f.toAggregateExpression(isDistinct = distinct, filter = None), "_total")()
+          // Collapse unmatched distinct values to one null tuple per key before
+          // the shuffle. The same mask keeps them out of decimal average sums.
+          val measure = if (grouping.nonEmpty && (distinct || f.isInstanceOf[Average])) {
+            val args = f.children.map(v => If(IsNotNull(id), v, Literal.create(null, v.dataType)))
+            f.withNewChildren(args).asInstanceOf[AggregateFunction]
+          } else f
+          Alias(measure.toAggregateExpression(isDistinct = distinct, filter = None), "_total")()
         }
-        val grouped = Aggregate(Seq(id), id +: totals, inputs)
+        val keys = grouping :+ id
+        val grouped = Aggregate(keys, keys ++ totals, inputs)
         val byFunction = functions.zip(totals.map(_.toAttribute)).toMap
         val results = columns.zip(filters).map { case (col, mask) =>
           col.transformUp {
@@ -678,19 +694,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               } else result
           }.asInstanceOf[NamedExpression]
         }
-        Aggregate(Nil, results, grouped)
+        Aggregate(grouping, grouping ++ results, grouped)
       }
     }
   }
 
   // SQL FILTER clauses can express the same disjoint summaries in a single
-  // global aggregate. Only discard rows rejected by every measure. In particular,
-  // an unfiltered count or a different set of measures needs the original plan.
+  // aggregate. Only discard rows rejected by every measure for global totals.
+  // An unfiltered count or a different set of measures needs the original plan.
   private def filteredTotals(a: Aggregate): Option[Aggregate] = {
     // COUNT and AVG ignore nulls. A single conditional argument with a null
     // fallback therefore has the same effect as a FILTER, even for DISTINCT.
     // Only use this form if the whole aggregate can share the range grouping.
-    val columns = a.aggregateExpressions.map {
+    val grouping = a.groupingExpressions.collect {
+      case key: Attribute if compactNumericKey(key) => key
+    }
+    val columns = a.aggregateExpressions.drop(grouping.size).map {
       case col @ Alias(e @ AggregateExpression(f, Complete, _, None, _), _)
           if (f.isInstanceOf[Count] || f.isInstanceOf[Average]) && f.children.size == 1 =>
         distinctField(f.children.head) match {
@@ -707,8 +726,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           if supported(e) => mask
     }
     val masks = filters.distinct
-    if (filters.size == columns.size && masks.size >= 2 && input(a.child).isDefined) {
-      rangeTotals(filters, columns, Filter(masks.reduceLeft(Or), a.child))
+    if (grouping.size == a.groupingExpressions.size &&
+        a.aggregateExpressions.startsWith(grouping) && filters.size == columns.size &&
+        masks.size >= 2 && input(a.child).isDefined) {
+      val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
+      rangeTotals(filters, columns, source, grouping)
     } else None
   }
 
@@ -1763,8 +1785,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
-    case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
-        a.aggregateExpressions.size <= maxMeasures && a.aggregateExpressions.exists {
+    case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
+        a.aggregateExpressions.exists {
           case Alias(AggregateExpression(c: Count, Complete, true, filter, _), _) =>
             filter.isDefined || (c.children.size == 1 &&
               distinctField(c.children.head).exists(_._2.isDefined))
