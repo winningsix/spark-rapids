@@ -734,6 +734,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           assert(plan.toString.contains("_tuple_id"), plan)
         }
       }
+      // Ordinary measures see duplicates and null keys exactly once. Their
+      // filters may reference columns that are absent from the first key.
+      val withTotals = independentWidths + """, count(*), count(y) FILTER (WHERE g = 1),
+        |min(y), max(g) FILTER (WHERE x IS NULL) FROM tuples""".stripMargin
+      Seq(withTotals, withTotals + " WHERE x IS NULL", withTotals + " WHERE x < 0",
+        groupedBands(withTotals, "g")).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan
+        assert(plan.collect { case e: Expand => e.projections.size } == Seq(2), plan)
+      }
       // Unary conditions already share arguments through aggregate filters.
       Seq(singles, groupedBands(singles, "g"), mixedWidths).foreach { sql =>
         check(sql)
@@ -1013,11 +1023,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(wideSums)
         assert(!spark.sql(wideSums).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
       }
+      val withSum = independentWidths + ", sum(y) FILTER (WHERE g = 1) FROM tuples"
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         checkPrices()
         checkAverages()
+        check(withSum)
+        assert(!spark.sql(withSum).queryExecution.optimizedPlan.toString.contains("_tuple_id"))
         check(distinctSums)
         assert(!spark.sql(distinctSums).queryExecution.optimizedPlan.toString
           .contains("_tuple_mask"))
@@ -1029,6 +1042,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.conf.set("spark.sql.ansi.enabled", "false")
         checkPrices()
         checkAverages()
+        Seq(withSum, withSum + " WHERE x < 0", groupedBands(withSum, "g")).foreach { sql =>
+          check(sql)
+          assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_id"))
+        }
         Seq(distinctSums, distinctSums + " WHERE v IS NULL", distinctSums + " WHERE k < 0",
           groupedBands(distinctSums, "v"), groupedBands(distinctSums, "price"),
           distinctSums.replace("count(DISTINCT v)", "sum(DISTINCT v)")).foreach { sql =>

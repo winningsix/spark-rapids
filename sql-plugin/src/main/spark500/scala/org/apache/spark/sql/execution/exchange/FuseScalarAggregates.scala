@@ -765,22 +765,36 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       columns: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan,
+      ordinary: Seq[NamedExpression],
       tuples: Seq[Seq[Attribute]],
       masks: Seq[Expression]): Aggregate = {
     val flags = Alias(tupleFlags(masks), "_row_mask")()
-    val input = Project((grouping ++ tuples.flatten).distinct :+ flags, child)
+    val extra = ordinary.flatMap(_.references).distinct.filterNot(grouping.contains)
+    val input = Project((grouping ++ tuples.flatten ++ extra).distinct :+ flags, child)
     val id = AttributeReference("_tuple_id", IntegerType, nullable = false)()
     val slots = tuples.last.map(a => a.newInstance().withNullability(true))
     val keys = grouping ++ slots :+ id
     val rows = tuples.zipWithIndex.map { case (fields, i) =>
       val padding = slots.drop(fields.size).map(a => Literal.create(null, a.dataType))
-      grouping ++ fields ++ padding :+ Literal(i) :+ flags.toAttribute
+      (grouping ++ fields ++ padding :+ Literal(i) :+ flags.toAttribute) ++ extra
     }
-    val expanded = Expand(rows, keys :+ flags.toAttribute, input)
+    val expanded = Expand(rows, (keys :+ flags.toAttribute) ++ extra, input)
     val (buffers, filters) = tupleMask(masks, flags.toAttribute)
-    val grouped = Aggregate(keys, keys ++ buffers, expanded)
+    // Every input row appears once in branch zero, even when the key is null.
+    // Compute ordinary partials there without expanding an extra branch.
+    val first = EqualTo(id, Literal(0))
+    val partials = ordinary.map { col =>
+      col.newInstance().transformUp {
+        case a: AggregateExpression =>
+          a.copy(filter = Some(a.filter.map(And(first, _)).getOrElse(first)))
+      }.asInstanceOf[NamedExpression]
+    }
+    val grouped = Aggregate(keys, keys ++ buffers ++ partials, expanded)
+    val byId = ordinary.map(_.exprId).zip(partials).toMap
     val totals = columns.map { col =>
       col.transformUp {
+        case a: AggregateExpression if !a.isDistinct =>
+          reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
         case a @ AggregateExpression(Count(args), _, true, _, _) =>
           val branch = EqualTo(id, Literal(tuples.indexOf(args)))
           // COUNT checks the first slot. Only test the other fields of this key.
@@ -971,13 +985,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(Aggregate(grouping, grouping ++ totals, input))
       // FILTER alone already shares distinct arguments in Spark. Require
       // enough different conditional inputs to halve the expansion width.
-      case Some(values) if distinct.size == columns.size && masks.size >= 2 &&
+      case Some(values) if distinct.size + ordinary.size == columns.size && masks.size >= 2 &&
           masks.forall(safe) && tuples.size > 1 &&
           tuples.forall(t => values.map(_.dataType).startsWith(t.map(_.dataType))) &&
           measures.collect {
             case Alias(AggregateExpression(Count(args), _, true, _, _), _) => args.toSet
           }.distinct.size >= 2 * tuples.size =>
-        Some(independentCounts(columns, grouping, child, tuples, masks))
+        Some(independentCounts(columns, grouping, child, ordinary, tuples, masks))
       case _ => None
     }
   }
