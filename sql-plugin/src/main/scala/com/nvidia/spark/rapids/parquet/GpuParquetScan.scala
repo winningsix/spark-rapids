@@ -52,6 +52,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
+import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
 import org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
@@ -81,7 +82,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.isTimestampNTZ
 import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
-import org.apache.spark.sql.sources.Filter
+import org.apache.spark.sql.sources.{And, Filter, GreaterThan, GreaterThanOrEqual, IsNotNull, IsNull, LessThan, LessThanOrEqual, Or}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -165,6 +166,10 @@ case class GpuParquetScan(
 }
 
 object GpuParquetScan {
+  private[parquet] def pipelinedUcx: Boolean = Option(SparkEnv.get).exists { env =>
+    PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(env.conf))
+  }
+
   private[parquet] def chunkReader(
       fileIO: RapidsFileIO,
       filePath: Path,
@@ -593,6 +598,17 @@ class HMBInputFile(buffer: HostMemoryBuffer) extends InputFile {
 }
 
 private[parquet] object GpuParquetFileFilterHandler {
+  private def rangeOrNull(filter: Filter): Boolean = filter match {
+    case _: IsNotNull | _: IsNull | _: LessThan | _: LessThanOrEqual |
+         _: GreaterThan | _: GreaterThanOrEqual => true
+    case And(left, right) => rangeOrNull(left) && rangeOrNull(right)
+    case Or(left, right) => rangeOrNull(left) && rangeOrNull(right)
+    case _ => false
+  }
+
+  def useFooterStatsOnly(filters: Array[Filter], conf: Configuration): Boolean =
+    filters.forall(rangeOrNull) && conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)
+
   def canUseNativeFooterReader(schema: StructType): Boolean =
     !TrampolineUtil.dataTypeExistsRecursively(schema, t => GpuColumnVector.isVariantType(t))
 
@@ -614,6 +630,7 @@ protected case class GpuParquetFileFilterHandler(
     metrics: Map[String, GpuMetric]) extends Logging {
 
   private val FOOTER_LENGTH_SIZE = 4
+  private lazy val pipelinedUcx = GpuParquetScan.pipelinedUcx
   private val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val enableParquetFilterPushDown: Boolean = sqlConf.parquetFilterPushDown
   private val pushDownDate = sqlConf.parquetFilterPushDownDate
@@ -815,12 +832,18 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Use the ParquetFileReader to perform dictionary-level filtering
-          ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          // Avoid reopening each file for dictionary pages on range scans. Spark
+          // still applies the row predicate to every group retained by the footer.
+          if (pipelinedUcx && GpuParquetFileFilterHandler.useFooterStatsOnly(filters, conf)) {
+            RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
+              footer.getBlocks, fileSchema)
+          } else {
+            ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
           }
         }
       } else {
@@ -1729,9 +1752,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
 
   val copyBufferSize = conf.getInt("parquet.read.allocation.size", 8 * 1024 * 1024)
 
-  private lazy val pipelinedUcx = Option(SparkEnv.get).exists { env =>
-    PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(env.conf))
-  }
+  private lazy val pipelinedUcx = GpuParquetScan.pipelinedUcx
 
   def checkIfNeedToSplitBlocks(currentDateRebaseMode: DateTimeRebaseMode,
       nextDateRebaseMode: DateTimeRebaseMode,
