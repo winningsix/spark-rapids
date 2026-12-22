@@ -548,9 +548,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A positive membership test in each conjunction can prove that the
+  // branches are disjoint, even for interleaved sets. Only compare literal
+  // values of the same integral key. NULL in an IN list never matches.
+  private def disjointLists(masks: Seq[Expression]): Option[Seq[(Expression, Expression)]] = {
+    val groups = masks.flatMap { mask =>
+      splitConjunctivePredicates(mask).collectFirst {
+        case test @ EqualTo(a: Attribute, l: Literal)
+            if a.dataType.isInstanceOf[IntegralType] && a.dataType == l.dataType =>
+          (a, Set(l.value), mask -> test)
+        case test @ In(a: Attribute, list) if membership(test).isDefined &&
+            list.forall(_.dataType == a.dataType) =>
+          (a, list.collect { case l: Literal => l.value }.toSet, mask -> test)
+        case test @ InSet(a: Attribute, values) if membership(test).isDefined =>
+          (a, values, mask -> test)
+      }
+    }
+    val seen = scala.collection.mutable.HashSet.empty[Any]
+    Option.when(groups.size == masks.size && groups.forall { case (key, values, _) =>
+      key.semanticEquals(groups.head._1) && values.forall(v => v == null || seen.add(v))
+    }) {
+      groups.map(_._3)
+    }
+  }
+
   // A filtered DISTINCT alongside ordinary measures normally expands every row
   // into two groups and maintains one set of buffers per predicate. For disjoint
-  // ranges, aggregate once by range number and pivot just the resulting totals.
+  // ranges or lists, aggregate by group ID and pivot just the resulting totals.
   private def rangeTotals(
       filters: Seq[Expression],
       columns: Seq[NamedExpression],
@@ -578,10 +602,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     } && ranges.zip(ranges.tail).forall { case (left, right) =>
       left.end < right.lower
     }
-    if (!disjoint) {
-      None
+    // The scan filter enforces at least one complete mask, including
+    // residual terms. Only the separating test is needed to assign its ID.
+    val groups = if (disjoint) {
+      Some(ranges.map(r => r.mask -> LessThanOrEqual(r.key, r.upper)))
     } else {
-      // Reuse only measures requested in every range. Keep casts and decimal
+      disjointLists(masks)
+    }
+    groups.flatMap { ordered =>
+      // Reuse only measures requested in every group. Keep casts and decimal
       // average scaling above the pivot, including on empty input.
       val measures = columns.flatMap(_.collect { case a: AggregateExpression => a })
       val functions = measures.map(a => (a.aggregateFunction, a.isDistinct)).distinct
@@ -597,15 +626,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               a.child.isInstanceOf[UnscaledValue]
             case _ => false
           }) {
-        // The scan filter already requires at least one mask. Residual terms
-        // and gaps cannot admit a row outside its unique interval.
-        val byMask = ranges.map(_.mask).zipWithIndex.map { case (mask, i) =>
+        val byMask = ordered.map(_._1).zipWithIndex.map { case (mask, i) =>
           mask -> Literal(i)
         }.toMap
-        val cases = ranges.init.map { range =>
-          LessThanOrEqual(range.key, range.upper) -> byMask(range.mask)
-        }
-        val branch = Alias(CaseWhen(cases, Some(byMask(ranges.last.mask))), "_range_id")()
+        val cases = ordered.init.map { case (mask, test) => test -> byMask(mask) }
+        val branch = Alias(CaseWhen(cases, Some(byMask(ordered.last._1))), "_range_id")()
         val id = branch.toAttribute
         val inputs = Project(filtered.output :+ branch, filtered)
         val totals = functions.map { case (f, distinct) =>

@@ -73,6 +73,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(overlapping)
       assert(!spark.sql(overlapping).queryExecution.optimizedPlan.toString.contains("_range_id"))
 
+      def categories(filters: String*): String = filters.zipWithIndex.map {
+        case (filter, i) =>
+          s"""(SELECT count(DISTINCT v) d$i, count(v) c$i, avg(price) p$i FROM fact
+            |WHERE $filter) t$i""".stripMargin
+      }.mkString("SELECT * FROM ", " CROSS JOIN ", "")
+      val lists = categories("k IN (2, 4, 6, NULL) AND v < 3", "k = 3",
+        "k IN (1, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23)", "k IN (101, 102)")
+      check(lists)
+      assert(spark.sql(lists).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      check(categories("k IN (100, 102)", "k = 101"))
+      Seq("k IN (3, 4)", "v IN (1, 2)", "k NOT IN (1, 2)").foreach { other =>
+        val unsafe = categories("k IN (2, 4, 6)", other)
+        check(unsafe)
+        assert(!spark.sql(unsafe).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+
       def counts(lo: Int, hi: Int): String =
         s"""SELECT count(DISTINCT v) d, count(v) n, count(*) rows_seen,
           |min(k) first_key FROM fact WHERE k BETWEEN $lo AND $hi""".stripMargin
