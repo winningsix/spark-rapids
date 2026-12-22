@@ -703,7 +703,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // aggregate. Only discard rows rejected by every measure for global totals.
   // Cumulative thresholds can also share a tuple aggregate with ordinary measures.
   private def filteredTotals(a: Aggregate): Option[Aggregate] = {
-    // COUNT and AVG ignore nulls. A single conditional argument with a null
+    // COUNT, AVG and SUM ignore nulls. A conditional argument with a null
     // fallback therefore has the same effect as a FILTER, even for DISTINCT.
     // Only use this form if the whole aggregate can share the range grouping.
     val grouping = a.groupingExpressions.collect {
@@ -711,7 +711,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
     val columns = a.aggregateExpressions.drop(grouping.size).map {
       case col @ Alias(e @ AggregateExpression(f, Complete, _, None, _), _)
-          if (f.isInstanceOf[Count] || f.isInstanceOf[Average]) && f.children.size == 1 =>
+          if f.children.size == 1 && (f.isInstanceOf[Count] || f.isInstanceOf[Average] ||
+            (e.isDistinct && f.isInstanceOf[Sum])) =>
         distinctField(f.children.head) match {
           case Some((value, Some(mask))) =>
             val measure = f.withNewChildren(Seq(value)).asInstanceOf[AggregateFunction]
@@ -732,7 +733,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
         rangeTotals(filters, columns, source, grouping)
       } else None
-      ranged.orElse(conditionalCounts(columns, grouping, a.child))
+      ranged.orElse(conditionalDistinct(columns, grouping, a.child))
     } else None
   }
 
@@ -752,7 +753,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     (Seq(matches), tests.toMap)
   }
 
-  private def conditionalCounts(
+  private def conditionalDistinct(
       measures: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan): Option[Aggregate] = {
@@ -776,10 +777,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             args.forall(e => e.isInstanceOf[Attribute] && compactNumericKey(e)) =>
         args.map(_.asInstanceOf[Attribute]) -> filter
     }
+    // One row per value also suffices for SUM(DISTINCT). Restrict sums to
+    // wrapping integer addition, since regrouping can change overflow order.
+    val sums = columns.collect {
+      case Alias(AggregateExpression(s: Sum, Complete, true, filter, _), _)
+          if s.child.isInstanceOf[Attribute] && s.child.dataType.isInstanceOf[IntegralType] &&
+            s.evalContext.evalMode == EvalMode.LEGACY =>
+        Seq(s.child.asInstanceOf[Attribute]) -> filter
+    }
+    val measuresByKey = distinct ++ sums
     // Compute extrema only over rows satisfying the common conjuncts. This
     // keeps the guard and each bound on the same row without filtering out
     // rows needed by ordinary measures or an unfiltered distinct count.
-    val masks = distinct.flatMap(_._2).distinct
+    val masks = measuresByKey.flatMap(_._2).distinct
     val terms = masks.map(splitConjunctivePredicates)
     val common = if (terms.size >= 2) terms.reduceLeft(_ intersect _) else Seq.empty
     val guard = common.reduceLeftOption(And)
@@ -787,7 +797,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // row of the tuple. Different counts can therefore test different key
     // predicates after sharing the same extrema. Keep at least one bound
     // to witness a row passing the common guard, even for an all-key mask.
-    val tupleKeys = AttributeSet(grouping ++ distinct.flatMap(_._1))
+    val tupleKeys = AttributeSet(grouping ++ measuresByKey.flatMap(_._1))
     val remaining = masks.zip(terms).flatMap { case (mask, parts) =>
       val rest = parts.diff(common)
       val (fixed, varying) = rest.partition { term =>
@@ -815,12 +825,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Only use functions whose partial results can be reduced exactly again.
     val ordinary = columns.filter(col => ordinaryMeasure(col).isDefined && supported(col))
     val extrema = bounds.map(_._2).distinct
-    val tuples = distinct.map(_._1).distinct.sortBy(_.size)
+    val tuples = measuresByKey.map(_._1).distinct.sortBy(_.size)
     tuples.lastOption match {
-      case Some(values) if (tuples.size == 1 || (tuples.size == 2 &&
+      case Some(values) if (tuples.size == 1 || (sums.isEmpty && tuples.size == 2 &&
           tuples.head.size < values.size && tuples.head.forall(values.contains))) &&
           masks.size >= 2 && masks.forall(safe) &&
-          ordinary.size + distinct.size == columns.size =>
+          ordinary.size + measuresByKey.size == columns.size =>
         val keys = (grouping ++ values).distinct
         // Prefer a shared minimum or maximum when each alternative is a
         // simple threshold. A bounded interval needs a single row witnessing
@@ -855,6 +865,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           col.transformUp {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
+            case a @ AggregateExpression(_: Sum, _, true, _, _) =>
+              a.copy(isDistinct = false, filter = a.filter.map(filters))
             case a @ AggregateExpression(Count(args), _, true, _, _) =>
               // Keep the GPU count unary. Check the other fields here so
               // incomplete tuples still contribute to ordinary measures.
@@ -1941,7 +1953,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
-          case Alias(AggregateExpression(c: Count, Complete, true, filter, _), _) =>
+          case Alias(AggregateExpression(c @ (_: Count | _: Sum), Complete, true, filter, _), _) =>
             filter.isDefined || c.children.exists(e => distinctField(e).exists(_._2.isDefined))
           case _ => false
         } && a.resolved && !a.isStreaming =>

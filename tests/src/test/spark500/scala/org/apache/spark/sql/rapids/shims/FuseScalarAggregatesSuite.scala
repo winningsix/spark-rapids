@@ -895,15 +895,40 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val sumByGroup = "SELECT g, count(DISTINCT x), sum(y) FROM tuples"
       val sumUnion = s"""$sumByGroup GROUP BY g UNION ALL
         |$sumByGroup WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin
+      val distinctSums = """SELECT count(*) n, sum(DISTINCT v) total,
+        |sum(DISTINCT if(k BETWEEN 3 AND 11, v, null)) early,
+        |sum(DISTINCT v) FILTER (WHERE k BETWEEN 8 AND 15) later,
+        |count(DISTINCT v) FILTER (WHERE k BETWEEN 8 AND 15) matched FROM fact""".stripMargin
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(distinctSums)
+        assert(!spark.sql(distinctSums).queryExecution.optimizedPlan.toString
+          .contains("_tuple_mask"))
         check(cumulativeSum)
         assert(!spark.sql(cumulativeSum).queryExecution.optimizedPlan.toString
           .contains("_tuple_bound"))
         check(longUnion, scans = 2)
         check(sumUnion, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        Seq(distinctSums, distinctSums + " WHERE v IS NULL", distinctSums + " WHERE k < 0",
+          groupedBands(distinctSums, "v"), groupedBands(distinctSums, "price"),
+          distinctSums.replace("count(DISTINCT v)", "sum(DISTINCT v)")).foreach { sql =>
+          check(sql)
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assert(!plan.exists(_.isInstanceOf[Expand]) &&
+            plan.toString.contains("_tuple_mask"), plan)
+        }
+        val thresholdSums = distinctSums.replace("BETWEEN 3 AND 11", "< 11")
+          .replace("BETWEEN 8 AND 15", "> 8")
+        check(thresholdSums)
+        assert(spark.sql(thresholdSums).queryExecution.optimizedPlan.toString
+          .contains("_tuple_bound"))
+        Seq("try_sum(DISTINCT v)", "sum(DISTINCT k)").foreach { measure =>
+          val sql = distinctSums.replace("sum(DISTINCT v) total", s"$measure total")
+          check(sql)
+          assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
+        }
         Seq(cumulativeSum, cumulativeSum + " WHERE k < 0", groupedBands(cumulativeSum, "v"))
           .foreach { sql =>
             check(sql)
@@ -928,6 +953,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.sql("""SELECT * FROM VALUES (1, 9223372036854775807L), (1, 1L),
           |(2, -1L), (NULL, 2L) AS t(k, v)""".stripMargin).write.parquet(overflowPath)
         spark.read.parquet(overflowPath).createOrReplaceTempView("overflow")
+        check(distinctSums.replace("FROM fact", "FROM overflow"))
         check("""SELECT sum(DISTINCT v) FROM overflow WHERE k = 1
           |UNION ALL SELECT sum(DISTINCT v) FROM overflow ORDER BY 1""".stripMargin)
         check("""SELECT count(DISTINCT k), sum(v) FROM overflow WHERE k IS NOT NULL
