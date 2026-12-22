@@ -2211,6 +2211,9 @@ object RapidsPipelinedExchangeUtils {
       case _ => build
     }
 
+    def reusable(build: LogicalPlan): Boolean =
+      build.output.size == 1 && SQLConf.get.exchangeReuseEnabled
+
     def lookup(
         p: LogicalPlan,
         key: Attribute): Option[(LogicalPlan, Attribute)] = p match {
@@ -2218,12 +2221,14 @@ object RapidsPipelinedExchangeUtils {
       // A union key is constrained only if every branch uses the same broadcast
       // column. Match both the union key and the build key by position because
       // different branches can assign different expression IDs to each.
-      case u: Union if hintedOnly && !u.byName && u.children.size > 1 &&
+      case u: Union if !u.byName && u.children.size > 1 &&
           u.outputSet.size == u.output.size && u.outputSet.contains(key) =>
         val index = u.output.indexWhere(_.semanticEquals(key))
         lookup(u.children.head, u.children.head.output(index)).filter { case (build, column) =>
           val ordinal = build.output.indexWhere(_.semanticEquals(column))
-          u.children.tail.forall { child =>
+          // Without a hint, require a key-only exchange that Spark can share
+          // with every branch. Narrowing a wider lookup would add a broadcast.
+          (hintedOnly || reusable(build)) && u.children.tail.forall { child =>
             lookup(child, child.output(index)).exists { case (other, otherColumn) =>
               other.output.lift(ordinal).exists(_.semanticEquals(otherColumn)) &&
                 sourceOf(build).sameResult(sourceOf(other))
@@ -2332,10 +2337,6 @@ object RapidsPipelinedExchangeUtils {
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
       val eligible = largeInput(input, reuseOnly = hintedOnly)
-      // For ranges and unions, require the exact key-only broadcast. Only
-      // unrestricted scans can justify a separate, narrower projection.
-      def reusable(build: LogicalPlan): Boolean =
-        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled
       if ((!eligible && (hintedOnly || !largeInput(input, reuseOnly = true))) ||
           (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None

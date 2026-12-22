@@ -3253,6 +3253,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(differentFilter) == differentFilter)
         val differentKey = unionProbe(branch(1, otherValue))
         assert(late(differentKey) == differentKey)
+        // Independently resolved branches can share an automatic broadcast.
+        // A different predicate or key position invalidates the implication.
+        def autoUnion(value: Int, reversed: Boolean = false) = {
+          val lookup = Project(Seq(otherId), Filter(EqualTo(otherFlag, Literal(value)), extra))
+          val second = Project(if (reversed) other.output.reverse else other.output,
+            Join(other, lookup, Inner, Some(EqualTo(other.output.head, otherId)), JoinHint.NONE))
+          facts.copy(left = Union(Seq(facts.left, second)))
+        }
+        val branches = autoUnion(1)
+        val reducedBranches = branches.copy(right = semi)
+        assert(prune(branches) == reducedBranches)
+        assert(prune(reducedBranches) == reducedBranches)
+        Seq(autoUnion(0), autoUnion(1, reversed = true)).foreach(p => assert(prune(p) == p))
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(branches) == branches)
+          }
+        }
         // Reuse only the equality key. The residual must still reject equal
         // values and unknown comparisons, including for unmatched outer rows.
         val range = GreaterThan(j, l)
@@ -3545,6 +3563,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedOneKey = counts(oneKey)
         val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))
         assert(expectedOptional.map(_._2.values.sum) == Seq(18, 18, 12))
+        val expectedBranches = counts(branches)
+        assert(expectedBranches == Map(Row(1, 2, 1, 2) -> 8))
         val expectedShared = counts(shared)
         assert(expectedShared == expectedOneKey.map { case (row, n) => row -> (2 * n) })
         val expectedCombined = counts(unhintedUnion)
@@ -3615,6 +3635,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         expectedOptional.foreach { case (plan, rows) =>
           assert(counts(late(plan)) == rows)
         }
+        assert(counts(reducedBranches) == expectedBranches)
         assert(counts(late(shared)) == expectedShared)
         assert(counts(prunedUnion) == expectedCombined)
         assert(counts(late(unionJoin)) == expectedUnion)
