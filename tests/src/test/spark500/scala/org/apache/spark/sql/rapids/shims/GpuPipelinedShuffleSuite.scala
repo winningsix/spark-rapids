@@ -202,6 +202,38 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(budget.get() == packetBytes)
   }
 
+  test("AQE pipelines only the private final Top-N gather above materialized stages") {
+    val conf = baseGpuConf("local[4]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false")
+    withCustomSession(conf) { spark =>
+      def query() = spark.sql(
+        "SELECT id % 17 AS k, count(*) AS n FROM range(0, 100, 1, 4) " +
+          "GROUP BY 1 ORDER BY k DESC LIMIT 5")
+      val expected = query().collect().toList
+      spark.conf.set("spark.rapids.sql.enabled", "true")
+      for (enabled <- Seq(false, true)) {
+        spark.conf.set(StreamingStageGroup.Enabled, enabled)
+        val df = query()
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        val stages = collect(plan) { case s: ShuffleQueryStageExec => s }
+        assert(stages.nonEmpty && stages.forall(_.isMaterialized), plan)
+        val exchanges = collect(plan) { case g: GpuShuffleExchangeExec => g }
+        val (gathers, upstream) = exchanges.partition(_.gpuOutputPartitioning.numPartitions == 1)
+        assert(gathers.size == 1 && gathers.head.pipelined == enabled, plan)
+        assert(upstream.nonEmpty && upstream.forall(!_.pipelined), plan)
+      }
+    }
+  }
+
   test("full-plan AQE admits UCX producer waves wider than the available slots") {
     val conf = baseGpuConf("local[8]")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
