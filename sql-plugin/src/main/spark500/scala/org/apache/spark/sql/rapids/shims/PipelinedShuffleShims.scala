@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
@@ -153,6 +154,13 @@ object PipelinedShuffleShims {
     }
 
     plan match {
+      // Selectivity estimates can trigger a broadcast hint after the logical pruning
+      // rule has already run. Reuse that decision before planning the two shuffles.
+      case j @ Join(_, _, Inner, Some(_: And), JoinHint.NONE)
+          if !j.isStreaming && j.deterministic && j.conf.adaptiveExecutionEnabled &&
+            j.conf.exchangeReuseEnabled =>
+        val pruned = RapidsPipelinedExchangeUtils.pruneJoinInputs(j, hintedOnly = true)
+        Option.when(pruned ne j)(pruned)
       case _: Join => deferWideLookup(plan, conf)
       case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
         agg.child match {

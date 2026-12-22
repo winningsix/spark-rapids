@@ -2118,10 +2118,15 @@ object RapidsPipelinedExchangeUtils {
   // must occur in D. Reuse a selective broadcast as a semi join before B's
   // shuffle. The same implication holds for A LEFT SEMI JOIN D. Keep the
   // original join in either case to preserve its handling of duplicate keys.
-  private[sql] def pruneJoinInputs(plan: LogicalPlan): LogicalPlan = {
+  private[sql] def pruneJoinInputs(
+      plan: LogicalPlan,
+      hintedOnly: Boolean = false): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo}
     import org.apache.spark.sql.catalyst.expressions.{Contains, In, InSet, PredicateHelper}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
+    val broadcast = Some(HintInfo(strategy = Some(BROADCAST)))
+    val semiHint = if (hintedOnly) JoinHint(None, broadcast) else JoinHint.NONE
     val broadcastLimit = SQLConf.get.autoBroadcastJoinThreshold
 
     def parquet(scan: LogicalRelation): Boolean = scan.relation match {
@@ -2196,19 +2201,33 @@ object RapidsPipelinedExchangeUtils {
           a.aggregateExpressions.exists(_.semanticEquals(key)) =>
         lookup(a.child, key)
       case Join(l, r, Inner | LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)),
-          JoinHint.NONE) =>
-        val (probe, build) = if (l.outputSet.contains(key)) (l, r) else (r, l)
+          hint) if hint == JoinHint.NONE || hintedOnly =>
+        val (probe, build, buildHint) = if (l.outputSet.contains(key)) {
+          (l, r, JoinHint(None, broadcast))
+        } else {
+          (r, l, JoinHint(broadcast, None))
+        }
         val other = if (a.semanticEquals(key)) b else a
-        build match {
+        // Adaptive replanning can replace the hinted projection with its materialized
+        // stage. Inspect its logical origin, but reuse the stage itself as the build.
+        val source = build match {
+          case stage: org.apache.spark.sql.execution.adaptive.LogicalQueryStage
+              if hintedOnly => stage.logicalPlan
+          case _ => build
+        }
+        source match {
           case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 cols.forall(_.isInstanceOf[Attribute]) && build.outputSet.contains(other) &&
                 parquet(scan) && LookupFilter.selective(cond) &&
-                build.stats.sizeInBytes <= broadcastLimit =>
+                (if (hintedOnly) hint == buildHint && cols.size == 1 &&
+                   build.output.size == 1 && source.outputSet.contains(other)
+                 else build.stats.sizeInBytes <= broadcastLimit) =>
             // The inner join still needs the lookup payload. Only send its key
             // to the opposite input, even when the key is not the first column.
-            Some(Project(Seq(other), filtered))
-          case _ => lookup(probe, key)
+            Some(if (hintedOnly) build else Project(Seq(other), filtered))
+          case _ if hint == JoinHint.NONE => lookup(probe, key)
+          case _ => None
         }
       case _ => None
     }
@@ -2249,7 +2268,7 @@ object RapidsPipelinedExchangeUtils {
               lookup(probe, src).filter(_.outputSet.intersect(input.outputSet).isEmpty).map {
                 build =>
                   val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
-                    JoinHint.NONE)
+                    semiHint)
                   grouped.map { a =>
                     val reduced = a.copy(child = semi)
                     target match {
@@ -2266,7 +2285,7 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    plan.transformUp {
+    val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       // A single-key summary can restrict the finer groups on the other side.
       // Keep this separate from composite joins to avoid filtering peer summaries.
       // For outer joins only the non-preserved detail side can lose groups.
@@ -2291,6 +2310,9 @@ object RapidsPipelinedExchangeUtils {
           case _ => pruneRight.orElse(pruneLeft).getOrElse(j)
         }
     }
+    // At physical planning time Spark visits each join individually. Only reconsider
+    // the root, and only reuse a broadcast of the exact same key projection.
+    if (hintedOnly) rewrite.applyOrElse(plan, identity[LogicalPlan]) else plan.transformUp(rewrite)
   }
 
   private def constrainFactPairs(plan: LogicalPlan): LogicalPlan = {

@@ -3079,6 +3079,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
+    import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
+    import org.apache.spark.sql.execution.LocalTableScanExec
+    import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
     import org.apache.spark.sql.internal.SQLConf
 
     val dir = Files.createTempDirectory(tmpRoot, "composite-keys")
@@ -3105,6 +3108,32 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val result = prune(facts)
         assert(result == facts.copy(right = semi))
         assert(prune(result) == result)
+        // A late broadcast hint can supply the same key set to both fact inputs.
+        // Keep the original lookup for duplicate matches, even above the size limit.
+        def late(p: LogicalPlan) =
+          RapidsPipelinedExchangeUtils.pruneJoinInputs(p, hintedOnly = true)
+        val bc = Some(HintInfo(strategy = Some(BROADCAST)))
+        val buildLeft = JoinHint(bc, None)
+        val buildRight = JoinHint(None, bc)
+        def hinted(j: Join) = facts.copy(left = Project(a.output, j))
+        val selected = hinted(probe.copy(hint = buildLeft))
+        val mirrored = hinted(probe.copy(left = a, right = keys, hint = buildRight))
+        val hintedSemi = semi.copy(hint = buildRight)
+        val noAuto = new SQLConf
+        noAuto.setConfString("spark.sql.autoBroadcastJoinThreshold", "-1")
+        SQLConf.withExistingConf(noAuto) {
+          assert(late(selected) == selected.copy(right = hintedSemi))
+          assert(late(mirrored) == mirrored.copy(right = hintedSemi))
+          assert(late(late(selected)) == late(selected))
+        }
+        val stage = LogicalQueryStage(keys, LocalTableScanExec(keys.output, Nil, None))
+        val replanned = hinted(probe.copy(left = stage, hint = buildLeft))
+        assert(late(replanned) == replanned.copy(right = hintedSemi.copy(right = stage)))
+        assert(late(facts) == facts)
+        assert(late(hinted(probe.copy(hint = buildRight))) ==
+          hinted(probe.copy(hint = buildRight)))
+        val wider = hinted(probe.copy(left = Project(Seq(id, v), keys.child), hint = buildLeft))
+        assert(late(wider) == wider)
         // Duplicate lookup rows contribute to the sum before the composite
         // join. The extra membership test must not multiply either input.
         val total = Alias(Sum(j).toAggregateExpression(), "total")()
@@ -3286,6 +3315,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(late(selected)).collect().toList == expected)
+        assert(frame(late(mirrored)).collect().toList == expected)
         assert(counts(prune(withHaving)) == expectedFiltered)
         assert(counts(prune(empty)) == expectedEmpty)
         assert(counts(prune(both)) == expectedBoth)
