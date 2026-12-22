@@ -2134,16 +2134,20 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def nullChecks(e: Expression): Boolean = e match {
-      case And(l, r) => nullChecks(l) && nullChecks(r)
+    // A range can still leave most of a large scan to shuffle. Only add a
+    // membership test in that case when we can reuse an existing broadcast.
+    def eligibleFilter(e: Expression): Boolean = e match {
+      case And(l, r) => eligibleFilter(l) && eligibleFilter(r)
       case IsNotNull(_: Attribute) => true
+      case _: GreaterThan | _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual
+          if hintedOnly =>
+        e.children.head.isInstanceOf[Attribute] && e.children.last.isInstanceOf[Literal]
       case _ => false
     }
 
-    // Only add work on the other side for multi-GiB, otherwise unfiltered scans.
     def largeInput(p: LogicalPlan): Boolean = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => largeInput(child)
-      case Filter(cond, child) if nullChecks(cond) => largeInput(child)
+      case Filter(cond, child) if eligibleFilter(cond) => largeInput(child)
       case scan: LogicalRelation => parquet(scan) && scan.stats.sizeInBytes >= (2L << 30)
       case _ => false
     }
