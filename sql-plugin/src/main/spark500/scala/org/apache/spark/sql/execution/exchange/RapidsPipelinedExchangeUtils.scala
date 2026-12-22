@@ -2145,15 +2145,15 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def largeInput(p: LogicalPlan, allowRange: Boolean): Boolean = p match {
+    def largeInput(p: LogicalPlan, reuseOnly: Boolean): Boolean = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
-        largeInput(child, allowRange)
-      case Filter(cond, child) if eligibleFilter(cond, allowRange) =>
-        largeInput(child, allowRange)
+        largeInput(child, reuseOnly)
+      case Filter(cond, child) if eligibleFilter(cond, reuseOnly) =>
+        largeInput(child, reuseOnly)
       // Apply one membership test to the union output before its shuffle. This
       // keeps branch attributes local and preserves duplicates across branches.
-      case u: Union if hintedOnly && !u.byName && u.children.size > 1 =>
-        u.children.forall(largeInput(_, allowRange))
+      case u: Union if reuseOnly && !u.byName && u.children.size > 1 =>
+        u.children.forall(largeInput(_, reuseOnly))
       case scan: LogicalRelation => parquet(scan) && scan.stats.sizeInBytes >= (2L << 30)
       case _ => false
     }
@@ -2335,8 +2335,8 @@ object RapidsPipelinedExchangeUtils {
       val input = grouped.map(_.child).getOrElse(target)
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
-      val eligible = largeInput(input, allowRange = hintedOnly)
-      // A range may already be selective. Only add a logical membership test
+      val eligible = largeInput(input, reuseOnly = hintedOnly)
+      // For ranges and unions, only add a logical membership test
       // when the lookup broadcasts exactly these keys. An inner join may drop
       // the lookup column afterwards, but still determines match multiplicity.
       def broadcasts(p: LogicalPlan, build: LogicalPlan): Boolean = p match {
@@ -2349,7 +2349,7 @@ object RapidsPipelinedExchangeUtils {
       }
       def reusable(build: LogicalPlan): Boolean =
         build.output.size == 1 && SQLConf.get.exchangeReuseEnabled && broadcasts(probe, build)
-      if ((!eligible && (hintedOnly || !largeInput(input, allowRange = true))) ||
+      if ((!eligible && (hintedOnly || !largeInput(input, reuseOnly = true))) ||
           (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
       } else {

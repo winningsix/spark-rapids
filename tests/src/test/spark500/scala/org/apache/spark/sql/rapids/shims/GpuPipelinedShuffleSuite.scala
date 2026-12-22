@@ -3216,7 +3216,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val limitedBranch = unionJoin.copy(right = Union(Seq(b, LocalLimit(Literal(1), other))))
         assert(late(limitedBranch) == limitedBranch)
         val unhintedUnion = facts.copy(right = combined)
-        assert(prune(unhintedUnion) == unhintedUnion)
+        // One membership test above the union keeps both copies of overlapping
+        // rows, even though the second branch uses different attribute IDs.
+        val prunedUnion = unhintedUnion.copy(right = semi.copy(left = combined))
+        assert(prune(unhintedUnion) == prunedUnion)
+        assert(prune(prunedUnion) == prunedUnion)
+        val limitedUnion = unhintedUnion.copy(right = limitedBranch.right)
+        assert(prune(limitedUnion) == limitedUnion)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(unhintedUnion) == unhintedUnion)
+          }
+        }
         // On the probe side, all branches must imply membership in the same
         // broadcast column, even when both build columns have the same type.
         val Seq(otherId, otherFlag, otherValue) = extra.output
@@ -3512,6 +3523,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedOptional.map(_._2.values.sum) == Seq(18, 18, 12))
         val expectedShared = counts(shared)
         assert(expectedShared == expectedOneKey.map { case (row, n) => row -> (2 * n) })
+        val expectedCombined = counts(unhintedUnion)
+        assert(expectedCombined == Map(Row(1, 2, 1, 2) -> 6, Row(1, 3, 1, 3) -> 2))
         val expectedUnion = counts(unionJoin)
         assert(expectedUnion.values.sum == 36)
         assert(expectedUnion(Row(null, 7, 1, 1, 2)) == 3)
@@ -3578,6 +3591,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(late(shared)) == expectedShared)
+        assert(counts(prunedUnion) == expectedCombined)
         assert(counts(late(unionJoin)) == expectedUnion)
         assert(counts(late(chained)) == expectedChained)
         assert(counts(late(throughSemi)) == expectedChained)
