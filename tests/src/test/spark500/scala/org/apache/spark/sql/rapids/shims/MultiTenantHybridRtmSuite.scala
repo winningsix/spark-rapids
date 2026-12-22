@@ -93,7 +93,10 @@ class MultiTenantHybridRtmSuite extends AnyFunSuite {
         .set("spark.sql.shuffle.partitions", "2")
         .set("spark.ui.enabled", "false")
       val dir = Files.createTempDirectory("hybrid-rtm")
-      val spark = SparkSession.builder().config(conf).getOrCreate()
+      val builder = SparkSession.builder().config(conf)
+      // Exercise placement before GPU conversion: Parquet scans report unknown width.
+      if (mode == "FAIR") builder.withExtensions(new RapidsSparkSqlExtensionPolicies)
+      val spark = builder.getOrCreate()
       try {
         HybridRtmWorkload.run(spark, dir.toString, generate = true, baseline = false)
       } finally {
