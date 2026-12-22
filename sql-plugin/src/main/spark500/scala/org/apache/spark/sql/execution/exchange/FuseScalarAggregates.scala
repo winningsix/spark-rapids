@@ -687,7 +687,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // global aggregate. Only discard rows rejected by every measure. In particular,
   // an unfiltered count or a different set of measures needs the original plan.
   private def filteredTotals(a: Aggregate): Option[Aggregate] = {
-    val columns = a.aggregateExpressions
+    // COUNT and AVG ignore nulls. A single conditional argument with a null
+    // fallback therefore has the same effect as a FILTER, even for DISTINCT.
+    // Only use this form if the whole aggregate can share the range grouping.
+    val columns = a.aggregateExpressions.map {
+      case col @ Alias(e @ AggregateExpression(f, Complete, _, None, _), _)
+          if (f.isInstanceOf[Count] || f.isInstanceOf[Average]) && f.children.size == 1 =>
+        distinctField(f.children.head) match {
+          case Some((value, Some(mask))) =>
+            val measure = f.withNewChildren(Seq(value)).asInstanceOf[AggregateFunction]
+            col.withNewChildren(Seq(e.copy(aggregateFunction = measure, filter = Some(mask))))
+              .asInstanceOf[NamedExpression]
+          case _ => col
+        }
+      case col => col
+    }
     val filters = columns.collect {
       case Alias(e @ AggregateExpression(_, Complete, _, Some(mask), _), _)
           if supported(e) => mask
@@ -1751,7 +1765,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
         a.aggregateExpressions.size <= maxMeasures && a.aggregateExpressions.exists {
-          case Alias(AggregateExpression(_: Count, Complete, true, Some(_), _), _) => true
+          case Alias(AggregateExpression(c: Count, Complete, true, filter, _), _) =>
+            filter.isDefined || (c.children.size == 1 &&
+              distinctField(c.children.head).exists(_._2.isDefined))
           case _ => false
         } && a.resolved && !a.isStreaming =>
       filteredTotals(a).getOrElse(a)

@@ -121,6 +121,27 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
       }
 
+      def conditionalBands(filters: String*): String = filters.zipWithIndex.flatMap {
+        case (filter, i) => Seq(s"count(DISTINCT CASE WHEN $filter THEN v END) d$i",
+          s"count(if($filter, v, null)) n$i", s"avg(if($filter, price, null)) a$i")
+      }.mkString("SELECT ", ", ", " FROM fact")
+      val bandsSql = conditionalBands("k < 20", "k >= 30")
+      Seq(bandsSql, conditionalBands("v < 2", "v >= 4"),
+        bandsSql.replace("CASE WHEN k < 20 THEN v END", "if(k < 20, v, null)"),
+        conditionalBands("k < 0", "k >= 100"),
+        bandsSql.replace("count(if(k < 20, v, null))", "count(v) FILTER (WHERE k < 20)")
+      ).foreach { sql =>
+        check(sql)
+        assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+      Seq(conditionalBands("k <= 20", "k >= 20"),
+        bandsSql.replace("THEN v END", "THEN v ELSE 0 END"),
+        bandsSql.replace("THEN v END", "THEN v END, k"),
+        bandsSql.replace("price, null", "price, 0")).foreach { sql =>
+        check(sql)
+        assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
+
       def unionTotals(filters: String*): String = filters.zipWithIndex.map {
         case (filter, i) =>
           s"""SELECT $i tag, count(DISTINCT v) d, count(v) n, avg(price) p FROM fact
