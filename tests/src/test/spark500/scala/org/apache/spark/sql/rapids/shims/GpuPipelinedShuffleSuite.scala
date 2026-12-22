@@ -3132,8 +3132,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(facts) == facts)
         assert(late(hinted(probe.copy(hint = buildRight))) ==
           hinted(probe.copy(hint = buildRight)))
-        val wider = hinted(probe.copy(left = Project(Seq(id, v), keys.child), hint = buildLeft))
-        assert(late(wider) == wider)
+        // Preserve the lookup payload for the original join. The semi join must
+        // compare the actual key even when the first column is another integer.
+        val payload = Project(Seq(v, id), keys.child)
+        val wider = facts.copy(left = Project(a.output :+ v,
+          probe.copy(left = payload, hint = buildLeft)))
+        assert(late(wider) == wider.copy(right = hintedSemi.copy(right = payload)))
+        assert(late(late(wider)) == late(wider))
+        val wideStage = LogicalQueryStage(payload, LocalTableScanExec(payload.output, Nil, None))
+        val adaptive = hinted(probe.copy(left = wideStage, hint = buildLeft))
+        assert(late(adaptive) == adaptive.copy(right = hintedSemi.copy(right = wideStage)))
+        val ambiguous = Project(Seq(id, id), keys.child)
+        val repeated = hinted(probe.copy(left = ambiguous, hint = buildLeft))
+        assert(late(repeated) == repeated)
         // Duplicate lookup rows contribute to the sum before the composite
         // join. The extra membership test must not multiply either input.
         val total = Alias(Sum(j).toAggregateExpression(), "total")()
@@ -3242,7 +3253,6 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(nullable) == nullable)
         val limited = facts.copy(left = probe.copy(left = LocalLimit(Literal(1), keys)))
         assert(prune(limited) == limited)
-        val payload = Project(Seq(v, id), keys.child)
         val wide = facts.copy(left = Project(a.output :+ v, probe.copy(left = payload)))
         val pruned = prune(wide)
         assert(pruned == wide.copy(right = semi))
@@ -3335,6 +3345,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(prune(missing)) == expectedMissing)
         assert(frame(filtered).collect().toList == expectedMembers)
         assert(frame(pruned).collect().toList.sortBy(_.getInt(2)) == expectedWide)
+        assert(frame(late(wider)).collect().toList.sortBy(_.getInt(2)) == expectedWide)
         val df = frame(result)
         assert(df.collect().toList == expected)
         assert(collect(df.queryExecution.executedPlan) {

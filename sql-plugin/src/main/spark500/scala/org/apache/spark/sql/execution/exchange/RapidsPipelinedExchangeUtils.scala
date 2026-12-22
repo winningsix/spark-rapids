@@ -2193,7 +2193,9 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    def lookup(p: LogicalPlan, key: Attribute): Option[LogicalPlan] = p match {
+    def lookup(
+        p: LogicalPlan,
+        key: Attribute): Option[(LogicalPlan, Attribute)] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
       // Each group inherits its key from at least one input row. Trace only
       // unchanged grouping attributes, never aggregate results or global totals.
@@ -2220,12 +2222,13 @@ object RapidsPipelinedExchangeUtils {
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 cols.forall(_.isInstanceOf[Attribute]) && build.outputSet.contains(other) &&
                 parquet(scan) && LookupFilter.selective(cond) &&
-                (if (hintedOnly) hint == buildHint && cols.size == 1 &&
-                   build.output.size == 1 && source.outputSet.contains(other)
+                (if (hintedOnly) hint == buildHint && build.output == source.output &&
+                   build.outputSet.size == cols.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
-            // The inner join still needs the lookup payload. Only send its key
-            // to the opposite input, even when the key is not the first column.
-            Some(if (hintedOnly) build else Project(Seq(other), filtered))
+            // Keep a hinted broadcast intact so both joins can reuse the same exchange.
+            // Its key can be anywhere in the payload. For a new build send only the key.
+            val relation = if (hintedOnly) build else Project(Seq(other), filtered)
+            Some((relation, other))
           case _ if hint == JoinHint.NONE => lookup(probe, key)
           case _ => None
         }
@@ -2265,10 +2268,9 @@ object RapidsPipelinedExchangeUtils {
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
-              lookup(probe, src).filter(_.outputSet.intersect(input.outputSet).isEmpty).map {
-                build =>
-                  val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, build.output.head)),
-                    semiHint)
+              lookup(probe, src).collect {
+                case (build, key) if build.outputSet.intersect(input.outputSet).isEmpty =>
+                  val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, key)), semiHint)
                   grouped.map { a =>
                     val reduced = a.copy(child = semi)
                     target match {
@@ -2311,7 +2313,7 @@ object RapidsPipelinedExchangeUtils {
         }
     }
     // At physical planning time Spark visits each join individually. Only reconsider
-    // the root, and only reuse a broadcast of the exact same key projection.
+    // the root, and only reuse a broadcast of the exact same projection.
     if (hintedOnly) rewrite.applyOrElse(plan, identity[LogicalPlan]) else plan.transformUp(rewrite)
   }
 
