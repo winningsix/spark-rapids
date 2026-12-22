@@ -4081,6 +4081,38 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // GPU conversion introduces a private gather for the two halves of a final Top-N.
+  // AQE has already chosen and materialized its inputs. Leave every upstream exchange
+  // untouched and let normal group admission account for the single consumer.
+  private def pipelineResultGather(plan: SparkPlan): SparkPlan = {
+    import com.nvidia.spark.rapids.{GpuSinglePartitioning, GpuTopN}
+
+    import org.apache.spark.sql.execution.adaptive.QueryStageExec
+
+    plan match {
+      case top: GpuTopN if plan.conf.adaptiveExecutionEnabled &&
+          !plan.conf.pipelinedShuffleFullPlanAQEEnabled &&
+          isUcxPipelinedEligible(plan, plan.conf) &&
+          PipelinedShuffleEligibility.enabled(plan, plan.conf) &&
+          StreamingStageGroup.enabled(plan.conf) &&
+          !Thread.currentThread().getName.startsWith("subquery") =>
+        top.child match {
+          case g: GpuShuffleExchangeExec if !g.pipelined &&
+              g.gpuOutputPartitioning == GpuSinglePartitioning &&
+              g.shuffleOrigin == ENSURE_REQUIREMENTS && g.child.isInstanceOf[GpuTopN] &&
+              g.child.exists(_.isInstanceOf[QueryStageExec]) &&
+              !g.child.exists {
+                case stage: QueryStageExec => !stage.isMaterialized
+                case _: Exchange | _: ReusedExchangeExec => true
+                case _ => false
+              } && !hasIndeterminateAncestor(g.child) =>
+            top.withNewChildren(Seq(g.withPipelinedShuffle))
+          case _ => top
+        }
+      case _ => plan
+    }
+  }
+
   /**
    * Rewire `ReusedExchangeExec` leaves wrapping a pipelined CPU `ShuffleExchangeExec` to the
    * converted `GpuShuffleExchangeExec` right after `GpuOverrides` (before Spark's
@@ -4095,8 +4127,9 @@ object RapidsPipelinedExchangeUtils {
       originalPlan.getTagValue(gpuResultIdsTag).foreach { ids =>
         convertedPlan.setTagValue(gpuResultIdsTag, ids)
       }
+      val resultPlan = pipelineResultGather(convertedPlan)
       val gpuByReuseKey = mutable.HashMap.empty[Int, GpuShuffleExchangeExec]
-      (convertedPlan +: convertedPlan.subqueriesAll).foreach { scope =>
+      (resultPlan +: resultPlan.subqueriesAll).foreach { scope =>
         scope.foreach {
           case g: GpuShuffleExchangeExec if g.pipelined =>
             gpuByReuseKey.put(g.pipelinedReuseKey, g)
@@ -4104,9 +4137,9 @@ object RapidsPipelinedExchangeUtils {
         }
       }
       if (gpuByReuseKey.isEmpty) {
-        convertedPlan
+        resultPlan
       } else {
-        val rewired = convertedPlan.transformUpWithSubqueries {
+        val rewired = resultPlan.transformUpWithSubqueries {
           case r @ ReusedExchangeExec(output, s: ShuffleExchangeExec)
               if s.pipelined && gpuByReuseKey.contains(s.pipelinedReuseKey) =>
             val target = gpuByReuseKey(s.pipelinedReuseKey)
