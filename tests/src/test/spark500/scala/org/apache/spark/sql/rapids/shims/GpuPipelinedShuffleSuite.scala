@@ -3166,6 +3166,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(flipped) == flipped.copy(left = chainSemi))
         assert(late(late(oneKey)) == late(oneKey))
         assert(prune(oneKey) == oneKey)
+        // Reuse only the equality key. The residual must still reject equal
+        // values and unknown comparisons, including for unmatched outer rows.
+        val range = GreaterThan(j, l)
+        val rangedKey = oneKey.copy(condition = Some(And(range, EqualTo(k, id))))
+        assert(late(rangedKey) == rangedKey.copy(right = chainSemi))
+        assert(late(late(rangedKey)) == late(rangedKey))
+        val unhintedRange = facts.copy(condition = Some(And(EqualTo(k, i), range)))
+        assert(prune(unhintedRange) == unhintedRange)
+        val inequalities = oneKey.copy(condition = Some(And(range, GreaterThan(k, id))))
+        assert(late(inequalities) == inequalities)
+        val unsafeKey = oneKey.copy(condition =
+          Some(And(EqualTo(k, id), GreaterThan(SparkPartitionID(), l))))
+        assert(late(unsafeKey) == unsafeKey)
         // Only the side supplying possible matches may be filtered.
         Seq(LeftOuter, LeftSemi, LeftAnti).foreach { kind =>
           val plan = oneKey.copy(joinType = kind)
@@ -3374,11 +3387,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // A range excluding all matches must leave every probe row in the
         // outer and anti results, including duplicate and null payloads.
         val noMatch = oneKey.copy(right = excludedByRange.right)
-        val membershipPlans = Seq(oneKey, noMatch).flatMap { plan =>
+        val membershipPlans = Seq(oneKey, noMatch, rangedKey).flatMap { plan =>
           Seq(LeftOuter, LeftSemi, LeftAnti).map(kind => plan.copy(joinType = kind))
         } :+ rightOuter
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
-        assert(expectedMembership.map(_._2.values.sum) == Seq(18, 6, 0, 6, 0, 6, 18))
+        assert(expectedMembership.map(_._2.values.sum) == Seq(18, 6, 0, 6, 0, 6, 8, 2, 4, 18))
         val expectedChained = counts(chained)
         val expectedDirect = counts(direct)
         assert(expectedChained == expectedDirect)

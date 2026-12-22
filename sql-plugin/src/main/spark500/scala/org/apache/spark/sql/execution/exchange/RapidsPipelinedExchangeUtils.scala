@@ -2268,7 +2268,10 @@ object RapidsPipelinedExchangeUtils {
         case _: And =>
           val terms = splitConjunctivePredicates(cond)
           val keys = terms.collect { case e: EqualTo => e }
-          Option.when(keys.size >= 2 && terms.forall(simpleComparison))(keys)
+          // A residual comparison can reject a pair but cannot match a missing key.
+          // As for a lone equality, require an existing broadcast for one key.
+          val enoughKeys = keys.size >= 2 || (hintedOnly && keys.nonEmpty)
+          Option.when(enoughKeys && terms.forall(simpleComparison))(keys)
         case _ => None
       }
     }
