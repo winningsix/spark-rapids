@@ -19,8 +19,14 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
+import com.nvidia.spark.rapids.parquet.HMBInputFile
+import org.apache.parquet.ParquetReadOptions
+import org.apache.parquet.format.converter.ParquetMetadataConverter
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.ParquetMetadata
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
@@ -28,6 +34,16 @@ import org.apache.spark.sql.execution.{EmptyRelationExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, GpuPipelinedShuffleResultExec, RapidsPipelinedExchangeUtils, StreamingStageGroupRecovery}
 
 object SparkShimImpl extends Spark420PlusShims {
+  // Native filtering already selected the row groups. Rebuilding these same defaults per
+  // in-memory footer reparses Hadoop XML. Only share options, never streams or block metadata.
+  private lazy val filteredFooterOptions = ParquetReadOptions.builder()
+    .withMetadataFilter(ParquetMetadataConverter.NO_FILTER).build()
+
+  override def readFilteredParquetFooter(file: HMBInputFile): ParquetMetadata =
+    withResource(file.newStream()) { stream =>
+      ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
+    }
+
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
     expr match {
       case _: GetJsonObject | _: JsonToStructs | _: RegExpExtract | _: RegExpExtractAll |
