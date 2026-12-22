@@ -815,7 +815,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val keys = a.groupingExpressions.collect {
         // One shared key must reproduce each branch's original value. With a
         // non-binary collation, equal groups can have different spellings.
-        case k: Attribute if k.dataType.isInstanceOf[IntegralType] || k.dataType == StringType => k
+        case k: Attribute if compactNumericKey(k) || k.dataType == StringType => k
       }
       // Join predicates refer to output IDs. Match each projected key to its
       // input position even when SELECT aliases it or interleaves measures.
@@ -1163,7 +1163,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // A fixed-scale decimal groups exactly by its unscaled integer. Keep the
   // original type and limit each extra shuffle key to at most eight bytes.
-  private def compactDistinctKey(e: Expression): Boolean = e.dataType match {
+  private def compactNumericKey(e: Expression): Boolean = e.dataType match {
     case _: IntegralType => true
     case d: DecimalType => d.precision <= Decimal.MAX_LONG_DIGITS
     case _ => false
@@ -1230,7 +1230,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }.toMap
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
         case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
-            if args.forall(compactDistinctKey) =>
+            if args.forall(compactNumericKey) =>
           val inputs = args.flatMap(distinctField)
           // Grouping keys are constant within a group, but a null in any field
           // still excludes the tuple from COUNT. Keep that check on the measure

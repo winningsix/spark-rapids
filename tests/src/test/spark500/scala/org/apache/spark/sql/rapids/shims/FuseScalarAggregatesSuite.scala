@@ -459,6 +459,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(1, 2, 9999999999999999.99), (1, 3, NULL), (2, 3, NULL), (NULL, 4, -0.01)
         |AS t(g, x, v)""".stripMargin).write.parquet(amountPath)
       spark.read.parquet(amountPath).createOrReplaceTempView("amounts")
+      // Preserve adjacent fixed-point keys, including groups present in just one branch.
+      check("""SELECT price, count(*) n FROM amounts WHERE x <= 3 GROUP BY price
+        |UNION ALL SELECT price, count(*) n FROM amounts WHERE x > 2 GROUP BY price
+        |HAVING n > 0 ORDER BY 1, 2""".stripMargin)
+      check("""SELECT price, g, count(DISTINCT x) FROM amounts GROUP BY g, price
+        |UNION ALL SELECT price, g, count(DISTINCT x) FROM amounts WHERE x = 2
+        |GROUP BY price, g ORDER BY 1, 2, 3""".stripMargin)
+      val byPrice = "SELECT price, count(*) n FROM amounts"
+      for (op <- Seq("=", "<=>")) {
+        check(s"""SELECT l.price, l.n, r.n FROM ($byPrice GROUP BY price) l
+          |LEFT JOIN ($byPrice WHERE x <= 3 GROUP BY price) r ON l.price $op r.price
+          |ORDER BY 1""".stripMargin)
+      }
+      check("""SELECT wide, count(*) FROM amounts GROUP BY wide UNION ALL
+        |SELECT wide, count(*) FROM amounts WHERE x > 2 GROUP BY wide
+        |ORDER BY 1, 2""".stripMargin, scans = 2)
       check("""SELECT g, count(DISTINCT price) n, count(*) FROM amounts GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT IF(x = 2, price, NULL)) n, count(*) FROM amounts
         |WHERE x > 2 GROUP BY g HAVING n = 0 ORDER BY 1, 2, 3""".stripMargin)
