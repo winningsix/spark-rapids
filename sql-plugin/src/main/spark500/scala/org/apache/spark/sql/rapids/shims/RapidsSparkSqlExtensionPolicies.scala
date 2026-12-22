@@ -26,11 +26,12 @@ import scala.collection.mutable
 
 import com.nvidia.spark.rapids.{GpuBringBackToHost, GpuBuildLeft, GpuColumnarToRowExec, GpuExec, GpuRowToColumnarExec, HostColumnarToGpu, RapidsConf, RapidsMeta}
 
+import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{QueryStageSchedulingPolicy, ReadyExchangeRef, StageDeferral, StageWaveContext, WaveRef}
-import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeLike, StreamingStageGroupBudget, StreamingStageGroupPlanning}
+import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, StreamingStageGroupBudget, StreamingStageGroupPlanning}
 import org.apache.spark.sql.execution.joins.HashJoin
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
@@ -51,6 +52,10 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
     val rapids = new RapidsConf(conf)
     rapids.isSqlEnabled && rapids.isSqlExecuteOnGPU
   }
+
+  private def fullPlanUcx(conf: SQLConf): Boolean =
+    conf.pipelinedShuffleFullPlanAQEEnabled && StreamingStageGroup.enabled(conf) &&
+      PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))
 
   // Placement runs before the RAPIDS prep rule; AQE can still have native join nodes even
   // after prep because conversion normally happens during each stage's columnar transitions.
@@ -76,6 +81,14 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
     } else {
       // QueryStageExec.id is local to its AQE plan and can collide with a SparkPlan.id.
       val live = new IdentityHashMap[SparkPlan, WaveRef]()
+      val ucx = fullPlanUcx(context.conf)
+      // Independent durable map jobs do not open a probe reader. Holding them behind
+      // the entire build subtree serializes sibling scans in multi-join plans.
+      def needsBuild(r: ReadyExchangeRef): Boolean = !ucx || r.exchange.exists {
+        case s: ShuffleExchangeExec => s.pipelined
+        case g: GpuShuffleExchangeExec => g.pipelined
+        case _ => false
+      }
       (context.inFlight ++ context.mandatoryLaunches ++ context.readyExchanges)
         .foreach(r => live.put(r.plan, r))
       buildAndProbe(context.plan).flatMap { case (build, probe) =>
@@ -84,7 +97,7 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
         val gates = build.collect { case p if live.containsKey(p) => live.get(p) }.toSet
         if (gates.isEmpty) Nil else probe.collect {
           case p if live.containsKey(p) => live.get(p)
-        }.collect { case r: ReadyExchangeRef => StageDeferral(r, gates) }
+        }.collect { case r: ReadyExchangeRef if needsBuild(r) => StageDeferral(r, gates) }
       }
     }
   }
@@ -99,9 +112,7 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
       isAdaptive: Boolean, conf: SQLConf): Set[Int] = {
     if (!enabled(conf) || candidateIds.isEmpty) {
       Set.empty
-    } else if (isAdaptive && conf.pipelinedShuffleFullPlanAQEEnabled &&
-        StreamingStageGroup.enabled(conf) &&
-        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))) {
+    } else if (isAdaptive && fullPlanUcx(conf)) {
       // The pre-conversion tree has neither the final join sides nor coalesced widths.
       // Keep Spark's build frontiers and canPipelineExchange checks, but let
       // capConnectedPipelinedGroups budget each UCX wave after GPU conversion. A cut

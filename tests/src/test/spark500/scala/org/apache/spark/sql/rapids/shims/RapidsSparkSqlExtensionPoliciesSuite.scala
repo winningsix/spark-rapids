@@ -32,9 +32,9 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.{Row, SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
-import org.apache.spark.sql.execution.ProjectExec
+import org.apache.spark.sql.execution.{ProjectExec, SparkPlan, UnionExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, ShuffleQueryStageExec, StageDeferral, StageWaveContext}
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec, StreamingStageGroupBudget}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec, StreamingStageGroupBudget, StreamingStageGroupPlanning}
 import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
 
 private object CompetingJob {
@@ -149,6 +149,28 @@ class RapidsSparkSqlExtensionPoliciesSuite extends AnyFunSuite with AdaptiveSpar
         CompetingJob.release.countDown()
         Await.result(job, 30.seconds)
       }
+    }
+  }
+
+  test("UCX leases reuse slots across durable cuts but not across concurrent siblings") {
+    withSession(_ => ()) { spark =>
+      val gpu = GpuRangeExec(0, 16, 1, 16, spark.range(16).queryExecution.sparkPlan.output, 1024)
+      def durable(child: SparkPlan): GpuShuffleExchangeExec =
+        GpuShuffleExchangeExec(GpuSinglePartitioning, child, ENSURE_REQUIREMENTS)(SinglePartition)
+      def pipe(child: SparkPlan, keys: Set[Int], leaf: Boolean): GpuShuffleExchangeExec = {
+        val exchange = durable(child).withPipelinedShuffle
+        exchange.streamingStageGroup = Some(StreamingStageGroup(keys, 1, 1024,
+          if (leaf) 1024 else 0))
+        exchange
+      }
+      val first = pipe(gpu, Set(1, 2), leaf = true)
+      val chain = pipe(first, Set(1, 2), leaf = false)
+      val second = pipe(durable(chain), Set(3), leaf = true)
+      val sibling = pipe(gpu, Set(4), leaf = true)
+      assert(StreamingStageGroupPlanning.demand(chain) == (1, 3L))
+      assert(StreamingStageGroupPlanning.demand(second) == (2, 3L))
+      val branches = UnionExec(Seq(durable(chain), durable(sibling)))
+      assert(StreamingStageGroupPlanning.demand(branches) == (2, 5L))
     }
   }
 
