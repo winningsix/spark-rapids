@@ -21,7 +21,9 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 
 import java.io.IOException;
 import java.util.List;
@@ -36,6 +38,7 @@ import java.util.OptionalLong;
  */
 public class HadoopInputFile implements RapidsInputFile {
     private static final String PARQUET_READ_ALLOCATION_SIZE = "parquet.read.allocation.size";
+    private static final String HIVE_LOCAL_FS = "org.apache.hadoop.hive.ql.io.ProxyLocalFileSystem";
 
     private final Path filePath;
     private final FileSystem fs;
@@ -79,6 +82,18 @@ public class HadoopInputFile implements RapidsInputFile {
     @Override
     public String path() {
         return filePath.toString();
+    }
+
+    /** A custom file: implementation may redirect a path or transform its contents. */
+    public boolean usesStandardLocalFileSystem() {
+        if (fs.getClass() == RawLocalFileSystem.class) {
+            return true;
+        }
+        // Hive's local provider overrides rename, not reads.
+        return fs instanceof LocalFileSystem &&
+                (fs.getClass() == LocalFileSystem.class ||
+                        fs.getClass().getName().equals(HIVE_LOCAL_FS)) &&
+                ((LocalFileSystem) fs).getRawFileSystem().getClass() == RawLocalFileSystem.class;
     }
 
     @Override

@@ -36,6 +36,7 @@ import com.nvidia.spark.rapids.RapidsConf.ParquetFooterReaderType
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ColumnarInputFile, ParquetColumnarInputFile}
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopInputFile
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{DateTimeRebase, ParquetFooter, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -64,7 +65,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.{DateLogicalTypeAnnotatio
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.xerial.snappy.Snappy
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
@@ -79,6 +80,7 @@ import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.isTimestampNTZ
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -163,6 +165,29 @@ case class GpuParquetScan(
 }
 
 object GpuParquetScan {
+  private[parquet] def chunkReader(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      metrics: Map[String, GpuMetric],
+      pipelined: Boolean): ParquetColumnarInputFile = {
+    val input = fileIO.newInputFile(filePath)
+    input match {
+      case local: HadoopInputFile if pipelined &&
+          HybridScanFileByteSource.usesHadoopFileIO(fileIO, filePath) &&
+          local.usesStandardLocalFileSystem() && NativeFileRangeReader.canRead(filePath) =>
+        // Only cache misses reach this hook. The native reader times the read itself.
+        new ParquetColumnarInputFile(input, filePath, metrics - READ_FS_TIME) {
+          override protected def readCoalescedChunks(
+              output: HostMemoryBuffer, ranges: java.util.List[CopyRange]): Unit = {
+            withResource(new NativeFileRangeReader(filePath, metrics)) { reader =>
+              reader.readToHost(rawInputFile(), output, ranges.asScala.toSeq)
+            }
+          }
+        }
+      case _ => new ParquetColumnarInputFile(input, filePath, metrics)
+    }
+  }
+
   private[parquet] final val EOF_PREFIX = "Reached the end of stream with "
   private[parquet] final val EOF_SUFFIX = " bytes left to read"
   private[parquet] final val DEPRECATED_HONORED_SUFFIX =
@@ -1704,6 +1729,10 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
 
   val copyBufferSize = conf.getInt("parquet.read.allocation.size", 8 * 1024 * 1024)
 
+  private lazy val pipelinedUcx = Option(SparkEnv.get).exists { env =>
+    PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(env.conf))
+  }
+
   def checkIfNeedToSplitBlocks(currentDateRebaseMode: DateTimeRebaseMode,
       nextDateRebaseMode: DateTimeRebaseMode,
       currentTimestampRebaseMode: DateTimeRebaseMode,
@@ -1825,7 +1854,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       metrics: Map[String, GpuMetric]): Seq[BlockMetaData] = {
     val startPos = out.getPos
     val columnarFile = CachedColumnarInputFile.wrap(
-      new ParquetColumnarInputFile(fileIO.newInputFile(filePath), filePath, metrics), metrics)
+      GpuParquetScan.chunkReader(fileIO, filePath, metrics, pipelinedUcx), metrics)
     val ranges = new ArrayBuffer[CopyRange](blocks.length)
     var totalBytesToCopy = 0L
     blocks.foreach { block =>
