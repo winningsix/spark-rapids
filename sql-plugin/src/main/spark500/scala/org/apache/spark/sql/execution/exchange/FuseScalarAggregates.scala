@@ -727,9 +727,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
     val masks = filters.distinct
     if (grouping.size == a.groupingExpressions.size &&
-        a.aggregateExpressions.startsWith(grouping) && masks.size >= 2 &&
-        input(a.child).isDefined) {
-      val ranged = if (filters.size == columns.size) {
+        a.aggregateExpressions.startsWith(grouping) && input(a.child).isDefined) {
+      val ranged = if (masks.size >= 2 && filters.size == columns.size) {
         val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
         rangeTotals(filters, columns, source, grouping)
       } else None
@@ -741,12 +740,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // bound iff some row satisfies it. A maximum does the same for lower bounds.
   // Compare the extremum once per tuple instead of expanding every input row.
   private def cumulativeCounts(
-      columns: Seq[NamedExpression],
+      measures: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan): Option[Aggregate] = {
+    val columns = measures.map {
+      case col @ Alias(e @ AggregateExpression(Count(args), Complete, true, filter, _), _)
+          if args.size > 1 && args.size <= 3 && filter.forall(safe) =>
+        // A multi-column COUNT ignores the entire tuple if any field is null.
+        // All conditional fields must therefore pass on the same input row.
+        val fields = args.flatMap(distinctField)
+        val conditions = fields.flatMap(_._2)
+        if (fields.size == args.size && conditions.nonEmpty) {
+          val mask = (filter.toSeq ++ conditions).distinct.reduceLeft(And)
+          val count = e.copy(aggregateFunction = Count(fields.map(_._1)), filter = Some(mask))
+          col.withNewChildren(Seq(count)).asInstanceOf[NamedExpression]
+        } else col
+      case col => col
+    }
     val distinct = columns.collect {
-      case Alias(AggregateExpression(Count(Seq(value: Attribute)), Complete, true,
-          filter, _), _) if compactNumericKey(value) => value -> filter
+      case Alias(AggregateExpression(Count(args), Complete, true, filter, _), _)
+          if args.nonEmpty && args.size <= 3 &&
+            args.forall(e => e.isInstanceOf[Attribute] && compactNumericKey(e)) =>
+        args.map(_.asInstanceOf[Attribute]) -> filter
     }
     // Compute extrema only over rows satisfying the common conjuncts. This
     // keeps the guard and each bound on the same row without filtering out
@@ -759,7 +774,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // row of the tuple. Different counts can therefore test different key
     // predicates after sharing the same extrema. Keep at least one bound
     // to witness a row passing the common guard, even for an all-key mask.
-    val tupleKeys = AttributeSet(grouping ++ distinct.map(_._1))
+    val tupleKeys = AttributeSet(grouping ++ distinct.flatMap(_._1))
     val remaining = masks.zip(terms).flatMap { case (mask, parts) =>
       val rest = parts.diff(common)
       val (fixed, varying) = rest.partition { term =>
@@ -788,12 +803,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val ordinary = columns.filter(col => ordinaryMeasure(col).isDefined && supported(col))
     val extrema = bounds.map(_._2).distinct
     distinct.map(_._1).distinct match {
-      case Seq(value) if distinct.count(_._2.isDefined) >= 2 &&
+      case Seq(values) if masks.size >= 2 &&
           guard.forall(safe) && remaining.size == masks.size &&
           ordinary.size + distinct.size == columns.size && bounds.size == tests.size &&
           ordinary.size + extrema.size <= maxMeasures &&
           extrema.forall(e => compactNumericKey(e.child)) =>
-        val keys = (grouping :+ value).distinct
+        val keys = (grouping ++ values).distinct
         // Even a grouping key needs a filtered buffer when a guard can
         // exclude every row of the tuple, leaving a null extremum.
         val limits = extrema.filterNot(e => guard.isEmpty && keys.contains(e.child)).map { e =>
@@ -811,8 +826,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
             case a: AggregateExpression =>
-              // COUNT(value) excludes the null tuple. Ordinary measures
-              // still include its rows, even when all threshold keys are null.
+              // Keep the GPU count unary. Check the other fields here so
+              // incomplete tuples still contribute to ordinary measures.
               val filter = a.filter.map { mask =>
                 val (predicates, testBound) = remaining(mask)
                 val bound = testBound.transformUp {
@@ -821,7 +836,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
                 }
                 predicates.foldRight(bound)(And)
               }
-              a.copy(isDistinct = false, filter = filter, resultId = NamedExpression.newExprId)
+              val valid = filter.toSeq ++ values.tail.map(IsNotNull(_))
+              Count(Seq(values.head)).toAggregateExpression(
+                isDistinct = false, filter = valid.reduceLeftOption(And))
           }.asInstanceOf[NamedExpression]
         }
         Some(Aggregate(grouping, grouping ++ results, grouped))
@@ -1883,8 +1900,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
           case Alias(AggregateExpression(c: Count, Complete, true, filter, _), _) =>
-            filter.isDefined || (c.children.size == 1 &&
-              distinctField(c.children.head).exists(_._2.isDefined))
+            filter.isDefined || c.children.exists(e => distinctField(e).exists(_._2.isDefined))
           case _ => false
         } && a.resolved && !a.isStreaming =>
       filteredTotals(a).getOrElse(a)

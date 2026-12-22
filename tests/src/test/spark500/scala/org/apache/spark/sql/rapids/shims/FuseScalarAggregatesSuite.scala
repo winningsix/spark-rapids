@@ -245,6 +245,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           check(sql)
           assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
         }
+      // Keep incomplete tuples for ordinary counts, but exclude them from
+      // every distinct count. Both conditional fields must match on one row.
+      val tupleBounds = """SELECT count(*) n, count(DISTINCT v, price) total,
+        |count(DISTINCT if(k < 60, v, null), price) early,
+        |count(DISTINCT v, price) FILTER (WHERE k <= 20) earlier FROM fact""".stripMargin
+      val guardedTuples = tupleBounds.replace(", price) early", ", if(v > 1, price, null)) early")
+        .replace("WHERE k <= 20", "WHERE v > 1 AND k <= 20")
+      Seq(tupleBounds, tupleBounds + " WHERE v IS NULL", tupleBounds + " WHERE k < 0",
+        tupleBounds.replace("v, price", "v, price, v").replace("null), price", "null), price, v"),
+        groupedBands(tupleBounds, "price"), guardedTuples, groupedBands(guardedTuples, "v"),
+        tupleBounds.replace("v, price", "price, v").replace("if(k < 60, v, null), price",
+          "price, CASE WHEN k < 60 THEN v END")
+      ).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
+      }
       val cumulativeSum = mixedMeasures.replace("count(*)", "sum(k) FILTER (WHERE v > 2)")
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
