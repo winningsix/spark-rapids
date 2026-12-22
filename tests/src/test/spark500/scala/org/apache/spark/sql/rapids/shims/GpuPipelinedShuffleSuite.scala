@@ -182,6 +182,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assert(budget.get() == packetBytes)
   }
 
+  test("full-plan AQE admits UCX producer waves wider than the available slots") {
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.extensions", classOf[RapidsSparkSqlExtensionPolicies].getName)
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set(StreamingStageGroup.Enabled, "true")
+    withCustomSession(conf) { spark =>
+      val df = spark.sql("SELECT id % 2, count(*) FROM range(0, 4000, 1, 16) GROUP BY 1")
+      assert(df.collect().toSet == Set(Row(0L, 2000L), Row(1L, 2000L)))
+      val plan = df.queryExecution.executedPlan
+      val exchanges = collectPipelinedExchanges(plan)
+      assert(exchanges.size == 1, plan)
+      assert(StreamingStageGroupPlanning.demand(exchanges.head) == (1, 3L))
+    }
+  }
+
   test("AQE UCX keeps multicast but leaves coalescible cross-job shuffles to AQE") {
     checkExchangeReuse(coalesce = true)
   }

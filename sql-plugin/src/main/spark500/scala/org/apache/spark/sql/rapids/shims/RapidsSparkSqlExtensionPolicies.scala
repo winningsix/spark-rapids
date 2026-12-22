@@ -99,6 +99,14 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
       isAdaptive: Boolean, conf: SQLConf): Set[Int] = {
     if (!enabled(conf) || candidateIds.isEmpty) {
       Set.empty
+    } else if (isAdaptive && conf.pipelinedShuffleFullPlanAQEEnabled &&
+        StreamingStageGroup.enabled(conf) &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))) {
+      // The pre-conversion tree has neither the final join sides nor coalesced widths.
+      // Keep Spark's build frontiers and canPipelineExchange checks, but let
+      // capConnectedPipelinedGroups budget each UCX wave after GPU conversion. A cut
+      // here would also discard every nested probe below a materialized build.
+      Set.empty
     } else {
       val sc = plan.session.sparkContext
       val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
