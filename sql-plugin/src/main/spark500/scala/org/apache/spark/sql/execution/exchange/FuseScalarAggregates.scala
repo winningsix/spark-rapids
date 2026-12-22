@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegralType, LongType, StringType}
+import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegerType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -740,17 +740,54 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // For predicates that cannot be summarized by extrema, encode each
   // match in one bit. OR across duplicate tuples preserves a separate
   // existence test per predicate, even when the matching rows differ.
-  private def tupleMask(
-      masks: Seq[Expression]): (Seq[Alias], Map[Expression, Expression]) = {
+  private def tupleFlags(masks: Seq[Expression]): Expression = {
     require(masks.size <= Integer.SIZE)
     val bits = masks.zipWithIndex.map { case (mask, i) => mask -> Literal(1 << i) }
     val flags = bits.map { case (mask, bit) => If(mask, bit, Literal(0)) }
-    val matches = Alias(BitOrAgg(flags.reduceLeft[Expression](BitwiseOr))
-      .toAggregateExpression(), "_tuple_mask")()
-    val tests = bits.map { case (mask, bit) =>
+    flags.reduceLeft[Expression](BitwiseOr)
+  }
+
+  private def tupleMask(
+      masks: Seq[Expression],
+      flags: Expression): (Seq[Alias], Map[Expression, Expression]) = {
+    val matches = Alias(BitOrAgg(flags).toAggregateExpression(), "_tuple_mask")()
+    val tests = masks.zipWithIndex.map { case (mask, i) =>
+      val bit = Literal(1 << i)
       mask -> EqualTo(BitwiseAnd(matches.toAttribute, bit), bit)
     }
     (Seq(matches), tests.toMap)
+  }
+
+  // Independent keys cannot roll up to one another. Expand once per key
+  // instead of once per conditional argument list. Equal field types let
+  // all branches share the same narrow slots without casts or null padding.
+  private def independentCounts(
+      columns: Seq[NamedExpression],
+      grouping: Seq[Attribute],
+      child: LogicalPlan,
+      tuples: Seq[Seq[Attribute]],
+      masks: Seq[Expression]): Aggregate = {
+    val flags = Alias(tupleFlags(masks), "_row_mask")()
+    val input = Project((grouping ++ tuples.flatten).distinct :+ flags, child)
+    val id = AttributeReference("_tuple_id", IntegerType, nullable = false)()
+    val slots = tuples.head.map(a => a.newInstance().withNullability(true))
+    val keys = grouping ++ slots :+ id
+    val rows = tuples.zipWithIndex.map { case (fields, i) =>
+      grouping ++ fields :+ Literal(i) :+ flags.toAttribute
+    }
+    val expanded = Expand(rows, keys :+ flags.toAttribute, input)
+    val (buffers, filters) = tupleMask(masks, flags.toAttribute)
+    val grouped = Aggregate(keys, keys ++ buffers, expanded)
+    val complete = slots.tail.map(IsNotNull(_))
+    val totals = columns.map { col =>
+      col.transformUp {
+        case a @ AggregateExpression(Count(args), _, true, _, _) =>
+          val branch = EqualTo(id, Literal(tuples.indexOf(args)))
+          val valid = (complete ++ a.filter.map(filters)).foldLeft[Expression](branch)(And)
+          Count(Seq(slots.head)).toAggregateExpression(isDistinct = false, filter = Some(valid))
+      }.asInstanceOf[NamedExpression]
+    }
+    Aggregate(grouping, grouping ++ totals, grouped)
   }
 
   private def conditionalDistinct(
@@ -876,7 +913,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           }
           (limits.map(_._2), predicates)
         } else {
-          tupleMask(masks)
+          tupleMask(masks, tupleFlags(masks))
         }
         val partials = ordinary.map(_.newInstance())
         val grouped = Aggregate(keys, keys ++ partials ++ buffers, child)
@@ -930,6 +967,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             (rollup, next)
         }
         Some(Aggregate(grouping, grouping ++ totals, input))
+      // FILTER alone already shares distinct arguments in Spark. Require
+      // enough different conditional inputs to halve the expansion width.
+      case Some(values) if distinct.size == columns.size && masks.size >= 2 &&
+          masks.forall(safe) && tuples.size > 1 &&
+          tuples.forall(_.map(_.dataType) == values.map(_.dataType)) &&
+          measures.collect {
+            case Alias(AggregateExpression(Count(args), _, true, _, _), _) => args.toSet
+          }.distinct.size >= 2 * tuples.size =>
+        Some(independentCounts(columns, grouping, child, tuples, masks))
       case _ => None
     }
   }

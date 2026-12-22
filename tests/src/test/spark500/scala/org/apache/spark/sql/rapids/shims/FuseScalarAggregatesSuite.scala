@@ -700,6 +700,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(1, NULL, 3), (2, 2, NULL), (NULL, 4, 5), (NULL, 5, 4) AS t(g, x, y)"""
         .stripMargin).write.parquet(tuplePath)
       spark.read.parquet(tuplePath).createOrReplaceTempView("tuples")
+      // Independent pairs share slots, but a matching (g, x) must never
+      // satisfy a predicate for (g, y). Null fields only exclude their own pair.
+      val independentPairs = """SELECT count(DISTINCT g, x), count(DISTINCT g, y),
+        |count(DISTINCT g, if(y = 3, x, null)),
+        |count(DISTINCT if(x = 2, g, null), y) FILTER (WHERE y = 3),
+        |count(DISTINCT g, CASE WHEN y IS NULL THEN x END) FROM tuples""".stripMargin
+      val singles = """SELECT count(DISTINCT x), count(DISTINCT y),
+        |count(DISTINCT if(y = 3, x, null)), count(DISTINCT if(x = 2, y, null)),
+        |count(DISTINCT CASE WHEN y IS NULL THEN x END) FROM tuples""".stripMargin
+      Seq(independentPairs, independentPairs + " WHERE g IS NULL",
+        independentPairs + " WHERE x < 0", groupedBands(independentPairs, "g")).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan
+        assert(plan.collect { case e: Expand => e.projections.size } == Seq(2), plan)
+        assert(plan.toString.contains("_tuple_mask"), plan)
+      }
+      val mixedWidths = independentPairs.replace("g, x)", "x)")
+      // Unary conditions already share arguments through aggregate filters.
+      Seq(singles, groupedBands(singles, "g"), mixedWidths).foreach { sql =>
+        check(sql)
+        assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_id"))
+      }
       check("""SELECT g, count(DISTINCT x, y) n FROM tuples WHERE x = 2 GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x) n FROM tuples GROUP BY g HAVING n > 0
         |UNION ALL SELECT g, count(DISTINCT x, y) FROM tuples WHERE y IS NULL GROUP BY g
