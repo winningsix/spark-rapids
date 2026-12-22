@@ -408,6 +408,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |UNION ALL SELECT count(DISTINCT x) FROM tuples WHERE x < 0""".stripMargin)
       check("""SELECT count(DISTINCT x, y) FROM tuples UNION ALL
         |SELECT count(DISTINCT g, y) FROM tuples ORDER BY 1""".stripMargin, scans = 2)
+      // The null group contributes two complete (x, y) pairs but no (g, x, y) tuple.
+      check("""SELECT g, count(DISTINCT g, x, y) n, count(*) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT y, x), count(*) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT x, y, g), count(*) FROM tuples
+        |WHERE y IS NOT NULL GROUP BY g HAVING count(*) > 1 ORDER BY 1, 2, 3""".stripMargin)
+      check("""SELECT count(DISTINCT g, x, y), min(x) FROM tuples
+        |UNION ALL SELECT count(DISTINCT y, x, g), min(x) FROM tuples WHERE x > 9
+        |ORDER BY 1""".stripMargin)
+      check("""SELECT g, count(DISTINCT g) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(DISTINCT g) FROM tuples WHERE x = 2 GROUP BY g
+        |ORDER BY 1, 2""".stripMargin, scans = 2)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
