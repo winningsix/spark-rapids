@@ -3319,7 +3319,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val unhinted = facts.copy(right = bounded)
         val reversedLookup = unhinted.copy(left = Project(a.output,
           probe.copy(left = a, right = keys)))
-        val boundedFacts = Seq(unhinted, reversedLookup)
+        // An intervening join on j retains the supplier of the i keys. Both
+        // join orders and a semi join must reuse the same key-only projection.
+        val intervening = chain.copy(left = unhinted.left, hint = JoinHint.NONE)
+        val nested = Seq(intervening, intervening.copy(left = extra, right = unhinted.left),
+          intervening.copy(joinType = LeftSemi)).map { join =>
+          unhinted.copy(left = Project(a.output, join))
+        }
+        val boundedFacts = Seq(unhinted, reversedLookup) ++ nested
         boundedFacts.foreach { plan =>
           val reduced = plan.copy(right = semi.copy(left = bounded))
           assert(prune(plan) == reduced)
@@ -3332,6 +3339,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         val wideLookup = unhinted.copy(left = Project(a.output :+ v, probe.copy(left = payload)))
         assert(prune(wideLookup) == wideLookup)
+        val nestedWide = wideLookup.copy(left = intervening.copy(left = wideLookup.left))
+        assert(prune(nestedWide) == nestedWide)
         Seq(EqualTo(l, Literal(2)), GreaterThan(l, k),
           LessThanOrEqual(SparkPartitionID(), Literal(3))).foreach { cond =>
           val unsupported = direct.copy(right = Filter(cond, b))
@@ -3517,6 +3526,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedMember == expectedDistinct)
         val expectedInner = counts(unhinted)
         assert(expectedInner == Map(Row(1, 2, 1, 2) -> 4))
+        nested.foreach(plan => assert(counts(plan) == expectedInner))
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
         val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))

@@ -2339,16 +2339,24 @@ object RapidsPipelinedExchangeUtils {
       // For ranges and unions, only add a logical membership test
       // when the lookup broadcasts exactly these keys. An inner join may drop
       // the lookup column afterwards, but still determines match multiplicity.
-      def broadcasts(p: LogicalPlan, build: LogicalPlan): Boolean = p match {
+      // Follow the same probe attribute through intervening joins. Only the
+      // original key-only build can supply the extra membership test.
+      def broadcasts(p: LogicalPlan, build: LogicalPlan, src: Attribute): Boolean = p match {
         case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
-          broadcasts(child, build)
+          broadcasts(child, build, src)
         case Join(left, right, Inner, _, JoinHint.NONE) =>
-          left.fastEquals(build) || right.fastEquals(build)
-        case Join(_, right, LeftSemi, _, JoinHint.NONE) => right.fastEquals(build)
+          val (next, lookupSide) = if (left.outputSet.contains(src)) {
+            (left, right)
+          } else {
+            (right, left)
+          }
+          lookupSide.fastEquals(build) || broadcasts(next, build, src)
+        case Join(left, right, LeftSemi, _, JoinHint.NONE) =>
+          right.fastEquals(build) || broadcasts(left, build, src)
         case _ => false
       }
-      def reusable(build: LogicalPlan): Boolean =
-        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled && broadcasts(probe, build)
+      def reusable(build: LogicalPlan, src: Attribute): Boolean =
+        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled && broadcasts(probe, build, src)
       if ((!eligible && (hintedOnly || !largeInput(input, reuseOnly = true))) ||
           (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
@@ -2359,7 +2367,7 @@ object RapidsPipelinedExchangeUtils {
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
               lookup(probe, src).collect {
-                case (build, key) if (eligible || reusable(build)) &&
+                case (build, key) if (eligible || reusable(build, src)) &&
                     build.outputSet.intersect(input.outputSet).isEmpty =>
                   val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, key)), semiHint)
                   grouped.map { a =>
