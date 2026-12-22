@@ -16,8 +16,8 @@
 
 package com.nvidia.spark.rapids.io.async
 
+import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 import scala.collection.mutable
@@ -39,12 +39,11 @@ class HostMemoryPool(val maxHostMemoryBytes: Long) extends ResourcePool with Log
 
   private val condition = lock.newCondition()
 
-  // Tracking running AsyncRunners which actually acquires host memory, which is mainly for deadlock
-  // prevention for now.
-  private val numRunnerInFlight: AtomicLong = new AtomicLong(0L)
+  // Guarded by lock. Cancellation before call() skips the post-hook, so release
+  // must also retire the runner. Completed results can still hold their budget.
+  private val inFlight = Collections.newSetFromMap(
+    new IdentityHashMap[AsyncRunner[_], java.lang.Boolean]())
 
-  // It is safe to use thread-nonsafe variables because below states are only accessed within
-  // the lock guarded critical section.
   private var remaining: Long = maxHostMemoryBytes
 
   // Only counts for the AsyncRunners which actually acquired host memory.
@@ -81,11 +80,11 @@ class HostMemoryPool(val maxHostMemoryBytes: Long) extends ResourcePool with Log
         // If there is no runner in flight, run the request runner immediately regardless of
         // the current available resource.
         do {
-          if (remaining >= memoryRequire || numRunnerInFlight.get() == 0L) {
+          if (remaining >= memoryRequire || inFlight.isEmpty) {
             remaining -= memoryRequire
             isDone = true
-            numRunnerInFlight.incrementAndGet()
-            runner.addPostHook(() => runnerCompleted())
+            inFlight.add(runner)
+            runner.addPostHook(() => runnerCompleted(runner))
           } else if (waitTimeNs > 0) {
             waitTimeNs = condition.awaitNanos(waitTimeNs)
           } else {
@@ -123,11 +122,11 @@ class HostMemoryPool(val maxHostMemoryBytes: Long) extends ResourcePool with Log
     }
   }
 
-  private def runnerCompleted(): Unit = {
+  private def runnerCompleted(runner: AsyncRunner[_]): Unit = {
     lock.lock()
     try {
       // Completed results may retain the budget, so resource release cannot wake these waiters.
-      if (numRunnerInFlight.decrementAndGet() == 0L) {
+      if (inFlight.remove(runner) && inFlight.isEmpty) {
         condition.signalAll()
       }
     } finally {
@@ -141,6 +140,7 @@ class HostMemoryPool(val maxHostMemoryBytes: Long) extends ResourcePool with Log
       // Enter into the critical section if there is actual resource to release for.
       lock.lock()
       // Update nonAtomic states
+      inFlight.remove(runner)
       numRunnerInPool -= 1L
       remaining += toRelease // release the memory back to the pool
       runner.sparkTaskContext.foreach { ctx =>
