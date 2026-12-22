@@ -2233,6 +2233,14 @@ object RapidsPipelinedExchangeUtils {
       case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
           a.aggregateExpressions.exists(_.semanticEquals(key)) =>
         lookup(a.child, key)
+      // An outer or anti join does not require a match in its build. Only
+      // carry an earlier membership constraint through the preserved probe.
+      case Join(l, _, LeftOuter | LeftAnti, _, hint) if hintedOnly &&
+          hint == semiHint && l.outputSet.contains(key) =>
+        lookup(l, key)
+      case Join(_, r, RightOuter, _, hint) if hintedOnly &&
+          hint == JoinHint(broadcast, None) && r.outputSet.contains(key) =>
+        lookup(r, key)
       case Join(l, r, kind @ (Inner | LeftSemi), Some(EqualTo(a: Attribute, b: Attribute)),
           hint) if hint == JoinHint.NONE || hintedOnly =>
         // The outer equality can refer to either side of d = a. When the build is

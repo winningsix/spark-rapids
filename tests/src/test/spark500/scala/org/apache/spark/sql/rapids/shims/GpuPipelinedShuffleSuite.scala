@@ -3238,6 +3238,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(reversed) == reversed.copy(right = chainSemi))
         val throughSemi = direct.copy(left = chain.copy(joinType = LeftSemi))
         assert(late(throughSemi) == throughSemi.copy(right = chainSemi))
+        // The optional lookup on j cannot weaken the earlier restriction on id.
+        // Use one key so rows with an unmatched or null j survive the final join.
+        val optionalLookups = Seq(chain.copy(joinType = LeftOuter),
+          chain.copy(left = extra, right = direct.left, joinType = RightOuter, hint = buildLeft),
+          chain.copy(joinType = LeftAnti)).map(join => oneKey.copy(left = join))
+        optionalLookups.foreach { plan =>
+          assert(late(plan) == plan.copy(right = chainSemi))
+          assert(late(late(plan)) == late(plan))
+        }
+        // The optional build itself does not constrain the preserved key.
+        Seq(LeftOuter, LeftAnti).foreach { kind =>
+          val optional = oneKey.copy(left = Join(a, payload, kind, Some(EqualTo(i, id)),
+            buildRight), condition = Some(EqualTo(i, k)))
+          assert(late(optional) == optional)
+        }
         val nullableProbe = direct.copy(left = chain.copy(joinType = RightOuter))
         assert(late(nullableProbe) == nullableProbe)
         val hidden = direct.copy(left = chain.copy(hint = buildLeft))
@@ -3417,6 +3432,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(excludedByRange).isEmpty)
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
+        val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))
+        assert(expectedOptional.map(_._2.values.sum) == Seq(18, 18, 12))
         val expectedShared = counts(shared)
         assert(expectedShared == expectedOneKey.map { case (row, n) => row -> (2 * n) })
         val expectedUnion = counts(unionJoin)
@@ -3475,6 +3492,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(late(oneKey)) == expectedOneKey)
+        expectedOptional.foreach { case (plan, rows) =>
+          assert(counts(late(plan)) == rows)
+        }
         assert(counts(late(shared)) == expectedShared)
         assert(counts(late(unionJoin)) == expectedUnion)
         assert(counts(late(chained)) == expectedChained)
