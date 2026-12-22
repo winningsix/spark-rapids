@@ -912,7 +912,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val ratesPath = dir.resolve("rates").toString
       spark.sql("""SELECT g, x, cast(v AS decimal(8,2)) rate, cast(v AS decimal(9,2)) wider
         |FROM VALUES (1, 2, 999999.99), (1, 4, 999999.99), (1, 3, 999999.98),
-        |(2, 3, NULL), (NULL, 5, -999999.99), (NULL, 4, -0.01) AS t(g, x, v)""".stripMargin)
+        |(2, 2, 999999.99), (2, 2, 999999.99), (2, 3, NULL), (NULL, 5, -999999.99),
+        |(NULL, 4, -0.01) AS t(g, x, v)""".stripMargin)
         .write.parquet(ratesPath)
       spark.read.parquet(ratesPath).createOrReplaceTempView("rates")
       val averages = """SELECT avg(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN rate END),
@@ -933,6 +934,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           assert(!plan.exists(_.isInstanceOf[Expand]) &&
             plan.toString.contains("_tuple_mask"), plan)
         }
+        // The same pair can have several matching triples. A null g
+        // invalidates the triple but still allows the (rate, x) pair.
+        val levels = mixed.replace("SELECT ", """SELECT count(DISTINCT x, g, rate),
+          |count(DISTINCT rate, x) FILTER (WHERE x BETWEEN 2 AND 4),
+          |count(DISTINCT x, if(x > 2, g, null), rate) AS eligible, """.stripMargin)
+        Seq(levels, levels + " WHERE x < 0", levels + " WHERE g IS NULL",
+          levels.replace("SELECT ", "SELECT g, ") + " GROUP BY g ORDER BY g").foreach { sql =>
+          check(sql)
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assert(!plan.exists(_.isInstanceOf[Expand]), plan)
+          assert(plan.collect { case a: Aggregate => a }.size == 4, plan)
+        }
+        val nonNested = levels.replace("rate, x)", "g, x)")
+        check(nonNested)
+        assert(spark.sql(nonNested).queryExecution.optimizedPlan.exists(_.isInstanceOf[Expand]))
         val byRate = nested.replace("g, rate", "rate, x")
         check(byRate)
         assert(!spark.sql(byRate).queryExecution.optimizedPlan.exists(_.isInstanceOf[Expand]))

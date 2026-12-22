@@ -846,8 +846,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val extrema = bounds.map(_._2).distinct
     val tuples = measuresByKey.map(_._1).distinct.sortBy(_.size)
     tuples.lastOption match {
-      case Some(values) if (tuples.size == 1 || (tuples.size == 2 &&
-          tuples.head.size < values.size && tuples.head.forall(values.contains))) &&
+      case Some(values) if tuples.zip(tuples.tail).forall { case (small, large) =>
+          small.size < large.size && small.forall(large.contains)
+        } &&
           masks.size >= 2 && masks.forall(safe) &&
           ordinary.size + measuresByKey.size == columns.size =>
         val keys = (grouping ++ values).distinct
@@ -885,7 +886,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case a: AggregateExpression if !a.isDistinct =>
               reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
             case a @ AggregateExpression(f @ (_: Sum | _: Average), _, true, _, _)
-                if tuples.size == 2 =>
+                if tuples.size > 1 =>
               // The unary value is the narrow key. Count witnesses across its
               // wider tuples, including tuples with null secondary fields.
               Count(f.children).toAggregateExpression(
@@ -901,31 +902,34 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
                 isDistinct = false, filter = valid.reduceLeftOption(And))
           }.asInstanceOf[NamedExpression]
         }
-        if (tuples.size == 1) {
-          Some(Aggregate(grouping, grouping ++ results, grouped))
-        } else {
-          // With DISTINCT (x, y) and DISTINCT x, first count matching pairs per x.
-          // Each x contributes once if any row passed its own predicate, even
-          // when the only matching pair had a null y. Pair counts are additive.
-          val narrow = tuples.head
-          val rollupKeys = (grouping ++ narrow).distinct
-          val partialCounts = results.map(_.newInstance())
-          val rollup = Aggregate(rollupKeys, rollupKeys ++ partialCounts, grouped)
-          val totals = columns.zip(partialCounts).map { case (col, partial) =>
-            col.transformUp {
-              case AggregateExpression(Count(args), _, true, _, _) if args == narrow =>
-                reducePartial(partial.toAttribute, None)
-              case a @ AggregateExpression(_: Sum | _: Average, _, true, _, _) =>
-                // Sum or average each qualifying key once, without combining
-                // partial averages or changing the accumulator's input type.
-                val matched = GreaterThan(partial.toAttribute, Literal(0L))
-                a.copy(isDistinct = false, filter = Some(matched))
-              case a: AggregateExpression =>
-                reducePartial(partial.toAttribute, Some(a.aggregateFunction))
-            }.asInstanceOf[NamedExpression]
-          }
-          Some(Aggregate(grouping, grouping ++ totals, rollup))
+        // Roll up (x, y, z) to (x, y) and then x. At each level, count
+        // a matching key once and add counts for already distinct wider
+        // tuples. Nulls in discarded fields do not invalidate narrower keys.
+        val (input, totals) = tuples.init.reverse.foldLeft((grouped, results)) {
+          case ((source, measures), narrow) =>
+            val rollupKeys = (grouping ++ narrow).distinct
+            val partialCounts = measures.map(_.newInstance())
+            val rollup = Aggregate(rollupKeys, rollupKeys ++ partialCounts, source)
+            val next = columns.zip(partialCounts).map { case (col, partial) =>
+              col.transformUp {
+                case AggregateExpression(Count(args), _, true, _, _) if args == narrow =>
+                  reducePartial(partial.toAttribute, None)
+                case a @ AggregateExpression(_: Sum | _: Average, _, true, _, _) =>
+                  // Carry existence through intermediate levels. Only the
+                  // unary level can contribute a value to the sum or average.
+                  if (narrow.size == 1) {
+                    val matched = GreaterThan(partial.toAttribute, Literal(0L))
+                    a.copy(isDistinct = false, filter = Some(matched))
+                  } else {
+                    Max(partial.toAttribute).toAggregateExpression()
+                  }
+                case a: AggregateExpression =>
+                  reducePartial(partial.toAttribute, Some(a.aggregateFunction))
+              }.asInstanceOf[NamedExpression]
+            }
+            (rollup, next)
         }
+        Some(Aggregate(grouping, grouping ++ totals, input))
       case _ => None
     }
   }
