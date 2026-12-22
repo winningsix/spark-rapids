@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, TypeUtils}
 import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, IntegralType, LongType, MapType, StructField, StructType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BinaryType, BooleanType, DataType, IntegralType, LongType, MapType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class GpuGetStructField(child: Expression, ordinal: Int, name: Option[String] = None)
@@ -64,8 +64,15 @@ case class GpuGetStructField(child: Expression, ordinal: Int, name: Option[Strin
         if (!s.isValid) {
           GpuScalar(null, dt)
         } else {
-          withResource(s.getBase.getChildrenFromStructScalar) { children =>
-            GpuScalar.wrap(children(ordinal).getScalarElement(0), dt)
+          // Avoid boxing sibling binary fields when a merged subquery returns a host row.
+          val hostRow = if (dt == BinaryType) s.hostStruct else None
+          hostRow match {
+            case Some(row) =>
+              GpuScalar(if (row.isNullAt(ordinal)) null else row.getBinary(ordinal), dt)
+            case None =>
+              withResource(s.getBase.getChildrenFromStructScalar) { children =>
+                GpuScalar.wrap(children(ordinal).getScalarElement(0), dt)
+              }
           }
         }
       case other =>
