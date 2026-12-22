@@ -2328,7 +2328,11 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    def prune(probe: LogicalPlan, target: LogicalPlan, keys: Seq[EqualTo]): Option[LogicalPlan] = {
+    def prune(
+        probe: LogicalPlan,
+        target: LogicalPlan,
+        keys: Seq[EqualTo],
+        requireReuse: Boolean = false): Option[LogicalPlan] = {
       val grouped = target match {
         case Grouped(a) if canPruneGroups(a) => Some(a)
         case _ => None
@@ -2347,7 +2351,7 @@ object RapidsPipelinedExchangeUtils {
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
               lookup(probe, src).collect {
-                case (build, key) if (eligible || reusable(build)) &&
+                case (build, key) if ((eligible && !requireReuse) || reusable(build)) &&
                     build.outputSet.intersect(input.outputSet).isEmpty =>
                   val relation = build match {
                     case Project(_, filtered @ Filter(_, _: LogicalRelation))
@@ -2373,12 +2377,23 @@ object RapidsPipelinedExchangeUtils {
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
-      // A single-key summary can restrict the finer groups on the other side.
-      // Keep this separate from composite joins to avoid filtering peer summaries.
-      // For outer joins only the non-preserved detail side can lose groups.
+      // A single-key summary can restrict groups on the other side. For outer
+      // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
           Some(eq: EqualTo), JoinHint.NONE) if j.duplicateResolved =>
         (left.groupingExpressions.size, right.groupingExpressions.size) match {
+          case (1, 1) =>
+            // Peer summaries need no extra grouping keys. Reuse a selective
+            // broadcast before the opposite aggregate to skip entire groups.
+            def pruneRight = prune(l, r, Seq(eq), requireReuse = true)
+              .map(next => j.copy(right = next))
+            def pruneLeft = prune(r, l, Seq(eq), requireReuse = true)
+              .map(next => j.copy(left = next))
+            j.joinType match {
+              case LeftOuter => pruneRight.getOrElse(j)
+              case RightOuter => pruneLeft.getOrElse(j)
+              case _ => pruneRight.orElse(pruneLeft).getOrElse(j)
+            }
           case (1, n) if n > 1 && j.joinType != RightOuter =>
             prune(l, r, Seq(eq)).map(p => j.copy(right = p)).getOrElse(j)
           case (n, 1) if n > 1 && j.joinType != LeftOuter =>

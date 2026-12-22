@@ -3447,8 +3447,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val unsafeHaving = single.copy(
           right = Filter(EqualTo(SparkPartitionID(), Literal(0)), summary))
         assert(prune(unsafeHaving) == unsafeHaving)
-        val sameLevel = single.copy(right = Aggregate(Seq(k), Seq(k, n), b))
-        assert(prune(sameLevel) == sameLevel)
+        val peer = Aggregate(Seq(k), Seq(k, n), b)
+        val sameLevel = single.copy(right = peer)
+        val filteredPeer = peer.copy(child = semi)
+        val reversedPeer = sameLevel.copy(left = peer, right = rollup)
+        val peers = Seq(sameLevel, sameLevel.copy(joinType = LeftOuter),
+          reversedPeer, reversedPeer.copy(joinType = RightOuter))
+        peers.foreach { plan =>
+          val expected = if (plan.left == peer) plan.copy(left = filteredPeer)
+            else plan.copy(right = filteredPeer)
+          assert(prune(plan) == expected)
+          assert(prune(expected) == expected)
+        }
+        val widePeer = sameLevel.copy(left = rollup.copy(child = wideLookup.left))
+        Seq(widePeer, sameLevel.copy(joinType = RightOuter),
+          reversedPeer.copy(joinType = LeftOuter)).foreach(p => assert(prune(p) == p))
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(sameLevel) == sameLevel)
+          }
+        }
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
         val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
           condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
@@ -3613,6 +3631,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedUnmatched = counts(unmatched)
         assert(expectedUnmatched == Map(Row(1, 10L, null, null) -> 1))
         val expectedReverse = counts(rightSummary)
+        val expectedPeers = peers.map(plan => plan -> counts(plan))
+        assert(expectedPeers.head._2 == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedSingle = counts(single)
         assert(expectedSingle == Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1))
         val expectedPaired = counts(paired)
@@ -3625,6 +3645,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(late(plan) != plan)
           assert(counts(late(plan)) == rows)
         }
+        expectedPeers.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
         assert(counts(reducedMember) == expectedMember)
         boundedFacts.foreach(plan => assert(counts(prune(plan)) == expectedInner))
         assert(counts(late(distinctFacts)) == expectedDistinct)
