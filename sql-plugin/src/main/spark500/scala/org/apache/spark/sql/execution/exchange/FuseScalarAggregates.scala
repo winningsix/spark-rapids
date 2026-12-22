@@ -629,6 +629,38 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Overlapping filters cannot assign a row to just one range. Instead of
+  // expanding every row for DISTINCT, count qualifying rows per tuple once.
+  // An ordinary count can share that buffer and sum it, while a distinct
+  // count counts the tuples with a positive buffer. Keep null tuples for
+  // ordinary measures even when they cannot contribute to a distinct count.
+  private def tupleTotals(
+      columns: Seq[NamedExpression],
+      projected: LogicalPlan): Option[Aggregate] = {
+    val counts = columns.zipWithIndex.collect {
+      case (Alias(AggregateExpression(Count(args), Complete, true, filter, _), _), i) =>
+        partialCount(args, filter, Nil).map { case (keys, count) => (i, keys, count) }
+    }.flatten
+    val ordinary = columns.zipWithIndex.flatMap { case (col, i) =>
+      ordinaryMeasure(col).map(i -> _)
+    }.toMap
+    val tuples = counts.map(_._2).distinct
+    Option.when(tuples.size == 1 && ordinary.nonEmpty &&
+        counts.size + ordinary.size == columns.size) {
+      val distinct = counts.map { case (i, _, count) => i -> count }.toMap
+      val partials = columns.zipWithIndex.map { case (col, i) =>
+        distinct.get(i).map(count => Alias(count, "_tuple_count")()).getOrElse(col.newInstance())
+      }
+      val grouped = Aggregate(tuples.head, partials, projected)
+      val totals = columns.zipWithIndex.map { case (col, i) =>
+        val result = reducePartial(grouped.output(i), ordinary.get(i))
+        Alias(result, col.name)(exprId = col.exprId, qualifier = col.qualifier,
+          explicitMetadata = Some(col.metadata))
+      }
+      Aggregate(Nil, totals, grouped)
+    }
+  }
+
   // None denotes scalar subqueries or cross joins. A UNION summary has
   // explicit grouping keys, including the empty key list for a grand total.
   private def merge(
@@ -741,7 +773,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               case a: AggregateExpression => a.isDistinct
               case _ => false
             })) {
-          rangeTotals(predicates.flatten, outputs, filtered).getOrElse(merged)
+          rangeTotals(predicates.flatten, outputs, filtered)
+            .orElse(tupleTotals(outputs, projected)).getOrElse(merged)
         } else merged
       }
     }

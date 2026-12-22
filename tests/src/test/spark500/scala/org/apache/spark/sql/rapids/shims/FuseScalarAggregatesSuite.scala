@@ -73,6 +73,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(overlapping)
       assert(!spark.sql(overlapping).queryExecution.optimizedPlan.toString.contains("_range_id"))
 
+      def counts(lo: Int, hi: Int): String =
+        s"""SELECT count(DISTINCT v) d, count(v) n, count(*) rows_seen,
+          |min(k) first_key FROM fact WHERE k BETWEEN $lo AND $hi""".stripMargin
+      val shared = s"SELECT * FROM (${counts(0, 40)}) a CROSS JOIN (${counts(20, 60)}) b"
+      check(shared)
+      assert(spark.sql(shared).queryExecution.optimizedPlan.toString.contains("_tuple_count"))
+      check(s"SELECT * FROM (${counts(0, 0)}) a CROSS JOIN (${counts(101, 110)}) b")
+      check(s"SELECT * FROM (${counts(101, 120)}) a CROSS JOIN (${counts(102, 130)}) b")
+      check("""SELECT (SELECT count(DISTINCT v, k) FROM fact WHERE k <= 39),
+        |(SELECT count(DISTINCT v, k) FROM fact WHERE k >= 20),
+        |(SELECT count(*) FROM fact WHERE k <= 39)""".stripMargin)
+      val otherTuple = s"""SELECT * FROM (${counts(0, 40)}) a CROSS JOIN
+        |(SELECT count(DISTINCT k) d FROM fact WHERE k >= 20) b""".stripMargin
+      check(otherTuple)
+      assert(!spark.sql(otherTuple).queryExecution.optimizedPlan.toString.contains("_tuple_count"))
+
       // The aggregate filter must still distinguish a missing group from a
       // present group whose CASE expression produces only nulls.
       val conditional = """SELECT v, sum(CASE WHEN k < 2 THEN k WHEN k > 28 THEN v END) s
