@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -88,6 +89,30 @@ public class TestHashedPriorityQueue {
     }
     assertTrue(q.isEmpty());
     return objs;
+  }
+
+  @Test
+  public void testPriorityIteratorSnapshot() {
+    Random random = new Random(42);
+    for (int size = 0; size <= 128; size++) {
+      HashedPriorityQueue<Integer> queue =
+          new HashedPriorityQueue<>(Comparator.comparingInt(i -> i % 7));
+      List<Integer> values = new ArrayList<>();
+      for (int i = 0; i < size; i++) {
+        values.add(i);
+      }
+      Collections.shuffle(values, random);
+      queue.addAll(values);
+      Iterator<Integer> snapshot = queue.priorityIterator();
+      assertEquals(size, queue.size());
+      // Polling mutates the original heap. The snapshot must retain even its tie order.
+      while (!queue.isEmpty()) {
+        assertTrue(snapshot.hasNext());
+        assertEquals(queue.poll(), snapshot.next());
+      }
+      assertFalse(snapshot.hasNext());
+      assertThrows(NoSuchElementException.class, snapshot::next);
+    }
   }
 
   @Test
