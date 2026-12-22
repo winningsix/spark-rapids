@@ -38,7 +38,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
  * Direct GPU streaming exchange packet (`cudf::packed_columns` / `TableMeta` +
- * `DeviceMemoryBuffer`, with automatic startup overflow spill to pageable `HostMemoryBuffer`
+ * `DeviceMemoryBuffer`, with automatic startup overflow spill to `HostMemoryBuffer`
  * before all consumer partitions have launched).
  */
 final class RapidsUcxPacket(
@@ -78,7 +78,7 @@ final class RapidsUcxPacket(
   }
 
   /**
-   * Spill a newly created packet from GPU RMM memory to pageable off-heap host memory before
+   * Spill a newly created packet from GPU RMM memory to off-heap host memory before
    * inserting into `RapidsUcxOutputQueue`. Called only while thread-local to the writer thread.
    */
   def attachSpilledHostSlice(hb: HostMemoryBuffer): Unit = {
@@ -241,11 +241,12 @@ object RapidsUcxPacket {
   }
 
   /**
-   * Spill a batch of newly created packets into a single contiguous pageable `HostMemoryBuffer`
+   * Spill a batch of newly created packets into a single contiguous `HostMemoryBuffer`
    * using asynchronous D2H copies and a single stream sync (avoiding per-partition `malloc` and
    * `cudaStreamSynchronize` overhead when downstream consumer stages are still launching).
    */
-  def spillBatchToHost(packets: ArrayBuffer[RapidsUcxPacket]): Unit = {
+  def spillBatchToHost(
+      packets: ArrayBuffer[RapidsUcxPacket], preferPinned: Boolean = false): Unit = {
     var totalBytes = 0L
     var i = 0
     while (i < packets.length) {
@@ -253,23 +254,27 @@ object RapidsUcxPacket {
       i += 1
     }
     if (totalBytes > 0L) {
-      withResource(HostMemoryBuffer.allocate(totalBytes, false)) { superHost =>
+      withResource(HostMemoryBuffer.allocate(totalBytes, preferPinned)) { superHost =>
         val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
         closeOnExcept(slices) { _ =>
           var off = 0L
           var k = 0
-          while (k < packets.length) {
-            val p = packets(k)
-            val db = p.currentDevBuf
-            if (db != null && p.dataSize > 0L) {
-              val hs = superHost.slice(off, p.dataSize)
-              slices += hs
-              hs.copyFromDeviceBufferAsync(db, Cuda.DEFAULT_STREAM)
-              off += p.dataSize
+          try {
+            while (k < packets.length) {
+              val p = packets(k)
+              val db = p.currentDevBuf
+              if (db != null && p.dataSize > 0L) {
+                val hs = superHost.slice(off, p.dataSize)
+                slices += hs
+                hs.copyFromDeviceBufferAsync(db, Cuda.DEFAULT_STREAM)
+                off += p.dataSize
+              }
+              k += 1
             }
-            k += 1
+          } finally {
+            // Fence earlier copies before returning slices to the pool on failure.
+            Cuda.DEFAULT_STREAM.sync()
           }
-          Cuda.DEFAULT_STREAM.sync()
         }
         var sIdx = 0
         var m = 0
@@ -492,7 +497,7 @@ object RapidsUcxDestinationQueue {
 
 /**
  * Bounded per-shuffle GPU output queue on an executor, mirroring Rapids `UcxOutputQueue`, with
- * automatic overflow spill to pageable `HostMemoryBuffer` so GPU VRAM per shuffle never exceeds
+ * automatic overflow spill to `HostMemoryBuffer` so GPU VRAM per shuffle never exceeds
  * `maxOutputBufferBytes` even while downstream consumer stages are still acquiring slots.
  */
 final class RapidsUcxOutputQueue(
@@ -693,7 +698,9 @@ final class RapidsUcxOutputQueue(
         RapidsUcxPacket.spillBatchToHost(history)
       }
       if (toSpill.nonEmpty) {
-        RapidsUcxPacket.spillBatchToHost(toSpill)
+        // Pageable D2H can block a producer on every partition. Prefer the bounded
+        // pinned pool for transient overflow, not for long-lived replay history.
+        RapidsUcxPacket.spillBatchToHost(toSpill, preferPinned = isSingleUse)
       }
     } catch {
       case t: Throwable =>

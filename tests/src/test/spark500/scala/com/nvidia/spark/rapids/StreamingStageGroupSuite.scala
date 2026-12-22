@@ -34,6 +34,43 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 
 class StreamingStageGroupSuite extends SpillUnitTestBase {
+  test("single-use UCX overflow keeps distinct host slices after the writer releases its input") {
+    val output = new RapidsUcxOutputQueue(18, 2, 1L)
+    try {
+      val (first, types) = buildTableOfLongs(100)
+      withResource(first) { a =>
+        withResource(buildTableOfLongs(257)._1) { b =>
+          Arm.closeOnExcept(RapidsUcxPacket.fromContiguousTable(a)) { left =>
+            Arm.closeOnExcept(RapidsUcxPacket.fromContiguousTable(b)) { right =>
+              val budget = left.dataSize + right.dataSize
+              output.enqueueBatch(Array(0, 1), Array(left, right), true, budget)
+            }
+          }
+        }
+      }
+      output.markGlobalAllMappersDone(2)
+      val rows = ArrayBuffer.empty[Int]
+      val reader = new RapidsBatchCallback {
+        override def onBatch(batch: RapidsPacketBatch): Unit = {
+          withResource(batch.packets) { packets =>
+            assert(packets.length == 1 && packets.head.currentHostBuf != null)
+            withResource(packets.head.toColumnarBatch(types)) { cb =>
+              rows += cb.numRows()
+              withResource(cb.column(0).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+                host => assert(host.getLong(cb.numRows() - 1) == cb.numRows() - 1L)
+              }
+            }
+          }
+        }
+      }
+      output.requestBatch(1, true, 0, reader)
+      output.requestBatch(0, true, 0, reader)
+      assert(rows.toList == List(257, 100))
+    } finally {
+      output.closeAndRelease()
+    }
+  }
+
   test("local shuffle holds the same GPU buffer and restores a spilled replay") {
     val (ct, types) = buildTableOfLongs(4096)
     val address = ct.getBuffer.getAddress
