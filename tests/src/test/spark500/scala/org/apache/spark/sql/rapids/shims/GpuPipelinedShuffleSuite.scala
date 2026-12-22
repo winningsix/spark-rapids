@@ -3077,6 +3077,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
+    import org.apache.spark.sql.catalyst.expressions.Expression
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Union}
@@ -3480,6 +3481,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         SQLConf.withExistingConf(noReuse) {
           assert(prune(layered) == layered)
         }
+        // Keep groups with no contributing rows. A WHERE on l instead of
+        // the measure's FILTER would remove the group with a null detail.
+        def filteredDetail(predicate: Expression) = {
+          val hits = Alias(Count(Seq(Literal(1))).toAggregateExpression()
+            .copy(filter = Some(predicate)), "hits")()
+          summary.copy(aggregateExpressions = Seq(k, l, hits))
+        }
+        val detailCounts = filteredDetail(GreaterThan(l, Literal(1)))
+        val measured = leftSummary.copy(right = detailCounts)
+        val prunedCounts = measured.copy(right = detailCounts.copy(child = semi))
+        assert(prune(measured) == prunedCounts)
+        assert(prune(prunedCounts) == prunedCounts)
+        val unstable = leftSummary.copy(right = filteredDetail(
+          EqualTo(SparkPartitionID(), Literal(0))))
+        assert(prune(unstable) == unstable)
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
         val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
           condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
@@ -3665,6 +3681,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(prunedLayers) == expectedLayers)
+        val expectedCounts = Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1)
+        assert(counts(measured) == expectedCounts)
+        assert(counts(prunedCounts) == expectedCounts)
         expectedPeers.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
         assert(counts(reducedMember) == expectedMember)
         boundedFacts.foreach(plan => assert(counts(prune(plan)) == expectedInner))

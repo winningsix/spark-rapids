@@ -2341,7 +2341,10 @@ object RapidsPipelinedExchangeUtils {
           p: LogicalPlan,
           layers: List[(LogicalPlan, Aggregate)]): (LogicalPlan, List[(LogicalPlan, Aggregate)]) =
         p match {
-          case Grouped(a) if canPruneGroups(a) => descend(a.child, (p, a) :: layers)
+          // A measure's FILTER controls its contribution, not group existence.
+          // Keep it on the reduction so a retained group can still count zero.
+          case Grouped(a) if canPruneGroups(a, allowFilters = true) =>
+            descend(a.child, (p, a) :: layers)
           case _ => (p, layers)
         }
 
