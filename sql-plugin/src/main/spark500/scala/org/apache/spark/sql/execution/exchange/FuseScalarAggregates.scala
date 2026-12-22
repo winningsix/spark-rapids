@@ -772,7 +772,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  private case class DistinctCount(inputOrdinal: Int, measureIndex: Int)
+  private case class DistinctCount(inputOrdinals: Seq[Int], measureIndex: Int)
 
   // For grouped summaries, a branch contributes a row only if its WHERE
   // predicate matched some input in that group. A null measure (or even a zero
@@ -869,26 +869,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Some(f) => throw new IllegalStateException(s"Unexpected partial aggregate $f")
     }
 
-  // For joined counts, group once by the shared value as well as the join
-  // keys. Keep conditional arguments intact so a null or rejected value
-  // contributes to ordinary counts but not to the distinct count.
+  // A complete tuple contributes once if any row passes all its conditions.
+  // Test nulls on the measure, including for fields fixed by GROUP BY. Incomplete
+  // tuples still contribute to ordinary measures and group presence.
+  private def partialCount(
+      args: Seq[Expression],
+      filter: Option[Expression],
+      keys: Seq[Expression]): Option[(Seq[Attribute], AggregateExpression)] = {
+    val inputs = args.flatMap(distinctField)
+    val fields = inputs.map(_._1).distinct
+    val extraKeys = fields.filterNot(keys.contains)
+    // Bound the extra shuffle width and require every field to be safe.
+    Option.when(fields.nonEmpty && inputs.size == args.size && args.forall(compactNumericKey) &&
+        extraKeys.size <= 3) {
+      val conditions = filter.toSeq ++ inputs.flatMap(_._2) ++ fields.tail.map(IsNotNull(_))
+      val count = Count(Seq(fields.head)).toAggregateExpression(
+        isDistinct = false, filter = conditions.reduceLeftOption(And))
+      extraKeys -> count
+    }
+  }
+
   private def countBranch(a: Aggregate): Option[Branch] = {
     val distinct = a.aggregateExpressions.collect {
-      case col @ Alias(ae @ AggregateExpression(Count(Seq(arg)), Complete, true, _, _), _)
-          if compactNumericKey(arg) => (col, ae, arg)
+      case col @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _) =>
+        (col, ae, args)
     }
     distinct match {
-      case Seq((col, target, arg)) =>
-        val counts = a.transformExpressionsDown {
-          case ae: AggregateExpression if ae.eq(target) => ae.copy(isDistinct = false)
-        }
+      case Seq((col, target, args)) =>
         for {
-          (field, _) <- distinctField(arg)
-          b <- branch(counts)
-          ordinal = b.base.output.indexWhere(_.semanticEquals(field))
+          (fields, count) <- partialCount(args, target.filter, a.groupingExpressions)
+          if fields.nonEmpty
+          b <- branch(a.transformExpressionsDown {
+            case ae: AggregateExpression if ae.eq(target) => count
+          })
+          // Permuting the tuple fields preserves the distinct groups. A subset
+          // would overcount, so every branch must agree on the entire set.
+          ordinals = fields.map(f => b.base.output.indexWhere(_.semanticEquals(f))).sorted
           index = b.measures.output.indexWhere(_.exprId == col.exprId)
-          if ordinal >= 0 && index >= 0 && !b.ordinals.contains(ordinal)
-        } yield b.copy(distinctCount = Some(DistinctCount(ordinal, index)))
+          if ordinals.head >= 0 && index >= 0 && !ordinals.exists(b.ordinals.contains)
+        } yield b.copy(distinctCount = Some(DistinctCount(ordinals, index)))
       case _ => None
     }
   }
@@ -897,18 +916,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       branches: Seq[Branch],
       inputs: Seq[Aggregate],
       keys: Seq[Attribute]): Option[Aggregate] = {
-    branches.flatMap(_.distinctCount.map(_.inputOrdinal)).distinct match {
+    branches.flatMap(_.distinctCount.map(_.inputOrdinals)).distinct match {
       case Seq() => merge(inputs, Some(keys))
       // An ordinary branch can share the extra grouping key only if all its
       // measures can be reduced again, including the group-presence count.
-      case Seq(ordinal) if ordinal < branches.head.base.output.size &&
+      case Seq(ordinals) if ordinals.last < branches.head.base.output.size &&
           inputs.forall(_.aggregateExpressions.forall(c => ordinaryMeasure(c).isDefined)) =>
-        val value = branches.head.base.output(ordinal)
+        val partialKeys = keys ++ ordinals.map(branches.head.base.output)
         // Use fresh partial IDs. HAVING and outer join predicates refer to
         // the final measures, including the separate group-presence count.
         val partials = inputs.map(a => a.copy(
           aggregateExpressions = a.aggregateExpressions.map(_.newInstance())))
-        merge(partials, Some(keys :+ value)).map { partial =>
+        merge(partials, Some(partialKeys)).map { partial =>
           val results = inputs.zip(branches).flatMap { case (a, b) =>
             a.aggregateExpressions.zipWithIndex.map { case (col, i) =>
               val ordinary = ordinaryMeasure(col).filterNot(_ =>
@@ -916,7 +935,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               col -> ordinary
             }
           }
-          val measures = results.zip(partial.output.drop(keys.size + 1)).map {
+          val measures = results.zip(partial.output.drop(partialKeys.size)).map {
             case ((col, ordinary), n) =>
               Alias(reducePartial(n, ordinary), col.name)(
                 col.exprId, col.qualifier, Some(col.metadata))
@@ -1321,19 +1340,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         ordinaryMeasure(col).map(i -> _)
       }.toMap
       val distinct = cols.zipWithIndex.filterNot(x => ordinary.contains(x._2)) match {
-        case Seq((alias @ Alias(ae @ AggregateExpression(Count(args), Complete, true, _, _), _), i))
-            if args.forall(compactNumericKey) =>
-          val inputs = args.flatMap(distinctField)
-          // Grouping keys are constant within a group, but a null in any field
-          // still excludes the tuple from COUNT. Keep that check on the measure
-          // so incomplete tuples contribute to other aggregates and group presence.
-          val fields = inputs.map(_._1).distinct
-          val extraKeys = fields.filterNot(keys.contains)
-          // Bound the extra shuffle width and require every field to be safe.
-          Option.when(fields.nonEmpty && inputs.size == args.size && extraKeys.size <= 3) {
-            val conditions = ae.filter.toSeq ++ inputs.flatMap(_._2)
-            val filter = (conditions ++ fields.tail.map(IsNotNull(_))).reduceLeftOption(And)
-            val count = Count(Seq(fields.head)).toAggregateExpression(isDistinct = false, filter)
+        case Seq((alias @ Alias(AggregateExpression(Count(args), Complete, true, f, _), _), i)) =>
+          partialCount(args, f, keys).map { case (extraKeys, count) =>
             // If every field is a grouping key, the only possible complete tuple
             // is the group itself. Test for a qualifying row in this aggregation
             // instead of shuffling and counting the same tuple a second time.

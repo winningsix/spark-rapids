@@ -469,6 +469,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ON l.g = r.g ORDER BY l.g""".stripMargin, scans = 2)
       val buyers = """SELECT g, count(DISTINCT x) n, count(*) rows_seen,
         |count(y) valid FROM tuples GROUP BY g""".stripMargin
+      val distinctPairs = """SELECT g, count(DISTINCT x, y) n, count(*) rows_seen, max(y) hi
+        |FROM tuples GROUP BY g""".stripMargin
+      val reversedPairs = """SELECT g, count(DISTINCT IF(x = 2, y, NULL), x) n, count(y) valid
+        |FROM tuples WHERE x IS NOT NULL GROUP BY g HAVING n = 0""".stripMargin
+      check(s"""SELECT * FROM ($distinctPairs) l LEFT JOIN ($reversedPairs) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      val withGroup = distinctPairs.replace("DISTINCT x, y", "DISTINCT y, g, x")
+      check(s"""SELECT * FROM ($distinctPairs) l FULL JOIN ($withGroup) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin)
+      check(s"""SELECT * FROM ($distinctPairs) l JOIN ($buyers) r ON l.g <=> r.g
+        |ORDER BY l.g""".stripMargin, scans = 2)
       val buyerSubset = """SELECT g, count(DISTINCT IF(y = 3, x, NULL)) n, count(*) rows_seen
         |FROM tuples WHERE x IS NOT NULL GROUP BY g HAVING n = 0""".stripMargin
       check(s"""SELECT * FROM ($buyers) l LEFT JOIN ($buyerSubset) r ON l.g <=> r.g
