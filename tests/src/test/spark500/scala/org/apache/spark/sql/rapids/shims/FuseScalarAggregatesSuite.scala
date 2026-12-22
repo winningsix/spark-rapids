@@ -218,7 +218,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT sum(v) s FROM fact WHERE k > 100 HAVING count(*) = 0
         |UNION ALL SELECT max(v) FROM fact HAVING min(k) > 0""".stripMargin)
       check("""SELECT v FROM fact GROUP BY v HAVING count(DISTINCT k) > 1
-        |UNION ALL SELECT v FROM fact GROUP BY v ORDER BY v""".stripMargin, scans = 2)
+        |UNION ALL SELECT v FROM fact GROUP BY v ORDER BY v""".stripMargin)
       val productBounds = "SELECT v, max(price) * min(price) s FROM fact GROUP BY v"
       check(s"$productBounds UNION ALL $productBounds ORDER BY v, s")
       val tooWide = productBounds.replace("price", "cast(price AS DECIMAL(19,2))")
@@ -375,7 +375,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(Seq.fill(17)(Seq(byValue, byKey)).flatten.mkString(" UNION ALL ") +
         " ORDER BY 1, 2", scans = 4)
       check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
-        |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+        |SELECT v, count(*) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin)
       // Distinct counts share the (key, value) groups across overlapping
       // filters. Null-only groups produce zero and absent groups produce no row.
       val cardinality = "SELECT k, count(DISTINCT v) n FROM fact"
@@ -522,6 +522,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |UNION ALL SELECT g, count(DISTINCT y, x), max(x) FILTER (WHERE y > 3), min(y),
         |count(y) FROM tuples WHERE x = 2 GROUP BY g HAVING min(x) IS NOT NULL
         |ORDER BY 1, 2, 3, 4, 5""".stripMargin)
+      // Ordinary branches may precede or follow the distinct branch. Count
+      // every matching row, including duplicates and incomplete tuples.
+      val ordinaryTotals = "SELECT count(*) n, min(x), max(y) FROM tuples"
+      val pairTotals = "SELECT count(DISTINCT x, y) n, min(y), max(x) FROM tuples"
+      check(s"""$ordinaryTotals WHERE y IS NULL UNION ALL $pairTotals UNION ALL
+        |$ordinaryTotals WHERE x > 9
+        |ORDER BY 1, 2, 3""".stripMargin)
+      check(s"$pairTotals WHERE x > 9 UNION ALL $ordinaryTotals WHERE x < 0")
+      check("""SELECT g, count(y) n, min(x), max(y) FROM tuples GROUP BY g HAVING n > 0
+        |UNION ALL SELECT g, count(DISTINCT x, y), min(y), max(x) FROM tuples GROUP BY g
+        |UNION ALL SELECT g, count(*), min(x), max(y) FROM tuples WHERE y IS NULL GROUP BY g
+        |ORDER BY 1, 2, 3, 4""".stripMargin)
+      check("""SELECT v, count(DISTINCT k) FROM fact GROUP BY v UNION ALL
+        |SELECT v, sum(k) FROM fact GROUP BY v ORDER BY 1, 2""".stripMargin, scans = 2)
+      // An unrelated distinct count must not separate compatible ordinary branches.
+      check("""SELECT v, count(*) FROM fact GROUP BY v UNION ALL
+        |SELECT v, sum(k) FROM fact GROUP BY v UNION ALL
+        |SELECT k, count(DISTINCT v) FROM fact GROUP BY k
+        |ORDER BY 1, 2""".stripMargin, scans = 2)
       // Compact decimal keys retain their scale, including values that would
       // round together as doubles. Decimal128 keys keep separate scans.
       val amountPath = dir.resolve("amounts").toString
@@ -563,7 +582,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |$unsupportedSum WHERE x = 2 GROUP BY g ORDER BY 1, 2, 3""".stripMargin, scans = 2)
       val unique = "SELECT v, count(DISTINCT k) n FROM fact GROUP BY v"
       check(s"""$byValue UNION ALL $byValue UNION ALL $unique UNION ALL
-        |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin, scans = 2)
+        |$byValue UNION ALL $byValue ORDER BY v, n""".stripMargin)
       // Totals survive empty input. An unsupported branch between runs
       // must retain its own scan and must not prevent either run from sharing.
       val total = "SELECT cast(null AS BIGINT) v, count(*) n FROM fact WHERE k > 100"
@@ -762,7 +781,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // A post-aggregate filter can remove the single row of a branch.
       check(s"SELECT n, s FROM ($empty) t WHERE n = 0")
       check("""SELECT count(DISTINCT v) FROM fact WHERE k < 5 UNION ALL
-        |SELECT count(*) FROM fact WHERE k > 10""".stripMargin, scans = 2)
+        |SELECT count(*) FROM fact WHERE k > 10""".stripMargin)
       check("""SELECT count(*) FROM fact WHERE k < 5 GROUP BY v UNION ALL
         |SELECT count(*) FROM fact WHERE k > 10""".stripMargin, scans = 2)
       check("""SELECT count(*) FROM fact WHERE k > 0 AND 10 DIV k > 1 UNION ALL

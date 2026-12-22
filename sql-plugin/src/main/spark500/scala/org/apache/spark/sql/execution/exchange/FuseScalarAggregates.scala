@@ -1385,15 +1385,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // A grand total emits one row even on empty input. Never batch it with
     // grouped summaries, or let an unrelated child prevent sharing on either side.
     val original = union.children.map(summary)
+    // Ordinary counts and exact extrema can use a sibling's distinct tuple
+    // as an intermediate grouping key. Never split a sum or an average over
+    // those groups. The last measure of a grouped branch tracks presence.
+    val candidates = original.flatten
+    val tuples = candidates.map(_.distinctOrdinals).filter(_.nonEmpty).distinct
+    // Keep the existing buckets intact if a measure needs the original
+    // grouping or the union contains incompatible distinct tuples.
+    val shareTuple = tuples.size == 1 && candidates.forall { s =>
+      val presence = if (s.branch.keys.isEmpty) 0 else 1
+      s.distinctOrdinals.nonEmpty || s.ordinary.size + presence == s.branch.measures.output.size
+    }
+    def grouping(s: Summary): Seq[Int] = if (shareTuple) tuples.head else s.distinctOrdinals
+
     // UNION ALL has no ordering guarantee. When every child is a grouped
     // summary, bring matching inputs together before applying the buffer cap.
     // Keep buckets in first-seen order so the first child still supplies the
     // union output IDs. Leave mixed and global runs in their original order.
     val order = if (original.size > 2 && original.forall(_.exists(_.branch.keys.nonEmpty))) {
-      val grouped = original.flatten
-      grouped.indices.groupBy { i =>
-        val s = grouped(i)
-        (s.source.canonicalized, s.branch.ordinals, s.labels.keySet, s.distinctOrdinals)
+      candidates.indices.groupBy { i =>
+        val s = candidates(i)
+        (s.source.canonicalized, s.branch.ordinals, s.labels.keySet, grouping(s))
       }.values.toSeq.sortBy(_.head).flatten
     } else original.indices
     val summaries = order.map(original)
@@ -1406,7 +1418,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val limit = if (first.branch.keys.isEmpty) maxMeasures else maxMeasures / 2
           i - start < limit && measures + width <= maxMeasures &&
             first.branch.ordinals == next.branch.ordinals &&
-            first.distinctOrdinals == next.distinctOrdinals &&
+            grouping(first) == grouping(next) &&
             first.labelPositions == next.labelPositions && first.source.sameResult(next.source)
         case _ => false
       }
@@ -1435,7 +1447,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val groups = summaries.map(_.group)
     val labels = summaries.map(_.labels)
     val conditions = summaries.map(_.condition)
-    val values = summaries.head.distinctOrdinals.map(first.base.output)
+    // The first branch may be ordinary. A run split by the buffer cap
+    // may contain no distinct count at all and needs no second reduction.
+    val values = summaries.find(_.distinctOrdinals.nonEmpty).toSeq.flatMap { s =>
+      s.distinctOrdinals.map(first.base.output)
+    }
     merge(branches.map(_.measures), Some(first.keys ++ values)).map { partial =>
       // Each positive count now contributes once per distinct value. Apply
       // the same reduction to presence so an all-null group survives with
