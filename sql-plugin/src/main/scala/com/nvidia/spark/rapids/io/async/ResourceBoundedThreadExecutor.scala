@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -76,6 +76,12 @@ class RapidsFutureTask[T](val runner: AsyncRunner[T])
         logWarning(s"Runner being cancelled ahead of execution: $rr")
         rr.addPreHook(() => throw new IllegalStateException("cancelled"))
         super.run()
+
+      // Task completion can release a cancelled runner between beforeExecute and run.
+      // Complete the future without invoking the reader or releasing its resources again.
+      case Closed(_) =>
+        super.cancel(false)
+        ()
 
       // Expected states to bypass the execution
       case Pending =>

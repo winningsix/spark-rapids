@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{CountDownLatch, Future => JFuture, TimeUnit}
+import java.util.concurrent.{CancellationException, CountDownLatch, Future => JFuture, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.{Lock, ReentrantLock}
 
@@ -29,7 +29,39 @@ import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
+
 class ResourceBoundedExecutorSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
+
+  test("task completion between beforeExecute and run retires the reservation once") {
+    val pool = new HostMemoryPool(1L)
+    val executor = ResourceBoundedThreadExecutor[Long]("cancel-reader", pool, 1, 0L)
+    val context = new MockTaskContext(1L, 0)
+    var calls = 0
+    val runner = new AsyncFunctorForTest[Long](AsyncRunResource.newCpuResource(1L), 0L,
+        () => { calls += 1; 1L }) {
+      override def sparkTaskContext = Some(context)
+    }
+    val future = new RapidsFutureTask(runner)
+    val oversized = AsyncRunner.newCpuTask(() => 2L, memoryBytes = 2L)
+    try {
+      executor.beforeExecute(Thread.currentThread(), future)
+      assert(runner.isHoldingResource)
+      context.markTaskComplete()
+      assert(runner.getState.isInstanceOf[Closed])
+      future.run()
+      executor.afterExecute(future, null)
+      assert(future.isCancelled)
+      intercept[CancellationException](future.get())
+      assert(calls == 0 && !runner.isHoldingResource)
+      assert(runner.getState.isInstanceOf[Closed])
+      // Overcommit is only possible when no runner is left in flight.
+      assert(pool.acquireResource(oversized, timeoutMs = 0L) == AcquireSuccessful(0L))
+    } finally {
+      releaseHeld(pool, Seq(runner, oversized))
+      executor.shutdownNow()
+    }
+  }
 
   test("HostMemoryPool wakes waiting runners when completed results retain the budget") {
     val pool = new HostMemoryPool(1L)
