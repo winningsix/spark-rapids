@@ -777,12 +777,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             args.forall(e => e.isInstanceOf[Attribute] && compactNumericKey(e)) =>
         args.map(_.asInstanceOf[Attribute]) -> filter
     }
-    // One row per value also suffices for SUM(DISTINCT). Restrict sums to
-    // wrapping integer addition, since regrouping can change overflow order.
+    // Each distinct decimal contributes at most once. For precision p, even
+    // all positive unscaled values sum to less than 10^(2p), and the same
+    // bound holds for negative values. Spark gives SUM p + 10 digits, so
+    // regrouping cannot overflow any partial sum when p <= 10.
+    def canRegroup(s: Sum): Boolean = s.child.dataType match {
+      case d: DecimalType => d.precision <= 10
+      case _: IntegralType => s.evalContext.evalMode == EvalMode.LEGACY
+      case _ => false
+    }
     val sums = columns.collect {
       case Alias(AggregateExpression(s: Sum, Complete, true, filter, _), _)
-          if s.child.isInstanceOf[Attribute] && s.child.dataType.isInstanceOf[IntegralType] &&
-            s.evalContext.evalMode == EvalMode.LEGACY =>
+          if s.child.isInstanceOf[Attribute] && canRegroup(s) =>
         Seq(s.child.asInstanceOf[Attribute]) -> filter
     }
     val measuresByKey = distinct ++ sums

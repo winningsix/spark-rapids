@@ -899,9 +899,32 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |sum(DISTINCT if(k BETWEEN 3 AND 11, v, null)) early,
         |sum(DISTINCT v) FILTER (WHERE k BETWEEN 8 AND 15) later,
         |count(DISTINCT v) FILTER (WHERE k BETWEEN 8 AND 15) matched FROM fact""".stripMargin
+      val pricePath = dir.resolve("bands").toString
+      spark.sql("""SELECT g, x, cast(v AS decimal(10,2)) price, cast(v AS decimal(11,2)) wide
+        |FROM VALUES (1, 2, 99999999.99), (1, 4, 99999999.99), (1, 3, 99999999.98),
+        |(2, 3, NULL), (NULL, 5, -99999999.99), (NULL, 4, -0.01) AS t(g, x, v)""".stripMargin)
+        .write.parquet(pricePath)
+      spark.read.parquet(pricePath).createOrReplaceTempView("bands")
+      val priceSums = """SELECT count(*), sum(DISTINCT price),
+        |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
+        |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
+        |count(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4) FROM bands""".stripMargin
+      def checkPrices(): Unit = {
+        Seq(priceSums, priceSums + " WHERE x < 0", priceSums + " WHERE price IS NULL",
+          priceSums.replace("SELECT ", "SELECT g, ") + " GROUP BY g ORDER BY g").foreach { sql =>
+          check(sql)
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assert(!plan.exists(_.isInstanceOf[Expand]) &&
+            plan.toString.contains("_tuple_mask"), plan)
+        }
+        val wideSums = priceSums.replace("price", "wide")
+        check(wideSums)
+        assert(!spark.sql(wideSums).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
+      }
       val ansi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        checkPrices()
         check(distinctSums)
         assert(!spark.sql(distinctSums).queryExecution.optimizedPlan.toString
           .contains("_tuple_mask"))
@@ -911,6 +934,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(longUnion, scans = 2)
         check(sumUnion, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        checkPrices()
         Seq(distinctSums, distinctSums + " WHERE v IS NULL", distinctSums + " WHERE k < 0",
           groupedBands(distinctSums, "v"), groupedBands(distinctSums, "price"),
           distinctSums.replace("count(DISTINCT v)", "sum(DISTINCT v)")).foreach { sql =>
