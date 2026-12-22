@@ -450,8 +450,7 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     val localGpuBatchSizeBytes = gpuBatchSizeBytes
     val localJoinOptions = RapidsConf.getJoinOptions(conf, localGpuBatchSizeBytes)
     val localMetrics = allMetrics.withDefaultValue(NoopMetric)
-    val anyPipelinedInput = stageReadsPipelinedShuffle(left) || stageReadsPipelinedShuffle(right)
-    val localReadOption = readOption.withReleaseSemaphoreOnInputWait(anyPipelinedInput)
+    val localReadOption = readOption
     val leftStagePipe = stageReadsPipelinedShuffle(left)
     val rightStagePipe = stageReadsPipelinedShuffle(right)
     val eagerMatSide: Option[GpuBuildSide] = (leftStagePipe, rightStagePipe) match {

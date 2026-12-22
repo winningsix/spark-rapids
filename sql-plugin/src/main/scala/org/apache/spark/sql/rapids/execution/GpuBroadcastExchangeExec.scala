@@ -669,13 +669,12 @@ abstract class GpuBroadcastExchangeExecBase(
       val broadcastResult = {
         val collected =
           NvtxIdWithMetrics(NvtxRegistry.BROADCAST_COLLECT, collectTime) {
-            val childRdd = child.executeColumnar()
-
-            // collect batches from the executors
-            val data = childRdd.map(withResource(_) { cb =>
-              new SerializeBatchDeserializeHostBuffer(cb)
-            })
-            data.collect()
+            // A lost streaming input can only be retried before publishing the broadcast.
+            SparkShimImpl.collectBroadcastInput(child) { input =>
+              input.executeColumnar().map(withResource(_) { cb =>
+                new SerializeBatchDeserializeHostBuffer(cb)
+              }).collect()
+            }
           }
         NvtxIdWithMetrics(NvtxRegistry.BROADCAST_BUILD, buildTime) {
           val emptyRelation = if (collected.isEmpty) {

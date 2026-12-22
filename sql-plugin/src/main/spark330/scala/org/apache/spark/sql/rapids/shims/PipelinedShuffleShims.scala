@@ -27,13 +27,22 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
 import org.apache.spark.shuffle.{ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{CoalescedPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.ShuffleManagerShims
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object PipelinedShuffleShims {
+  def reducer(spec: ShufflePartitionSpec): Option[Int] = spec match {
+    case CoalescedPartitionSpec(start, end, _) if end - start == 1 => Some(start)
+    case PartialReducerPartitionSpec(index, _, _, _) => Some(index)
+    case _ => None
+  }
+
+  def wrapReaderBatchIterator(dependency: ShuffleDependency[_, _, _], context: TaskContext,
+      iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = iter
+
   def supportsUcxPipelinedAutoConfig: Boolean = false
 
   def initPipelinedShuffleManagerIfNeeded(): Unit = {}

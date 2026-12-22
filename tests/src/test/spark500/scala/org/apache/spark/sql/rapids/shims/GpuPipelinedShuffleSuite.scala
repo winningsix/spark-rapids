@@ -20,17 +20,19 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicLong
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuSemaphore, GpuShuffleCoalesceExec, GpuStageMemoryEstimator, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, RowBasedShuffleChecksumConf, StrategyRules}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, RowBasedShuffleChecksumConf, StrategyRules, StreamingStageGroupAdmission}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.jni.TaskPriority
-import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxPacket}
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxPacket}
+import com.nvidia.spark.rapids.spill.SpillFramework
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -38,39 +40,249 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualNu
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, NO_BROADCAST_HASH, Project, SHUFFLE_HASH}
-import org.apache.spark.sql.execution.{PlanLater, ReusedSubqueryExec, SparkPlan}
+import org.apache.spark.sql.execution.{PlanLater, ReusedSubqueryExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, BroadcastQueryStageExec, LogicalQueryStage, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.datasources.{FilePartition, HadoopFsRelation, InMemoryFileIndex, LogicalRelation, PartitionedFile}
-import org.apache.spark.sql.execution.exchange.{RapidsPipelinedExchangeUtils, ReusedExchangeExec, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
+import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, RapidsPipelinedExchangeUtils, ReusedExchangeExec, ShuffleExchangeExec, StreamingExchangeReuse, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
+import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuDriverlessBroadcastHashJoinExec}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{ByteType, DataType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.Utils
 
-object GpuPipelinedShuffleSuite {
-  // Inspect the cold estimate without adding test-only accessors to the shared semaphore.
-  def stageDefault(streaming: Boolean): Long = {
-    def field(obj: AnyRef, suffix: String): AnyRef = {
-      val f = obj.getClass.getDeclaredFields.find(_.getName.endsWith(suffix)).get
-      f.setAccessible(true)
-      f.get(obj)
-    }
-    def estimates(grouped: Boolean) = {
-      val name = if (grouped) "streamingStageEstimators" else "stageEstimators"
-      field(field(GpuSemaphore, "instance"), name)
-        .asInstanceOf[java.util.Map[Int, GpuStageMemoryEstimator]]
-    }
-    val stage = TaskContext.get().stageId()
-    assert(!estimates(!streaming).containsKey(stage))
-    field(estimates(streaming).get(stage), "defaultEstimate").asInstanceOf[Long]
-  }
-}
-
 class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper {
 
   private val tmpRoot = Files.createTempDirectory("gpu-pipelined-shuffle-suite")
+
+  test("native reader starts on demand and never prefetches a second host batch") {
+    val reads = new AtomicLong()
+    def input = Iterator.tabulate(2) { i =>
+      reads.incrementAndGet()
+      new ColumnarBatch(Array.empty, i + 1)
+    }
+    val unused = new MockTaskContext(1L, 0)
+    val unopened = new PipelinedShuffleShims.PipelinedBatches(unused, input)
+    unused.markTaskComplete()
+    assert(!unopened.hasNext && reads.get() == 0)
+    val task = new MockTaskContext(2L, 0)
+    val reader = new PipelinedShuffleShims.PipelinedBatches(task, input)
+    try {
+      assert(reader.hasNext && reader.hasNext && reads.get() == 1)
+      withResource(reader.next())(b => assert(b.numRows() == 1))
+      withResource(reader.next())(b => assert(b.numRows() == 2))
+      assert(!reader.hasNext && reads.get() == 2)
+    } finally {
+      task.markTaskComplete()
+    }
+  }
+
+  test("local multicast shares one device allocation until pressure forces a spill") {
+    SpillFramework.initialize(new RapidsConf(new SparkConf))
+    try {
+      val source = new RapidsUcxExchangeQueue(40)
+      val budget = new AtomicLong(32 + java.lang.Long.BYTES)
+      withResource(new UcxPartitionFanout(40, 3, budget, source, localFanout = true)) { stream =>
+        val packet = new RapidsUcxPacket(null, Array.empty,
+          ai.rapids.cudf.DeviceMemoryBuffer.allocate(32), null, 32, false)
+        source.enqueueBatch(Array(packet), atEnd = false, reservedBytes = 0)
+        source.markNoMoreSources()
+        def next() = stream.poll(stream.attach(), null, 1000L, () => ())._1.get
+        val device = withResource(next())(_.currentDevBuf)
+        withResource(next()) { copy =>
+          assert(copy.currentDevBuf eq device)
+          assert(copy.currentHostBuf == null)
+        }
+        assert(budget.get() == 0)
+        assert(SpillFramework.stores.deviceStore.spill(1) == 32)
+        withResource(next()) { last =>
+          assert(last.currentDevBuf.getLength == 32)
+        }
+        assert(budget.get() == 32 + java.lang.Long.BYTES)
+      }
+    } finally {
+      SpillFramework.shutdown()
+    }
+  }
+
+  test("multicast drains the build before probe attachment and releases each last host ref") {
+    val source = new RapidsUcxExchangeQueue(41, highWaterMark = 1)
+    val packetBytes = 32 + java.lang.Long.BYTES
+    val budget = new AtomicLong(3 * packetBytes)
+    withResource(new UcxPartitionFanout(41, 3, budget, source)) { stream =>
+      val build = stream.attach()
+      val probe = stream.attach()
+      def read(index: Int): Option[RapidsUcxPacket] =
+        stream.poll(index, null, 1000L, () => ())._1
+      for (i <- 0 until 3) {
+        val packet = new RapidsUcxPacket(null, Array.empty,
+          ai.rapids.cudf.DeviceMemoryBuffer.allocate(32), null, 32, false)
+        source.enqueueBatch(Array(packet), atEnd = false, reservedBytes = 0)
+        withResource(read(build).get) { p => assert(p.currentDevBuf != null) }
+        assert(budget.get() == (2 - i) * packetBytes)
+      }
+      source.markNoMoreSources()
+      assert(read(build).isEmpty)
+      val late = stream.attach()
+      assert(Seq(build, probe, late) == Seq(0, 1, 2))
+      intercept[PipelinedGroupLostException](stream.attach())
+      for (i <- 0 until 3) {
+        withResource(read(probe).get) { first =>
+          assert(first.currentDevBuf == null)
+          withResource(read(late).get) { last =>
+            assert(first.currentHostBuf eq last.currentHostBuf)
+          }
+        }
+        assert(budget.get() == (i + 1) * packetBytes)
+      }
+      assert(read(late).isEmpty && read(probe).isEmpty)
+    }
+  }
+
+  test("a range sample after the broadcast adds a reader before releasing the prefix") {
+    val source = new RapidsUcxExchangeQueue(43)
+    val budget = new AtomicLong(8)
+    withResource(new UcxPartitionFanout(43, 2, budget, source)) { stream =>
+      source.enqueueBatch(Array(new RapidsUcxPacket(null, Array.empty, null, null, 0, false)),
+        atEnd = false, reservedBytes = 0)
+      source.markNoMoreSources()
+      def drain(index: Int): Unit = {
+        withResource(stream.poll(index, null, 1000L, () => ())._1.get) { packet =>
+          assert(packet.dataSize == 0)
+        }
+        assert(stream.poll(index, null, 1000L, () => ())._1.isEmpty)
+      }
+      drain(stream.attach())
+      drain(stream.attach(3))
+      assert(budget.get() == 0)
+      drain(stream.attach(3))
+      assert(budget.get() == 8)
+      intercept[PipelinedGroupLostException](stream.attach(4))
+    }
+  }
+
+  test("multicast host exhaustion fails the group and cancellation returns reservations") {
+    val source = new RapidsUcxExchangeQueue(42)
+    val packetBytes = 32 + java.lang.Long.BYTES
+    val budget = new AtomicLong(packetBytes)
+    withResource(new UcxPartitionFanout(42, 2, budget, source)) { stream =>
+      val index = stream.attach()
+      source.enqueueBatch(Array.fill(2)(new RapidsUcxPacket(null, Array.empty,
+        ai.rapids.cudf.DeviceMemoryBuffer.allocate(32), null, 32, false)), false, 0)
+      withResource(stream.poll(index, null, 1000L, () => ())._1.get) { _ =>
+        assert(budget.get() == 0)
+      }
+      val lost = intercept[PipelinedGroupLostException] {
+        stream.poll(index, null, 1000L, () => ())
+      }
+      assert(lost.shuffleId == 42 && budget.get() == 0)
+    }
+    assert(budget.get() == packetBytes)
+  }
+
+  test("AQE UCX keeps multicast but leaves coalescible cross-job shuffles to AQE") {
+    checkExchangeReuse(coalesce = true)
+  }
+
+  test("AQE UCX diamond and sequential broadcast reuse share one GPU shuffle") {
+    checkExchangeReuse(coalesce = false)
+  }
+
+  private def checkExchangeReuse(coalesce: Boolean): Unit = {
+    val conf = baseGpuConf("local[8]")
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.rapids.sql.concurrentGpuTasks", "1")
+      .set("spark.rapids.sql.batchSizeBytes", "32768")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", coalesce.toString)
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.exchange.reuse", "true")
+      .set(StreamingStageGroup.Enabled, "true")
+    withCustomSession(conf) { spark =>
+      val dir = Files.createTempDirectory(tmpRoot, "diamond")
+      try {
+        val path = dir.resolve("input").toString
+        spark.range(0, 4000, 1, 3).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("diamond")
+        for (hint <- Seq("SHUFFLE_HASH", "BROADCAST")) {
+          def query = spark.sql(
+            s"""WITH g AS (SELECT id % 43 k, sum(id) v FROM diamond GROUP BY id % 43)
+               |SELECT /*+ $hint(b) */ a.k, a.v + b.v FROM g a JOIN g b ON a.k = b.k
+               |""".stripMargin)
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+          val expected = query.collect().toList.sortBy(_.getLong(0))
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          val df = query
+          val required = EnsureRequirements().apply(df.queryExecution.sparkPlan.clone())
+          val deduped = ReuseExchangeAndSubquery(required)
+          val sameStage = StreamingExchangeReuse.sameStageKeys(deduped, pipelinedOnly = false)
+          assert(sameStage.nonEmpty == (hint == "SHUFFLE_HASH"), deduped)
+          if (hint == "BROADCAST") {
+            val hashes = required.collect { case s: ShuffleExchangeExec => s }
+            assert(hashes.size == 2 && hashes.head.sameResult(hashes.last), required)
+            assert((StreamingExchangeReuse.defer(required) eq required) == coalesce, required)
+            // Cluster AQE marks a shareable stage for materialization independently
+            // of coalescing. A local session doesn't normally set this tag.
+            val cached = df.queryExecution.analyzed.clone()
+            cached.setTagValue(EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE, true)
+            hashes.foreach(_.setLogicalLink(cached))
+            assert(StreamingExchangeReuse.defer(required) eq required, required)
+          }
+          assert(df.collect().toList.sortBy(_.getLong(0)) == expected)
+          val plan = df.queryExecution.executedPlan
+          val exchanges = collectPipelinedExchanges(plan)
+          if (coalesce && hint == "BROADCAST") {
+            assert(exchanges.forall(_.replayOwner.isEmpty), plan)
+          } else {
+            assert(exchanges.nonEmpty && exchanges.map(_.shuffleId).distinct.size == 1, plan)
+            val dep = exchanges.head.shuffleDependencyColumnar
+              .asInstanceOf[GpuPipelinedShuffleDependency[_, _, _]]
+            if (hint == "BROADCAST") {
+              assert(exchanges.size == 2 && dep.replayReaderRouteCount == 1, plan)
+              assert(!dep.isReplayLeaseAvailable, plan)
+            } else {
+              assert(dep.readerRouteMultiplicity == 2 && dep.localFanout, plan)
+              assert(collect(plan) {
+                case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) => g.shuffleId
+              }.contains(dep.shuffleId), plan)
+            }
+          }
+        }
+        for (body <- Seq("SELECT k, v FROM g WHERE v > (SELECT min(v) FROM g)",
+            "SELECT k % 3, sum(v) FROM g GROUP BY k % 3 HAVING sum(v) > (SELECT min(v) FROM g)",
+            "SELECT k, v + (SELECT min(v) FROM g) FROM g")) {
+          def scalar = spark.sql(
+            s"WITH g AS (SELECT id % 43 k, sum(id) v FROM diamond GROUP BY id % 43) $body")
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "false")
+          val reference = scalar.collect().toList.sortBy(_.getLong(0))
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+          val df = scalar
+          assert(df.collect().toList.sortBy(_.getLong(0)) == reference)
+          val plan = df.queryExecution.executedPlan
+          val shared = (plan +: subqueriesAll(plan)).flatMap(collectPipelinedExchanges)
+            .filter(_.replayOwner.nonEmpty)
+          if (coalesce) {
+            assert(shared.isEmpty, plan)
+          } else {
+            assert(shared.size == 2 && shared.map(_.shuffleId).distinct.size == 1, plan)
+          }
+        }
+      } finally {
+        Utils.deleteRecursively(dir.toFile)
+      }
+    }
+  }
 
   test("only remote file splits reserve streaming scan admission up to one batch") {
     val group = StreamingStageGroup(Set(1), 1, 256L, 100L)
@@ -592,7 +804,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("Frequency shuffle counts all pairs without transporting a partial row count") {
     val dir = Files.createTempDirectory(tmpRoot, "frequency")
-    val conf = baseGpuConf("local[2]")
+    // Leave a producer slot alongside both reducers.
+    val conf = baseGpuConf("local[4]")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
         "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
@@ -669,6 +882,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   private def driverlessConf: SparkConf =
     baseGpuConf("local[16]")
+      // Keep the chained probe within one tenant's half of the test RMM pool.
+      .set("spark.rapids.sql.batchSizeBytes", "268435456")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
         "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
@@ -927,7 +1142,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("Terminal groups use one reducer only for lookup keys and narrow small private shuffles") {
     val dir = Files.createTempDirectory(tmpRoot, "lookup-groups")
-    val conf = baseGpuConf("local[2]")
+    // The uncoalesced case needs 16 readers within the 75% consumer watermark.
+    val conf = baseGpuConf("local[24]")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
         "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
@@ -1022,7 +1238,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("Terminal window shares the group shuffle only for compatible distributions") {
     val dir = Files.createTempDirectory(tmpRoot, "window-groups")
-    val conf = baseGpuConf("local[2]")
+    // Strict distribution needs two concurrent 16-reader stages plus producers.
+    val conf = baseGpuConf("local[44]")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
         "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
@@ -2804,15 +3021,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       "and chained multi-join parity") {
     val parquetDir = Files.createTempDirectory("ucx-rtm-multijoin")
     try {
-      // Use `local[16]` with 4 partitions (`3 * 4 = 12 < 16`) so 3 chained consumer stages
-      // co-execute concurrently, and also verify tight-slot `local[8]` auto-demotes safely.
-      val conf = baseGpuConf("local[16]")
+      // Leave room for producers alongside the three reader stages.
+      val conf = baseGpuConf("local[8]")
         .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
         .set("spark.shuffle.manager.incremental",
           "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
         .set("spark.rapids.shuffle.mode", "UCX")
         .set("spark.rapids.sql.batchSizeBytes", "65536")
-        .set("spark.sql.shuffle.partitions", "4")
+        .set("spark.sql.shuffle.partitions", "1")
         .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
         .set("spark.sql.adaptive.enabled", "true")
         .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
@@ -2963,6 +3179,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             multiDf.queryExecution.executedPlan)
         val streams = collectPipelinedExchanges(multiDf.queryExecution.executedPlan)
         assert(streams.flatMap(_.streamingStageGroup.map(_.upstreamDepth)).max >= 2)
+        // Even if AQE materializes both join builds, eight readers leave no producer slot.
+        try {
+          spark.conf.set("spark.sql.shuffle.partitions", "8")
+          val oversized = runMultiJoin()
+          assert(oversized.collect().sameElements(expMulti))
+          assert(collectPipelinedExchanges(oversized.queryExecution.executedPlan).isEmpty)
+        } finally {
+          spark.conf.set("spark.sql.shuffle.partitions", "1")
+        }
         val hostLimit = RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key
         val previous = spark.conf.getOption(hostLimit)
         try {
@@ -2982,6 +3207,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val manager = SparkEnv.get.pipelinedShuffleManager
         val pool = GpuDeviceManager.getMemorySize
         assert(pool > 0)
+        // These direct RDD actions bypass SQLExecution's propagation of baseGpuConf.
+        // Otherwise the cold share depends on the free GPU memory at suite startup.
+        def collectProbe[T](rdd: RDD[T]): Array[T] =
+          SQLExecution.withSQLConfPropagated(leaf.session)(rdd.collect())
         // The session can disable groups between annotation and dependency allocation.
         // Use the original multi-stage budget so it differs from the normal two-task share.
         val disabled = leaf.copy()(leaf.outputPartitioning)
@@ -3002,11 +3231,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(attempts == 1, "An ungrouped shuffle must not be retried")
           assert(manager.holdsShuffle(dep.shuffleId))
           assert(!StreamingStageGroupRecovery.containsGroup(disabled))
-          val estimates = disabled.executeColumnar().mapPartitions { batches =>
+          val estimates = collectProbe(disabled.executeColumnar().mapPartitions { batches =>
             batches.foreach(b => withResource(b)(_ => ()))
-            Iterator(GpuPipelinedShuffleSuite.stageDefault(streaming = false))
-          }.collect()
-          assert(estimates.nonEmpty && estimates.forall(_ == pool / 2))
+            Iterator(StreamingStageGroupAdmission.deviceBudget(TaskContext.get()))
+          })
+          assert(estimates.nonEmpty && estimates.forall(_.isEmpty))
         } finally {
           spark.conf.set(StreamingStageGroup.Enabled, "true")
           disabled.initializedShuffleId.foreach(manager.unregisterShuffle)
@@ -3017,18 +3246,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         try {
           val stages = probe.streamingStageGroup.get
           assert(stages.stageCount >= 3)
-          val priorities = probe.shuffleDependencyColumnar.rdd.mapPartitions { batches =>
-            val priority = TaskPriority.getTaskPriority(TaskContext.get().taskAttemptId())
+          val producers = probe.shuffleDependencyColumnar.rdd.mapPartitions { batches =>
+            val budget = StreamingStageGroupAdmission.deviceBudget(TaskContext.get())
             batches.foreach(pair => withResource(pair._2)(_ => ()))
-            Iterator(priority)
+            Iterator(budget)
           }.collect()
-          val ceiling = Long.MaxValue - (stages.upstreamDepth.toLong << 40)
-          assert(priorities.nonEmpty && priorities.forall(_ < ceiling))
-          val estimates = probe.executeColumnar().mapPartitions { batches =>
+          val share = pool / stages.capacity / stages.stageCount
+          assert(producers.nonEmpty && producers.forall(_.contains(share)))
+          val estimates = collectProbe(probe.executeColumnar().mapPartitions { batches =>
             batches.foreach(b => withResource(b)(_ => ()))
-            Iterator(GpuPipelinedShuffleSuite.stageDefault(streaming = true))
-          }.collect()
-          assert(estimates.nonEmpty && estimates.forall(_ == pool / stages.stageCount))
+            Iterator(StreamingStageGroupAdmission.deviceBudget(TaskContext.get()))
+          })
+          assert(estimates.nonEmpty && estimates.forall(_.contains(share)))
         } finally {
           manager.unregisterShuffle(probe.shuffleId)
         }
@@ -3041,19 +3270,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val counts = StreamingStageGroupRecovery.run(failed) { p =>
             val g = p.asInstanceOf[GpuShuffleExchangeExec]
             if (g.pipelined) {
-              g.executeColumnar().mapPartitions[Int] { _ =>
-                assert(GpuPipelinedShuffleSuite.stageDefault(streaming = true) == pool / 2)
+              val group = g.streamingStageGroup.get
+              collectProbe(g.executeColumnar().mapPartitions[Int] { _ =>
+                assert(StreamingStageGroupAdmission.deviceBudget(TaskContext.get())
+                  .contains(pool / group.capacity / group.stageCount))
                 throw new PipelinedGroupLostException(failedId, "lost peer")
-              }.collect()
+              })
               fail("Lost group returned a result")
             }
             assert(!manager.holdsShuffle(failedId) && manager.holdsShuffle(siblingId))
             assert(g.shuffleId != failedId)
-            g.executeColumnar().mapPartitions { batches =>
-              GpuSemaphore.acquireIfNecessary(TaskContext.get())
-              assert(GpuPipelinedShuffleSuite.stageDefault(streaming = false) == pool / 2)
+            collectProbe(g.executeColumnar().mapPartitions { batches =>
+              assert(StreamingStageGroupAdmission.deviceBudget(TaskContext.get()).isEmpty)
               batches.map(b => withResource(b)(_.numRows()))
-            }.collect()
+            })
           }
           assert(counts.sum > 0)
           val unrelated = new IllegalArgumentException("not a group loss")

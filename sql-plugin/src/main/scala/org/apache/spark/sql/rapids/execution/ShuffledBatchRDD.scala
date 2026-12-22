@@ -27,11 +27,11 @@ import org.apache.spark.{Dependency, Partition, Partitioner, ShuffleDependency, 
 import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.rdd.{RDD, RDDCheckpointData}
 import org.apache.spark.shuffle.sort.SortShuffleManager
-import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleDependency
-import org.apache.spark.sql.rapids.shims.ShimShuffleReducePartitionMapping
+import org.apache.spark.sql.rapids.shims.{PipelinedShuffleShims, ShimShuffleReducePartitionMapping}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class ShuffledBatchRDDPartition(index: Int, spec: ShufflePartitionSpec) extends Partition
@@ -61,17 +61,8 @@ class ShuffledBatchRDD(
   extends RDD[ColumnarBatch](dependency.rdd.context, Nil)
   with ShimShuffleReducePartitionMapping {
 
-  override def reducePartitionIndex(partitionIndex: Int): Option[Int] = {
-    if (partitionIndex < 0 || partitionIndex >= partitionSpecs.length) {
-      None
-    } else {
-      partitionSpecs(partitionIndex) match {
-        case CoalescedPartitionSpec(start, end, _) if end - start == 1 => Some(start)
-        case PartialReducerPartitionSpec(reducerIndex, _, _, _) => Some(reducerIndex)
-        case _ => None
-      }
-    }
-  }
+  override def reducePartitionIndex(partitionIndex: Int): Option[Int] =
+    partitionSpecs.lift(partitionIndex).flatMap(PipelinedShuffleShims.reducer)
 
   def this(
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
@@ -131,7 +122,8 @@ class ShuffledBatchRDD(
       dependency, sqlMetricsReporter)
     metrics(GpuMetric.NUM_PARTITIONS).add(1)
     metrics(GpuMetric.PARTITION_SIZE).add(partitionSize)
-    reader.read().asInstanceOf[Iterator[Product2[Int, ColumnarBatch]]].map(_._2)
+    val batches = reader.read().asInstanceOf[Iterator[Product2[Int, ColumnarBatch]]].map(_._2)
+    PipelinedShuffleShims.wrapReaderBatchIterator(dependency, context, batches)
   }
 
   override def clearDependencies(): Unit = {

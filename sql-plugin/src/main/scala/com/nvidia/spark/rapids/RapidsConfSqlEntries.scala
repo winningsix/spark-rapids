@@ -67,6 +67,17 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   // ENABLE/DISABLE PROCESSING
 
+  val MAX_CONCURRENT_STREAMING_GROUPS =
+    conf("spark.cudf.sql.streamingStageGroup.maxConcurrentStreamingGroups")
+      .doc("Maximum simultaneous Spark 5 UCX streaming stage groups per application. " +
+        "Each group reserves an equal slice of executor streaming memory. Excess groups " +
+        "use blocking shuffle. Applies only when streaming stage groups are enabled.")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(2)
+
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +

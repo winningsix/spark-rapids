@@ -468,15 +468,8 @@ case class GpuOutOfCoreSortIterator(
                 splits(currentSplit) = null
                 currentSplit += 1
                 if (ct.getRowCount > 0) {
-                  val sp = if ((pending.size + pendingObs.length) >= 2) {
-                    SpillableColumnarBatch.createHostBacked(
-                      ct,
-                      sorter.projectedBatchTypes,
-                      SpillPriorities.INPUT_FROM_SHUFFLE_PRIORITY)
-                  } else {
-                    SpillableColumnarBatch(ct, sorter.projectedBatchTypes,
-                      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-                  }
+                  val sp = SpillableColumnarBatch(ct, sorter.projectedBatchTypes,
+                    SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
                   pendingObs += OutOfCoreBatch(sp, lower)
                 } else {
                   ct.close()

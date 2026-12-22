@@ -23,6 +23,13 @@ import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEnd
 
 /** The check that decides whether the UCX shuffle reclaim runs. */
 private[rapids] object UcxShuffleReclaim {
+  def isReclaimCandidate(shuffleId: Int): Boolean = {
+    val ids = GpuShuffleRegistry.get
+    ids != null && ids.contains(shuffleId) && !GpuShuffleRegistry.isPipelinedShuffle(shuffleId)
+  }
+  def filterReclaimable(shuffleIds: Seq[Int]): Seq[Int] =
+    shuffleIds.filterNot(GpuShuffleRegistry.isPipelinedShuffle)
+
   /**
    * Why the UCX shuffle reclaim must not run, or None when it may. The driver plugin and the
    * executor plugin both call this, so the two sides agree. It reads the configured shuffle
@@ -77,13 +84,14 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
         ShuffleCleanupManager.init(sc)
         GpuShuffleRegistry.init()
         val listener = new UcxSqlEndListener(
-          isCandidate = shuffleId => {
-            val shuffleIds = GpuShuffleRegistry.get
-            shuffleIds != null && shuffleIds.contains(shuffleId)
-          },
-          reclaim = (executionId, shuffleIds, watermark) =>
-            Option(ShuffleCleanupManager.get).foreach(
-              _.reclaimAfterExecution(executionId, shuffleIds, watermark)))
+          isCandidate = UcxShuffleReclaim.isReclaimCandidate,
+          reclaim = (executionId, shuffleIds, watermark) => {
+            val materialized = UcxShuffleReclaim.filterReclaimable(shuffleIds)
+            if (materialized.nonEmpty) {
+              Option(ShuffleCleanupManager.get).foreach(
+                _.reclaimAfterExecution(executionId, materialized, watermark))
+            }
+          })
         sc.addSparkListener(listener)
         logInfo("ShuffleCleanupManager and listener initialized for UCX shuffle reclaim")
         Some(listener)

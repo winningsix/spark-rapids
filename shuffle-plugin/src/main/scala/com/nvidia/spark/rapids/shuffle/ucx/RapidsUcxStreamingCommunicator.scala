@@ -95,6 +95,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   private val outboundEndpoints = new ConcurrentHashMap[Int, UcpEndpoint]()
   private val acceptedEndpoints = ConcurrentHashMap.newKeySet[UcpEndpoint]()
   private val serverStreams = new ConcurrentHashMap[Long, RapidsUcxServerStream]()
+  // A single packed table may exceed the slab size. Limit ordinary sends by both
+  // slots and bytes; never park a UCX progress thread waiting for another send.
+  private val sendCredits = new RapidsStreamingChunkController(
+    maxPeerInFlightBytes = Int.MaxValue, maxTotalInFlightBytes = 2L << 30,
+    maxPeerInFlightChunks = MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE)
+  private val waitingSends = new ArrayDeque[RapidsUcxServerStream]()
   private val registeredUcpMem = new ConcurrentLinkedQueue[UcpMemory]()
   private val deferredCanceledHostBuffers = new ConcurrentLinkedQueue[HostMemoryBuffer]()
   private val createdStreams = new ConcurrentLinkedQueue[Cuda.Stream]()
@@ -528,6 +534,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
                 numPartitions,
                 reduceId,
                 singleUseFlag != 0,
+                consumerPeerIdx,
                 streamToken)
               serverStreams.put(streamToken, srv)
               srv.start()
@@ -640,6 +647,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       numPartitions: Int,
       reduceId: Int,
       singleUse: Boolean,
+      peerId: Int,
       streamToken: Long) extends RapidsBatchCallback {
 
     private val closed = new AtomicBoolean(false)
@@ -647,6 +655,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     @volatile private var wireSeq: Int = 0
     private var sendInFlightOnWorker: Boolean = false
     private var clientRequestedNextOnWorker: Boolean = false
+    private var pending: RapidsPacketBatch = _
+    private var credit: sendCredits.CreditLease = _
 
     def start(): Unit = {
       activeStreams.incrementAndGet()
@@ -671,6 +681,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
 
     private def onCurrentSendCompletedOnWorker(isEnd: Boolean): Unit = {
+      releaseCredit()
       sendInFlightOnWorker = false
       if (isEnd || closed.get() || !running) {
         finishStream()
@@ -701,6 +712,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       discardStagedBatch()
       serverStreams.remove(streamToken)
       if (closed.compareAndSet(false, true)) {
+        releaseCredit()
         activeStreams.decrementAndGet()
       }
     }
@@ -712,62 +724,92 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
-    override def onBatch(batch: RapidsPacketBatch): Unit = {
-      if (closed.get() || !running) {
-        batch.closeAll()
-        finishStream()
-      } else {
-        prepareAndDispatchBatch(batch)
+    private def reserve(batch: RapidsPacketBatch): Boolean = {
+      val frame = batch.frame
+      credit = sendCredits.tryAcquireCredit(peerId, frame.alignedDataBytes,
+        frame.wireMetaBytes).orNull
+      credit != null
+    }
+
+    private def releaseCredit(): Unit = {
+      val ready = new ArrayBuffer[RapidsUcxServerStream]()
+      sendCredits.synchronized {
+        if (pending != null) {
+          waitingSends.remove(this)
+          pending.closeAll()
+          pending = null
+        }
+        if (credit != null) {
+          credit.close()
+          credit = null
+          var remaining = waitingSends.size()
+          while (running && remaining > 0) {
+            val stream = waitingSends.removeFirst()
+            if (stream.reserve(stream.pending)) ready += stream
+            else waitingSends.addLast(stream)
+            remaining -= 1
+          }
+        }
       }
+      ready.foreach(_.resumeSend())
+    }
+
+    private def resumeSend(): Unit = {
+      val batch = sendCredits.synchronized {
+        val result = pending
+        pending = null
+        result
+      }
+      if (batch != null) prepareAndDispatchBatch(batch)
+    }
+
+    override def onBatch(batch: RapidsPacketBatch): Unit = {
+      val acquired = sendCredits.synchronized {
+        if (closed.get() || !running) {
+          batch.closeAll()
+          false
+        } else if (reserve(batch)) {
+          true
+        } else {
+          pending = batch
+          waitingSends.addLast(this)
+          false
+        }
+      }
+      if (acquired) prepareAndDispatchBatch(batch)
     }
 
     private def prepareAndDispatchBatch(batch: RapidsPacketBatch): Unit = {
       cursor = batch.nextCursor
       val currentSeq = wireSeq
       wireSeq += 1
-      val pkts = batch.packets
-      val isEnd = batch.atEnd
-
-      var nonEmptyCount = 0
-      var alignedTotalBytes = 0L
-      var metaPayloadBytes = 0
-      val offsets = new Array[Long](pkts.length)
-      var i = 0
-      while (i < pkts.length) {
-        val p = pkts(i)
-        metaPayloadBytes += 16 + p.serializedMeta.length
-        if (p.hasPayload) {
-          alignedTotalBytes = RapidsStreamingChunkController.alignUp(alignedTotalBytes)
-          offsets(i) = alignedTotalBytes
-          alignedTotalBytes += p.dataSize
-          nonEmptyCount += 1
-        } else {
-          offsets(i) = -1L
-        }
-        i += 1
-      }
+      val frame = batch.frame
+      val isEnd = frame.atEnd
+      val alignedTotalBytes = frame.alignedDataBytes
+      val offsets = frame.alignedOffsets
 
       val baseFlags = if (isEnd) FLAG_AT_END else 0
-      val frameLen = META_HEADER_BYTES + metaPayloadBytes
+      val frameLen = frame.wireMetaBytes
       val metaBuf = ByteBuffer.allocateDirect(frameLen).order(ByteOrder.LITTLE_ENDIAN)
       metaBuf.putInt(MAGIC)
       metaBuf.putInt(baseFlags)
       metaBuf.putLong(alignedTotalBytes)
-      metaBuf.putInt(pkts.length)
+      metaBuf.putInt(frame.chunks.length)
+      metaBuf.put(frame.formatVersion)
       var m = 0
-      while (m < pkts.length) {
-        val p = pkts(m)
+      while (m < frame.chunks.length) {
+        val p = frame.chunks(m)
         metaBuf.putLong(offsets(m))
-        metaBuf.putInt(p.dataSize.toInt)
-        metaBuf.putInt(p.serializedMeta.length)
-        if (p.serializedMeta.nonEmpty) {
-          metaBuf.put(p.serializedMeta)
-        }
+        metaBuf.putInt(p.dataBytes.toInt)
+        metaBuf.putInt(p.metaBytes.length)
+        metaBuf.putInt(p.transformRecordBytes.length)
+        metaBuf.put(p.metaBytes)
+        metaBuf.put(p.transformRecordBytes)
         m += 1
       }
       metaBuf.flip()
 
-      if (alignedTotalBytes == 0L || nonEmptyCount == 0) {
+      if (alignedTotalBytes == 0L) {
         batch.closeAll()
         enqueueWork(() => sendZeroDataFrameOnWorker(metaBuf, frameLen, currentSeq, isEnd))
       } else if (pinnedTransport) {
@@ -1400,6 +1442,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           val flags = dup.getInt()
           val totalDataBytes = dup.getLong()
           val numChunks = dup.getInt()
+          val version = dup.get()
+          if (version != RapidsStreamingChunkController.FRAME_FORMAT_VERSION) {
+            exchangeQueue.fail(s"Unsupported streaming frame version $version")
+            finishSource()
+            return
+          }
           val isEnd = (flags & FLAG_AT_END) != 0
           val isHostStaged = (flags & FLAG_HOST_STAGED) != 0
           val specs = new Array[ChunkMetaSpec](numChunks)
@@ -1408,6 +1456,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             val alignedOff = dup.getLong()
             val dLen = dup.getInt()
             val mLen = dup.getInt()
+            val recordLen = dup.getInt()
+            if (recordLen != 0) {
+              exchangeQueue.fail(s"Unsupported streaming transform record ($recordLen bytes)")
+              finishSource()
+              return
+            }
             val mBytes = new Array[Byte](mLen)
             if (mLen > 0) {
               dup.get(mBytes)
@@ -1901,7 +1955,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   }
 
   private def shutdownOnWorkerThread(): Unit = {
-    serverStreams.values().forEach(_.discardStagedBatch())
+    serverStreams.values().forEach(_.cancelStagedStream())
+    sendCredits.close()
     serverStreams.clear()
     shuffleFetchGates.clear()
     try {
@@ -2015,7 +2070,6 @@ object RapidsUcxStreamingCommunicator {
   private val FLAG_AT_END: Int = 1
   private val FLAG_HOST_STAGED: Int = 2
   private val FLAG_PINNED_SLICES: Int = 4
-  private val META_HEADER_BYTES: Int = 20
   private val MAX_META_FRAME_BYTES: Int = 256 * 1024
 
   private val DEFAULT_SLAB_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES

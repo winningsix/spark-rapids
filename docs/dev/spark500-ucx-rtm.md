@@ -14,16 +14,15 @@ same local SF1000 Parquet inputs for all runs.
 
 ## Streaming stage groups
 
-For group admission, build the Spark 500 plugin against a cuDF Spark JNI
-artifact containing `TaskPriority.registerTaskTopologyDepth` (JNI #5745).
-Use the matching native library on every executor. Set
+Build the Spark 500 plugin against the RTM assembly with both scheduling
+and exchange placement SPIs. Add
+`org.apache.spark.sql.rapids.shims.RapidsSparkSqlExtensionPolicies` to
+`spark.sql.extensions` to enable both policies from the plugin JAR. Set
 `spark.cudf.sql.streamingStageGroup.enabled=true` before planning the query.
-The setting defaults to false. Only participating GPU pipelined shuffle
-dependencies seed a separate streaming stage estimator. Producers register
-their upstream depth before opening the input iterator. GPU admission orders
-active groups by the FIFO position of their first local task and uses depth
-within each group. The window ends when its last local task finishes. Regular
-stages retain FIFO priority and the usual cold estimate even in an enabled session.
+The setting defaults to false. The driver reserves group and task capacity
+across sessions. Excess work uses blocking shuffle. Executors track active
+attempts and divide device and host staging budgets across groups and stages.
+This does not change GPU semaphore estimates or FIFO task priority.
 
 ## TPC-DS scan and shuffle settings
 

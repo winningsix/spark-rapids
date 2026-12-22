@@ -24,7 +24,9 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.{Arm, GpuMetric, RapidsConf}
+import com.google.common.util.concurrent.Uninterruptibles
+import com.nvidia.spark.rapids.{Arm, GpuMetric, GpuSemaphore, RapidsConf, TaskRegistryTracker}
+import com.nvidia.spark.rapids.jni.RmmSpark
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.column.statistics.LongStatistics
 import org.apache.parquet.hadoop.ParquetFileReader
@@ -41,7 +43,7 @@ import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, LogicalPlan, NO_BROADCAST_HASH, Project, Window}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{CoalescedPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
@@ -49,10 +51,101 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.{ByteType, DataType, DoubleType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object PipelinedShuffleShims {
+  def reducer(spec: ShufflePartitionSpec): Option[Int] = spec match {
+    case CoalescedPartitionSpec(start, end, _) if start >= 0 && end.toLong == start + 1L =>
+      Some(start)
+    case PartialReducerPartitionSpec(index, _, _, _) => Some(index)
+    case _ => None
+  }
+
+  def wrapReaderBatchIterator(dependency: ShuffleDependency[_, _, _], context: TaskContext,
+      iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
+    // UCX yields at its own queue waits and materializes device batches on the task thread.
+    if (isPipelinedShuffleDependency(dependency) &&
+        !SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+      new PipelinedBatches(context, iter)
+    } else iter
+  }
+
+  // Only the first demand starts a reader. The producer must wait for handoff before
+  // probing the next frame: the prefetch budget is exactly one host batch per reader.
+  private[shims] class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
+      extends Iterator[ColumnarBatch] {
+    private val taskThread = Thread.currentThread()
+    private var pendingBatch: ColumnarBatch = _
+    @volatile private var finished = false
+    private var failure: Throwable = _
+    private var producer: Thread = _
+
+    context.addTaskPreCompletionListener { _ =>
+      finish()
+      if (producer != null) {
+        producer.interrupt()
+        Uninterruptibles.joinUninterruptibly(producer)
+      }
+      synchronized { Arm.withResource(pendingBatch)(_ => pendingBatch = null) }
+    }
+
+    private def finish(error: Throwable = null): Unit = synchronized {
+      if (!finished) failure = error
+      finished = true
+      notifyAll()
+    }
+
+    private def produce(): Unit = try {
+      TrampolineUtil.setTaskContext(context)
+      RmmSpark.poolThreadWorkingOnTask(context.taskAttemptId())
+      try {
+        while (!finished && input.hasNext) {
+          val batch = input.next()
+          synchronized {
+            pendingBatch = batch
+            notifyAll()
+            while (pendingBatch != null && !finished) wait()
+          }
+        }
+      } finally RmmSpark.poolThreadFinishedForTask(context.taskAttemptId())
+      finish()
+    } catch {
+      case t: Throwable =>
+        finish(t)
+        if (!NonFatal(t) && !t.isInstanceOf[InterruptedException]) throw t
+    } finally TrampolineUtil.unsetTaskContext()
+
+    override def hasNext: Boolean = synchronized {
+      if (producer == null && !finished) {
+        if (context.isCompleted()) finish() else {
+          producer = new Thread(() => produce(), "pipelined shuffle reader")
+          producer.setDaemon(true)
+          producer.start()
+        }
+      }
+      if (pendingBatch == null && !finished) {
+        if ((Thread.currentThread() eq taskThread) && (TaskContext.get() eq context)) {
+          GpuSemaphore.releaseIfNecessary(context)
+        }
+        TaskRegistryTracker.withRmmPoolWait {
+          while (pendingBatch == null && !finished) wait()
+        }
+      }
+      if (failure != null) throw failure
+      pendingBatch != null
+    }
+
+    override def next(): ColumnarBatch = synchronized {
+      if (!hasNext) throw new NoSuchElementException("End of pipelined shuffle")
+      val batch = pendingBatch
+      pendingBatch = null
+      notifyAll()
+      batch
+    }
+  }
+
   def supportsUcxPipelinedAutoConfig: Boolean = true
 
   def initPipelinedShuffleManagerIfNeeded(): Unit = {

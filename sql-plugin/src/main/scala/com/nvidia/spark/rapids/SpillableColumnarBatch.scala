@@ -395,17 +395,6 @@ object SpillableColumnarBatch {
       ct.getRowCount.toInt,
       sparkTypes)
   }
-
-  def createHostBacked(
-      ct: ContiguousTable,
-      sparkTypes: Array[DataType],
-      priority: Long): SpillableColumnarBatch = {
-    val rows = ct.getRowCount.toInt
-    new SpillableColumnarBatchFromBufferImpl(
-      SpillableColumnarBatchFromBufferHandle.createHostBacked(ct, priority),
-      rows,
-      sparkTypes)
-  }
 }
 
 object SpillableHostColumnarBatch {

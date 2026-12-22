@@ -25,45 +25,58 @@ import java.util.WeakHashMap
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.io.async.{HostMemoryThrottle, Task, TrafficController}
-import com.nvidia.spark.rapids.jni.TaskPriority
 import com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueue
 
 import org.apache.spark.TaskContext
 
 object StreamingStageGroupAdmission {
   private val leaves = new WeakHashMap[RapidsUcxOutputQueue, TrafficController]()
-  private final class Window(val fifo: Long) {
-    var active = 0
+  private final class Window(val capacity: Int) {
+    val attempts = mutable.HashMap.empty[Long, Int]
   }
   private val windows = mutable.Map.empty[Set[Int], Window]
 
-  // Capture FIFO before the producer registers its depth. Once the last task finishes,
-  // a later wave (or retry) must not jump ahead of unrelated work.
-  private[rapids] def priorityWindow(context: TaskContext, keys: Set[Int]): Long = {
-    val window = windows.synchronized {
-      val w = windows.getOrElseUpdate(keys,
-        new Window(TaskPriority.getTaskPriority(context.taskAttemptId())))
-      w.active += 1
-      w
+  // A task can deserialize several dependencies and also open a producer iterator.
+  // Charge it once per connected group, independently of GPU permit acquisition.
+  def register(context: TaskContext, keys: Set[Int], capacity: Int): Unit = {
+    val id = context.taskAttemptId()
+    val (window, first) = windows.synchronized {
+      val w = windows.getOrElseUpdate(keys, new Window(capacity))
+      (w, w.attempts.put(id, context.stageId()).isEmpty)
     }
-    ScalableTaskCompletion.onTaskCompletion(context) {
-      windows.synchronized {
-        window.active -= 1
-        if (window.active == 0) windows.remove(keys)
+    if (first) {
+      ScalableTaskCompletion.onTaskCompletion(context) {
+        windows.synchronized {
+          window.attempts.remove(id)
+          if (window.attempts.isEmpty) windows.remove(keys)
+        }
       }
     }
-    window.fifo
   }
 
-  def seed(context: TaskContext, keys: Set[Int]): Unit = {
-    val share = math.max(1L, GpuDeviceManager.getMemorySize / (keys.size + 1))
-    GpuSemaphore.registerStreamingStageBudget(context, share, priorityWindow(context, keys))
+  // Reserve room for late consumers and groups, even before their first task arrives.
+  private[rapids] def stageShare(keys: Set[Int], device: Long, capacity: Int): Long =
+    windows.synchronized {
+      val stages = windows.get(keys).fold(0)(_.attempts.valuesIterator.toSet.size)
+      val groups = math.max(capacity, windows.size)
+      math.max(1L, device / groups / math.max(stages, keys.size + 1))
+    }
+
+  def deviceBudget(context: TaskContext): Option[Long] = {
+    val id = context.taskAttemptId()
+    val device = GpuDeviceManager.getMemorySize
+    windows.synchronized {
+      windows.iterator.collect {
+        case (keys, w) if w.attempts.contains(id) => stageShare(keys, device, w.capacity)
+      }.minOption
+    }
   }
 
   // Reserve before opening a remote scan. Each leaf has its own share, scoped to
   // its output queue's lifetime, so one side of a join cannot starve the other.
   def admitLeaf(queue: RapidsUcxOutputQueue, context: TaskContext,
       batch: Long, budget: Long): Unit = {
+    require(batch <= budget, "Remote scan exceeds its streaming reservation")
     val controller = leaves.synchronized {
       leaves.computeIfAbsent(queue, _ => new TrafficController(new HostMemoryThrottle(budget)))
     }

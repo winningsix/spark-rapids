@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build the optional policy jar without requiring the RTM transport fork to implement the SPI.
+# Check the integrated policies against the Spark SPI checkout.
 # Run build/sbt sql/package sql/Test/compile in the Spark SPI checkout first.
 set -euo pipefail
 spark=$(realpath "${1:?Specify the Spark SPI checkout}")
@@ -31,14 +31,10 @@ mvn -f scala2.13/pom.xml -pl sql-plugin -Dbuildver=500 "$@" dependency:build-cla
   -Dmdep.outputFile="$out/plugin.cp"
 deps=$(tr : '\n' < "$out/plugin.cp" | grep -v '/org/apache/spark/' | paste -sd:)
 cp="$sparkcp:$plugin:$deps"
-artifact="$PWD/target/cudf-spark500-spi.jar"
 java -cp "$cp" scala.tools.nsc.Main -classpath "$cp" -Werror -Wunused:imports \
-  -d "$out/main" spark500-spi/src/main/spark500/scala/org/apache/spark/sql/rapids/shims/*.scala
-jar cf "$artifact" -C "$out/main" .
-java -cp "$cp" scala.tools.nsc.Main -classpath "$artifact:$cp" -Werror -Wunused:imports \
-  -d "$out/test" spark500-spi/src/test/spark500/scala/org/apache/spark/sql/rapids/shims/*.scala
+  -d "$out/test" tests/src/test/spark500/scala/org/apache/spark/sql/rapids/shims/RapidsSparkSqlExtensionPoliciesSuite.scala
 cd "$out"
 java --add-modules=jdk.incubator.vector --add-opens=java.base/java.nio=ALL-UNNAMED \
-  --add-opens=java.base/sun.nio.ch=ALL-UNNAMED -cp "$out/test:$artifact:$cp" \
+  --add-opens=java.base/sun.nio.ch=ALL-UNNAMED -cp "$out/test:$cp" \
   org.scalatest.tools.Runner -oWDF \
   -s org.apache.spark.sql.rapids.shims.RapidsSparkSqlExtensionPoliciesSuite

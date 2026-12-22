@@ -25,6 +25,7 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.RapidsConf
 
 import org.apache.spark.SparkEnv
+import org.apache.spark.internal.config
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -94,7 +95,9 @@ case class GpuPipelinedShuffleResultExec(
   override def executeTail(n: Int): Array[InternalRow] =
     StreamingStageGroupRecovery.run(child)(_.executeTail(n))
 
-  override protected def doExecute(): RDD[InternalRow] = child.execute()
+  // An RDD can outlive the SQL action that built it. Never hand out an unleased stream.
+  override protected def doExecute(): RDD[InternalRow] =
+    StreamingStageGroupPlanning.blocking(child).execute()
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)
@@ -115,8 +118,8 @@ object RapidsPipelinedExchangeUtils {
   private[sql] final class PendingReservations {
     private val charges = new java.util.ArrayDeque[PendingCharge]()
 
-    def clear(): Unit = synchronized {
-      charges.clear()
+    def clear(execId: Long): Unit = synchronized {
+      charges.removeIf(_.execution.contains(execId.toString))
     }
 
     private def prune(now: Long): Unit = {
@@ -164,7 +167,7 @@ object RapidsPipelinedExchangeUtils {
 
   private val pending = new PendingReservations
 
-  def clearPendingReservations(): Unit = pending.clear()
+  def clearPendingReservations(execId: Long): Unit = pending.clear(execId)
 
   def onDriverPipelinedShuffleRegistered(tasks: Int): Unit =
     pending.register(tasks, System.currentTimeMillis())
@@ -181,6 +184,7 @@ object RapidsPipelinedExchangeUtils {
   def reuseKey(s: ShuffleExchangeExec): Int = s.pipelinedReuseKey
 
   def copyCandidateTag(cpu: ShuffleExchangeExec, gpu: GpuShuffleExchangeExec): Unit = {
+    gpu.replayOwner = StreamingExchangeReuse.replayOwner(cpu)
     cpu.getTagValue(DistributedPipelinedShuffle.candidate).foreach { candId =>
       gpu.setTagValue(gpuCandidateIdTag, candId)
     }
@@ -194,7 +198,7 @@ object RapidsPipelinedExchangeUtils {
     }
     // Non-AQE candidates only become pipelined here, after the initial admission pass.
     val admitted = capConnectedPipelinedGroups(marked, ids, memoryOnly = true)
-    StreamingStageGroupPlanning.annotate(syncMultiplicityAndReplay(admitted))
+    StreamingStageGroupPlanning.annotate(syncMultiplicityAndReplay(cutCpuIslands(admitted)))
   }
 
   /**
@@ -2158,7 +2162,8 @@ object RapidsPipelinedExchangeUtils {
     val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
     val cleaned = elideTinyScanBloomSubqueries(elidedAgg)
     val conf = cleaned.conf
-    if (isUcxPipelinedEligible(cleaned, conf) &&
+    val ucx = isUcxPipelinedEligible(cleaned, conf)
+    val mayReuse = if (ucx &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
       val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(cleaned)
       val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
@@ -2204,8 +2209,25 @@ object RapidsPipelinedExchangeUtils {
         }
         tagExchangesForMaterialization(cleaned, snap)
       }
+      // With coalescing enabled only multicast is eligible. Check the existing
+      // reuse leaves before canonicalizing the original exchanges again. AQE
+      // prepares each scalar plan independently.
+      if (conf.coalesceShufflePartitionsEnabled) {
+        mustMaterializeCanon.nonEmpty &&
+          StreamingExchangeReuse.sameStageKeys(deduped, pipelinedOnly = false).nonEmpty
+      } else {
+        mustMaterializeCanon.nonEmpty || dedupScopes.size > 1
+      }
+    } else {
+      ucx
     }
-    cleaned
+    if (mayReuse && conf.exchangeReuseEnabled && conf.pipelinedShuffleFullPlanAQEEnabled &&
+        StreamingStageGroup.enabled(conf) && RapidsConf.SQL_ENABLED.get(conf) &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))) {
+      StreamingExchangeReuse.defer(cleaned)
+    } else {
+      cleaned
+    }
   }
 
   private val parquetColBoundsCache =
@@ -3748,7 +3770,8 @@ object RapidsPipelinedExchangeUtils {
 
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
-      plan
+      // Tag the real exchange, not the temporary AQE placement node.
+      plan.transformUp { case deferred: DeferredHashExchange => deferred.exchange }
     } else {
       val conf = plan.conf
       if (conf.adaptiveExecutionEnabled) {
@@ -3778,9 +3801,10 @@ object RapidsPipelinedExchangeUtils {
         } else {
           reenabled
         }
-        sanitizeAqePreOverridePlan(compactAggregateShuffles(reduced), conf)
+        val compacted = compactAggregateShuffles(reduced)
+        sanitizeAqePreOverridePlan(StreamingExchangeReuse.restore(compacted), conf)
       } else if (PipelinedShuffleEligibility.enabled(plan, conf) ||
-          isUcxPipelinedEligible(plan, conf)) {
+          (!StreamingStageGroup.enabled(conf) && isUcxPipelinedEligible(plan, conf))) {
         val withReuse = if (conf.exchangeReuseEnabled) {
           ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan)
         } else {
@@ -3797,6 +3821,20 @@ object RapidsPipelinedExchangeUtils {
           case PipelinedShuffleResultExec(inner, ids) =>
             inner.setTagValue(gpuResultIdsTag, ids)
             inner
+          case other if StreamingStageGroup.enabled(conf) && isUcxPipelinedEligible(other, conf) =>
+            // On a cluster without prepared receive, Spark tags eligible exchanges but
+            // only installs its result wrapper for the native manager. UCX admits the
+            // tagged GPU exchanges at collect time, after transition insertion.
+            val sc = other.session.sparkContext
+            if (!sc.isLocal && sc.cleaner.isDefined && !sc.conf.get(config.SPECULATION_ENABLED) &&
+                !sc.conf.get(config.DYN_ALLOCATION_ENABLED) &&
+                sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)) {
+              val ids = other.collect { case s: ShuffleExchangeExec =>
+                s.getTagValue(DistributedPipelinedShuffle.candidate)
+              }.flatten.toSet
+              if (ids.nonEmpty) other.setTagValue(gpuResultIdsTag, ids)
+            }
+            other
           case other =>
             other
         }
@@ -3842,9 +3880,8 @@ object RapidsPipelinedExchangeUtils {
    *    stage materialization so concurrent stage threads do not race mutating `TreeNodeTag`s inside
    *    `GpuOverrides.probablyGpuPlan` (AQE's thread-safe `ReuseAdaptiveSubquery` still shares the
    *    materialized subquery result).
-   * 2) Unwrap cross-stage or multi-consumer (`>= 2` reuse sites) `ReusedExchangeExec` nodes back to
-   *    `ORIGINAL_EXCHANGE` (`pipelined = false`) so AQE materializes and shares them once via
-   *    `context.stageCache` instead of spanning transient pipelined shuffles across separate jobs.
+   * 2) Only retain UCX reuse within one admitted stage or with a reserved sequential lease.
+   *    Other plans use the original regular exchange and AQE's stage cache.
    */
   private def sanitizeAqePreOverridePlan(plan: SparkPlan, conf: SQLConf): SparkPlan = {
     val isSubStage = plan.isInstanceOf[Exchange]
@@ -3868,8 +3905,14 @@ object RapidsPipelinedExchangeUtils {
       case _ =>
     }
     val demoteKeys = mutable.HashSet.empty[Int]
+    val multicast = if (isRapidsUcx && StreamingStageGroup.enabled(conf) &&
+        conf.pipelinedShuffleFullPlanAQEEnabled && !isBroadcastStage && !inSubqueryThread &&
+        reuseCountByKey.nonEmpty) {
+      StreamingExchangeReuse.sameStageKeys(plan)
+    } else Set.empty[Int]
     reuseCountByKey.foreach { case (k, cnt) =>
-      if (isRapidsUcx || isSubStage || !localPipeKeys.contains(k) || cnt >= 2) {
+      if (!localPipeKeys.contains(k) ||
+          (!multicast(k) && (isRapidsUcx || isSubStage || cnt >= 2))) {
         demoteKeys += k
       }
     }
@@ -3898,15 +3941,15 @@ object RapidsPipelinedExchangeUtils {
 
     def sanitizeTree(p: SparkPlan): SparkPlan = p.transformUp {
       case s: ShuffleExchangeExec
-          if s.pipelined && (isBroadcastStage ||
-            (inSubqueryThread && !privateScalar.contains(s.pipelinedReuseKey)) ||
-            (isSubStage && reuseCountByKey.contains(s.pipelinedReuseKey)) ||
+          if s.pipelined && (((isBroadcastStage ||
+            (inSubqueryThread && !privateScalar.contains(s.pipelinedReuseKey))) &&
+            StreamingExchangeReuse.replayOwner(s).isEmpty) ||
             demoteKeys.contains(s.pipelinedReuseKey)) =>
         val regular = s.copy(pipelined = false)
         regular.copyTagsFrom(s)
         regular
       case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec)
-          if !s.pipelined || isSubStage || !localPipeKeys.contains(s.pipelinedReuseKey) ||
+          if !s.pipelined || !localPipeKeys.contains(s.pipelinedReuseKey) ||
             demoteKeys.contains(s.pipelinedReuseKey) =>
         r.getTagValue(ReuseExchangeAndSubquery.ORIGINAL_EXCHANGE)
           .map { orig =>
@@ -4131,6 +4174,8 @@ object RapidsPipelinedExchangeUtils {
         val reusedKeys = mutable.HashSet.empty[Int]
         (plan +: plan.subqueriesAll).foreach { scope =>
           scope.foreach {
+            case g: GpuShuffleExchangeExec if g.pipelined && g.replayOwner.nonEmpty =>
+              reusedKeys += g.pipelinedReuseKey
             case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
               reusedKeys += g.pipelinedReuseKey
             case _ =>
@@ -4430,8 +4475,10 @@ object RapidsPipelinedExchangeUtils {
               val isRange = g.gpuOutputPartitioning
                 .isInstanceOf[com.nvidia.spark.rapids.shims.GpuRangePartitioning]
               val isLeafSegment = gpuPipelinedFrontier(g.child).isEmpty
+              // Small wide exchanges pay network startup costs only across executors.
+              // Local streams still have to fit the same memory and task-slot checks.
               if (isRange ||
-                  (isLeafSegment &&
+                  (!scopeRoot.session.sparkContext.isLocal && isLeafSegment &&
                     !hasLargeRawFactLeaf(g.child) &&
                     estimatedPlanBytes(g.child) < MIN_WIDE_PIPELINED_EXCHANGE_BYTES)) {
                 demoted += g.pipelinedReuseKey
@@ -4803,6 +4850,55 @@ object RapidsPipelinedExchangeUtils {
 
   private val PIPELINED_STREAMING_COALESCE_BYTES: Long = 384L * 1024L * 1024L
 
+  // Run after transition insertion, including on late non-AQE candidates. A terminal
+  // columnar-to-row conversion alone is normal, not a CPU island. Cut both the inputs
+  // and the output of a heavy narrow stage, not every stream below a CPU ancestor.
+  private[sql] def cutCpuIslands(plan: SparkPlan): SparkPlan = {
+    if (!StreamingStageGroup.enabled(plan.conf) ||
+        !SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike]) {
+      plan
+    } else {
+      val cuts = mutable.Set.empty[Int]
+      def stage(root: SparkPlan, output: Option[Int]): Unit = {
+        val inputs = mutable.Set.empty[Int]
+        var heavy = false
+        def visit(node: SparkPlan): Unit = node match {
+          case _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
+          case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
+            inputs += g.pipelinedReuseKey
+          case g: GpuShuffleExchangeExec if g.pipelined =>
+            inputs += g.pipelinedReuseKey
+            stage(g.child, Some(g.pipelinedReuseKey))
+          case ReusedExchangeExec(_, s: ShuffleExchangeExec) if s.pipelined =>
+            inputs += s.pipelinedReuseKey
+          case s: ShuffleExchangeExec if s.pipelined =>
+            inputs += s.pipelinedReuseKey
+            stage(s.child, Some(s.pipelinedReuseKey))
+          case e: Exchange => stage(e.child, None)
+          case other =>
+            heavy ||= (other match {
+              case _: RowToColumnarTransition | _: com.nvidia.spark.rapids.GpuRowToColumnarExec |
+                  _: SortExec => true
+              case _ => other.expressions.exists(_.exists {
+                case _: org.apache.spark.sql.catalyst.expressions.ScalaUDF |
+                    _: org.apache.spark.sql.catalyst.expressions.PythonUDF |
+                    _: com.nvidia.spark.rapids.GpuRowBasedUserDefinedFunction => true
+                case _ => false
+              })
+            })
+            other.children.foreach(visit)
+        }
+        visit(root)
+        if (heavy) {
+          cuts ++= inputs
+          cuts ++= output
+        }
+      }
+      stage(plan, None)
+      StreamingStageGroupPlanning.demote(plan, cuts.toSet)
+    }
+  }
+
   /**
    * Reconnect any `ReusedExchangeExec` whose target `GpuShuffleExchangeExec` was rebuilt during
    * transition insertion, compute exact same-scope route multiplicity and cross-scope replay
@@ -4814,7 +4910,7 @@ object RapidsPipelinedExchangeUtils {
       plan.children.headOption.flatMap(_.getTagValue(gpuResultIdsTag))
     }
     val synced = StreamingStageGroupPlanning.annotate(
-      tuneStreamingCoalesceTargets(syncMultiplicityAndReplay(plan)))
+      tuneStreamingCoalesceTargets(syncMultiplicityAndReplay(cutCpuIslands(plan))))
     resultIdsOpt match {
       case Some(ids) if !synced.supportsColumnar &&
           !synced.isInstanceOf[GpuPipelinedShuffleResultExec] =>
@@ -4822,7 +4918,7 @@ object RapidsPipelinedExchangeUtils {
       case None if !synced.supportsColumnar && !synced.isInstanceOf[Exchange] &&
           !synced.isInstanceOf[GpuPipelinedShuffleResultExec] &&
           StreamingStageGroupRecovery.containsGroup(synced) =>
-        GpuPipelinedShuffleResultExec(synced, Set.empty)
+        StreamingStageGroupPlanning.resultPlan(synced)
       case _ =>
         synced
     }
