@@ -582,20 +582,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case class Interval(lower: BigInt, end: BigInt, test: Expression, mask: Expression)
     val masks = filters.distinct
     // Normalize strict bounds only for the disjointness proof. BigInt avoids
-    // wrapping at Long.MinValue and Long.MaxValue. The GPU uses the original
-    // comparison, so a narrower integral key never needs a cast.
+    // wrapping at Long.MinValue and Long.MaxValue. For compact decimals the
+    // literal and key must have the same scale, so one step is one unscaled
+    // unit. Keep the original typed comparison for execution on the GPU.
     def interval(key: Attribute, mask: Expression): Option[Interval] = {
       val bounds = splitConjunctivePredicates(mask).collect {
         case c: BinaryComparison if c.left.semanticEquals(key) &&
             c.right.dataType == key.dataType => c
+      }.flatMap { c =>
+        c.right match {
+          case Literal(n: Number, _) => Some(c -> BigInt(n.longValue()))
+          case Literal(d: Decimal, _) => Some(c -> BigInt(d.toUnscaledLong))
+          case _ => None
+        }
       }
       val lower = bounds.collectFirst {
-        case GreaterThan(_, Literal(n: Number, _)) => BigInt(n.longValue()) + 1
-        case GreaterThanOrEqual(_, Literal(n: Number, _)) => BigInt(n.longValue())
+        case (_: GreaterThan, n) => n + 1
+        case (_: GreaterThanOrEqual, n) => n
       }
       val upper = bounds.collectFirst {
-        case c @ LessThan(_, Literal(n: Number, _)) => (BigInt(n.longValue()) - 1, c)
-        case c @ LessThanOrEqual(_, Literal(n: Number, _)) => (BigInt(n.longValue()), c)
+        case (c: LessThan, n) => (n - 1, c)
+        case (c: LessThanOrEqual, n) => (n, c)
       }
       // Only the last interval can lack an upper bound. Its ID is the ELSE arm.
       Option.when(lower.isDefined || upper.isDefined) {
@@ -607,7 +614,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val keys = splitConjunctivePredicates(masks.head).collect {
       case c: BinaryComparison if c.right.isInstanceOf[Literal] => c.left
     }.collect {
-      case a: Attribute if a.dataType.isInstanceOf[IntegralType] => a
+      case a: Attribute if compactNumericKey(a) => a
     }.distinct
     val ranges = keys.iterator.map { key =>
       masks.flatMap(interval(key, _)).sortBy(_.lower)

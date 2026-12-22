@@ -118,6 +118,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(unionTotals("k <= 40", "k >= 40"), scans = 2)
       check(unionTotals("k < 40", "v >= 4"), scans = 2)
 
+      // Decimal bounds advance by a unit of the declared scale, not a whole number.
+      val prices = unionTotals("price > 20.01", "price <= 19.99",
+        "price > 19.99 AND price <= 20.01")
+      check(prices)
+      assert(spark.sql(prices).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      check(unionTotals("price < -0.01", "price >= -0.01 AND price < 0.00"))
+      check(unionTotals("price <= 20.00", "price >= 20.00"), scans = 2)
+      check(unionTotals("price < 20.01", "price > 19.99"), scans = 2)
+
       def counts(lo: Int, hi: Int): String =
         s"""SELECT count(DISTINCT v) d, count(v) n, count(*) rows_seen,
           |min(k) first_key FROM fact WHERE k BETWEEN $lo AND $hi""".stripMargin
