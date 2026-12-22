@@ -78,6 +78,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           s"""(SELECT count(DISTINCT v) d$i, count(v) c$i, avg(price) p$i FROM fact
             |WHERE $filter) t$i""".stripMargin
       }.mkString("SELECT * FROM ", " CROSS JOIN ", "")
+      // Adjacent ranges can share an endpoint when exactly one includes it.
+      val adjacent = categories("k >= 70", "k < 10", "k >= 10 AND k <= 20",
+        "k > 20 AND k < 70 AND v < 4")
+      check(adjacent)
+      assert(spark.sql(adjacent).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      check(categories("k < -1", "k > 100"))
+      check(categories("v < 2", "v >= 2 AND v < 4", "v > 5"))
+      Seq(categories("k <= 20", "k >= 20"), categories("v < 2", "k >= 2"),
+        categories("k < 9223372036854775807L", "k > -9223372036854775808L")).foreach { sql =>
+        check(sql)
+        assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
+      }
       val lists = categories("k IN (2, 4, 6, NULL) AND v < 3", "k = 3",
         "k IN (1, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23)", "k IN (101, 102)")
       check(lists)

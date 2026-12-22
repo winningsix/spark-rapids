@@ -579,36 +579,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       filters: Seq[Expression],
       columns: Seq[NamedExpression],
       filtered: LogicalPlan): Option[Aggregate] = {
-    case class Interval(key: Attribute, lower: Long, upper: Literal, mask: Expression) {
-      def end: Long = upper.value.asInstanceOf[Number].longValue()
-    }
+    case class Interval(lower: BigInt, end: BigInt, test: Expression, mask: Expression)
     val masks = filters.distinct
-    val ranges = masks.flatMap { mask =>
-      val terms = splitConjunctivePredicates(mask)
-      terms.collectFirst {
-        case GreaterThanOrEqual(k: Attribute, l @ Literal(n: Number, _))
-            if k.dataType.isInstanceOf[IntegralType] && l.dataType == k.dataType =>
-          (k, n.longValue())
-      }.flatMap { case (key, lo) =>
-        terms.collectFirst {
-          case LessThanOrEqual(k: Attribute, hi @ Literal(_: Number, _))
-              if k.semanticEquals(key) && hi.dataType == key.dataType =>
-            Interval(key, lo, hi, mask)
-        }
+    // Normalize strict bounds only for the disjointness proof. BigInt avoids
+    // wrapping at Long.MinValue and Long.MaxValue. The GPU uses the original
+    // comparison, so a narrower integral key never needs a cast.
+    def interval(key: Attribute, mask: Expression): Option[Interval] = {
+      val bounds = splitConjunctivePredicates(mask).collect {
+        case c: BinaryComparison if c.left.semanticEquals(key) &&
+            c.right.dataType == key.dataType => c
       }
-    }.sortBy(_.lower)
-    val disjoint = ranges.size == masks.size && ranges.forall { range =>
-      range.key.semanticEquals(ranges.head.key) && range.lower <= range.end
-    } && ranges.zip(ranges.tail).forall { case (left, right) =>
-      left.end < right.lower
+      val lower = bounds.collectFirst {
+        case GreaterThan(_, Literal(n: Number, _)) => BigInt(n.longValue()) + 1
+        case GreaterThanOrEqual(_, Literal(n: Number, _)) => BigInt(n.longValue())
+      }
+      val upper = bounds.collectFirst {
+        case c @ LessThan(_, Literal(n: Number, _)) => (BigInt(n.longValue()) - 1, c)
+        case c @ LessThanOrEqual(_, Literal(n: Number, _)) => (BigInt(n.longValue()), c)
+      }
+      // Only the last interval can lack an upper bound. Its ID is the ELSE arm.
+      Option.when(lower.isDefined || upper.isDefined) {
+        Interval(lower.getOrElse(BigInt(Long.MinValue)),
+          upper.map(_._1).getOrElse(BigInt(Long.MaxValue)),
+          upper.map(_._2).getOrElse(Literal.TrueLiteral), mask)
+      }
+    }
+    val keys = splitConjunctivePredicates(masks.head).collect {
+      case c: BinaryComparison if c.right.isInstanceOf[Literal] => c.left
+    }.collect {
+      case a: Attribute if a.dataType.isInstanceOf[IntegralType] => a
+    }.distinct
+    val ranges = keys.iterator.map { key =>
+      masks.flatMap(interval(key, _)).sortBy(_.lower)
+    }.find { rs =>
+      rs.size == masks.size && rs.forall(r => r.lower <= r.end) &&
+        rs.zip(rs.tail).forall { case (left, right) => left.end < right.lower }
     }
     // The scan filter enforces at least one complete mask, including
     // residual terms. Only the separating test is needed to assign its ID.
-    val groups = if (disjoint) {
-      Some(ranges.map(r => r.mask -> LessThanOrEqual(r.key, r.upper)))
-    } else {
-      disjointLists(masks)
-    }
+    val groups = ranges.map(_.map(r => r.mask -> r.test)).orElse(disjointLists(masks))
     groups.flatMap { ordered =>
       // Reuse only measures requested in every group. Keep casts and decimal
       // average scaling above the pivot, including on empty input.
