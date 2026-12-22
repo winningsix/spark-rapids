@@ -931,6 +931,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   private lazy val env = SparkEnv.get
   private val inProcess = RapidsShuffleInternalManagerBase.inProcess(conf)
   private val registeredExecutor = new AtomicBoolean(false)
+  @volatile private var stopped = false
   private val fanouts = new UcxFanoutCache
   @volatile private var rapidsBridge: Option[RapidsUcxTransportBridge] = None
   private var execUcxPort: Int = -1
@@ -1020,7 +1021,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   private def ensureExecutorRegistered(): Unit = {
     if (!isDriver && !registeredExecutor.get()) {
       synchronized {
-        if (!registeredExecutor.get()) {
+        if (!stopped && !registeredExecutor.get()) {
           val bmId = env.blockManager.blockManagerId
           val bridge = if (inProcess) None else Some(rapidsBridge.getOrElse {
             val created = RapidsUcxTransportBridge.create(rapidsConf)
@@ -1078,7 +1079,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             SparkEnv.set(capturedEnv)
           }
           var attempts = 0
-          while (!registeredExecutor.get() && attempts < 600) {
+          while (!stopped && !registeredExecutor.get() && attempts < 600) {
             try {
               val e = SparkEnv.get
               if (e != null && e.blockManager != null && e.blockManager.blockManagerId != null) {
@@ -1268,20 +1269,21 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   }
 
   override def stop(): Unit = synchronized {
-    shuffleMetaCache.clear()
-    fanouts.clear()
-    RapidsUcxOutputQueueManager.clearAll()
-    native.stop()
-    execCleanupRef.foreach { ref =>
-      try {
-        env.rpcEnv.stop(ref)
-      } catch {
-        case NonFatal(_) =>
-      }
+    // The executor plugin stops UCX before device teardown. SparkEnv.stop follows.
+    if (!stopped) {
+      stopped = true
+      val cleanup = execCleanupRef
+      val bridge = rapidsBridge
+      execCleanupRef = None
+      rapidsBridge = None
+      RapidsPluginUtils.safeShutdown(Seq(
+        () => shuffleMetaCache.clear(),
+        () => fanouts.clear(),
+        () => RapidsUcxOutputQueueManager.clearAll(),
+        () => native.stop(),
+        () => cleanup.foreach(ref => env.rpcEnv.stop(ref)),
+        () => bridge.foreach(_.close())))
     }
-    execCleanupRef = None
-    rapidsBridge.foreach(_.close())
-    rapidsBridge = None
   }
 
   private[shims] def updateDriverReplayLeases(shuffleId: Int, replayLeases: Int): Unit = {

@@ -29,6 +29,7 @@ import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.ExecutorBroadcastCache
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.util.Utils
 
 class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
@@ -197,16 +198,15 @@ object GpuShuffleEnv extends Logging {
 
   @volatile private var env: GpuShuffleEnv = _
 
-  def shutdown() = {
-    // check for nulls in tests
-    Option(SparkEnv.get)
-      .map(_.shuffleManager)
-      .collect { case sm: RapidsShuffleManagerLike => sm }
-      .foreach(_.stop())
-
-    // when we shut down, make sure we clear `env`, as the convention is that
-    // `GpuShuffleEnv.init` will be called to re-establish it
-    env = null
+  def shutdown(): Unit = {
+    // Spark 5's shuffleManager accessor only returns the blocking manager.
+    RapidsPluginUtils.safeShutdown(Seq(
+      () => PipelinedShuffleShims.stopPipelinedShuffleManagerIfNeeded(),
+      () => Option(SparkEnv.get)
+        .map(_.shuffleManager)
+        .collect { case sm: RapidsShuffleManagerLike => sm }
+        .foreach(_.stop()),
+      () => env = null))
   }
 
   //
