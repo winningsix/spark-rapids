@@ -941,8 +941,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         collect(a, budget).map { leaf =>
           Joined(Seq(leaf.branches.head.copy(having = Some(cond))), Set.empty)
         }
-      case a: Aggregate =>
-        branch(a).filter(b => b.width <= budget &&
+      case a: Aggregate if a.groupingExpressions.nonEmpty =>
+        // Within one group a tuple of keys has at most one complete value.
+        // Keep the original arguments and FILTER so conditional fields must
+        // all be non-null on the same row. Branch presence is independent:
+        // an absent outer side must still yield null instead of zero.
+        val grouped = a.transformExpressionsDown {
+          case ae @ AggregateExpression(Count(args), Complete, true, _, _)
+              if args.nonEmpty && args.forall(arg =>
+                distinctField(arg).exists(f => a.groupingExpressions.contains(f._1))) =>
+            If(GreaterThan(ae.copy(isDistinct = false), Literal(0L)), Literal(1L), Literal(0L))
+        }
+        branch(grouped).filter(b => b.width <= budget &&
           b.ordinals.forall(_ >= 0)).map(b => Joined(Seq(b), Set.empty))
       case _ => None
     }

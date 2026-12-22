@@ -450,6 +450,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("""SELECT g, count(DISTINCT IF(y = 3, g, NULL), IF(y IS NULL, g, NULL))
         |FROM tuples GROUP BY g UNION ALL
         |SELECT g, count(DISTINCT g) FROM tuples GROUP BY g ORDER BY 1, 2""".stripMargin)
+      // A present group with no qualifying tuple returns zero. A missing
+      // group on the optional side returns null, even for a non-null key.
+      val keyed = """SELECT g, count(DISTINCT IF(y = 3, g, NULL)) n, sum(x) s
+        |FROM tuples GROUP BY g""".stripMargin
+      check(s"""SELECT * FROM ($keyed) l LEFT JOIN
+        |(SELECT g, count(DISTINCT g) n FROM tuples WHERE x = 2 GROUP BY g HAVING n > 0) r
+        |ON l.g <=> r.g ORDER BY l.g""".stripMargin)
+      check(s"""SELECT * FROM ($keyed) l FULL OUTER JOIN
+        |(SELECT g, count(DISTINCT CASE WHEN x = 5 THEN g END) n FROM tuples
+        |WHERE y IS NOT NULL GROUP BY g) r ON l.g <=> r.g ORDER BY l.g""".stripMargin)
+      check("""SELECT * FROM (SELECT g, x, count(DISTINCT IF(y = 3, g, NULL),
+        |IF(y IS NULL, x, NULL)) n FROM tuples GROUP BY g, x) l JOIN
+        |(SELECT x, g, count(DISTINCT x, g) n FROM tuples GROUP BY x, g) r
+        |ON l.g <=> r.g AND l.x = r.x ORDER BY l.g, l.x""".stripMargin)
+      check(s"""SELECT * FROM ($keyed) l JOIN
+        |(SELECT g, count(DISTINCT x) n FROM tuples GROUP BY g) r
+        |ON l.g = r.g ORDER BY l.g""".stripMargin, scans = 2)
       // Count duplicate rows and null tuples independently of distinct pairs.
       check("""SELECT g, count(*) n, count(DISTINCT x, y) d, count(y) FROM tuples GROUP BY g
         |UNION ALL SELECT g, count(DISTINCT y, x), count(x), count(*) FILTER (WHERE x = 2)
