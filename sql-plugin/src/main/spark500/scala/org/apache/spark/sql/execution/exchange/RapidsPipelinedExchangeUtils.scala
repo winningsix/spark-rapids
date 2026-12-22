@@ -2257,7 +2257,16 @@ object RapidsPipelinedExchangeUtils {
         }
         val (buildKey, probeKey) = if (build.outputSet.contains(a)) (a, b) else (b, a)
         val source = sourceOf(build)
-        source match {
+        // DISTINCT on the lookup key changes multiplicity but not membership.
+        // Inspect its input for selectivity, retaining the aggregate (or its
+        // adaptive stage) so the semi join reuses the original broadcast.
+        val lookupInput = source match {
+          case Aggregate(Seq(group: Attribute), Seq(out: Attribute), child, _)
+              if hintedOnly && group.semanticEquals(buildKey) && out.semanticEquals(buildKey) =>
+            child
+          case _ => source
+        }
+        lookupInput match {
           case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
