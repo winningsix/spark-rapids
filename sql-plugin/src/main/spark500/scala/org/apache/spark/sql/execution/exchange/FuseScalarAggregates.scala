@@ -683,6 +683,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // SQL FILTER clauses can express the same disjoint summaries in a single
+  // global aggregate. Only discard rows rejected by every measure. In particular,
+  // an unfiltered count or a different set of measures needs the original plan.
+  private def filteredTotals(a: Aggregate): Option[Aggregate] = {
+    val columns = a.aggregateExpressions
+    val filters = columns.collect {
+      case Alias(e @ AggregateExpression(_, Complete, _, Some(mask), _), _)
+          if supported(e) => mask
+    }
+    val masks = filters.distinct
+    if (filters.size == columns.size && masks.size >= 2 && input(a.child).isDefined) {
+      rangeTotals(filters, columns, Filter(masks.reduceLeft(Or), a.child))
+    } else None
+  }
+
   // Overlapping filters cannot assign a row to just one range. Instead of
   // expanding every row for DISTINCT, count qualifying rows per tuple once.
   // An ordinary count can share that buffer and sum it, while a distinct
@@ -1734,6 +1749,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
+        a.aggregateExpressions.size <= maxMeasures && a.aggregateExpressions.exists {
+          case Alias(AggregateExpression(_: Count, Complete, true, Some(_), _), _) => true
+          case _ => false
+        } && a.resolved && !a.isStreaming =>
+      filteredTotals(a).getOrElse(a)
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,
