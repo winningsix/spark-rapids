@@ -2336,13 +2336,19 @@ object RapidsPipelinedExchangeUtils {
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
       val eligible = largeInput(input, allowRange = hintedOnly)
-      // For a range-filtered fact, reuse a key-only semi join in the logical plan.
-      // Waiting until physical planning can lose the filter when AQE replans.
-      def reusable(build: LogicalPlan): Boolean = probe match {
-        case Join(_, right, LeftSemi, _, JoinHint.NONE) =>
-          right.output.size == 1 && right.fastEquals(build) && SQLConf.get.exchangeReuseEnabled
+      // A range may already be selective. Only add a logical membership test
+      // when the lookup broadcasts exactly these keys. An inner join may drop
+      // the lookup column afterwards, but still determines match multiplicity.
+      def broadcasts(p: LogicalPlan, build: LogicalPlan): Boolean = p match {
+        case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+          broadcasts(child, build)
+        case Join(left, right, Inner, _, JoinHint.NONE) =>
+          left.fastEquals(build) || right.fastEquals(build)
+        case Join(_, right, LeftSemi, _, JoinHint.NONE) => right.fastEquals(build)
         case _ => false
       }
+      def reusable(build: LogicalPlan): Boolean =
+        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled && broadcasts(probe, build)
       if ((!eligible && (hintedOnly || !largeInput(input, allowRange = true))) ||
           (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None

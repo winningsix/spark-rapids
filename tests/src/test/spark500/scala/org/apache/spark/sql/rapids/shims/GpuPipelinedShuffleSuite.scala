@@ -3306,7 +3306,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(boundedJoin) == boundedJoin.copy(right = boundedSemi))
         assert(late(late(boundedJoin)) == late(boundedJoin))
         val unhinted = facts.copy(right = bounded)
-        assert(prune(unhinted) == unhinted)
+        val reversedLookup = unhinted.copy(left = Project(a.output,
+          probe.copy(left = a, right = keys)))
+        val boundedFacts = Seq(unhinted, reversedLookup)
+        boundedFacts.foreach { plan =>
+          val reduced = plan.copy(right = semi.copy(left = bounded))
+          assert(prune(plan) == reduced)
+          assert(prune(reduced) == reduced)
+          Seq(noAuto, noReuse).foreach { conf =>
+            SQLConf.withExistingConf(conf) {
+              assert(prune(plan) == plan)
+            }
+          }
+        }
+        val wideLookup = unhinted.copy(left = Project(a.output :+ v, probe.copy(left = payload)))
+        assert(prune(wideLookup) == wideLookup)
         Seq(EqualTo(l, Literal(2)), GreaterThan(l, k),
           LessThanOrEqual(SparkPartitionID(), Literal(3))).foreach { cond =>
           val unsupported = direct.copy(right = Filter(cond, b))
@@ -3490,6 +3504,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedDistinct == Map(Row(1, 2, 1, 2) -> 2))
         val expectedMember = counts(boundedMember)
         assert(expectedMember == expectedDistinct)
+        val expectedInner = counts(unhinted)
+        assert(expectedInner == Map(Row(1, 2, 1, 2) -> 4))
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
         val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))
@@ -3552,6 +3568,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(reducedMember) == expectedMember)
+        boundedFacts.foreach(plan => assert(counts(prune(plan)) == expectedInner))
         assert(counts(late(distinctFacts)) == expectedDistinct)
         assert(counts(prune(unhintedDistinct)) == expectedDistinct)
         assert(counts(prune(repeatedFacts)) == expectedDistinct)
