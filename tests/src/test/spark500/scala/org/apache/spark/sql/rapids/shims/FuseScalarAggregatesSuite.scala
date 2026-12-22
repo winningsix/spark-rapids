@@ -161,6 +161,41 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_range_id"))
       }
 
+      // A value can qualify at several thresholds, possibly on different rows.
+      // Ordinary counts still include duplicates and rows with null tuple fields.
+      val cumulative = """SELECT count(*) n, count(DISTINCT if(k < 60, v, null)) early,
+        |count(DISTINCT v) FILTER (WHERE k <= 20) earlier,
+        |count(v) FILTER (WHERE k > 10) present FROM fact""".stripMargin
+      val lower = cumulative.replace("k < 60", "k >= 60").replace("k <= 20", "k > 20")
+      val nullableBound = cumulative.replace("if(k < 60, v", "if(v < 3, k")
+        .replace("DISTINCT v) FILTER (WHERE k <= 20", "DISTINCT k) FILTER (WHERE v <= 1")
+      Seq(cumulative, lower, cumulative + " WHERE k < 0", nullableBound,
+        nullableBound + " WHERE v IS NULL", groupedBands(lower, "v"),
+        groupedBands(cumulative, "price, v"), groupedBands(nullableBound, "price"),
+        groupedBands(cumulative + " WHERE k < 0", "v"),
+        groupedBands(cumulative.replace("k < 60", "k < 0").replace("k <= 20", "k <= -1"), "v")
+      ).foreach { sql =>
+        check(sql)
+        assert(spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
+      }
+      // A bound on either the distinct value or a grouping key needs no MIN.
+      Seq(cumulative.replace("k < 60", "v < 5").replace("k <= 20", "v <= 2"),
+        groupedBands(cumulative, "k")).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && !plan.contains("_tuple_bound"))
+      }
+      Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
+        cumulative.replace("k < 60", "k + 1 < 60"),
+        cumulative.replace("k < 60", "k > 60"),
+        cumulative.replace("k < 60", "v < 4"),
+        cumulative.replace("count(*)", "avg(price)"),
+        cumulative.replace("if(k < 60, v, null)", "if(k < 60, v, null), k")
+      ).foreach { sql =>
+        check(sql)
+        assert(!spark.sql(sql).queryExecution.optimizedPlan.toString.contains("_tuple_bound"))
+      }
+
       def unionTotals(filters: String*): String = filters.zipWithIndex.map {
         case (filter, i) =>
           s"""SELECT $i tag, count(DISTINCT v) d, count(v) n, avg(price) p FROM fact

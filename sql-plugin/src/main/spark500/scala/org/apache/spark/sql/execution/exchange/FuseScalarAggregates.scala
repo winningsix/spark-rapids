@@ -701,7 +701,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // SQL FILTER clauses can express the same disjoint summaries in a single
   // aggregate. Only discard rows rejected by every measure for global totals.
-  // An unfiltered count or a different set of measures needs the original plan.
+  // Cumulative thresholds can also share a tuple aggregate with ordinary counts.
   private def filteredTotals(a: Aggregate): Option[Aggregate] = {
     // COUNT and AVG ignore nulls. A single conditional argument with a null
     // fallback therefore has the same effect as a FILTER, even for DISTINCT.
@@ -727,11 +727,66 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
     val masks = filters.distinct
     if (grouping.size == a.groupingExpressions.size &&
-        a.aggregateExpressions.startsWith(grouping) && filters.size == columns.size &&
-        masks.size >= 2 && input(a.child).isDefined) {
-      val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
-      rangeTotals(filters, columns, source, grouping)
+        a.aggregateExpressions.startsWith(grouping) && masks.size >= 2 &&
+        input(a.child).isDefined) {
+      val ranged = if (filters.size == columns.size) {
+        val source = if (grouping.isEmpty) Filter(masks.reduceLeft(Or), a.child) else a.child
+        rangeTotals(filters, columns, source, grouping)
+      } else None
+      ranged.orElse(cumulativeCounts(columns, grouping, a.child))
     } else None
+  }
+
+  // For each distinct value, the minimum non-null key satisfies an upper
+  // bound iff some row satisfies it. A maximum does the same for lower bounds.
+  // Compare the extremum once per tuple instead of expanding every input row.
+  private def cumulativeCounts(
+      columns: Seq[NamedExpression],
+      grouping: Seq[Attribute],
+      child: LogicalPlan): Option[Aggregate] = {
+    val bounds = columns.collect {
+      case Alias(AggregateExpression(Count(Seq(value: Attribute)), Complete, true,
+          Some(test: BinaryComparison), _), _) if compactNumericKey(value) => test match {
+        case LessThan(key: Attribute, _: Literal) => Some(value -> Min(key))
+        case LessThanOrEqual(key: Attribute, _: Literal) => Some(value -> Min(key))
+        case GreaterThan(key: Attribute, _: Literal) => Some(value -> Max(key))
+        case GreaterThanOrEqual(key: Attribute, _: Literal) => Some(value -> Max(key))
+        case _ => None
+      }
+    }.flatten
+    val counts = columns.collect {
+      case col @ Alias(AggregateExpression(_: Count, Complete, false, _, _), _)
+          if supported(col) => col
+    }
+    bounds.distinct match {
+      case Seq((value, extreme)) if bounds.size >= 2 &&
+          counts.size + bounds.size == columns.size && compactNumericKey(extreme.children.head) =>
+        val keys = (grouping :+ value).distinct
+        // A grouping key already has a single value per tuple, including null.
+        val key = extreme.children.head
+        val limit = Option.unless(keys.contains(key)) {
+          Alias(extreme.toAggregateExpression(), "_tuple_bound")()
+        }
+        val bound = limit.map(_.toAttribute).getOrElse(key)
+        val partials = counts.map(_.newInstance())
+        val grouped = Aggregate(keys, keys ++ partials ++ limit, child)
+        val byId = counts.map(_.exprId).zip(partials).toMap
+        val results = columns.map { col =>
+          col.transformUp {
+            case a: AggregateExpression if !a.isDistinct =>
+              reducePartial(byId(col.exprId).toAttribute, Some(a.aggregateFunction))
+            case a: AggregateExpression =>
+              // COUNT(value) excludes the null tuple. Ordinary counts above
+              // still include its rows, even when all threshold keys are null.
+              val filter = a.filter.map { test =>
+                test.withNewChildren(Seq(bound, test.children.last))
+              }
+              a.copy(isDistinct = false, filter = filter, resultId = NamedExpression.newExprId)
+          }.asInstanceOf[NamedExpression]
+        }
+        Some(Aggregate(grouping, grouping ++ results, grouped))
+      case _ => None
+    }
   }
 
   // Overlapping filters cannot assign a row to just one range. Instead of
