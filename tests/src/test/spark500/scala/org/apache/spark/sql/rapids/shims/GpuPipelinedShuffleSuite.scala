@@ -3079,7 +3079,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
-    import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
+    import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Union}
     import org.apache.spark.sql.execution.LocalTableScanExec
     import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
     import org.apache.spark.sql.internal.SQLConf
@@ -3166,6 +3166,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(flipped) == flipped.copy(left = chainSemi))
         assert(late(late(oneKey)) == late(oneKey))
         assert(prune(oneKey) == oneKey)
+        // The second branch has distinct attribute IDs and overlaps the first.
+        val other = a.newInstance()
+        val combined = Union(Seq(b, other))
+        val unionJoin = oneKey.copy(right = combined, joinType = LeftOuter)
+        assert(late(unionJoin) == unionJoin.copy(right = chainSemi.copy(left = combined)))
+        assert(late(late(unionJoin)) == late(unionJoin))
+        val limitedBranch = unionJoin.copy(right = Union(Seq(b, LocalLimit(Literal(1), other))))
+        assert(late(limitedBranch) == limitedBranch)
+        val unhintedUnion = facts.copy(right = combined)
+        assert(prune(unhintedUnion) == unhintedUnion)
         // Reuse only the equality key. The residual must still reject equal
         // values and unknown comparisons, including for unmatched outer rows.
         val range = GreaterThan(j, l)
@@ -3382,6 +3392,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(excludedByRange).isEmpty)
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
+        val expectedUnion = counts(unionJoin)
+        assert(expectedUnion.values.sum == 36)
+        assert(expectedUnion(Row(null, 7, 1, 1, 2)) == 3)
         assert(expectedOneKey.values.sum == 18)
         assert(expectedOneKey(Row(null, 7, 1, 1, null)) == 1)
         // A range excluding all matches must leave every probe row in the
@@ -3435,6 +3448,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(late(oneKey)) == expectedOneKey)
+        assert(counts(late(unionJoin)) == expectedUnion)
         assert(counts(late(chained)) == expectedChained)
         assert(counts(late(throughSemi)) == expectedChained)
         assert(counts(late(boundedJoin)) == expectedBounded)

@@ -2148,6 +2148,10 @@ object RapidsPipelinedExchangeUtils {
     def largeInput(p: LogicalPlan): Boolean = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => largeInput(child)
       case Filter(cond, child) if eligibleFilter(cond) => largeInput(child)
+      // Apply one membership test to the union output before its shuffle. This
+      // keeps branch attributes local and preserves duplicates across branches.
+      case u: Union if hintedOnly && !u.byName && u.children.size > 1 =>
+        u.children.forall(largeInput)
       case scan: LogicalRelation => parquet(scan) && scan.stats.sizeInBytes >= (2L << 30)
       case _ => false
     }
