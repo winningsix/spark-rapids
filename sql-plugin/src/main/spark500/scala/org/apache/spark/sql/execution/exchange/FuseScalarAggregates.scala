@@ -755,12 +755,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val terms = masks.map(splitConjunctivePredicates)
     val common = if (terms.size >= 2) terms.reduceLeft(_ intersect _) else Seq.empty
     val guard = common.reduceLeftOption(And)
-    val remaining = masks.zip(terms).map { case (mask, parts) =>
-      mask -> parts.diff(common).reduceLeftOption(And)
+    // A predicate on the tuple keys has the same truth value on every
+    // row of the tuple. Different counts can therefore test different key
+    // predicates after sharing the same extrema. Keep at least one bound
+    // to witness a row passing the common guard, even for an all-key mask.
+    val tupleKeys = AttributeSet(grouping ++ distinct.map(_._1))
+    val remaining = masks.zip(terms).flatMap { case (mask, parts) =>
+      val rest = parts.diff(common)
+      val (fixed, varying) = rest.partition { term =>
+        term.references.subsetOf(tupleKeys) && safe(term)
+      }
+      val (predicates, bounds) = if (varying.nonEmpty) {
+        (fixed, varying)
+      } else {
+        (fixed.dropRight(1), fixed.takeRight(1))
+      }
+      bounds.reduceLeftOption(And).map(bound => mask -> (predicates, bound))
     }.toMap
     // Different rows can witness different alternatives, but never split
     // a remaining conjunction into independent extrema.
-    val tests = masks.flatMap(remaining).flatMap(splitDisjunctivePredicates).distinct
+    val tests = masks.flatMap(remaining.get).flatMap { case (_, bound) =>
+      splitDisjunctivePredicates(bound)
+    }.distinct
     val bounds = tests.collect {
       case test @ LessThan(key: Attribute, _: Literal) => test -> Min(key)
       case test @ LessThanOrEqual(key: Attribute, _: Literal) => test -> Min(key)
@@ -774,7 +790,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val extrema = bounds.map(_._2).distinct
     distinct.map(_._1).distinct match {
       case Seq(value) if distinct.count(_._2.isDefined) >= 2 &&
-          guard.forall(safe) && remaining.values.forall(_.isDefined) &&
+          guard.forall(safe) && remaining.size == masks.size &&
           counts.size + distinct.size == columns.size && bounds.size == tests.size &&
           counts.size + extrema.size <= maxMeasures &&
           extrema.forall(e => compactNumericKey(e.child)) =>
@@ -798,10 +814,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case a: AggregateExpression =>
               // COUNT(value) excludes the null tuple. Ordinary counts above
               // still include its rows, even when all threshold keys are null.
-              val filter = a.filter.flatMap(remaining).map(_.transformUp {
-                case test: BinaryComparison =>
-                  test.withNewChildren(Seq(replacements(test), test.right))
-              })
+              val filter = a.filter.map { mask =>
+                val (predicates, testBound) = remaining(mask)
+                val bound = testBound.transformUp {
+                  case test: BinaryComparison =>
+                    test.withNewChildren(Seq(replacements(test), test.right))
+                }
+                predicates.foldRight(bound)(And)
+              }
               a.copy(isDistinct = false, filter = filter, resultId = NamedExpression.newExprId)
           }.asInstanceOf[NamedExpression]
         }

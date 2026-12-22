@@ -223,6 +223,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
       }
+      // Each count can test its own grouping key or distinct value. A shared
+      // guard must still have a matching row when all other terms use keys.
+      val valueBounds = cumulative.replace("k < 60", "v <= 3 AND k < 60")
+        .replace("k <= 20", "k <= 20 AND v > 1")
+      val groupBounds = cumulative.replace("k < 60", "price > 50.00 AND (k < 60 OR k > 90)")
+        .replace("k <= 20", "price IS NULL AND k <= 20")
+      val guardedKeys = valueBounds.replace("k < 60", "price > 50.00 AND k < 60")
+        .replace("k <= 20", "price > 50.00 AND k <= 20")
+      Seq(valueBounds, valueBounds + " WHERE k < 0", groupedBands(groupBounds, "price"),
+        groupedBands(guardedKeys, "k"), groupedBands(guardedKeys, "price")
+      ).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
+      }
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
         alternatives.replace("k < 2 OR", "k < 2 AND"),
