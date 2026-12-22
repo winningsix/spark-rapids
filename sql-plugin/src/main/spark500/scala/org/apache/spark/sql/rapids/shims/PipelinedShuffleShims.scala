@@ -156,11 +156,11 @@ object PipelinedShuffleShims {
     plan match {
       // Selectivity estimates can trigger a broadcast hint after the logical pruning
       // rule has already run. Reuse that decision before planning the two shuffles.
-      case j @ Join(_, _, Inner, Some(_: And), JoinHint.NONE)
+      case j @ Join(_, _, Inner, Some(_: And | _: EqualTo), JoinHint.NONE)
           if !j.isStreaming && j.deterministic && j.conf.adaptiveExecutionEnabled &&
             j.conf.exchangeReuseEnabled =>
         val pruned = RapidsPipelinedExchangeUtils.pruneJoinInputs(j, hintedOnly = true)
-        Option.when(pruned ne j)(pruned)
+        Option.when(pruned ne j)(pruned).orElse(deferWideLookup(j, conf))
       case _: Join => deferWideLookup(plan, conf)
       case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
         agg.child match {

@@ -2318,6 +2318,13 @@ object RapidsPipelinedExchangeUtils {
             prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
           case _ => j
         }
+      // A single equality also implies membership. For ordinary fact joins only
+      // reuse an existing broadcast, and only if both sides need a shuffle.
+      case j @ Join(l, r, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          if hintedOnly && j.duplicateResolved && l.stats.sizeInBytes > broadcastLimit &&
+            r.stats.sizeInBytes > broadcastLimit =>
+        prune(l, r, Seq(eq)).map(p => j.copy(right = p))
+          .orElse(prune(r, l, Seq(eq)).map(p => j.copy(left = p))).getOrElse(j)
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
           Some(CompositeKeys(keys)), JoinHint.NONE) if j.duplicateResolved =>
         // For semi and anti joins only the existence of a match matters. Removing
