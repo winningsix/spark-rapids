@@ -3152,6 +3152,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val nonKey = plan.copy(condition = Some(And(EqualTo(j, l), EqualTo(v, k))))
           assert(late(nonKey) == nonKey)
         }
+        // A second dimension lookup on another attribute can sit between the
+        // selective broadcast and the fact join. Trace id through the probe only.
+        val extra = dim.newInstance()
+        val extraKey = extra.output.head
+        val chain = Join(direct.left, extra, Inner, Some(EqualTo(j, extraKey)), buildRight)
+        val chained = direct.copy(left = Project(direct.left.output, chain))
+        val chainSemi = hintedSemi.copy(right = payload)
+        assert(late(chained) == chained.copy(right = chainSemi))
+        assert(late(late(chained)) == late(chained))
+        val reversed = direct.copy(left = chain.copy(left = extra, right = direct.left,
+          hint = buildLeft))
+        assert(late(reversed) == reversed.copy(right = chainSemi))
+        val throughSemi = direct.copy(left = chain.copy(joinType = LeftSemi))
+        assert(late(throughSemi) == throughSemi.copy(right = chainSemi))
+        val nullableProbe = direct.copy(left = chain.copy(joinType = RightOuter))
+        assert(late(nullableProbe) == nullableProbe)
+        val hidden = direct.copy(left = chain.copy(hint = buildLeft))
+        assert(late(hidden) == hidden)
         // Apply membership after the existing range. A fresh broadcast is
         // unjustified when the scan may already be selective.
         val bounded = Filter(And(GreaterThan(l, Literal(1)), LessThanOrEqual(k, Literal(2))), b)
@@ -3326,7 +3344,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(excludedByRange) != excludedByRange)
         assert(counts(excludedByRange).isEmpty)
         val expectedBounded = counts(boundedJoin)
+        val expectedChained = counts(chained)
         val expectedDirect = counts(direct)
+        assert(expectedChained == expectedDirect)
         assert(expectedBounded == expectedDirect)
         assert(expectedDirect == Map(Row(2, 7, 1, 1, 2) -> 2, Row(2, 8, 1, 1, 2) -> 2))
         val expectedListed = counts(listed)
@@ -3362,6 +3382,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGrouped = counts(grouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(late(chained)) == expectedChained)
+        assert(counts(late(throughSemi)) == expectedChained)
         assert(counts(late(boundedJoin)) == expectedBounded)
         assert(counts(late(excludedByRange)).isEmpty)
         assert(counts(late(direct)) == expectedDirect)

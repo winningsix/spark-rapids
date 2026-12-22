@@ -2241,6 +2241,12 @@ object RapidsPipelinedExchangeUtils {
             // Its key can be anywhere in the payload. For a new build send only the key.
             val relation = if (hintedOnly) build else Project(Seq(buildKey), filtered)
             Some((relation, buildKey))
+          // An intervening broadcast join can drop or duplicate probe rows, but it
+          // cannot introduce new values of a key carried through from the probe.
+          // Follow only that side, leaving both the join and its hint in place.
+          case _ if hintedOnly && hint == buildHint && probe.outputSet.contains(key) &&
+              build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) =>
+            lookup(probe, key)
           case _ if hint == JoinHint.NONE => lookup(probe, key)
           case _ => None
         }
