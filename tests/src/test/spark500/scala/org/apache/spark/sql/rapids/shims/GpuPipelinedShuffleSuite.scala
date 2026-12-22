@@ -3467,6 +3467,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(prune(sameLevel) == sameLevel)
           }
         }
+        // Only the key k survives both grouping levels. The inner HAVING
+        // tests duplicate rows and the outer one tests the remaining groups.
+        val peak = Alias(Max(n.toAttribute).toAggregateExpression(), "peak")()
+        val secondLevel = Aggregate(Seq(k), Seq(k, peak), having)
+        val kept = Filter(GreaterThan(peak.toAttribute, Literal(1L)), secondLevel)
+        val layered = leftSummary.copy(right = kept)
+        val reducedLevel = secondLevel.copy(child = having.copy(child = reduced))
+        val prunedLayers = layered.copy(right = kept.copy(child = reducedLevel))
+        assert(prune(layered) == prunedLayers)
+        assert(prune(prunedLayers) == prunedLayers)
+        SQLConf.withExistingConf(noReuse) {
+          assert(prune(layered) == layered)
+        }
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
         val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
           condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
@@ -3474,6 +3487,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val sum = Alias(Sum(l).toAggregateExpression(), "s")()
         val unsafeSum = paired.copy(right = summary.copy(aggregateExpressions = Seq(k, l, sum)))
         assert(prune(unsafeSum) == unsafeSum)
+        val unsafeNested = leftSummary.copy(right = secondLevel.copy(
+          child = summary.copy(aggregateExpressions = Seq(k, l, sum)),
+          aggregateExpressions = Seq(k)))
+        assert(prune(unsafeNested) == unsafeNested)
         // Preserve the value bounds as well as the list. The bounds exclude
         // one of the two rows with the same lookup key.
         val bounds = And(GreaterThanOrEqual(v, Literal(8)), LessThanOrEqual(v, Literal(9)))
@@ -3631,6 +3648,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedUnmatched = counts(unmatched)
         assert(expectedUnmatched == Map(Row(1, 10L, null, null) -> 1))
         val expectedReverse = counts(rightSummary)
+        val expectedLayers = counts(layered)
+        assert(expectedLayers == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedPeers = peers.map(plan => plan -> counts(plan))
         assert(expectedPeers.head._2 == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedSingle = counts(single)
@@ -3645,6 +3664,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(late(plan) != plan)
           assert(counts(late(plan)) == rows)
         }
+        assert(counts(prunedLayers) == expectedLayers)
         expectedPeers.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
         assert(counts(reducedMember) == expectedMember)
         boundedFacts.foreach(plan => assert(counts(prune(plan)) == expectedInner))

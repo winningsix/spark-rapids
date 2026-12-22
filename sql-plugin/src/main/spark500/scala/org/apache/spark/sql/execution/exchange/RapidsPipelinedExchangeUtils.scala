@@ -2333,11 +2333,20 @@ object RapidsPipelinedExchangeUtils {
         target: LogicalPlan,
         keys: Seq[EqualTo],
         requireReuse: Boolean = false): Option[LogicalPlan] = {
-      val grouped = target match {
-        case Grouped(a) if canPruneGroups(a) => Some(a)
-        case _ => None
-      }
-      val input = grouped.map(_.child).getOrElse(target)
+      // A key carried unchanged through successive GROUP BYs partitions every
+      // level into independent groups. Filter once before the first shuffle,
+      // retaining each HAVING above the aggregate whose output it tests.
+      @scala.annotation.tailrec
+      def descend(
+          p: LogicalPlan,
+          layers: List[(LogicalPlan, Aggregate)]): (LogicalPlan, List[(LogicalPlan, Aggregate)]) =
+        p match {
+          case Grouped(a) if canPruneGroups(a) => descend(a.child, (p, a) :: layers)
+          case _ => (p, layers)
+        }
+
+      val (input, layers) = descend(target, Nil)
+      val reuseOnly = requireReuse || layers.size > 1
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
       val eligible = largeInput(input, reuseOnly = hintedOnly)
@@ -2349,9 +2358,9 @@ object RapidsPipelinedExchangeUtils {
           case EqualTo(a: Attribute, b: Attribute) if isIntegralOrDateType(a.dataType) =>
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
-                grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
+                layers.forall(_._2.groupingExpressions.exists(_.semanticEquals(dst)))) {
               lookup(probe, src).collect {
-                case (build, key) if ((eligible && !requireReuse) || reusable(build)) &&
+                case (build, key) if ((eligible && !reuseOnly) || reusable(build)) &&
                     build.outputSet.intersect(input.outputSet).isEmpty =>
                   val relation = build match {
                     case Project(_, filtered @ Filter(_, _: LogicalRelation))
@@ -2360,13 +2369,13 @@ object RapidsPipelinedExchangeUtils {
                     case _ => build
                   }
                   val semi = Join(input, relation, LeftSemi, Some(EqualTo(dst, key)), semiHint)
-                  grouped.map { a =>
-                    val reduced = a.copy(child = semi)
-                    target match {
+                  layers.foldLeft[LogicalPlan](semi) { case (child, (layer, agg)) =>
+                    val reduced = agg.copy(child = child)
+                    layer match {
                       case f: Filter => f.copy(child = reduced)
                       case _ => reduced
                     }
-                  }.getOrElse(semi)
+                  }
               }
             } else {
               None
