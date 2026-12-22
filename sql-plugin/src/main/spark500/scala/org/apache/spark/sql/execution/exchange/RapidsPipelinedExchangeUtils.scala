@@ -2136,22 +2136,24 @@ object RapidsPipelinedExchangeUtils {
 
     // A range can still leave most of a large scan to shuffle. Only add a
     // membership test in that case when we can reuse an existing broadcast.
-    def eligibleFilter(e: Expression): Boolean = e match {
-      case And(l, r) => eligibleFilter(l) && eligibleFilter(r)
+    def eligibleFilter(e: Expression, allowRange: Boolean): Boolean = e match {
+      case And(l, r) => eligibleFilter(l, allowRange) && eligibleFilter(r, allowRange)
       case IsNotNull(_: Attribute) => true
       case _: GreaterThan | _: GreaterThanOrEqual | _: LessThan | _: LessThanOrEqual
-          if hintedOnly =>
+          if allowRange =>
         e.children.head.isInstanceOf[Attribute] && e.children.last.isInstanceOf[Literal]
       case _ => false
     }
 
-    def largeInput(p: LogicalPlan): Boolean = p match {
-      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => largeInput(child)
-      case Filter(cond, child) if eligibleFilter(cond) => largeInput(child)
+    def largeInput(p: LogicalPlan, allowRange: Boolean): Boolean = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+        largeInput(child, allowRange)
+      case Filter(cond, child) if eligibleFilter(cond, allowRange) =>
+        largeInput(child, allowRange)
       // Apply one membership test to the union output before its shuffle. This
       // keeps branch attributes local and preserves duplicates across branches.
       case u: Union if hintedOnly && !u.byName && u.children.size > 1 =>
-        u.children.forall(largeInput)
+        u.children.forall(largeInput(_, allowRange))
       case scan: LogicalRelation => parquet(scan) && scan.stats.sizeInBytes >= (2L << 30)
       case _ => false
     }
@@ -2333,7 +2335,16 @@ object RapidsPipelinedExchangeUtils {
       val input = grouped.map(_.child).getOrElse(target)
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
-      if (!largeInput(input) || (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
+      val eligible = largeInput(input, allowRange = hintedOnly)
+      // For a range-filtered fact, reuse a key-only semi join in the logical plan.
+      // Waiting until physical planning can lose the filter when AQE replans.
+      def reusable(build: LogicalPlan): Boolean = probe match {
+        case Join(_, right, LeftSemi, _, JoinHint.NONE) =>
+          right.output.size == 1 && right.fastEquals(build) && SQLConf.get.exchangeReuseEnabled
+        case _ => false
+      }
+      if ((!eligible && (hintedOnly || !largeInput(input, allowRange = true))) ||
+          (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
       } else {
         keys.iterator.flatMap {
@@ -2342,7 +2353,8 @@ object RapidsPipelinedExchangeUtils {
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
               lookup(probe, src).collect {
-                case (build, key) if build.outputSet.intersect(input.outputSet).isEmpty =>
+                case (build, key) if (eligible || reusable(build)) &&
+                    build.outputSet.intersect(input.outputSet).isEmpty =>
                   val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, key)), semiHint)
                   grouped.map { a =>
                     val reduced = a.copy(child = semi)

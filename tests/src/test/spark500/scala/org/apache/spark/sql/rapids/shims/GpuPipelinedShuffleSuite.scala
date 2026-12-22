@@ -3454,6 +3454,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // A membership test filters both facts but never multiplies a matching row.
         val membership = Join(a, keys, LeftSemi, Some(EqualTo(i, id)), JoinHint.NONE)
         val memberFacts = facts.copy(left = membership)
+        // The range alone need not eliminate most rows. Reuse the same key-only
+        // broadcast on both facts and retain the range below the new semi join.
+        val boundedMember = memberFacts.copy(right = bounded)
+        val reducedMember = boundedMember.copy(right = semi.copy(left = bounded))
+        assert(prune(boundedMember) == reducedMember)
+        assert(prune(reducedMember) == reducedMember)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(boundedMember) == boundedMember)
+          }
+        }
+        val wideMember = boundedMember.copy(left = membership.copy(right = payload))
+        assert(prune(wideMember) == wideMember)
         val filtered = prune(memberFacts)
         assert(filtered == memberFacts.copy(right = semi))
         assert(prune(filtered) == filtered)
@@ -3475,6 +3488,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(repeatedFacts) == expectedDistinct)
         assert(counts(uniqueFacts).isEmpty)
         assert(expectedDistinct == Map(Row(1, 2, 1, 2) -> 2))
+        val expectedMember = counts(boundedMember)
+        assert(expectedMember == expectedDistinct)
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
         val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))
@@ -3536,6 +3551,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(late(plan) != plan)
           assert(counts(late(plan)) == rows)
         }
+        assert(counts(reducedMember) == expectedMember)
         assert(counts(late(distinctFacts)) == expectedDistinct)
         assert(counts(prune(unhintedDistinct)) == expectedDistinct)
         assert(counts(prune(repeatedFacts)) == expectedDistinct)
