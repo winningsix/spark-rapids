@@ -552,6 +552,9 @@ class GpuScalar private(
     scalar.get
   }
 
+  /** Inspect a host struct without attempting to extract a device-only struct scalar. */
+  def hostStruct: Option[InternalRow] = value.collect { case row: InternalRow => row }
+
   /**
    * Gets the internal Scala value of this GpuScalar.
    */
