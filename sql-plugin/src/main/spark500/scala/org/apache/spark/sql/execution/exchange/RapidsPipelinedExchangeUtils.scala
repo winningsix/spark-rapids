@@ -2201,10 +2201,33 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // Reused exchanges can have distinct adaptive stage IDs. Compare their
+    // logical inputs, but keep the original stage when building the semi join.
+    def sourceOf(build: LogicalPlan): LogicalPlan = build match {
+      case stage: org.apache.spark.sql.execution.adaptive.LogicalQueryStage
+          if hintedOnly => stage.logicalPlan
+      case _ => build
+    }
+
     def lookup(
         p: LogicalPlan,
         key: Attribute): Option[(LogicalPlan, Attribute)] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
+      // A union key is constrained only if every branch uses the same broadcast
+      // column. Match both the union key and the build key by position because
+      // different branches can assign different expression IDs to each.
+      case u: Union if hintedOnly && !u.byName && u.children.size > 1 &&
+          u.outputSet.size == u.output.size && u.outputSet.contains(key) =>
+        val index = u.output.indexWhere(_.semanticEquals(key))
+        lookup(u.children.head, u.children.head.output(index)).filter { case (build, column) =>
+          val ordinal = build.output.indexWhere(_.semanticEquals(column))
+          u.children.tail.forall { child =>
+            lookup(child, child.output(index)).exists { case (other, otherColumn) =>
+              other.output.lift(ordinal).exists(_.semanticEquals(otherColumn)) &&
+                sourceOf(build).sameResult(sourceOf(other))
+            }
+          }
+        }
       // Each group inherits its key from at least one input row. Trace only
       // unchanged grouping attributes, never aggregate results or global totals.
       case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
@@ -2225,13 +2248,7 @@ object RapidsPipelinedExchangeUtils {
           (l, r, JoinHint(None, broadcast))
         }
         val (buildKey, probeKey) = if (build.outputSet.contains(a)) (a, b) else (b, a)
-        // Adaptive replanning can replace the hinted projection with its materialized
-        // stage. Inspect its logical origin, but reuse the stage itself as the build.
-        val source = build match {
-          case stage: org.apache.spark.sql.execution.adaptive.LogicalQueryStage
-              if hintedOnly => stage.logicalPlan
-          case _ => build
-        }
+        val source = sourceOf(build)
         source match {
           case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&

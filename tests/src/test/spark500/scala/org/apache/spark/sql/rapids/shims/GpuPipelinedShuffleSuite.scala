@@ -34,7 +34,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.shuffle.streaming.StreamingShuffleSerializerInstance
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not, SparkPartitionID}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualNullSafe, EqualTo, GreaterThan, GreaterThanOrEqual, In, InSubquery, IsNotNull, IsNull, LessThanOrEqual, ListQuery, Literal, Not, SparkPartitionID}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, HintInfo, Join, JoinHint, LocalLimit, LogicalPlan, Project, SHUFFLE_HASH}
@@ -3176,6 +3176,31 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(limitedBranch) == limitedBranch)
         val unhintedUnion = facts.copy(right = combined)
         assert(prune(unhintedUnion) == unhintedUnion)
+        // On the probe side, all branches must imply membership in the same
+        // broadcast column, even when both build columns have the same type.
+        val Seq(otherId, otherFlag, otherValue) = extra.output
+        def branch(value: Int, key: Attribute, staged: Boolean = false) = {
+          val lookup = Project(Seq(otherValue, otherId),
+            Filter(EqualTo(otherFlag, Literal(value)), extra))
+          val build = if (staged) {
+            LogicalQueryStage(lookup, LocalTableScanExec(lookup.output, Nil, None))
+          } else {
+            lookup
+          }
+          Project(Seq(other.output.last, otherValue, key),
+            Join(build, other, Inner, Some(EqualTo(key, other.output.head)), buildLeft))
+        }
+        def unionProbe(second: LogicalPlan) =
+          oneKey.copy(left = Union(Seq(direct.left, second)))
+        val shared = unionProbe(branch(1, otherId))
+        assert(late(shared) == shared.copy(right = chainSemi))
+        assert(late(late(shared)) == late(shared))
+        val stagedBranch = unionProbe(branch(1, otherId, staged = true))
+        assert(late(stagedBranch) == stagedBranch.copy(right = chainSemi))
+        val differentFilter = unionProbe(branch(0, otherId))
+        assert(late(differentFilter) == differentFilter)
+        val differentKey = unionProbe(branch(1, otherValue))
+        assert(late(differentKey) == differentKey)
         // Reuse only the equality key. The residual must still reject equal
         // values and unknown comparisons, including for unmatched outer rows.
         val range = GreaterThan(j, l)
@@ -3392,6 +3417,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(excludedByRange).isEmpty)
         val expectedBounded = counts(boundedJoin)
         val expectedOneKey = counts(oneKey)
+        val expectedShared = counts(shared)
+        assert(expectedShared == expectedOneKey.map { case (row, n) => row -> (2 * n) })
         val expectedUnion = counts(unionJoin)
         assert(expectedUnion.values.sum == 36)
         assert(expectedUnion(Row(null, 7, 1, 1, 2)) == 3)
@@ -3448,6 +3475,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(late(oneKey)) == expectedOneKey)
+        assert(counts(late(shared)) == expectedShared)
         assert(counts(late(unionJoin)) == expectedUnion)
         assert(counts(late(chained)) == expectedChained)
         assert(counts(late(throughSemi)) == expectedChained)
