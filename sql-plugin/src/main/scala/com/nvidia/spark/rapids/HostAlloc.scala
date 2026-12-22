@@ -217,7 +217,8 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
 
   private def tryAllocInternal(amount: Long,
       preferPinned: Boolean,
-      blocking: Boolean): (Option[HostMemoryBuffer], Boolean) = {
+      blocking: Boolean,
+      allowPinnedFallback: Boolean = true): (Option[HostMemoryBuffer], Boolean) = {
     var retryCount = 0L
     var ret = Option.empty[HostAllocResult]
     var shouldRetry = false
@@ -234,8 +235,10 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
           }).orElse {
           if (preferPinned) {
             tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
-          } else {
+          } else if (allowPinnedFallback) {
             tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
+          } else {
+            None
           }
         }
         if (ret.isEmpty) {
@@ -268,14 +271,16 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     (ret.map(_.buffer), shouldRetry)
   }
 
-  def tryAlloc(amount: Long, preferPinned: Boolean = true): Option[HostMemoryBuffer] = {
+  def tryAlloc(amount: Long, preferPinned: Boolean = true,
+      allowPinnedFallback: Boolean = true): Option[HostMemoryBuffer] = {
     if (canNeverSucceed(amount, preferPinned)) {
       return None
     }
     var shouldRetry = true
     var ret = Option.empty[HostMemoryBuffer]
     while (shouldRetry) {
-      val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false)
+      val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false,
+        allowPinnedFallback = allowPinnedFallback)
       ret = r
       shouldRetry = sr
     }
@@ -357,6 +362,10 @@ object HostAlloc extends Logging {
   def tryAlloc(amount: Long, preferPinned: Boolean = true): Option[HostMemoryBuffer] = {
     getSingleton.tryAlloc(amount, preferPinned)
   }
+
+  // A pageable preference alone still borrows from the pinned pool under pressure.
+  private[rapids] def tryAllocPageable(amount: Long): Option[HostMemoryBuffer] =
+    getSingleton.tryAlloc(amount, preferPinned = false, allowPinnedFallback = false)
 
   def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
     getSingleton.alloc(amount, preferPinned)

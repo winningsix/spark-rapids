@@ -347,6 +347,19 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
     HostAlloc.initialize(-1)
   }
 
+  test("pageable-only staging cannot borrow pinned memory when the raw budget is full") {
+    PinnedMemoryPool.initialize(4096)
+    HostAlloc.initialize(1024)
+    withResource(HostAlloc.tryAllocPageable(1024).get) { _ =>
+      withResource(HostAlloc.tryAllocPageable(1024)) { remaining =>
+        assert(remaining.isEmpty)
+      }
+      withResource(HostAlloc.tryAlloc(1024, preferPinned = false)) { fallback =>
+        assert(fallback.isDefined)
+      }
+    }
+  }
+
   override def afterAll(): Unit = {
     try {
       SpillFramework.shutdown()

@@ -27,8 +27,9 @@ Executors track active attempts and divide device and host staging budgets
 across groups and stages. A producer with buffered output can yield for up
 to 2 ms to a local reader with data ready. This does not change GPU semaphore
 estimates or FIFO task priority. Single-use overflow prefers pinned staging
-for up to one eighth of the pool (at most 2 GiB per executor); larger bursts
-and replay buffers use pageable-first allocation.
+for up to one eighth of the pool (at most 2 GiB per executor). Overflow
+above that limit requires pageable memory or falls back to blocking shuffle.
+Replay buffers retain their pageable-first allocation policy.
 
 ## TPC-DS scan and shuffle settings
 

@@ -183,12 +183,16 @@ private[rapids] final class UcxPinnedOverflow {
       fits
     }
     def release(): Unit = synchronized { used -= bytes }
-    Option.when(reserved) {
+    if (!reserved) {
+      None
+    } else {
       try {
         closeOnExcept(HostMemoryBuffer.allocate(bytes, true)) { buffer =>
+          val result = Some(buffer)
           HostAlloc.addEventHandler(buffer, new MemoryBuffer.EventHandler {
             override def onClosed(refCount: Int): Unit = if (refCount == 0) release()
           })
+          result
         }
       } catch {
         case t: Throwable =>
@@ -276,8 +280,8 @@ object RapidsUcxPacket {
    * using asynchronous D2H copies and a single stream sync (avoiding per-partition `malloc` and
    * `cudaStreamSynchronize` overhead when downstream consumer stages are still launching).
    */
-  def spillBatchToHost(
-      packets: ArrayBuffer[RapidsUcxPacket], preferPinned: Boolean = false): Unit = {
+  def spillBatchToHost(packets: ArrayBuffer[RapidsUcxPacket],
+      overflowShuffle: Option[Int] = None): Unit = {
     var totalBytes = 0L
     var i = 0
     while (i < packets.length) {
@@ -285,12 +289,14 @@ object RapidsUcxPacket {
       i += 1
     }
     if (totalBytes > 0L) {
-      // Leave at least seven eighths of the pinned pool to scans and other users.
-      val limit = if (preferPinned) {
-        math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
-      } else 0L
-      withResource(overflow.tryAllocate(totalBytes, limit)
-          .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))) { superHost =>
+      val staging = overflowShuffle match {
+        case Some(id) =>
+          val limit = math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
+          overflow.tryAllocate(totalBytes, limit).orElse(HostAlloc.tryAllocPageable(totalBytes))
+            .getOrElse(throw new PipelinedGroupLostException(id, "host staging budget exhausted"))
+        case None => HostMemoryBuffer.allocate(totalBytes, false)
+      }
+      withResource(staging) { superHost =>
         val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
         closeOnExcept(slices) { _ =>
           var off = 0L
@@ -739,7 +745,7 @@ final class RapidsUcxOutputQueue(
       if (toSpill.nonEmpty) {
         // Pageable D2H can block a producer on every partition. Prefer the bounded
         // pinned pool for transient overflow, not for long-lived replay history.
-        RapidsUcxPacket.spillBatchToHost(toSpill, preferPinned = isSingleUse)
+        RapidsUcxPacket.spillBatchToHost(toSpill, if (isSingleUse) Some(shuffleId) else None)
       } else if (fenceDeviceWrites && !tee) {
         // A batched spill already fences all preceding writes on this stream.
         Cuda.DEFAULT_STREAM.sync()
