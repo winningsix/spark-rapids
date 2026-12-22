@@ -47,6 +47,8 @@ object PipelinedShuffleShims {
 
   def initPipelinedShuffleManagerIfNeeded(): Unit = {}
 
+  def stopPipelinedShuffleManagerIfNeeded(): Unit = {}
+
   def isPipelinedShuffleManagerReady(): Boolean = true
 
   def isUcxPipelinedShuffleAvailable(conf: RapidsConf): Boolean = false

@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuShuffleCoalesceExec, NoopMetric, ParquetFooterStatsRule, PushSelectiveDimJoinBelowFactJoinRule, RapidsConf, RowBasedShuffleChecksumConf, StrategyRules, StreamingStageGroupAdmission}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxPacket}
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxOutputQueueManager, RapidsUcxPacket}
 import com.nvidia.spark.rapids.spill.SpillFramework
 import io.netty.buffer.Unpooled
 import org.scalatest.funsuite.AnyFunSuite
@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, Broadca
 import org.apache.spark.sql.execution.datasources.{FilePartition, HadoopFsRelation, InMemoryFileIndex, LogicalRelation, PartitionedFile}
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, RapidsPipelinedExchangeUtils, ReusedExchangeExec, ShuffleExchangeExec, StreamingExchangeReuse, StreamingStageGroupBudget, StreamingStageGroupPlanning, StreamingStageGroupRecovery}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
-import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuShuffleEnv}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuDriverlessBroadcastHashJoinExec}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
@@ -76,6 +76,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       assert(!reader.hasNext && reads.get() == 2)
     } finally {
       task.markTaskComplete()
+    }
+  }
+
+  test("plugin shutdown releases pending UCX buffers before Spark stops the managers") {
+    val conf = baseGpuConf("local[2]")
+      .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+      .set("spark.shuffle.manager.incremental", GpuShuffleEnv.RAPIDS_PIPELINED_SHUFFLE_CLASS)
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+    withCustomSession(conf) { _ =>
+      PipelinedShuffleShims.initPipelinedShuffleManagerIfNeeded()
+      val queue = RapidsUcxOutputQueueManager.prepareShuffle(42, 1)
+      val packet = new RapidsUcxPacket(null, Array.empty,
+        ai.rapids.cudf.DeviceMemoryBuffer.allocate(32), null, 32, false)
+      withResource(packet) { p =>
+        queue.enqueueBatch(Array(0), Array(p), isSingleUse = true)
+        assert(p.currentDevBuf != null)
+        GpuShuffleEnv.shutdown()
+        assert(p.currentDevBuf == null)
+      }
     }
   }
 

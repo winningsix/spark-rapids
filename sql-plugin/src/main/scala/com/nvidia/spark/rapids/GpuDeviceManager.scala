@@ -213,26 +213,26 @@ object GpuDeviceManager extends Logging {
   def shutdown(): Unit = synchronized {
     // assume error during shutdown until we complete it
     singletonMemoryInitialized = Errored
+    getDeviceId().foreach(Cuda.setDevice)
 
     chunkedPackMemoryResource.foreach(_.close)
     chunkedPackMemoryResource = None
     poolSizeLimit = 0L
 
     GpuShuffleEnv.closeBroadcastCacheAndThen {
-      SpillFramework.shutdown()
-
-      // If we close RMM resources in the shutdown hook in `MemoryCleaner`, will
-      // get segment fault, so close them here before shutdown hook starts.
-      // We assume all RMM resources should be closed at this point, or leaks occurs,
-      // because all Spark tasks/jobs are done at this point.
-      MemoryCleaner.cleanAllRmmBlockers()
-
-      RmmSpark.clearEventHandler()
-      Rmm.clearEventHandler()
-      GpuShuffleEnv.shutdown()
-
-      PageableMemoryPool.shutdown()
-      Rmm.shutdown()
+      // UCX still owns registered CUDA buffers and queued spillables. Retire both
+      // shuffle managers before the stores and cuDF's RMM blocker cleanup.
+      RapidsPluginUtils.safeShutdown(Seq(
+        () => GpuShuffleEnv.shutdown(),
+        () => {
+          SpillFramework.shutdown()
+          // Release remaining RMM resources here, not in the JVM shutdown hook.
+          MemoryCleaner.cleanAllRmmBlockers()
+          RmmSpark.clearEventHandler()
+          Rmm.clearEventHandler()
+          PageableMemoryPool.shutdown()
+          Rmm.shutdown()
+        }))
       singletonMemoryInitialized = Uninitialized
     }
   }

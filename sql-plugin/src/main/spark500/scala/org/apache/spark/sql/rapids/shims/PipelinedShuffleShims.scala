@@ -155,6 +155,13 @@ object PipelinedShuffleShims {
     }
   }
 
+  def stopPipelinedShuffleManagerIfNeeded(): Unit = {
+    Option(SparkEnv.get).map(_.pipelinedShuffleManager).foreach {
+      case r: RapidsPipelinedShuffleManagerLike => r.stop()
+      case _ =>
+    }
+  }
+
   def isPipelinedShuffleManagerReady(): Boolean = {
     Option(SparkEnv.get).exists(e =>
       e.pipelinedShuffleManager != null &&
