@@ -744,34 +744,38 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       columns: Seq[NamedExpression],
       grouping: Seq[Attribute],
       child: LogicalPlan): Option[Aggregate] = {
-    val bounds = columns.collect {
+    val distinct = columns.collect {
       case Alias(AggregateExpression(Count(Seq(value: Attribute)), Complete, true,
-          Some(test: BinaryComparison), _), _) if compactNumericKey(value) => test match {
-        case LessThan(key: Attribute, _: Literal) => Some((value, test, Min(key)))
-        case LessThanOrEqual(key: Attribute, _: Literal) => Some((value, test, Min(key)))
-        case GreaterThan(key: Attribute, _: Literal) => Some((value, test, Max(key)))
-        case GreaterThanOrEqual(key: Attribute, _: Literal) => Some((value, test, Max(key)))
-        case _ => None
-      }
-    }.flatten
+          filter, _), _) if compactNumericKey(value) => value -> filter
+    }
+    // A tuple satisfies a disjunction if any one bound matches any row.
+    // Never split a conjunction. Its bounds must match the same row.
+    val tests = distinct.flatMap(_._2).flatMap(splitDisjunctivePredicates).distinct
+    val bounds = tests.collect {
+      case test @ LessThan(key: Attribute, _: Literal) => test -> Min(key)
+      case test @ LessThanOrEqual(key: Attribute, _: Literal) => test -> Min(key)
+      case test @ GreaterThan(key: Attribute, _: Literal) => test -> Max(key)
+      case test @ GreaterThanOrEqual(key: Attribute, _: Literal) => test -> Max(key)
+    }
     val counts = columns.collect {
       case col @ Alias(AggregateExpression(_: Count, Complete, false, _, _), _)
           if supported(col) => col
     }
-    bounds.map { case (value, test, _) => value -> test.left }.distinct match {
-      case Seq((value, key)) if bounds.size >= 2 &&
-          counts.size + bounds.size == columns.size && compactNumericKey(key) =>
+    val extrema = bounds.map(_._2).distinct
+    distinct.map(_._1).distinct match {
+      case Seq(value) if distinct.count(_._2.isDefined) >= 2 &&
+          counts.size + distinct.size == columns.size && bounds.size == tests.size &&
+          counts.size + extrema.size <= maxMeasures &&
+          extrema.forall(e => compactNumericKey(e.child)) =>
         val keys = (grouping :+ value).distinct
-        // Opposite thresholds can match different rows of the same tuple. Keep
-        // one extremum per direction unless the key itself identifies the tuple.
-        val limits = if (keys.contains(key)) Nil else {
-          bounds.map(_._3).distinct.map { extreme =>
-            extreme -> Alias(extreme.toAggregateExpression(), "_tuple_bound")()
-          }
+        // Share one buffer per column and direction. A grouping key already
+        // has a single value on every row of the tuple, including null.
+        val limits = extrema.filterNot(e => keys.contains(e.child)).map { extreme =>
+          extreme -> Alias(extreme.toAggregateExpression(), "_tuple_bound")()
         }
         val attributes = limits.toMap
-        val replacements = bounds.map { case (_, test, extreme) =>
-          (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(key)
+        val replacements = bounds.map { case (test, extreme) =>
+          (test: Expression) -> attributes.get(extreme).map(_.toAttribute).getOrElse(test.left)
         }.toMap
         val partials = counts.map(_.newInstance())
         val grouped = Aggregate(keys, keys ++ partials ++ limits.map(_._2), child)
@@ -783,9 +787,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case a: AggregateExpression =>
               // COUNT(value) excludes the null tuple. Ordinary counts above
               // still include its rows, even when all threshold keys are null.
-              val filter = a.filter.map { test =>
-                test.withNewChildren(Seq(replacements(test), test.children.last))
-              }
+              val filter = a.filter.map(_.transformUp {
+                case test: BinaryComparison =>
+                  test.withNewChildren(Seq(replacements(test), test.right))
+              })
               a.copy(isDistinct = false, filter = filter, resultId = NamedExpression.newExprId)
           }.asInstanceOf[NamedExpression]
         }

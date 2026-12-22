@@ -196,9 +196,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && !plan.contains("_tuple_bound"))
       }
+      // Different rows can witness each alternative, even on different columns.
+      // An unfiltered count also includes values with no qualifying row.
+      val alternatives = cumulative.replace("k < 60", "k < 2 OR price >= 97.00")
+        .replace("k <= 20", "price > 95.00 OR k <= 1 OR v < 2")
+        .replace("count(*) n", "count(*) n, count(DISTINCT v) total")
+      Seq(alternatives, alternatives + " WHERE k < 0", groupedBands(alternatives, "k"),
+        groupedBands(alternatives, "v"), cumulative.replace("k < 60", "v < 4"),
+        nullableBound.replace("v < 3", "v < 3 OR price > 50.00") + " WHERE v IS NULL"
+      ).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
+      }
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
-        cumulative.replace("k < 60", "v < 4"),
+        alternatives.replace("k < 2 OR", "k < 2 AND"),
+        alternatives.replace("price > 95.00", "price = 95.00"),
         cumulative.replace("count(*)", "avg(price)"),
         cumulative.replace("if(k < 60, v, null)", "if(k < 60, v, null), k")
       ).foreach { sql =>
