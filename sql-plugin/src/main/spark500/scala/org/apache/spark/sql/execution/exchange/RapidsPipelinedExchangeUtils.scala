@@ -2277,7 +2277,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => source
         }
         lookupInput match {
-          case Project(cols, filtered @ Filter(cond, scan: LogicalRelation))
+          case Project(cols, Filter(cond, scan: LogicalRelation))
               if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
                 cols.forall(_.isInstanceOf[Attribute]) &&
@@ -2285,13 +2285,9 @@ object RapidsPipelinedExchangeUtils {
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
                    build.outputSet.size == build.output.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
-            // Reuse the complete grouped exchange, including any HAVING filter.
-            val relation = if (hintedOnly || (lookupInput ne source)) {
-              build
-            } else {
-              Project(Seq(buildKey), filtered)
-            }
-            Some((relation, buildKey))
+            // Keep the original build so the caller can check exchange reuse
+            // without retracing the probe through joins, grouping and HAVING.
+            Some((build, buildKey))
           // An intervening broadcast join can drop or duplicate probe rows, but it
           // cannot introduce new values of a key carried through from the probe.
           // Follow only that side, leaving both the join and its hint in place.
@@ -2336,27 +2332,10 @@ object RapidsPipelinedExchangeUtils {
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
       val eligible = largeInput(input, reuseOnly = hintedOnly)
-      // For ranges and unions, only add a logical membership test
-      // when the lookup broadcasts exactly these keys. An inner join may drop
-      // the lookup column afterwards, but still determines match multiplicity.
-      // Follow the same probe attribute through intervening joins. Only the
-      // original key-only build can supply the extra membership test.
-      def broadcasts(p: LogicalPlan, build: LogicalPlan, src: Attribute): Boolean = p match {
-        case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
-          broadcasts(child, build, src)
-        case Join(left, right, Inner, _, JoinHint.NONE) =>
-          val (next, lookupSide) = if (left.outputSet.contains(src)) {
-            (left, right)
-          } else {
-            (right, left)
-          }
-          lookupSide.fastEquals(build) || broadcasts(next, build, src)
-        case Join(left, right, LeftSemi, _, JoinHint.NONE) =>
-          right.fastEquals(build) || broadcasts(left, build, src)
-        case _ => false
-      }
-      def reusable(build: LogicalPlan, src: Attribute): Boolean =
-        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled && broadcasts(probe, build, src)
+      // For ranges and unions, require the exact key-only broadcast. Only
+      // unrestricted scans can justify a separate, narrower projection.
+      def reusable(build: LogicalPlan): Boolean =
+        build.output.size == 1 && SQLConf.get.exchangeReuseEnabled
       if ((!eligible && (hintedOnly || !largeInput(input, reuseOnly = true))) ||
           (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
@@ -2367,9 +2346,15 @@ object RapidsPipelinedExchangeUtils {
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 grouped.forall(_.groupingExpressions.exists(_.semanticEquals(dst)))) {
               lookup(probe, src).collect {
-                case (build, key) if (eligible || reusable(build, src)) &&
+                case (build, key) if (eligible || reusable(build)) &&
                     build.outputSet.intersect(input.outputSet).isEmpty =>
-                  val semi = Join(input, build, LeftSemi, Some(EqualTo(dst, key)), semiHint)
+                  val relation = build match {
+                    case Project(_, filtered @ Filter(_, _: LogicalRelation))
+                        if !hintedOnly && build.output.size > 1 =>
+                      Project(Seq(key), filtered)
+                    case _ => build
+                  }
+                  val semi = Join(input, relation, LeftSemi, Some(EqualTo(dst, key)), semiHint)
                   grouped.map { a =>
                     val reduced = a.copy(child = semi)
                     target match {

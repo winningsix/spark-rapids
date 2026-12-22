@@ -3362,10 +3362,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val grouped = facts.copy(left = groups)
         assert(prune(grouped) == grouped.copy(right = semi))
         assert(prune(prune(grouped)) == prune(grouped))
+        // HAVING removes groups but cannot introduce a new value of i. Reuse
+        // the original lookup below the aggregate for the range-filtered side.
+        val keptGroups = Filter(GreaterThan(total.toAttribute, Literal(3L)), groups)
+        val boundedGroups = grouped.copy(left = keptGroups, right = bounded)
+        val reducedGroups = boundedGroups.copy(right = semi.copy(left = bounded))
+        assert(prune(boundedGroups) == reducedGroups)
+        assert(prune(reducedGroups) == reducedGroups)
+        SQLConf.withExistingConf(noReuse) {
+          assert(prune(boundedGroups) == boundedGroups)
+        }
+        val wideGroups = boundedGroups.copy(left = groups.copy(child = wideLookup.left))
+        assert(prune(wideGroups) == wideGroups)
         val derived = Alias(Max(i).toAggregateExpression(), "id")()
         val byValue = facts.copy(left = Aggregate(Seq(j), Seq(derived, j), facts.left),
           condition = Some(And(EqualTo(j, l), EqualTo(k, derived.toAttribute))))
         assert(prune(byValue) == byValue)
+        val boundedValue = byValue.copy(right = bounded)
+        assert(prune(boundedValue) == boundedValue)
         // Prune the input to the opposite aggregate only on a grouping key.
         // Both duplicate rows must reach the count, even with duplicate lookup keys.
         val n = Alias(Count(Seq(l)).toAggregateExpression(), "n")()
@@ -3584,6 +3598,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedPaired = counts(paired)
         assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
+        assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
         expectedMembership.foreach { case (plan, rows) =>
@@ -3620,6 +3635,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(prune(single)) == expectedSingle)
         assert(counts(prune(paired)) == expectedPaired)
         assert(counts(prune(grouped)) == expectedGrouped)
+        assert(counts(reducedGroups) == expectedGrouped)
         assert(counts(prune(ranged)) == expectedRange)
         assert(counts(prune(triple)) == expectedTriple)
         assert(counts(prune(listed)) == expectedListed)
