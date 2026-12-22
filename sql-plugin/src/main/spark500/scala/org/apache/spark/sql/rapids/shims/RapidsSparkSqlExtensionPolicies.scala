@@ -28,11 +28,12 @@ import com.nvidia.spark.rapids.{GpuBringBackToHost, GpuBuildLeft, GpuColumnarToR
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{QueryStageSchedulingPolicy, ReadyExchangeRef, StageDeferral, StageWaveContext, WaveRef}
-import org.apache.spark.sql.execution.exchange.{PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeLike, StreamingStageGroupBudget, StreamingStageGroupPlanning}
+import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeLike, StreamingStageGroupBudget, StreamingStageGroupPlanning}
 import org.apache.spark.sql.execution.joins.HashJoin
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuHashJoin
 
 /** Opt in alongside SQLExecPlugin on Spark builds providing both policy interfaces. */
@@ -133,9 +134,21 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
     var bytes = BigInt(0)
     var builds = List(stageBuilds(plan))
     val gpu = plan.isInstanceOf[GpuExec]
+    // A file scan reports UnknownPartitioning(0) before its splits are planned. UCX
+    // can run the scan in waves, so reserve one producer as in stage-group demand.
+    // Never infer progress across a join, an exchange or a CPU fallback boundary.
+    lazy val scanWaves = StreamingStageGroup.enabled(plan.conf) &&
+      PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(plan.conf))
+    def scanLeaf(p: SparkPlan): Boolean = p match {
+      case _ if crossesBoundary(p, gpu) => false
+      case _: FileSourceScanExec | _: GpuFileSourceScanExec => true
+      case _: Exchange => false
+      case _ => p.children.size == 1 && scanLeaf(p.children.head)
+    }
     def visit(p: SparkPlan): Unit = p match {
       case s: ShuffleExchangeLike if candidateIds(s.id) && !protectedBuilds(s.id) =>
-        val width = s.child.outputPartitioning.numPartitions
+        val partitions = s.child.outputPartitioning.numPartitions
+        val width = if (partitions == 0 && scanWaves && scanLeaf(s.child)) 1 else partitions
         val readers = s.outputPartitioning.numPartitions
         val nextBytes = bytes + s.child.logicalLink.map(_.stats.sizeInBytes)
           .getOrElse(BigInt(Long.MaxValue))
