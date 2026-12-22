@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids.parquet
 
 import java.io.FileNotFoundException
 import java.nio.file.Files
+import java.util.Arrays
 import java.util.concurrent.Executors
 
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -28,8 +29,11 @@ import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, RmmSparkRetrySuiteBas
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{LocalFileSystem, Path}
+
+private[parquet] class CustomParquetLocalFileSystem extends LocalFileSystem
 
 /** The hybrid scan's reads of local files to host memory through KvikIO. */
 class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
@@ -109,6 +113,42 @@ class HybridScanNativeFileSuite extends RmmSparkRetrySuiteBase {
         withResource(HybridScanFileByteSource.createRangeReader(path, Map.empty)) { reader =>
           assert(reader.isInstanceOf[RapidsFileIORangeReader])
         }
+      } finally {
+        Files.delete(crc)
+      }
+    }
+  }
+
+  test("pipelined Parquet reads coalesced local chunks at the requested host offsets") {
+    withLocalFile { path =>
+      val chunks = Arrays.asList(new CopyRange(9000L, 20L, 32L),
+        new CopyRange(550L, 10L, 4L), new CopyRange(560L, 5L, 14L))
+      def check(io: HadoopFileIO, pipelined: Boolean, nativeBytes: Long): Unit = {
+        val metrics = newMetrics()
+        val file = GpuParquetScan.chunkReader(io, path, metrics, pipelined)
+        withResource(HostMemoryBuffer.allocate(64)) { buffer =>
+          file.readChunks(buffer, chunks)
+          chunks.forEach { chunk =>
+            (0L until chunk.getLength).foreach { i =>
+              val actual = buffer.getByte(chunk.getOutputOffset + i)
+              assert(actual == fileByte(chunk.getInputOffset + i))
+            }
+          }
+        }
+        assert(metrics(GpuMetric.HYBRID_SCAN_NATIVE_HOST_BYTES_READ).value == nativeBytes)
+      }
+      val io = new HadoopFileIO(new Configuration())
+      check(io, pipelined = true, nativeBytes = 35)
+      check(io, pipelined = false, nativeBytes = 0)
+      val custom = new Configuration(false)
+      custom.set("fs.file.impl", classOf[CustomParquetLocalFileSystem].getName)
+      custom.setBoolean("fs.file.impl.disable.cache", true)
+      check(new HadoopFileIO(custom), pipelined = true, nativeBytes = 0)
+      check(new HadoopFileIO(new Configuration()) {}, pipelined = true, nativeBytes = 0)
+      val crc = NativeFileRangeReader.checksumFile(path.toUri.getPath).toPath
+      Files.write(crc, Array[Byte](0))
+      try {
+        check(io, pipelined = true, nativeBytes = 0)
       } finally {
         Files.delete(crc)
       }
