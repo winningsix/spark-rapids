@@ -69,8 +69,9 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   val MAX_CONCURRENT_STREAMING_GROUPS =
     conf("spark.cudf.sql.streamingStageGroup.maxConcurrentStreamingGroups")
-      .doc("Maximum simultaneous Spark 5 UCX streaming stage groups per application. " +
-        "Each group reserves an equal slice of executor streaming memory. Excess groups " +
+      .doc("Maximum simultaneous Spark 5 UCX streaming SQL executions per application. " +
+        "Sibling groups share a root execution's admission but reserve separate slots. " +
+        "Groups without a SQL execution count separately. Excess groups " +
         "use blocking shuffle. Applies only when streaming stage groups are enabled.")
       .internal()
       .startupOnly()

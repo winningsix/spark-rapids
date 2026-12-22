@@ -27,8 +27,8 @@ import scala.collection.mutable
 
 import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.GpuSemaphore
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.StreamingStageGroupAdmission
 import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxPacket}
 import com.nvidia.spark.rapids.spill.SpillableDeviceBufferHandle
 
@@ -81,7 +81,7 @@ private[shims] final class UcxPartitionFanout(
       device: Option[SpillableDeviceBufferHandle]) extends AutoCloseable {
     def read(context: TaskContext): RapidsUcxPacket = device match {
       case Some(handle) =>
-        if (context != null) GpuSemaphore.acquireIfNecessary(context)
+        if (context != null) StreamingStageGroupAdmission.acquireForReadyBatch(context)
         closeOnExcept(withRetryNoSplit[DeviceMemoryBuffer](handle.materialize())) { buffer =>
           new RapidsUcxPacket(packet.tableMeta, packet.serializedMeta, buffer, null,
             packet.dataSize, packet.atEnd)

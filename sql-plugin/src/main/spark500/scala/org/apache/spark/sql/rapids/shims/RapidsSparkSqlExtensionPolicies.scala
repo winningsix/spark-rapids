@@ -31,7 +31,7 @@ import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{QueryStageSchedulingPolicy, ReadyExchangeRef, StageDeferral, StageWaveContext, WaveRef}
-import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, StreamingStageGroupBudget, StreamingStageGroupPlanning}
+import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, StreamingExchangeReuse, StreamingStageGroupBudget, StreamingStageGroupPlanning}
 import org.apache.spark.sql.execution.joins.HashJoin
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
@@ -118,7 +118,11 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
       // Keep Spark's build frontiers and canPipelineExchange checks, but let
       // capConnectedPipelinedGroups budget each UCX wave after GPU conversion. A cut
       // here would also discard every nested probe below a materialized build.
-      Set.empty
+      if (conf.coalesceShufflePartitionsEnabled) {
+        StreamingExchangeReuse.windowReuseBarriers(plan).intersect(candidateIds)
+      } else {
+        Set.empty
+      }
     } else {
       val sc = plan.session.sparkContext
       val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)

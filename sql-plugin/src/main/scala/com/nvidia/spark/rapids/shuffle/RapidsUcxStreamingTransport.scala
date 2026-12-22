@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
+import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, MemoryBuffer, PinnedMemoryPool, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.format.TableMeta
@@ -171,7 +171,38 @@ final class RapidsUcxPacket(
   }
 }
 
+// Charge the entire allocation until the last slice (possibly owned by UCX)
+// is released. Never hold the accounting lock across a blocking host allocation.
+private[rapids] final class UcxPinnedOverflow {
+  private var used = 0L
+
+  def tryAllocate(bytes: Long, limit: Long): Option[HostMemoryBuffer] = {
+    val reserved = synchronized {
+      val fits = bytes <= limit - used
+      if (fits) used += bytes
+      fits
+    }
+    def release(): Unit = synchronized { used -= bytes }
+    Option.when(reserved) {
+      try {
+        closeOnExcept(HostMemoryBuffer.allocate(bytes, true)) { buffer =>
+          HostAlloc.addEventHandler(buffer, new MemoryBuffer.EventHandler {
+            override def onClosed(refCount: Int): Unit = if (refCount == 0) release()
+          })
+        }
+      } catch {
+        case t: Throwable =>
+          release()
+          throw t
+      }
+    }
+  }
+}
+
 object RapidsUcxPacket {
+  private val MaxPinnedOverflow = 2L << 30
+  private val overflow = new UcxPinnedOverflow
+
   // Takes one reference. No wire header, host staging buffer or raw device address.
   def fromLocal(batch: SpillableColumnarBatch): RapidsUcxPacket = {
     closeOnExcept(batch) { held =>
@@ -254,7 +285,12 @@ object RapidsUcxPacket {
       i += 1
     }
     if (totalBytes > 0L) {
-      withResource(HostMemoryBuffer.allocate(totalBytes, preferPinned)) { superHost =>
+      // Leave at least seven eighths of the pinned pool to scans and other users.
+      val limit = if (preferPinned) {
+        math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
+      } else 0L
+      withResource(overflow.tryAllocate(totalBytes, limit)
+          .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))) { superHost =>
         val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
         closeOnExcept(slices) { _ =>
           var off = 0L
@@ -539,6 +575,8 @@ final class RapidsUcxOutputQueue(
 
   def isAwaitingConsumerLaunch: Boolean = awaitingConsumerLaunchFlag
 
+  def hasBufferedOutput: Boolean = queuedBytes > 0L
+
   private def ensurePartitionsLocked(minParts: Int): Unit = {
     if (minParts > expectedPartitions) {
       expectedPartitions = minParts
@@ -646,7 +684,8 @@ final class RapidsUcxOutputQueue(
       isSingleUse: Boolean,
       hostBudget: Long = Long.MaxValue,
       tee: Boolean = false,
-      deviceBudget: Long = Long.MaxValue): Unit = {
+      deviceBudget: Long = Long.MaxValue,
+      fenceDeviceWrites: Boolean = false): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
     require(!tee || (!isSingleUse && hostBudget != Long.MaxValue))
     var deviceReservation = 0L
@@ -701,6 +740,9 @@ final class RapidsUcxOutputQueue(
         // Pageable D2H can block a producer on every partition. Prefer the bounded
         // pinned pool for transient overflow, not for long-lived replay history.
         RapidsUcxPacket.spillBatchToHost(toSpill, preferPinned = isSingleUse)
+      } else if (fenceDeviceWrites && !tee) {
+        // A batched spill already fences all preceding writes on this stream.
+        Cuda.DEFAULT_STREAM.sync()
       }
     } catch {
       case t: Throwable =>

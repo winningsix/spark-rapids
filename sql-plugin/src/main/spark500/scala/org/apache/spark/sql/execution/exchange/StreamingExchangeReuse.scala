@@ -33,6 +33,7 @@ import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan, SQLExecution, 
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEEnablePipelinedShuffle}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
+import org.apache.spark.sql.execution.window.WindowExec
 
 /** Spark's cluster AQE placement forces reused exchanges into the stage cache before
  * columnar rules run. Defer only a proven shared hash frontier, leaving its inputs
@@ -83,6 +84,27 @@ private[sql] object StreamingExchangeReuse {
   private val owner = TreeNodeTag[StreamingReplayOwner]("rapids.streamingReplayOwner")
 
   def replayOwner(plan: SparkPlan): Option[StreamingReplayOwner] = plan.getTagValue(owner)
+
+  // Spark deduplicates *before* invoking placement. Its reuse leaves hide the
+  // nested aggregate, so checking just the candidate's own reader count would
+  // inline that aggregate into one leg and give AQE different cache keys.
+  def windowReuseBarriers(plan: SparkPlan): Set[Int] = {
+    val shared = plan.collect {
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) => s.pipelinedReuseKey
+    }.toSet
+    if (shared.isEmpty) {
+      Set.empty
+    } else {
+      def frontier(node: SparkPlan): Set[Int] = node match {
+        case s: ShuffleExchangeExec if shared(s.pipelinedReuseKey) =>
+          s.collect { case input: ShuffleExchangeExec => input.id }.toSet
+        case _: Exchange => Set.empty
+        case other if other.children.size == 1 => frontier(other.children.head)
+        case _ => Set.empty
+      }
+      plan.collect { case w: WindowExec => frontier(w.child) }.flatten.toSet
+    }
+  }
 
   private def deferred(s: ShuffleExchangeExec,
       replay: Option[StreamingReplayOwner]): DeferredHashExchange = {
@@ -138,6 +160,22 @@ private[sql] object StreamingExchangeReuse {
     }
     val root = -1
     visit(plan, root)
+    // The eligibility walk stops at unsupported consumers. Count *all* siblings
+    // before hiding an exchange from AQE, including those behind such a boundary.
+    // A window can also be replanned with only a subset of its original CTE legs.
+    val cached = mutable.Set.empty[SparkPlan]
+    val occurrences = mutable.Map.empty[SparkPlan, Int].withDefaultValue(0)
+    def count(node: SparkPlan, window: Boolean): Unit = node match {
+      case s: ShuffleExchangeExec =>
+        val key = s.canonicalized
+        occurrences(key) += 1
+        if (window && !allowReplay) cached += key
+        count(s.child, window = false)
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) => cached += s.canonicalized
+      case other =>
+        other.children.foreach(count(_, window || other.isInstanceOf[WindowExec]))
+    }
+    if (sites.valuesIterator.exists(_.size > 1)) count(plan, window = false)
     val selected = mutable.Map.empty[Int, Option[StreamingReplayOwner]]
     val privateAggregates = sites.valuesIterator.filter(_.size == 1)
       .map(_.head._1.id).filter(aggregateParents.contains).toSet
@@ -155,9 +193,13 @@ private[sql] object StreamingExchangeReuse {
         }.filter(_ => group.forall(site => canReplay(site._1)))
       } else None
       val sequential = probe.isDefined
-      probe.filter(privateAggregates).filter(p => !scopes.exists(b =>
-        broadcasts.get(b).contains(p))).foreach(p => selected(p) = None)
-      if (sequential || (scopes.size == 1 && !broadcasts.contains(scopes.head))) {
+      val key = group.head._1.canonicalized
+      val complete = !cached(key) && occurrences(key) == group.size
+      val multicast = scopes.size == 1 && !broadcasts.contains(scopes.head) &&
+        (allowReplay || group.size == 2)
+      if (complete && (sequential || multicast)) {
+        probe.filter(privateAggregates).filter(p => !scopes.exists(b =>
+          broadcasts.get(b).contains(p))).foreach(p => selected(p) = None)
         val replay = Option.when(sequential)(new StreamingReplayOwner)
         group.foreach { case (s, _) => selected(s.id) = replay }
       }
