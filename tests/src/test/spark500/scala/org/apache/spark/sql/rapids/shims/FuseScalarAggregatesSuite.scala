@@ -920,13 +920,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       def checkAverages(): Unit = {
         val mixed = averages.replace("SELECT ",
           "SELECT count(*), count(DISTINCT rate), sum(DISTINCT rate), avg(DISTINCT rate), ")
+        // One rate has several matching pairs. A null g excludes the pair
+        // but must not exclude its rate from the unary measures.
+        val nested = mixed.replace("SELECT ", """SELECT count(DISTINCT g, rate),
+          |sum(DISTINCT rate) FILTER (WHERE x BETWEEN 3 AND 5), """.stripMargin)
         Seq(averages, mixed, mixed + " WHERE x < 0", mixed + " WHERE rate IS NULL",
+          nested, nested + " WHERE x < 0", nested + " WHERE g IS NULL",
+          nested.replace("SELECT ", "SELECT g, ") + " GROUP BY g ORDER BY g",
           mixed.replace("SELECT ", "SELECT g, ") + " GROUP BY g ORDER BY g").foreach { sql =>
           check(sql)
           val plan = spark.sql(sql).queryExecution.optimizedPlan
           assert(!plan.exists(_.isInstanceOf[Expand]) &&
             plan.toString.contains("_tuple_mask"), plan)
         }
+        val byRate = nested.replace("g, rate", "rate, x")
+        check(byRate)
+        assert(!spark.sql(byRate).queryExecution.optimizedPlan.exists(_.isInstanceOf[Expand]))
+        val unrelated = nested.replace("g, rate", "g, x")
+        check(unrelated)
+        assert(!spark.sql(unrelated).queryExecution.optimizedPlan.toString.contains("_tuple_mask"))
         // Wider decimals and integral inputs can lose precision in a double accumulator.
         Seq("wider", "x").foreach { key =>
           val sql = averages.replace("rate END", s"$key END").replace("rate)", s"$key)")
