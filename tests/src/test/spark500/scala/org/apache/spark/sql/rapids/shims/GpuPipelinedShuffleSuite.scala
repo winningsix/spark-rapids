@@ -266,6 +266,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val path = dir.resolve("input").toString
         spark.range(0, 4000, 1, 3).write.parquet(path)
         spark.read.parquet(path).createOrReplaceTempView("diamond")
+        if (coalesce) {
+          val window = spark.sql(
+            """WITH g AS (SELECT id, rank() OVER (PARTITION BY id % 43 ORDER BY id) r
+              |  FROM diamond)
+              |SELECT a.id, b.id, c.id FROM g a JOIN g b ON a.id % 43 = b.id % 43
+              |JOIN g c ON a.id % 43 = c.id % 43 WHERE a.r = b.r + 1 AND a.r = c.r - 1
+              |""".stripMargin)
+          val required = EnsureRequirements().apply(window.queryExecution.sparkPlan.clone())
+          val hashes = required.collect { case s: ShuffleExchangeExec => s }
+          assert(hashes.groupBy(_.canonicalized).values.exists(_.size == 3), required)
+          assert(StreamingExchangeReuse.defer(required) eq required, required)
+          val reused = ReuseExchangeAndSubquery(required)
+          assert(StreamingExchangeReuse.windowReuseBarriers(reused).nonEmpty, reused)
+        }
         for (hint <- Seq("SHUFFLE_HASH", "BROADCAST")) {
           def query = spark.sql(
             s"""WITH g AS (SELECT id % 43 k, sum(id) v FROM diamond GROUP BY id % 43)

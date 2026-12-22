@@ -19,10 +19,16 @@ and exchange placement SPIs. Add
 `org.apache.spark.sql.rapids.shims.RapidsSparkSqlExtensionPolicies` to
 `spark.sql.extensions` to enable both policies from the plugin JAR. Set
 `spark.cudf.sql.streamingStageGroup.enabled=true` before planning the query.
-The setting defaults to false. The driver reserves group and task capacity
-across sessions. Excess work uses blocking shuffle. Executors track active
-attempts and divide device and host staging budgets across groups and stages.
-This does not change GPU semaphore estimates or FIFO task priority.
+The setting defaults to false. The driver counts each concurrent root SQL
+execution once against `spark.cudf.sql.streamingStageGroup.maxConcurrentStreamingGroups`.
+Sibling jobs still reserve separate reader and producer slots. Groups with
+no SQL execution count separately. Excess work uses blocking shuffle.
+Executors track active attempts and divide device and host staging budgets
+across groups and stages. A producer with buffered output can yield for up
+to 2 ms to a local reader with data ready. This does not change GPU semaphore
+estimates or FIFO task priority. Single-use overflow prefers pinned staging
+for up to one eighth of the pool (at most 2 GiB per executor); larger bursts
+and replay buffers use pageable-first allocation.
 
 ## TPC-DS scan and shuffle settings
 

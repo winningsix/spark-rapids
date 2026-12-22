@@ -27,7 +27,6 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.Cuda
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
@@ -555,7 +554,8 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     }
   }
 
-  private def resume(): Unit = {
+  private def resume(queue: RapidsUcxOutputQueue): Unit = {
+    if (isPureProducer) StreamingStageGroupAdmission.yieldToConsumers(queue, beforeWait)
     if (yielded) {
       context.killTaskIfInterrupted()
       GpuSemaphore.acquireIfNecessary(context)
@@ -567,7 +567,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     val outputQueue = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, numPartitions)
     var holdsPermit = isPureProducer && outputQueue.acquirePureProducerPermit(context, beforeWait)
     try {
-      resume()
+      resume(outputQueue)
       writeWithQueue(outputQueue, records, () => {
         if (holdsPermit) {
           holdsPermit = false
@@ -596,18 +596,14 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
 
       def flushPendingBatch(): Unit = {
         if (pendingIds.nonEmpty) {
-          // Ensure all partition slices in this batch are materialized in HBM before exposing
-          // raw device addresses to the background `RapidsUcxStreamingCommunicator` thread.
-          // The tee's batched D2H copy syncs the same stream before publishing.
-          if (localTypes.isEmpty && !hostTee) Cuda.DEFAULT_STREAM.sync()
           outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse,
             hostBudget, hostTee, StreamingStageGroupAdmission.deviceBudget(context)
-              .getOrElse(Long.MaxValue))
+              .getOrElse(Long.MaxValue), fenceDeviceWrites = localTypes.isEmpty)
           pendingIds.clear()
           pendingPkts.clear()
           if (enforceBackpressure) {
             outputQueue.awaitCapacityIfOverloaded(context, beforeWait)
-            resume()
+            resume(outputQueue)
           }
         }
       }
@@ -676,6 +672,9 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
       while (records.hasNext) {
         val pair = records.next()
         appendPartition(pair._1.asInstanceOf[Int], pair._2.asInstanceOf[ColumnarBatch])
+        // hasNext may start the next scan and acquire the GPU. Publish a complete
+        // partition run before advancing, not on the first record of the next run.
+        if (prevPid == numPartitions - 1) flushPendingBatch()
       }
       flushPendingBatch()
     } catch {
@@ -790,7 +789,7 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
             case Some(pkt) =>
               val bytes = pkt.dataSize
               val cb = Arm.closeOnExcept(pkt) { packet =>
-                GpuSemaphore.acquireIfNecessary(context)
+                StreamingStageGroupAdmission.acquireForReadyBatch(context)
                 yielded = false
                 packet.toColumnarBatch(sparkTypes)
               }
@@ -943,6 +942,14 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       env.rpcEnv.setupEndpoint(RapidsUcxBlockId.COORDINATOR_ENDPOINT_NAME, ep)
       org.apache.spark.SparkContext.getActive.foreach { sc =>
         sc.addSparkListener(new org.apache.spark.scheduler.SparkListener {
+          override def onStageSubmitted(
+              event: org.apache.spark.scheduler.SparkListenerStageSubmitted): Unit =
+            groupCapacity.stageStarted(event.stageInfo.stageId, event.properties)
+
+          override def onStageCompleted(
+              event: org.apache.spark.scheduler.SparkListenerStageCompleted): Unit =
+            groupCapacity.stageCompleted(event.stageInfo.stageId)
+
           override def onExecutorRemoved(
               event: org.apache.spark.scheduler.SparkListenerExecutorRemoved): Unit = {
             ep.removeExecutor(event.executorId)

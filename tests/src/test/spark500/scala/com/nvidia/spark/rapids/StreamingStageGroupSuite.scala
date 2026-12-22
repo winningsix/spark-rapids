@@ -27,13 +27,25 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.TaskPriority
-import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsBatchCallback, RapidsPacketBatch, RapidsUcxOutputQueue, RapidsUcxPacket}
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsBatchCallback, RapidsPacketBatch, RapidsUcxOutputQueue, RapidsUcxPacket, UcxPinnedOverflow}
 import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework, SpillUnitTestBase}
 
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 
 class StreamingStageGroupSuite extends SpillUnitTestBase {
+  test("UCX overflow credit follows the last live slice, not the writer") {
+    val pool = new UcxPinnedOverflow
+    assert(pool.tryAllocate(1, 0).isEmpty)
+    val retained = withResource(pool.tryAllocate(1024, 1024).get)(_.slice(0, 1))
+    withResource(retained) { _ =>
+      assert(pool.tryAllocate(1, 1024).isEmpty)
+    }
+    withResource(pool.tryAllocate(1024, 1024).get) { buffer =>
+      assert(buffer.getLength == 1024)
+    }
+  }
+
   test("single-use UCX overflow keeps distinct host slices after the writer releases its input") {
     val output = new RapidsUcxOutputQueue(18, 2, 1L)
     try {

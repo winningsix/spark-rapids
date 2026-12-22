@@ -21,6 +21,7 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
 
@@ -30,6 +31,32 @@ import com.nvidia.spark.rapids.shuffle.RapidsUcxOutputQueue
 import org.apache.spark.TaskContext
 
 object StreamingStageGroupAdmission {
+  private val waitingReadyConsumers = new AtomicInteger()
+
+  def acquireForReadyBatch(context: TaskContext): Unit = {
+    waitingReadyConsumers.incrementAndGet()
+    try {
+      GpuSemaphore.acquireIfNecessary(context)
+    } finally {
+      if (waitingReadyConsumers.decrementAndGet() == 0) {
+        waitingReadyConsumers.synchronized { waitingReadyConsumers.notifyAll() }
+      }
+    }
+  }
+
+  // Only yield at a producer batch boundary, outside queue locks and without
+  // holding the GPU. A slow consumer must never become a dependency of the scan.
+  def yieldToConsumers(queue: RapidsUcxOutputQueue, beforeWait: () => Unit): Unit = {
+    if (waitingReadyConsumers.get() > 0 && queue.hasBufferedOutput) {
+      beforeWait()
+      waitingReadyConsumers.synchronized {
+        if (waitingReadyConsumers.get() > 0) {
+          TaskRegistryTracker.withRmmPoolWait { waitingReadyConsumers.wait(2L) }
+        }
+      }
+    }
+  }
+
   private val leaves = new WeakHashMap[RapidsUcxOutputQueue, TrafficController]()
   private final class Window(val capacity: Int) {
     val attempts = mutable.HashMap.empty[Long, Int]

@@ -21,6 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import java.nio.file.Files
+import java.util.Properties
 import java.util.concurrent.{ConcurrentHashMap, CyclicBarrier, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -40,6 +41,28 @@ import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, StreamingGr
 import org.apache.spark.util.Utils
 
 class MultiTenantHybridRtmSuite extends AnyFunSuite {
+  test("siblings share a root watermark but hold slots until each action finishes") {
+    val capacity = new StreamingGroupCapacity(2)
+    val properties = new Properties()
+    properties.setProperty(SQLExecution.EXECUTION_ROOT_ID_KEY, "10")
+    properties.setProperty(SQLExecution.EXECUTION_ID_KEY, "11")
+    capacity.stageStarted(7, properties)
+    assert(capacity.ownsStage(7, Some("10")))
+    assert(!capacity.ownsStage(7, Some("11")))
+    capacity.stageCompleted(7)
+    assert(!capacity.ownsStage(7, Some("10")))
+
+    val first = capacity.acquire(3, 5, 12, Some("10")).get
+    val sibling = capacity.acquire(1, 4, 12, Some("10")).get
+    assert(capacity.acquire(1, 4, 12, Some("10")).isEmpty)
+    val other = capacity.acquire(1, 3, 12, Some("20")).get
+    first()
+    assert(capacity.acquire(1, 5, 12, Some("30")).isEmpty)
+    sibling()
+    capacity.acquire(1, 9, 12, Some("30")).get.apply()
+    other()
+  }
+
   test("reserve consumers plus producer progress atomically, without charging rejected work") {
     val capacity = new StreamingGroupCapacity(2)
     assert(capacity.acquire(1, 5, 4).isEmpty)
