@@ -942,14 +942,6 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       env.rpcEnv.setupEndpoint(RapidsUcxBlockId.COORDINATOR_ENDPOINT_NAME, ep)
       org.apache.spark.SparkContext.getActive.foreach { sc =>
         sc.addSparkListener(new org.apache.spark.scheduler.SparkListener {
-          override def onStageSubmitted(
-              event: org.apache.spark.scheduler.SparkListenerStageSubmitted): Unit =
-            groupCapacity.stageStarted(event.stageInfo.stageId, event.properties)
-
-          override def onStageCompleted(
-              event: org.apache.spark.scheduler.SparkListenerStageCompleted): Unit =
-            groupCapacity.stageCompleted(event.stageInfo.stageId)
-
           override def onExecutorRemoved(
               event: org.apache.spark.scheduler.SparkListenerExecutorRemoved): Unit = {
             ep.removeExecutor(event.executorId)

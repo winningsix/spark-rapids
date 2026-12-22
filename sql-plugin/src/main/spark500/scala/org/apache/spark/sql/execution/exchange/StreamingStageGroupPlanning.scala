@@ -20,10 +20,9 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
-import java.util.Properties
-
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuDeviceManager, GpuShuffledHashJoinExec, GpuShuffledSizedHashJoinExec, RapidsConf}
@@ -33,6 +32,7 @@ import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxEx
 import org.apache.spark.{MapOutputStatistics, SparkEnv}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+import org.apache.spark.scheduler.{Pool, TaskSetManager}
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
@@ -67,19 +67,6 @@ private[spark] final class StreamingGroupCapacity(val limit: Int) {
   private var active = 0
   private var reserved = 0L
   private val leases = mutable.Map.empty[String, Int]
-  private val stageOwners = mutable.Map.empty[Int, String]
-
-  def stageStarted(id: Int, properties: Properties): Unit = synchronized {
-    Option(properties).flatMap(p => Option(p.getProperty(SQLExecution.EXECUTION_ROOT_ID_KEY))
-      .orElse(Option(p.getProperty(SQLExecution.EXECUTION_ID_KEY))))
-      .foreach(stageOwners(id) = _)
-  }
-
-  def stageCompleted(id: Int): Unit = synchronized { stageOwners.remove(id) }
-
-  def ownsStage(id: Int, execution: Option[String]): Boolean = synchronized {
-    execution.exists(stageOwners.get(id).contains)
-  }
 
   def acquire(groups: Int, slots: Long, available: Long,
       execution: Option[String] = None): Option[() => Unit] = synchronized {
@@ -107,11 +94,9 @@ private[spark] final class StreamingGroupCapacity(val limit: Int) {
 }
 
 private[sql] object StreamingStageGroupPlanning extends Logging {
-  private def executionId(plan: SparkPlan): Option[String] = {
-    val sc = plan.session.sparkContext
-    Option(sc.getLocalProperty(SQLExecution.EXECUTION_ROOT_ID_KEY))
-      .orElse(Option(sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)))
-  }
+  private[sql] def executionId(property: String => String): Option[String] =
+    Option(property(SQLExecution.EXECUTION_ROOT_ID_KEY))
+      .orElse(Option(property(SQLExecution.EXECUTION_ID_KEY)))
 
   def budget(plan: SparkPlan): StreamingStageGroupBudget = {
     val conf = new RapidsConf(plan.conf)
@@ -220,18 +205,28 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
       val sc = plan.session.sparkContext
       val total = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
       val capacity = RapidsPipelinedShuffleInternalManager.groupCapacity
-      val execution = executionId(plan)
-      // Same-query durable maps drain independently. Streaming siblings already
-      // reserve their peak demand, so charging their running tasks again sheds twice.
-      val running = sc.statusStore.activeStages().iterator
-        .filterNot(s => capacity.ownsStage(s.stageId, execution))
-        .map(_.numActiveTasks.toLong).sum
+      val execution = executionId(sc.getLocalProperty)
+      // Read owner and running count from the same scheduler snapshot. Listener
+      // events can lag submission, making a sibling look like a competing tenant.
+      // Its durable maps drain independently; its readers already reserve slots.
+      val scheduler = sc.taskScheduler
+      // The sorted scheduling queue omits fully launched task sets.
+      def competingTasks(pool: Pool): Long = pool.schedulableQueue.iterator().asScala.map {
+        case nested: Pool => competingTasks(nested)
+        case manager: TaskSetManager =>
+          val props = manager.taskSet.properties
+          if (props != null && execution.exists(executionId(props.getProperty).contains)) 0L
+          else manager.runningTasks.toLong
+        case other => other.runningTasks.toLong
+      }.sum
+      val running = scheduler.synchronized { competingTasks(scheduler.rootPool) }
       capacity.acquire(groups, slots, total - running, execution) match {
         case Some(release) =>
           logInfo(s"Admitted $groups streaming groups ($slots slots)")
           (plan, release)
         case None =>
-          logInfo(s"Shedding $groups streaming groups to BSP ($slots slots, $running/$total busy)")
+          logInfo(s"Shedding $groups streaming groups to BSP " +
+            s"($slots slots, $running/$total busy, execution=$execution)")
           (blocking(plan), () => ())
       }
     }
@@ -249,7 +244,7 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
       val sc = plan.session.sparkContext
       val (groups, slots) = demand(plan)
       val total = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
-      (executionId(plan).isEmpty &&
+      (executionId(sc.getLocalProperty).isEmpty &&
         groups > RapidsPipelinedShuffleInternalManager.groupCapacity.limit) || slots > total
     }
     if (samplesRange && overCapacity) {
