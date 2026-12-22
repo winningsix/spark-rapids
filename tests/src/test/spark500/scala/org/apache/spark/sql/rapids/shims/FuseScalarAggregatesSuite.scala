@@ -209,6 +209,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
         assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
       }
+      // Only the rows passing the common predicate may witness a bound.
+      // A value with no such row must still count in the unfiltered total.
+      val guardedBounds = cumulative.replace("k < 60", "price > 50.00 AND k < 60")
+        .replace("k <= 20", "k <= 20 AND price > 50.00")
+        .replace("count(*) n", "count(*) n, count(DISTINCT v) total")
+      Seq(guardedBounds, guardedBounds + " WHERE k < 0", groupedBands(guardedBounds, "k"),
+        guardedBounds.replace("price > 50.00", "v IS NULL"),
+        guardedBounds.replace("k < 60", "(k < 60 OR v >= 2)"),
+        guardedBounds.replace("price > 50.00", "k > 30 AND price IS NOT NULL")
+      ).foreach { sql =>
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan.toString
+        assert(!plan.contains("Expand") && plan.contains("_tuple_bound"))
+      }
       Seq(cumulative.replace("DISTINCT v)", "DISTINCT k)"),
         cumulative.replace("k < 60", "k + 1 < 60"),
         alternatives.replace("k < 2 OR", "k < 2 AND"),
