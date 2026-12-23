@@ -2604,28 +2604,41 @@ object RapidsPipelinedExchangeUtils {
       case _ => prune(probe, target, keys, requireReuse = keys.size == 1)
     }
 
-    val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
-      // A later inner lookup on the preserved key also constrains every possible
-      // match on the optional side. Test membership on both inputs before the
-      // shuffle, but leave duplicate lookup rows to multiply the final result.
-      case join @ Join(p @ Project(cols, OuterInput(outer @ Join(left, right, LeftOuter,
-          Some(JoinKeys(pairs)), JoinHint.NONE), filter)), dim, Inner,
-          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
-          if !hintedOnly && join.duplicateResolved && outer.duplicateResolved &&
-            filter.forall(_.condition.deterministic) &&
-            cols.forall(_.isInstanceOf[Attribute]) && reusable(dim) &&
+    // A later inner lookup constrains every match along a chain of left joins
+    // on the same preserved key. Test membership once per input. Keep each
+    // filter above its join and let only the final lookup multiply rows.
+    def pruneOuterChain(
+        input: LogicalPlan,
+        dim: LogicalPlan,
+        eq: EqualTo): Option[LogicalPlan] = input match {
+      case p @ Project(cols, OuterInput(outer @ Join(left, right, LeftOuter,
+          Some(JoinKeys(pairs)), JoinHint.NONE), filter))
+          if outer.duplicateResolved && filter.forall(_.condition.deterministic) &&
+            cols.forall(_.isInstanceOf[Attribute]) &&
             eq.references.intersect(left.outputSet).size == 1 &&
-            eq.references.intersect(dim.outputSet).size == 1 &&
             outer.outputSet.intersect(dim.outputSet).isEmpty &&
-            largeInput(left, reuseOnly = true) && largeInput(right, reuseOnly = true) &&
-            dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
+            largeInput(right, reuseOnly = true) =>
+        // Derive the restriction for this optional side from the same lookup,
+        // even when the preserved input still has joins below it.
         val members = Join(left, dim, LeftSemi, Some(eq), JoinHint.NONE)
-        prune(members, right, pairs, requireReuse = true).map { matches =>
-          // Keep the filter above the join. A rejected match must not turn into
-          // a null-extended row that passes an unmatched-row test.
-          val pruned = outer.copy(left = members, right = matches)
-          join.copy(left = p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned)))
-        }.getOrElse(join)
+        for {
+          matches <- prune(members, right, pairs, requireReuse = true)
+          preserved <- if (largeInput(left, reuseOnly = true)) Some(members)
+            else pruneOuterChain(left, dim, eq)
+        } yield {
+          val pruned = outer.copy(left = preserved, right = matches)
+          p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned))
+        }
+      case _ => None
+    }
+
+    val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
+      case join @ Join(p @ Project(_, OuterInput(_, _)), dim, Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          if !hintedOnly && join.duplicateResolved && reusable(dim) &&
+            eq.references.intersect(dim.outputSet).size == 1 &&
+            dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
+        pruneOuterChain(p, dim, eq).map(next => join.copy(left = next)).getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,

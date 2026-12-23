@@ -4307,6 +4307,64 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("A selective lookup prunes a chain of outer joins on a preserved key") {
+    val dir = Files.createTempDirectory(tmpRoot, "outer-chain")
+    try {
+      withCustomSession(baseGpuConf("local[2]")) { spark =>
+        def input(name: String, rows: String, size: Long): LogicalRelation = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          scanWithSize(spark, path, size)
+        }
+        val probe = input("probe", "(1,2), (1,3), (2,1), (NULL,1), (1,NULL) AS t(i,j)", 3L << 30)
+        val first = input("first", "(1,2), (1,2), (1,NULL), (2,1) AS t(k,l)", 3L << 30)
+        val second = first.newInstance()
+        val dim = input("dim", "(1,1), (1,1), (2,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val Seq(i, j) = probe.output
+        val Seq(k, l) = first.output
+        val Seq(m, n) = second.output
+        val Seq(id, flag) = dim.output
+        val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
+        def restrict(p: LogicalPlan, key: Attribute) =
+          Join(p, keys, LeftSemi, Some(EqualTo(key, id)), JoinHint.NONE)
+        def chain(a: LogicalPlan, b: LogicalPlan, c: LogicalPlan, key: Attribute): Join = {
+          val inner = Join(a, b, LeftOuter,
+            Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
+          val outer = Join(Project(Seq(i, j, k, l), inner), c, LeftOuter,
+            Some(And(EqualTo(j, n), EqualTo(key, m))), JoinHint.NONE)
+          Join(Project(Seq(key, j, l, n), outer), keys, Inner,
+            Some(EqualTo(key, id)), JoinHint.NONE)
+        }
+        def prune(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneJoinInputs(p)
+        val original = chain(probe, first, second, i)
+        val early = chain(restrict(probe, i), restrict(first, k), restrict(second, m), i)
+        assert(prune(original) == early)
+        assert(early.resolved && early.output == original.output)
+        assert(prune(early) == early)
+        val optional = chain(probe, first, second, k)
+        assert(prune(optional) == optional)
+
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expected = frame(original).collect().toList
+        // Two matches on each optional side and two copies of the lookup key.
+        assert(expected.count(_ == Row(1, 2, 2, 2, 1)) == 8)
+        assert(expected.count(_ == Row(1, 3, null, null, 1)) == 2)
+        assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
+        assert(expected.size == 12)
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        val df = frame(early)
+        assert(df.collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
+        assert(collect(df.queryExecution.executedPlan) {
+          case j: org.apache.spark.sql.rapids.execution.GpuHashJoin => j
+        }.nonEmpty)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Composite fact joins filter each input independently and preserve duplicate lookups") {
     val dir = Files.createTempDirectory(tmpRoot, "fact-lookups")
     try {
