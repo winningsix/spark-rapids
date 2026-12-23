@@ -2491,7 +2491,6 @@ object RapidsPipelinedExchangeUtils {
           (kind == Inner && r.stats.sizeInBytes <= broadcastLimit)
         val (fact, dim) = if (factOnLeft) (l, r) else (r, l)
         if (dim.stats.sizeInBytes <= broadcastLimit && fact.stats.sizeInBytes > broadcastLimit &&
-            largeInput(fact, reuseOnly = true) &&
             (keys.size == 1 || probe.stats.sizeInBytes > broadcastLimit)) {
           // Any equality in a composite key can rule out a match. Skip keys
           // supplied by the dimension or already constrained by a lookup, so
@@ -2500,7 +2499,17 @@ object RapidsPipelinedExchangeUtils {
             val key = if (probe.outputSet.contains(a)) b else a
             fact.outputSet.contains(key) && lookup(p, key).isEmpty
           }
-          prune(probe, fact, factKeys, requireReuse = true).map { next =>
+          // Walk a chain of lookups only while the same fact key survives
+          // every projection. Require a reusable broadcast even if a composite
+          // key still has multiple candidates at the scan.
+          val pruned = fact match {
+            case Project(_, _: Join) if factKeys.nonEmpty =>
+              pruneBeforeLookup(probe, fact, factKeys)
+            case _ if factKeys.nonEmpty && largeInput(fact, reuseOnly = true) =>
+              prune(probe, fact, factKeys, requireReuse = true)
+            case _ => None
+          }
+          pruned.map { next =>
             p.copy(child = if (factOnLeft) join.copy(left = next) else join.copy(right = next))
           }
         } else {
