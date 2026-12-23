@@ -3633,6 +3633,69 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     lr.copy(relation = fs.copy(location = index)(fs.sparkSession))
   }
 
+  test("Late membership filters both inputs of a composite inner join") {
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.internal.SQLConf
+
+    val dir = Files.createTempDirectory(tmpRoot, "late-membership")
+    try {
+      withCustomSession(baseGpuConf("local[2]")) { spark =>
+        def input(name: String, rows: String, size: Long): LogicalRelation = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          scanWithSize(spark, path, size)
+        }
+        val a = input("a", "(1,2), (1,3), (2,1), (NULL,1), (1,NULL) AS t(i,j)", 3L << 30)
+        val b = input("b", "(1,2), (1,2), (1,NULL), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
+        val dim = input("dim", "(1,1), (1,1), (2,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val Seq(i, j) = a.output
+        val Seq(k, l) = b.output
+        val Seq(id, flag) = dim.output
+        val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
+        val distinct = Aggregate(Seq(id), Seq(id), keys)
+        val joined = Join(a, b, Inner, Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
+        val rows = Project(Seq(i, j, l), joined)
+        def member(input: LogicalPlan, key: Attribute) =
+          Join(input, distinct, LeftSemi, Some(EqualTo(key, id)), JoinHint.NONE)
+        val original = member(rows, i)
+        val expected = rows.copy(child = joined.copy(
+          left = member(a, i).copy(right = keys), right = member(b, k).copy(right = keys)))
+        Seq(false, true).foreach { late =>
+          def rewrite(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneJoinInputs(p, late)
+          assert(rewrite(original) == expected)
+          assert(rewrite(expected) == expected)
+          val reversed = original.copy(condition = Some(EqualTo(id, i)))
+          assert(rewrite(reversed) == expected)
+          val anti = original.copy(joinType = LeftAnti)
+          assert(rewrite(anti) == anti)
+          val optional = member(rows.copy(child = joined.copy(joinType = LeftOuter)), i)
+          assert(rewrite(optional) == optional)
+          val unrelated = member(rows.copy(child = joined.copy(
+            condition = Some(EqualTo(j, l)))), i)
+          assert(rewrite(unrelated) == unrelated)
+          Seq("spark.sql.autoBroadcastJoinThreshold" -> "-1",
+            "spark.sql.exchange.reuse" -> "false").foreach { case (name, value) =>
+            val conf = new SQLConf
+            conf.setConfString(name, value)
+            SQLConf.withExistingConf(conf) {
+              assert(rewrite(original) == original)
+            }
+          }
+        }
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def collectRows(plan: LogicalPlan) =
+          org.apache.spark.sql.classic.Dataset.ofRows(session, plan).collect().toList
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val cpu = collectRows(original)
+        assert(cpu == List.fill(2)(Row(1, 2, 2)))
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(collectRows(expected) == cpu)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
     import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}

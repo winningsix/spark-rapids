@@ -2713,6 +2713,22 @@ object RapidsPipelinedExchangeUtils {
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
+      // A late membership test can arrive above a composite inner join.
+      // Duplicates do not affect a semi join. Broadcast the projected keys
+      // directly when they fit, avoiding a DISTINCT shuffle and its AQE stage.
+      case join @ Join(p @ Project(cols, facts @ Join(left, right, Inner,
+          Some(JoinKeys(pairs)), JoinHint.NONE)),
+          Aggregate(Seq(group: Attribute), Seq(out: Attribute),
+            keys @ Project(Seq(key: Attribute), _: Filter), _),
+          LeftSemi, Some(EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          if pairs.size > 1 && join.duplicateResolved && cols.forall(_.isInstanceOf[Attribute]) &&
+            group.semanticEquals(key) && out.semanticEquals(key) && reusable(keys) &&
+            selectiveLookup(keys) && keys.stats.sizeInBytes <= broadcastLimit &&
+            largeInput(left, reuseOnly = true) && largeInput(right, reuseOnly = true) &&
+            ((key.semanticEquals(a) && p.outputSet.contains(b)) ||
+              (key.semanticEquals(b) && p.outputSet.contains(a))) =>
+        val probe = if (key.semanticEquals(a)) b else a
+        pruneJoin(facts, keys, probe).map(next => p.copy(child = next)).getOrElse(join)
       case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
           if !hintedOnly && joinProbe(p) && join.duplicateResolved &&
