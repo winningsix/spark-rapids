@@ -2354,6 +2354,11 @@ object RapidsPipelinedExchangeUtils {
       case Project(cols, Filter(cond, scan: LogicalRelation)) =>
         cols.forall(_.isInstanceOf[Attribute]) && parquet(scan) &&
           LookupFilter.selective(cond, reusable(input))
+      // When a grouped lookup follows the fact join, both inputs can
+      // share its surviving keys. Keep HAVING on the broadcast so rejected
+      // groups cannot contribute keys to either membership test.
+      case Project(Seq(key: Attribute), Filter(_, _: Aggregate)) =>
+        selectiveHaving(input, key)
       // A match can come from any branch. Reuse the complete key union once,
       // leaving overlapping keys in the original join for their multiplicity.
       case u: Union if !u.byName && u.children.size > 1 && reusable(u) =>

@@ -3737,10 +3737,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val staged = facts(stage, broadcast)
         assert(RapidsPipelinedExchangeUtils.pruneJoinInputs(staged, hintedOnly = true) ==
           staged.copy(right = semi.copy(right = stage, hint = broadcast)))
+        // A lookup after the fact join can filter both inputs. Keep the
+        // original join because its key may appear in the result.
+        val joined = original.copy(left = a)
+        val rows = Project(joined.output, joined)
+        val late = Join(rows, keys, Inner, Some(EqualTo(id, i)), JoinHint.NONE)
+        val reduced = rows.copy(child = joined.copy(
+          left = semi.copy(left = a, condition = Some(EqualTo(i, id))), right = semi))
+        val filtered = late.copy(left = reduced)
+        assert(prune(late) == filtered)
+        assert(prune(filtered) == filtered)
+        val reversed = late.copy(condition = Some(EqualTo(k, id)))
+        assert(prune(reversed) == reversed.copy(left = reduced))
+        val hinted = late.copy(hint = broadcast)
+        assert(prune(hinted) == hinted)
         val broad = Project(Seq(id), Filter(GreaterThan(peak.toAttribute, Literal(0)), flags))
         Seq(broad, Project(Seq(id), flags)).foreach { build =>
           val plan = facts(build, JoinHint.NONE)
           assert(prune(plan) == plan)
+          val member = late.copy(right = build)
+          assert(prune(member) == member)
         }
         Seq("spark.sql.autoBroadcastJoinThreshold" -> "-1",
           "spark.sql.exchange.reuse" -> "false").foreach { case (name, value) =>
@@ -3748,6 +3764,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           conf.setConfString(name, value)
           SQLConf.withExistingConf(conf) {
             assert(prune(original) == original)
+            assert(prune(late) == late)
           }
         }
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
@@ -3756,8 +3773,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val cpu = collectRows(original)
         assert(cpu == List.fill(2)(Row(1, 2, 1, 2)))
+        val lateCpu = collectRows(late)
+        assert(lateCpu == List.fill(2)(Row(1, 2, 1, 2, 1)))
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(collectRows(expected) == cpu)
+        assert(collectRows(filtered) == lateCpu)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
