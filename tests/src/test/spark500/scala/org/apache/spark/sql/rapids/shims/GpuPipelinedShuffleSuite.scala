@@ -2843,11 +2843,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(pairs == List(Row(2, 7), Row(2, 7)))
         assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
-        def optionalRows(kind: String, predicate: String = "k IS NULL OR j = 1"): List[Row] = {
+        def optionalRows(kind: String, predicate: String = "k IS NULL OR j = 1",
+            lookup: DataFrame = dim): List[Row] = {
           val optional = probe.join(build, probe("id") === build("k") &&
             probe("i") === build("j"), "left_outer")
             .where(predicate).select("id", "d", "j")
-          optional.join(dim, optional("d") === dim("day") && dim("ref") > optional("id"), kind)
+          optional.join(lookup, optional("d") === lookup("day") &&
+            lookup("ref") > optional("id"), kind)
             .collect().toList.sortBy(_.toString)
         }
         val optionalSemi = optionalRows("left_semi")
@@ -2859,6 +2861,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val bands = "(coalesce(v, 0) >= 0 AND coalesce(v, 0) < 1) OR coalesce(v, 0) > 1"
         val bandSemi = optionalRows("left_semi", bands)
         val bandAnti = optionalRows("left_anti", bands)
+        val grouped = dim.groupBy("day").max("ref").toDF("day", "ref")
+        val bandInner = optionalRows("inner", bands, grouped)
+        assert(bandInner.contains(Row(1, 7, 1, 7, 10)))
+        assert(bandInner.count(_ == Row(2, 7, null, 7, 10)) == 2)
         assert(bandSemi.count(_ == Row(1, 7, 1)) == 1)
         assert(bandSemi.contains(Row(2, 8, 2)))
         assert(defaultSemi == optionalSemi && defaultAnti == optionalAnti)
@@ -2988,6 +2994,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }.nonEmpty, result.queryExecution.executedPlan)
           val onBuild = lookup.copy(condition = Some(EqualTo(other, dates.output.head)))
           assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(onBuild) == onBuild)
+        }
+        val unique = grouped.queryExecution.optimizedPlan
+        val inner = Join(withBuild.copy(child = Filter(outside, outer)), unique, Inner,
+          Some(And(EqualTo(unique.output.head, date), GreaterThan(unique.output.last, id))),
+          JoinHint.NONE)
+        val earlyInner = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(inner)
+        assert(earlyInner.output == inner.output)
+        assert(earlyInner.collect { case j: Join => j.joinType } == Seq(LeftOuter, Inner))
+        val joined = org.apache.spark.sql.classic.Dataset.ofRows(session, earlyInner)
+        assert(joined.collect().toList.sortBy(_.toString) == bandInner)
+        assert(collect(joined.queryExecution.executedPlan) {
+          case j: GpuBroadcastHashJoinExecBase if j.joinType == Inner => j
+        }.nonEmpty)
+        // A key inside OR cannot complete a composite uniqueness proof.
+        val uniquePairs = Aggregate(dates.output, dates.output, dates)
+        Seq(dates, uniquePairs).foreach { buildSide =>
+          val many = inner.copy(right = buildSide, condition = Some(And(keys.left, alternative)))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(many) == many)
         }
         val scalar = ScalarSubquery(Project(Seq(dates.output.last), dates))
         Seq(SparkPartitionID(), scalar).foreach { expr =>

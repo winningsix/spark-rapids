@@ -2102,12 +2102,19 @@ object RapidsPipelinedExchangeUtils {
       (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
         (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
 
-    // Only a conjunct can supply the required broadcast hash key. An equality
-    // inside an OR may be false for a matching pair.
-    def hasHashKey(e: Expression): Boolean = e match {
-      case And(a, b) => hasHashKey(a) || hasHashKey(b)
-      case _: EqualTo => true
-      case _ => false
+    // Only conjunctive equalities constrain every match. For an inner lookup
+    // require a unique build key so the lookup cannot multiply shuffle rows.
+    def canFilter(join: Join, condition: Expression): Boolean = {
+      def buildKeys(e: Expression): AttributeSet = e match {
+        case And(a, b) => buildKeys(a) ++ buildKeys(b)
+        case eq: EqualTo => eq.references.intersect(join.right.outputSet)
+        case _ => AttributeSet.empty
+      }
+      val keys = buildKeys(condition)
+      keys.nonEmpty && (join.joinType != Inner || join.right.distinctKeys.exists(_.forall {
+        case a: Attribute => keys.contains(a)
+        case _ => false
+      }))
     }
 
     def supported(e: Expression, join: Join, allowResidual: Boolean): Boolean = e match {
@@ -2153,21 +2160,22 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUpWithSubqueries {
-      case membership @ Join(p @ Project(cols, f @ Filter(test,
+      case lookup @ Join(p @ Project(cols, f @ Filter(test,
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
-          dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
-          if j.duplicateResolved && membership.duplicateResolved &&
+          dim, LeftSemi | LeftAnti | Inner, Some(keys), JoinHint.NONE)
+          if j.duplicateResolved && lookup.duplicateResolved &&
             supportedFilter(test, cond, right.outputSet) &&
             supported(cond, j, allowResidual = false) &&
             cols.forall(_.isInstanceOf[Attribute]) &&
             keys.references.intersect(p.outputSet).subsetOf(left.outputSet) &&
-            supported(keys, membership, allowResidual = true) && hasHashKey(keys) &&
-            left.outputSet.intersect(dim.outputSet).isEmpty &&
+            supported(keys, lookup, allowResidual = true) &&
+            j.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
-            membership.deterministic =>
-        // Move the whole predicate so the hash key and residual conditions
-        // are evaluated against the same dimension row, even for anti joins.
-        p.copy(child = f.copy(child = j.copy(left = membership.copy(left = left))))
+            lookup.deterministic && canFilter(lookup, keys) =>
+        // Keep the residual with its hash key and restore the original column
+        // order, including any dimension payload after the outer join columns.
+        p.copy(projectList = lookup.output,
+          child = f.copy(child = j.copy(left = lookup.copy(left = left))))
     }
   }
 
