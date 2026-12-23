@@ -2596,6 +2596,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val byValue = "SELECT v AS amount FROM facts WHERE k = 3"
         val byKey = "SELECT k AS metric FROM facts WHERE k = 1"
         val cases = Seq(
+          (Seq("SELECT 'a', v AS x FROM facts WHERE k BETWEEN 1 AND 3 AND v = 2",
+            "SELECT 'b', spare AS x FROM facts WHERE v = 1 AND k BETWEEN 1 AND 3",
+            "SELECT 'c', k AS x FROM facts WHERE k = 4 AND v = 2"), 1),
+          (Seq(first + " AND v BETWEEN 1 AND 2", first + " AND v BETWEEN 2 AND 3"), 2),
+          (Seq(first + " AND v = 2", first + " AND spare = 9"), 2),
           (Seq(byValue, byKey, "SELECT spare AS x FROM facts WHERE k = 4"), 1),
           (Seq(byKey, "SELECT v AS x FROM facts WHERE k = 1"), 2),
           (Seq(byKey, "SELECT v FROM facts WHERE k = 2"), 2),

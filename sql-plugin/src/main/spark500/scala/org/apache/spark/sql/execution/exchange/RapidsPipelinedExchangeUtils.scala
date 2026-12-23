@@ -3347,11 +3347,19 @@ object RapidsPipelinedExchangeUtils {
     case class Branch(
         project: Project,
         scan: LogicalRelation,
-        interval: Interval,
+        bounds: Seq[(Int, Interval)],
         condition: Expression,
         residual: Option[Expression]) {
-      // Filters can retain a table qualifier that the relation output lacks.
-      def keyOrdinal: Int = scan.output.indexWhere(_.exprId == interval.key.exprId)
+      def keyOrdinal: Int = bounds.head._1
+      def interval: Interval = bounds.head._2
+
+      // A different column may separate each pair of branches. Match columns
+      // by scan ordinal because the relation references have distinct IDs.
+      def disjoint(other: Branch): Boolean = bounds.exists { case (index, a) =>
+        other.bounds.exists { case (j, b) =>
+          index == j && (a.upper < b.lower || b.upper < a.lower)
+        }
+      }
 
       // UNION aligns columns by position. Compare label types and positions
       // independently of the values, which are recovered from the scan key.
@@ -3399,18 +3407,19 @@ object RapidsPipelinedExchangeUtils {
     object Predicates extends PredicateHelper {
       // Keep each residual paired with its own range. A branch may refer to
       // different columns or use different expression IDs for the same column.
-      def combined(branches: Seq[Branch], scan: LogicalRelation): Expression = {
-        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Or}
+      def tests(branches: Seq[Branch], scan: LogicalRelation): Seq[Expression] = {
+        import org.apache.spark.sql.catalyst.expressions.AttributeMap
 
-        val tests = branches.map { b =>
+        branches.map { b =>
           val mapping = AttributeMap(b.scan.output.zip(scan.output))
           b.condition.transform { case a: Attribute => mapping(a) }
         }
-        buildBalancedPredicate(tests, Or.apply)
       }
 
-      def split(condition: Expression, scan: LogicalRelation)
-          : Option[(Interval, Option[Expression])] = {
+      def combined(tests: Seq[Expression]): Expression =
+        buildBalancedPredicate(tests, org.apache.spark.sql.catalyst.expressions.Or.apply)
+
+      def split(project: Project, condition: Expression, scan: LogicalRelation): Option[Branch] = {
         val terms = splitConjunctivePredicates(condition)
         // Sharing can change evaluation order. Only accept non-throwing tests
         // on scan columns, never casts, UDFs or subqueries.
@@ -3426,13 +3435,21 @@ object RapidsPipelinedExchangeUtils {
         if (terms.forall(safe)) {
           // Choose in schema order, independent of the branch's expression IDs.
           val byKey = terms.groupBy(_.references.head.exprId)
-          scan.output.iterator.flatMap(a => byKey.get(a.exprId)).flatMap { tests =>
-            // The interval itself already rejects nulls on this key.
-            tests.filterNot(_.isInstanceOf[IsNotNull]).reduceLeftOption(And)
-              .flatMap(interval)
-          }.nextOption().map { span =>
+          val bounds = scan.output.zipWithIndex.flatMap { case (a, index) =>
+            byKey.get(a.exprId).flatMap { tests =>
+              // The interval itself already rejects nulls on this key.
+              tests.filterNot(_.isInstanceOf[IsNotNull]).reduceLeftOption(And)
+                .flatMap(interval).collect {
+                  case i @ Interval(k, lo, hi) if isIntegralOrDateType(k.dataType) &&
+                      lo.dataType == k.dataType && hi.dataType == k.dataType &&
+                      lo.value != null && hi.value != null && i.lower <= i.upper =>
+                    index -> i
+                }
+            }
+          }
+          bounds.headOption.map { case (_, span) =>
             val other = terms.filterNot(_.references.contains(span.key))
-            (span, other.reduceLeftOption(And))
+            Branch(project, scan, bounds, condition, other.reduceLeftOption(And))
           }
         } else None
       }
@@ -3447,12 +3464,7 @@ object RapidsPipelinedExchangeUtils {
         } =>
         scan.relation match {
           case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat] =>
-            Predicates.split(cond, scan).collect {
-              case (i @ Interval(k, lo, hi), residual) if isIntegralOrDateType(k.dataType) &&
-                  lo.dataType == k.dataType && hi.dataType == k.dataType &&
-                  lo.value != null && hi.value != null && i.lower <= i.upper =>
-                Branch(p, scan, i, cond, residual)
-            }
+            Predicates.split(p, cond, scan)
           case _ => None
         }
       case _ => None
@@ -3508,13 +3520,17 @@ object RapidsPipelinedExchangeUtils {
             val branches = inputs.slice(start, end).flatten
             val ordered = branches.indices.sortBy(i => branches(i).interval.lower)
 
-            def shared(indices: Seq[Int], ranges: Seq[(Literal, Literal)]): Project = {
+            def shared(
+                indices: Seq[Int],
+                ranges: Seq[(Literal, Literal)],
+                multiKey: Boolean = false): Project = {
               // Sort by key for label selection, but take the output attributes
               // from the earliest original branch in this scan.
               val first = branches(indices.min)
               val key = first.interval.key
               val sorted = indices.map(branches)
               val spans = sorted.map(_.interval)
+              lazy val tests = Predicates.tests(sorted, first.scan)
               lazy val condition = if (ranges.isEmpty) {
                 In(key, spans.map(_.lo))
               } else {
@@ -3530,18 +3546,20 @@ object RapidsPipelinedExchangeUtils {
                   val values = sorted.map(_.valueAt(index, first.scan))
                   if (values.forall(_.semanticEquals(a.child))) a
                   else {
-                    val cases = spans.init.zip(values.init).map { case (span, value) =>
-                      (LessThanOrEqual(key, span.hi), value)
-                    }
+                    // With overlapping primary ranges only the complete filter
+                    // identifies the matching branch, including null semantics.
+                    val guards = if (multiKey) tests.init
+                      else spans.init.map(span => LessThanOrEqual(key, span.hi))
+                    val cases = guards.zip(values.init)
                     // CASE does not inherit the source column's metadata.
                     a.copy(child = CaseWhen(cases, Some(values.last)))(a.exprId, a.qualifier,
                       Some(a.metadata), a.nonInheritableMetadataKeys)
                   }
                 case (other, _) => other
               }
-              val predicate = if (!requireCommon &&
-                  sorted.exists(b => !b.filteredScan.sameResult(first.filteredScan))) {
-                Predicates.combined(sorted, first.scan)
+              val predicate = if (multiKey || (!requireCommon &&
+                  sorted.exists(b => !b.filteredScan.sameResult(first.filteredScan)))) {
+                Predicates.combined(tests)
               } else {
                 first.residual.map(And(condition, _)).getOrElse(condition)
               }
@@ -3552,9 +3570,8 @@ object RapidsPipelinedExchangeUtils {
                 spans.map(_.lower).distinct.size == spans.size) {
               result += shared(ordered, Nil)
             } else {
-              // Each chain covers a contiguous range exactly once. Overlapping
-              // windows must use separate scans so their intersection contributes
-              // once per window. Multiple chains can end at the same key.
+              // Each chain covers a contiguous range exactly once. Multiple
+              // chains can end at the same key.
               val chains = mutable.ArrayBuffer.empty[mutable.ArrayBuffer[Int]]
               val waiting = mutable.HashMap.empty[Long, List[Int]]
               ordered.foreach { i =>
@@ -3584,6 +3601,10 @@ object RapidsPipelinedExchangeUtils {
                     branches(chains(i).head).interval.lower
                 }) {
                 result += shared(ordered, chains.map(bounds).toSeq)
+              } else if (!requireCommon && branches.combinations(2).forall { pair =>
+                  pair.head.disjoint(pair.last)
+                }) {
+                result += shared(ordered, Nil, multiKey = true)
               } else {
                 chains.sortBy(_.min).foreach { indices =>
                   if (indices.size == 1) result += original(start + indices.head)
