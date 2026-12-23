@@ -2593,7 +2593,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             s"WHERE k BETWEEN $range GROUP BY v"
         val left = grouped(5, "1 AND 2")
         val right = grouped(3, "3 AND 4")
+        val byValue = "SELECT v AS amount FROM facts WHERE k = 3"
+        val byKey = "SELECT k AS metric FROM facts WHERE k = 1"
         val cases = Seq(
+          (Seq(byValue, byKey, "SELECT spare AS x FROM facts WHERE k = 4"), 1),
+          (Seq(byKey, "SELECT v AS x FROM facts WHERE k = 1"), 2),
+          (Seq(byKey, "SELECT v FROM facts WHERE k = 2"), 2),
+          (Seq(byValue, "SELECT k + 1 AS x FROM facts WHERE k = 2"), 2),
+          (Seq("SELECT v AS a, spare AS b, 'hi' AS tag FROM facts WHERE k >= 3 AND k < 5",
+            "SELECT spare AS x, k AS y, 'lo' AS label FROM facts WHERE " +
+              "k BETWEEN 1 AND 2 AND v > 1"), 1),
           (Seq(first + " AND v > 1", residual), 1),
           (Seq(first + " AND v > 0", residual), 1),
           (Seq(first + " AND v > 2", second + " AND spare > 1"), 1),

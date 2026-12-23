@@ -3355,11 +3355,22 @@ object RapidsPipelinedExchangeUtils {
 
       // UNION aligns columns by position. Compare label types and positions
       // independently of the values, which are recovered from the scan key.
-      def columns: Project = project.copy(projectList = project.projectList.map {
-        case Alias(a: Attribute, _) => a
-        case a @ Alias(v: Literal, _) => relabel(a, Literal(null, v.dataType))
-        case other => other
-      }, child = scan)
+      def columns(varying: Set[Int]): Project = {
+        val fixed = project.projectList.zipWithIndex.collect {
+          case (col, i) if !varying(i) => col
+        }
+        project.copy(projectList = fixed.map {
+          case Alias(a: Attribute, _) => a
+          case a @ Alias(v: Literal, _) => relabel(a, Literal(null, v.dataType))
+          case other => other
+        }, child = scan)
+      }
+
+      def valueAt(index: Int, target: LogicalRelation): Expression =
+        project.projectList(index).children.head match {
+          case a: Attribute => target.output(scan.output.indexWhere(_.exprId == a.exprId))
+          case label => label
+        }
 
       // Compare residuals in their scan context so matching column positions
       // compare equal across different expression IDs.
@@ -3459,18 +3470,32 @@ object RapidsPipelinedExchangeUtils {
         // Bound the number of complete predicates evaluated per row. Larger
         // unions may still use the compact IN or range with a common residual.
         val requireCommon = inputs.size > maxScanRanges
+        // Only aliases have an output ID independent of the source column.
+        // Keep bare attributes fixed, even when a later branch uses an alias.
+        val varying = if (requireCommon) Set.empty[Int] else {
+          u.output.zipWithIndex.collect {
+            case (out, i) if isIntegralOrDateType(out.dataType) && inputs.forall {
+              case Some(b) => b.project.projectList(i) match {
+                case Alias(a: Attribute, _) =>
+                  a.dataType == out.dataType && b.scan.outputSet.contains(a)
+                case _ => false
+              }
+              case None => false
+            } => i
+          }.toSet
+        }
         val result = Seq.newBuilder[LogicalPlan]
         var start = 0
         while (start < inputs.size) {
           var end = start + 1
           inputs(start).foreach { first =>
             val ordinal = first.keyOrdinal
-            val columns = first.columns
+            val columns = first.columns(varying)
             // Require the same file listing and options. Compare columns by
             // position because each reference can have different attribute IDs.
             def compatible(b: Branch): Boolean =
               (b.scan.relation eq first.scan.relation) &&
-                b.keyOrdinal == ordinal && b.columns.sameResult(columns) &&
+                b.keyOrdinal == ordinal && b.columns(varying).sameResult(columns) &&
                 (!requireCommon || b.filteredScan.sameResult(first.filteredScan))
 
             while (ordinal >= 0 && end < inputs.size && inputs(end).exists(compatible)) {
@@ -3501,12 +3526,17 @@ object RapidsPipelinedExchangeUtils {
               // intervals the first matching upper bound identifies the branch,
               // even for a sparse IN list. Keep the original output IDs.
               val outputs = first.project.projectList.zipWithIndex.map {
-                case (a @ Alias(_: Literal, _), index) =>
-                  val labels = sorted.map(_.project.projectList(index).children.head)
-                  val cases = spans.init.zip(labels.init).map { case (span, label) =>
-                    (LessThanOrEqual(key, span.hi), label)
+                case (a: Alias, index) if varying(index) || a.child.isInstanceOf[Literal] =>
+                  val values = sorted.map(_.valueAt(index, first.scan))
+                  if (values.forall(_.semanticEquals(a.child))) a
+                  else {
+                    val cases = spans.init.zip(values.init).map { case (span, value) =>
+                      (LessThanOrEqual(key, span.hi), value)
+                    }
+                    // CASE does not inherit the source column's metadata.
+                    a.copy(child = CaseWhen(cases, Some(values.last)))(a.exprId, a.qualifier,
+                      Some(a.metadata), a.nonInheritableMetadataKeys)
                   }
-                  relabel(a, CaseWhen(cases, Some(labels.last)))
                 case (other, _) => other
               }
               val predicate = if (!requireCommon &&
