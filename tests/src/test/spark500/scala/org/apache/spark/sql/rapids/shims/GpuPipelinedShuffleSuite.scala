@@ -3749,6 +3749,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(filtered) == filtered)
         val reversed = late.copy(condition = Some(EqualTo(k, id)))
         assert(prune(reversed) == reversed.copy(left = reduced))
+        val lookupFirst = late.copy(left = keys, right = rows)
+        val prunedRight = lookupFirst.copy(right = reduced)
+        assert(prune(lookupFirst) == prunedRight)
+        assert(prunedRight.resolved && prunedRight.output == lookupFirst.output)
+        assert(prune(prunedRight) == prunedRight)
+        val flipped = lookupFirst.copy(condition = reversed.condition)
+        assert(prune(flipped) == flipped.copy(right = reduced))
+        val buildLeft = lookupFirst.copy(hint = JoinHint(broadcast.rightHint, None))
+        assert(prune(buildLeft) == buildLeft)
         val hinted = late.copy(hint = broadcast)
         assert(prune(hinted) == hinted)
         val broad = Project(Seq(id), Filter(GreaterThan(peak.toAttribute, Literal(0)), flags))
@@ -3757,6 +3766,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(prune(plan) == plan)
           val member = late.copy(right = build)
           assert(prune(member) == member)
+          val first = lookupFirst.copy(left = build)
+          assert(prune(first) == first)
         }
         Seq("spark.sql.autoBroadcastJoinThreshold" -> "-1",
           "spark.sql.exchange.reuse" -> "false").foreach { case (name, value) =>
@@ -3765,6 +3776,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           SQLConf.withExistingConf(conf) {
             assert(prune(original) == original)
             assert(prune(late) == late)
+            assert(prune(lookupFirst) == lookupFirst)
           }
         }
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
@@ -3775,9 +3787,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(cpu == List.fill(2)(Row(1, 2, 1, 2)))
         val lateCpu = collectRows(late)
         assert(lateCpu == List.fill(2)(Row(1, 2, 1, 2, 1)))
+        val firstCpu = collectRows(lookupFirst)
+        assert(firstCpu == List.fill(2)(Row(1, 1, 2, 1, 2)))
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(collectRows(expected) == cpu)
         assert(collectRows(filtered) == lateCpu)
+        assert(collectRows(prunedRight) == firstCpu)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
@@ -4947,6 +4962,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prunedPrices == summary(early, count, i).copy(right = prices))
         assert(prunedPrices.resolved && prunedPrices.output == priced.output)
         assert(prune(prunedPrices) == prunedPrices)
+        val pricesFirst = priced.copy(left = prices, right = priced.left)
+        val reducedRight = pricesFirst.copy(right = summary(early, count, i).left)
+        assert(prune(pricesFirst) == reducedRight)
+        assert(prune(reducedRight) == reducedRight)
         // Either input can supply the grouping key of an inner join. The two
         // matches must survive HAVING before the price lookup duplicates them.
         def matched(a: LogicalPlan, b: LogicalPlan, key: Attribute): Join = {
@@ -5032,6 +5051,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(frame(excluded).collect().isEmpty)
         val expectedPrices = frame(priced).collect().toList.sortBy(_.getInt(3))
         assert(expectedPrices == List(Row(1, 2, 4L, 7, 1), Row(1, 2, 4L, 8, 1)))
+        val firstPrices = frame(pricesFirst).collect().toList.sortBy(_.getInt(0))
+        assert(firstPrices == List(Row(7, 1, 1, 2, 4L), Row(8, 1, 1, 2, 4L)))
         assert(frame(union).collect().toList.sortBy(_.getInt(3)) == expectedPrices)
         assert(expectedTotals == List.fill(2)(Row(1, 2, 4L, 1)))
         assert(expectedAliases.size == 8)
@@ -5053,6 +5074,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(frame(prunedNested).collect().toList.sortBy(_.getInt(3)) == expectedNested)
         assert(frame(prune(excluded)).collect().isEmpty)
         assert(frame(prunedPrices).collect().toList.sortBy(_.getInt(3)) == expectedPrices)
+        assert(frame(reducedRight).collect().toList.sortBy(_.getInt(0)) == firstPrices)
         assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
           expectedAliases.sortBy(_.toString))
         assert(frame(prunedProbe).collect().toList.sortBy(_.toString) ==

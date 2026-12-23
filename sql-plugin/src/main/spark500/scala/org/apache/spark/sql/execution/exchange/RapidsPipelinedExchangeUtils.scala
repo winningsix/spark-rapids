@@ -2740,6 +2740,27 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // An inner lookup can appear on either side. Only rewrite its probe
+    // subtree so the final join retains its output order and multiplicity.
+    def lateLookup(probe: LogicalPlan, dim: LogicalPlan, eq: EqualTo): Boolean =
+      !hintedOnly && joinProbe(probe) && eq.references.intersect(dim.outputSet).size == 1 &&
+        dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim)
+
+    def pruneWithLookup(
+        probe: LogicalPlan,
+        dim: LogicalPlan,
+        a: Attribute,
+        b: Attribute): Option[LogicalPlan] = {
+      val (key, buildKey) = if (dim.outputSet.contains(a)) (b, a) else (a, b)
+      // Share only the keys when the lookup also supplies payload columns.
+      val members = dim match {
+        case Project(cols, filtered: Filter) if cols.size > 1 =>
+          Project(Seq(buildKey), filtered)
+        case _ => dim
+      }
+      if (reusable(members)) pruneChain(probe, members, key) else None
+    }
+
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       // A late membership test can arrive above a composite inner join.
       // Duplicates do not affect a semi join. Broadcast the projected keys
@@ -2759,22 +2780,12 @@ object RapidsPipelinedExchangeUtils {
         pruneJoin(facts, keys, probe).map(next => p.copy(child = next)).getOrElse(join)
       case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
-          if !hintedOnly && joinProbe(p) && join.duplicateResolved &&
-            eq.references.intersect(dim.outputSet).size == 1 &&
-            dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
-        val (key, buildKey) = if (dim.outputSet.contains(a)) (b, a) else (a, b)
-        // A lookup can also supply payload columns. Share just its keys across
-        // the early semi joins and keep all payloads and duplicates at the final join.
-        val members = dim match {
-          case Project(cols, filtered: Filter) if cols.size > 1 =>
-            Project(Seq(buildKey), filtered)
-          case _ => dim
-        }
-        if (reusable(members)) {
-          pruneChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
-        } else {
-          join
-        }
+          if lateLookup(p, dim, eq) && join.duplicateResolved =>
+        pruneWithLookup(p, dim, a, b).map(next => join.copy(left = next)).getOrElse(join)
+      case join @ Join(dim, p, Inner,
+          Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          if lateLookup(p, dim, eq) && join.duplicateResolved =>
+        pruneWithLookup(p, dim, a, b).map(next => join.copy(right = next)).getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
