@@ -4308,7 +4308,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
-    import org.apache.spark.sql.catalyst.expressions.aggregate.Count
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
 
     val dir = Files.createTempDirectory(tmpRoot, "outer-chain")
     try {
@@ -4371,6 +4371,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val unsafe = chain(probe, Aggregate(Seq(k, l), Seq(k, l, sum), first), second, i)
         assert(prune(unsafe) == unsafe)
 
+        // A lookup may also constrain the preserved groups. Membership must
+        // not multiply the rows counted by HAVING when the lookup has duplicates.
+        def sales(input: LogicalPlan) = Filter(EqualTo(count.toAttribute, Literal(1L)),
+          Aggregate(Seq(i, j), Seq(i, j, count), input))
+        val groupedProbe = chain(sales(probe), first, second, i)
+        val prunedProbe = prune(groupedProbe)
+        assert(prunedProbe == chain(sales(restrict(probe, i)), restrict(first, k),
+          restrict(second, m), i))
+        assert(prunedProbe.resolved && prunedProbe.output == groupedProbe.output)
+        assert(prune(prunedProbe) == prunedProbe)
+        val probeSum = Alias(Sum(j).toAggregateExpression(), "total")()
+        val unsafeProbe = chain(Aggregate(Seq(i, j), Seq(i, j, probeSum), probe),
+          first, second, i)
+        assert(prune(unsafeProbe) == unsafeProbe)
+        // A lookup on an aggregate result cannot filter its input rows.
+        val maxKey = Alias(Max(j).toAggregateExpression(), "maximum")(exprId = i.exprId)
+        val derived = chain(Aggregate(Seq(j), Seq(maxKey, j), probe), first, second, i)
+        assert(derived.resolved && prune(derived) == derived)
+
         val aliased = chain(probe, first, second, i, Some(renamed))
         val reduced = prune(aliased)
         assert(reduced == chain(restrict(probe, i), restrict(first, k), restrict(second, m),
@@ -4388,6 +4407,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(original).collect().toList
         val expectedGroups = frame(grouped).collect().toList
+        val expectedProbe = frame(groupedProbe).collect().toList
+        assert(expectedProbe.size == 12)
         assert(expectedGroups.count(_ == Row(1, 2, 2, 2, 1)) == 4)
         assert(expectedGroups.size == 8)
         // Two matches on each optional side and two copies of the lookup key.
@@ -4396,6 +4417,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(prunedProbe).collect().toList.sortBy(_.toString) ==
+          expectedProbe.sortBy(_.toString))
         assert(frame(prunedGroups).collect().toList.sortBy(_.toString) ==
           expectedGroups.sortBy(_.toString))
         assert(frame(reduced).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))

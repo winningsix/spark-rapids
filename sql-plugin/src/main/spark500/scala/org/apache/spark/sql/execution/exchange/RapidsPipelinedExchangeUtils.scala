@@ -2314,6 +2314,14 @@ object RapidsPipelinedExchangeUtils {
         case Filter(cond, a: Aggregate) if simple(cond) => Some(a)
         case _ => None
       }
+
+      def rebuild(layer: LogicalPlan, agg: Aggregate, child: LogicalPlan): LogicalPlan = {
+        val reduced = agg.copy(child = child)
+        layer match {
+          case f: Filter => f.copy(child = reduced)
+          case _ => reduced
+        }
+      }
     }
 
     // Reused exchanges can have distinct adaptive stage IDs. Compare their
@@ -2548,11 +2556,7 @@ object RapidsPipelinedExchangeUtils {
                   }
                   val semi = Join(input, relation, LeftSemi, Some(EqualTo(dst, key)), semiHint)
                   layers.foldLeft[LogicalPlan](semi) { case (child, (layer, agg)) =>
-                    val reduced = agg.copy(child = child)
-                    layer match {
-                      case f: Filter => f.copy(child = reduced)
-                      case _ => reduced
-                    }
+                    Grouped.rebuild(layer, agg, child)
                   }
               }
             } else {
@@ -2628,12 +2632,19 @@ object RapidsPipelinedExchangeUtils {
           // Let prune check the scan below any aggregates on the optional side.
           // It can drop whole groups only if the key survives every grouping.
           matches <- prune(members, right, pairs, requireReuse = true)
-          preserved <- if (largeInput(left, reuseOnly = true)) Some(members)
-            else pruneOuterChain(left, dim, probe)
+          preserved <- pruneOuterChain(left, dim, probe)
         } yield {
           val pruned = outer.copy(left = preserved, right = matches)
           p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned))
         }
+      // A lookup on a preserved grouping key rejects whole groups. Test it
+      // before the shuffle, keeping HAVING and every surviving group intact.
+      case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
+          canPruneGroups(a, allowFilters = true, allowDistinctCount = true) =>
+        pruneOuterChain(a.child, dim, key).map(Grouped.rebuild(input, a, _))
+      case _ if largeInput(input, reuseOnly = true) &&
+          input.outputSet.intersect(dim.outputSet).isEmpty =>
+        Some(Join(input, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE))
       case _ => None
     }
 
