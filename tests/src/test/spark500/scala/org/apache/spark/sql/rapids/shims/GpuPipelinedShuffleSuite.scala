@@ -2793,6 +2793,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Filter unmatched probe rows before shuffling on the outer join keys") {
+    import org.apache.spark.sql.catalyst.expressions.Or
     import org.apache.spark.sql.catalyst.plans.LeftAnti
 
     val dir = Files.createTempDirectory(tmpRoot, "unmatched")
@@ -2810,7 +2811,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7), " +
             "(3,1,9), (4,1,NULL) AS t(id,i,d)")
         val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
-        val dim = input("dim", "(7,2), (7,2), (7,3), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
+        val dim = input("dim",
+          "(7,2), (7,2), (7,3), (7,10), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
         val missing = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j"), "left_outer").where("k IS NULL")
           .select("id", "d")
@@ -2829,6 +2831,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             .collect().toList.sortBy(_.toString)
         val inRange = expectedRange("left_semi")
         val outOfRange = expectedRange("left_anti")
+        def expectedAlternative(kind: String): List[Row] =
+          missing.join(dim, missing("d") === dim("day") &&
+            (dim("ref") === missing("id") || dim("ref") > missing("d")), kind)
+            .collect().toList.sortBy(_.toString)
+        val included = expectedAlternative("left_semi")
+        val rejected = expectedAlternative("left_anti")
+        assert(included == List(Row(2, 7), Row(2, 7), Row(null, 7)))
+        assert(rejected == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(pairs == List(Row(2, 7), Row(2, 7)))
         assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
@@ -2899,7 +2909,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                 j.leftKeys.size == 1 => j
           }.nonEmpty, plan)
         }
-        Seq(range, And(keys.left, GreaterThan(date, id))).foreach { condition =>
+        val alternative = Or(keys.right, GreaterThan(dates.output.last, date))
+        Seq(semi -> included, anti -> rejected).foreach { case (join, rows) =>
+          val lookup = join.copy(condition = Some(And(alternative, keys.left)))
+          val early = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(lookup)
+          assert(early == project.copy(child = Filter(IsNull(key),
+            outer.copy(left = lookup.copy(left = left)))))
+          val result = org.apache.spark.sql.classic.Dataset.ofRows(session, early)
+          assert(result.collect().toList.sortBy(_.toString) == rows)
+          val plan = result.queryExecution.executedPlan
+          assert(collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == join.joinType &&
+                j.leftKeys.size == 1 => j
+          }.nonEmpty, plan)
+        }
+        Seq(range, alternative, And(range, alternative), And(keys.left, GreaterThan(date, id)),
+          And(keys.left, Or(range, EqualTo(date, id)))).foreach { condition =>
           val keep = semi.copy(condition = Some(condition))
           assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
         }

@@ -2094,7 +2094,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.IsNull
+    import org.apache.spark.sql.catalyst.expressions.{IsNull, Or}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
     import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
 
@@ -2102,13 +2102,22 @@ object RapidsPipelinedExchangeUtils {
       (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
         (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
 
-    def supported(e: Expression, join: Join, allowRange: Boolean): Boolean = e match {
-      case And(a, b) => supported(a, join, allowRange) && supported(b, join, allowRange)
+    // Only a conjunct can supply the required broadcast hash key. An equality
+    // inside an OR may be false for a matching pair.
+    def hasHashKey(e: Expression): Boolean = e match {
+      case And(a, b) => hasHashKey(a) || hasHashKey(b)
+      case _: EqualTo => true
+      case _ => false
+    }
+
+    def supported(e: Expression, join: Join, allowResidual: Boolean): Boolean = e match {
+      case And(a, b) => supported(a, join, allowResidual) && supported(b, join, allowResidual)
+      case Or(a, b) if allowResidual => supported(a, join, true) && supported(b, join, true)
       case EqualTo(a: Attribute, b: Attribute) => across(a, b, join)
-      case LessThan(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
-      case LessThanOrEqual(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
-      case GreaterThan(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
-      case GreaterThanOrEqual(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
+      case LessThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case LessThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case GreaterThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case GreaterThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
       case _ => false
     }
 
@@ -2117,16 +2126,14 @@ object RapidsPipelinedExchangeUtils {
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
           dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
           if right.outputSet.contains(k) && cond.references.contains(k) &&
-            supported(cond, j, allowRange = false) &&
+            supported(cond, j, allowResidual = false) &&
             cols.forall(_.isInstanceOf[Attribute]) && p.references.subsetOf(left.outputSet) &&
-            supported(keys, membership, allowRange = true) &&
-            keys.exists(_.isInstanceOf[EqualTo]) &&
+            supported(keys, membership, allowResidual = true) && hasHashKey(keys) &&
             left.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
             membership.deterministic =>
-        // Require an equality for the broadcast hash lookup. Move its range
-        // predicates with it so a single dimension row must satisfy every
-        // comparison, including for anti joins with duplicate build keys.
+        // Move the whole predicate so the hash key and residual conditions
+        // are evaluated against the same dimension row, even for anti joins.
         p.copy(child = f.copy(child = j.copy(left = membership.copy(left = left))))
     }
   }
