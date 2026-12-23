@@ -3257,6 +3257,7 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def shareGroupedInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{EvalMode, MakeDecimal, PredicateHelper, UnscaledValue}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+    import org.apache.spark.sql.catalyst.optimizer.DecimalAggregates
     import org.apache.spark.sql.catalyst.plans.logical.Expand
     import org.apache.spark.sql.types.{BooleanType, DecimalType}
 
@@ -3279,7 +3280,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     // The final projections may expose different keys. Compare the grouping
-    // order, measures and complete input by ordinal, including any semi joins.
+    // order, measures and complete input by ordinal, including both sides of joins.
     def signature(a: Aggregate): Option[LogicalPlan] = {
       val measures = a.aggregateExpressions.filterNot {
         case _: Attribute | Alias(_: Attribute, _) => true
@@ -3288,14 +3289,27 @@ object RapidsPipelinedExchangeUtils {
       Option.when(measures.nonEmpty && measures.forall {
         case Alias(e, _) => measure(e)
         case _ => false
-      })(a.copy(aggregateExpressions = measures).canonicalized)
+      }) {
+        // A decorrelated subquery may already have unscaled its decimal sums.
+        // Normalize only the comparison plan using Spark's own precision rules.
+        val partial = a.copy(aggregateExpressions = measures)
+        val normalized = if (measures.exists(_.dataType.isInstanceOf[DecimalType])) {
+          DecimalAggregates(partial)
+        } else {
+          partial
+        }
+        normalized.canonicalized
+      }
     }
 
     object Lift extends PredicateHelper {
       def apply(p: LogicalPlan, key: Attribute): Option[(LogicalPlan, Expression)] = p match {
         case pr @ Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
           apply(child, key).map { case (base, test) => (pr.copy(child = base), test) }
-        case j @ Join(left, _, LeftSemi, Some(EqualTo(_: Attribute, _: Attribute)), _) =>
+        // Only lift a test on the fact side. An inner join may duplicate rows,
+        // but every copy of a group has the same key and the join stays intact.
+        case j @ Join(left, _, Inner | LeftSemi, Some(EqualTo(_: Attribute, _: Attribute)), _)
+            if left.outputSet.contains(key) =>
           apply(left, key).map { case (base, test) => (j.copy(left = base), test) }
         case Filter(cond, scan: LogicalRelation) if canFuseWithDomain(cond) &&
             scan.relation.isInstanceOf[HadoopFsRelation] &&
@@ -3314,7 +3328,7 @@ object RapidsPipelinedExchangeUtils {
     // Avoid canonicalizing unrelated joins and nested aggregations.
     def scanInput(p: LogicalPlan): Boolean = p match {
       case Project(_, child) => scanInput(child)
-      case Join(left, _, LeftSemi, _, _) => scanInput(left)
+      case Join(left, _, Inner | LeftSemi, _, _) => scanInput(left)
       case Filter(_, _: LogicalRelation) | _: LogicalRelation => true
       case _ => false
     }

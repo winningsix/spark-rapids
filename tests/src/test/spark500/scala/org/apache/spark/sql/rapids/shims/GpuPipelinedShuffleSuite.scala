@@ -2824,6 +2824,66 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped summary shares decimal sums through a non-unique inner join") {
+    import org.apache.spark.sql.catalyst.optimizer.DecimalAggregates
+
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-join")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.ansi.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def table(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        table("facts", """SELECT * FROM VALUES (NULL,1,9.25), (2,1,1.50),
+          |(2,1,NULL), (3,2,0.50), (4,3,20.00) t(k,g,v)""".stripMargin)
+        table("dim", "SELECT * FROM VALUES (1,7), (1,7), (2,8) t(id,bucket)")
+        val query = """SELECT a.*, b.peak FROM
+          |(SELECT k, bucket, sum(v) total FROM facts JOIN dim ON g=id
+          | WHERE k >= 2 GROUP BY k,bucket) a
+          |CROSS JOIN (SELECT max(total) peak FROM
+          | (SELECT sum(v) total FROM facts JOIN dim ON g=id GROUP BY k,bucket) t) b
+          |ORDER BY k""".stripMargin
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.shareGroupedInputs(p)
+        // Model the pre-CBO boundary where only the subquery has been optimized.
+        val rule = DecimalAggregates.ruleName
+        spark.conf.set("spark.sql.optimizer.excludedRules", rule)
+        val mixed = spark.sql(query).queryExecution.optimizedPlan.transformUp {
+          case a: Aggregate if a.groupingExpressions.size == 2 && a.output.size == 1 =>
+            DecimalAggregates(a)
+        }
+        spark.conf.unset("spark.sql.optimizer.excludedRules")
+        val sums = mixed.collect { case a: Aggregate =>
+          a.aggregateExpressions.flatMap(_.collect { case s: Sum => s.child })
+        }.flatten
+        assert(sums.size == 2 && sums.count(_.isInstanceOf[Attribute]) == 1, mixed.toString)
+        val updated = rewrite(mixed)
+        assert(updated.resolved && updated != mixed, mixed.toString)
+        assertResult(mixed.output)(updated.output)
+        assertResult(updated)(rewrite(updated))
+        val different = spark.sql(query.replace("g=id GROUP", "g=bucket GROUP"))
+          .queryExecution.optimizedPlan
+        assertResult(different)(rewrite(different))
+        val expected = spark.sql(query).collect().toList
+        val peak = new java.math.BigDecimal("18.50")
+        assertResult(List(Row(2, 7, new java.math.BigDecimal("3.00"), peak),
+          Row(3, 8, new java.math.BigDecimal("0.50"), peak)))(expected)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val gpu = spark.sql(query)
+        assertResult(expected)(gpu.collect().toList)
+        val plan = gpu.queryExecution.executedPlan
+        assert(collect(plan) {
+          case f: GpuFileSourceScanExec if f.output.exists(_.name == "v") => f
+        }.size == 1, plan)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Unmatched rows use an anti join only for a required right equality key") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.plans.LeftAnti
