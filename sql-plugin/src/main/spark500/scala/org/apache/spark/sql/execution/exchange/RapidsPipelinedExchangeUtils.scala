@@ -2691,12 +2691,22 @@ object RapidsPipelinedExchangeUtils {
       case _ if largeInput(input, reuseOnly = true) &&
           input.outputSet.intersect(dim.outputSet).isEmpty =>
         Some(Join(input, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE))
+      // UNION ALL preserves every branch's multiplicity. Resolve the lookup
+      // key by position before following each branch's own joins and aliases.
+      // Keep the original union if any branch cannot safely use the broadcast.
+      case u: Union if !u.byName && u.children.size > 1 &&
+          u.outputSet.size == u.output.size && u.outputSet.contains(key) =>
+        val index = u.output.indexWhere(_.semanticEquals(key))
+        val branches = u.children.map { child =>
+          pruneChain(child, dim, child.output(index))
+        }
+        Option.when(branches.forall(_.isDefined))(u.copy(children = branches.flatten))
       case _ => None
     }
 
     // Enter through joins or summaries of joins, leaving standalone aggregates alone.
-    @scala.annotation.tailrec
     def joinProbe(input: LogicalPlan): Boolean = input match {
+      case u: Union if !u.byName && u.children.size > 1 => u.children.forall(joinProbe)
       case Project(_, ProjectedJoin(_, _)) | Join(_, _, Inner | LeftSemi | LeftAnti, _, _) => true
       case Grouped(a) => joinProbe(a.child)
       case _ => false

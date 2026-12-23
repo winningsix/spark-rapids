@@ -19,14 +19,16 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
-import com.nvidia.spark.rapids.GpuMetric
+import com.nvidia.spark.rapids.{GpuMetric, GpuProjectExec}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression}
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioningLike, KeyedPartitioning, Partitioning, PartitioningCollection, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -69,6 +71,31 @@ object GpuUnionExecShim {
     }
   }
 
+  // Spark can omit the shuffle above a union using equivalent inner join keys.
+  // A GPU broadcast join reports only the streamed partitioning. If a projection
+  // kept the matching build key instead, recover that hash distribution before
+  // deciding whether to concatenate partitions or align them by index.
+  private def projectedPartitioning(child: SparkPlan): Partitioning = {
+    val original = child.outputPartitioning
+    child match {
+      case p: GpuProjectExec if original.isInstanceOf[UnknownPartitioning] =>
+        p.child match {
+          case j: GpuBroadcastHashJoinExecBase if j.joinType == Inner =>
+            val equivalents = AttributeMap(j.leftKeys.zip(j.rightKeys).collect {
+              case (l: Attribute, r: Attribute) if p.outputSet.contains(l) => r -> l
+              case (l: Attribute, r: Attribute) if p.outputSet.contains(r) => l -> r
+            })
+            PartitioningCollection.flatten(j.outputPartitioning).collectFirst {
+              case h: HashPartitioningLike if h.references.forall(a =>
+                  p.outputSet.contains(a) || equivalents.contains(a)) =>
+                remapPartitioning(h, equivalents)
+            }.getOrElse(original)
+          case _ => original
+        }
+      case _ => original
+    }
+  }
+
   /**
    * Returns the output partitionings of the children, with the attributes converted to this
    * union's output attributes at the same position using AttributeMap (keyed by ExprId).
@@ -78,7 +105,7 @@ object GpuUnionExecShim {
       children: Seq[SparkPlan],
       unionOutput: Seq[Attribute]): Seq[Partitioning] = {
     children.map { child =>
-      child.outputPartitioning match {
+      projectedPartitioning(child) match {
         case p: Expression =>
           val attributeMap = AttributeMap(child.output.zip(unionOutput))
           if (p.references.subsetOf(child.outputSet)) {
