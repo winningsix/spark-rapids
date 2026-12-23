@@ -2641,9 +2641,17 @@ object RapidsPipelinedExchangeUtils {
             right.outputSet.intersect(dim.outputSet).isEmpty =>
         val fromLeft = left.outputSet.contains(key)
         val (probe, target) = if (fromLeft) (left, right) else (right, left)
-        val members = Join(probe, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE)
+        // Either branch can itself contain joins. Follow a required equality
+        // across this edge before descending into both subtrees. Even for
+        // null-safe equality the final inner lookup rejects null keys.
+        val targetKey = pairs.collectFirst {
+          case (a, b) if a.semanticEquals(key) && target.outputSet.contains(b) => b
+          case (a, b) if b.semanticEquals(key) && target.outputSet.contains(a) => a
+        }
         for {
-          matches <- prune(members, target, pairs, requireReuse = true)
+          other <- targetKey if isIntegralOrDateType(key.dataType) &&
+            (pairs.size == 1 || probe.stats.sizeInBytes > broadcastLimit)
+          matches <- pruneChain(target, dim, other)
           reduced <- pruneChain(probe, dim, key)
         } yield {
           if (fromLeft) join.copy(left = reduced, right = matches)

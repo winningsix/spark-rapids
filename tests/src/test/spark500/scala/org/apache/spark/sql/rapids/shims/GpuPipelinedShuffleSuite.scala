@@ -4331,6 +4331,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
 
     val dir = Files.createTempDirectory(tmpRoot, "outer-chain")
     try {
@@ -4476,6 +4477,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(blocked.resolved && prune(blocked) == blocked)
           (input, result)
         }
+        // The lookup key comes from the other branch of the inner join.
+        // Prune both inputs of the anti join without losing any exclusions.
+        def remaining(a: LogicalPlan, b: LogicalPlan) =
+          Join(a, b, LeftAnti, Some(And(EqualNullSafe(i, m), GreaterThan(n, j))), JoinHint.NONE)
+        val nested = matched(remaining(probe, second), first, k)
+        val prunedNested = prune(nested)
+        assert(prunedNested == matched(remaining(restrict(probe, i), restrict(second, m)),
+          restrict(first, k), k))
+        assert(prunedNested.resolved && prunedNested.output == nested.output)
+        assert(prune(prunedNested) == prunedNested)
+        val excluded = matched(Join(probe, second, LeftAnti,
+          Some(And(EqualTo(i, m), EqualTo(j, n))), JoinHint.NONE), first, k)
+        assert(prune(excluded) != excluded)
+        val unrelated = matched(Join(probe, second, LeftAnti, Some(EqualTo(j, n)), JoinHint.NONE),
+          first, k)
+        assert(unrelated.resolved && prune(unrelated) == unrelated)
         val optionalGroups = summary(original, count, l)
         assert(optionalGroups.resolved && prune(optionalGroups) == optionalGroups)
         val unsafeTotals = summary(original, probeSum, i)
@@ -4504,6 +4521,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           frame(input).collect().toList.sortBy(_.getInt(3))
         }
         assert(expectedMatches.forall(_ == List(Row(1, 2, 2L, 7, 1), Row(1, 2, 2L, 8, 1))))
+        val expectedNested = frame(nested).collect().toList.sortBy(_.getInt(3))
+        assert(expectedNested == expectedMatches.head)
+        assert(frame(excluded).collect().isEmpty)
         val expectedPrices = frame(priced).collect().toList.sortBy(_.getInt(3))
         assert(expectedPrices == List(Row(1, 2, 4L, 7, 1), Row(1, 2, 4L, 8, 1)))
         assert(expectedTotals == List.fill(2)(Row(1, 2, 4L, 1)))
@@ -4522,6 +4542,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         matches.zip(expectedMatches).foreach { case ((_, result), rows) =>
           assert(frame(result).collect().toList.sortBy(_.getInt(3)) == rows)
         }
+        assert(frame(prunedNested).collect().toList.sortBy(_.getInt(3)) == expectedNested)
+        assert(frame(prune(excluded)).collect().isEmpty)
         assert(frame(prunedPrices).collect().toList.sortBy(_.getInt(3)) == expectedPrices)
         assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
           expectedAliases.sortBy(_.toString))
