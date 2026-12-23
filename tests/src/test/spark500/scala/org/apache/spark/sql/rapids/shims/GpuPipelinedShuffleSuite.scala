@@ -2856,6 +2856,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(!optionalSemi.exists(_.get(1) == 8))
         val defaultSemi = optionalRows("left_semi", "coalesce(v, 0) <= 1")
         val defaultAnti = optionalRows("left_anti", "1 >= coalesce(v, 0)")
+        val bands = "(coalesce(v, 0) >= 0 AND coalesce(v, 0) < 1) OR coalesce(v, 0) > 1"
+        val bandSemi = optionalRows("left_semi", bands)
+        val bandAnti = optionalRows("left_anti", bands)
+        assert(bandSemi.count(_ == Row(1, 7, 1)) == 1)
+        assert(bandSemi.contains(Row(2, 8, 2)))
         assert(defaultSemi == optionalSemi && defaultAnti == optionalAnti)
         spark.conf.set("spark.rapids.sql.enabled", "true")
         val left = probe.queryExecution.analyzed
@@ -2958,7 +2963,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // nullable build column. A rejected match must not reappear as missing.
         val selected = EqualTo(other, Literal(1))
         val defaulted = Coalesce(Seq(value, Literal(0)))
+        val outside = Or(And(GreaterThanOrEqual(defaulted, Literal(0)),
+          GreaterThan(Literal(1), defaulted)), GreaterThan(defaulted, Literal(1)))
         Seq(
+          (semi, outside, bandSemi),
+          (anti, outside, bandAnti),
           (semi, Or(IsNull(key), selected), optionalSemi),
           (anti, Or(selected, IsNull(key)), optionalAnti),
           (semi, LessThanOrEqual(defaulted, Literal(1)), defaultSemi),
@@ -2986,8 +2995,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val keep = semi.copy(left = withBuild.copy(child = Filter(unsafe, outer)))
           assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
           val dynamic = EqualTo(Coalesce(Seq(value, expr)), Literal(1))
-          val unchanged = semi.copy(left = withBuild.copy(child = Filter(dynamic, outer)))
-          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(unchanged) == unchanged)
+          Seq(dynamic, And(outside, dynamic), Or(dynamic, outside)).foreach { test =>
+            val keep = semi.copy(left = withBuild.copy(child = Filter(test, outer)))
+            assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
+          }
         }
         val buildKey = semi.copy(left = withBuild,
           condition = Some(EqualTo(other, dates.output.head)))

@@ -2135,13 +2135,20 @@ object RapidsPipelinedExchangeUtils {
         case Coalesce(Seq(a: Attribute, _: Literal)) => right.contains(a)
         case _ => false
       }
-      test match {
+      // Keep the whole filter above the join. Every branch of a compound
+      // range must be safe to skip for probe rows rejected by the lookup.
+      def defaultedRange(e: Expression): Boolean = e match {
+        case And(a, b) => defaultedRange(a) && defaultedRange(b)
+        case Or(a, b) => defaultedRange(a) && defaultedRange(b)
         case c: BinaryComparison if !c.throwable =>
           (defaulted(c.left) && c.right.isInstanceOf[Literal]) ||
             (defaulted(c.right) && c.left.isInstanceOf[Literal])
-        case Or(a, b) => (missing(a) || missing(b)) && !test.throwable &&
-          !SubqueryExpression.hasSubquery(test)
-        case _ => missing(test)
+        case _ => false
+      }
+      test match {
+        case Or(a, b) if missing(a) || missing(b) =>
+          !test.throwable && !SubqueryExpression.hasSubquery(test)
+        case _ => missing(test) || defaultedRange(test)
       }
     }
 
