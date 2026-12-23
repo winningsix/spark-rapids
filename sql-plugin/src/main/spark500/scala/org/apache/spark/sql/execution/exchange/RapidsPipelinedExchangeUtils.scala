@@ -2376,6 +2376,29 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // HAVING can select a small set of keys even when the scan has no selective
+    // predicate. Reuse the broadcast after aggregation. Moving the test to the
+    // scan would change which rows contribute to each group's result.
+    def selectiveHaving(source: LogicalPlan, key: Attribute): Boolean = {
+      def parquetInput(p: LogicalPlan): Boolean = p match {
+        case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+          parquetInput(child)
+        case Filter(cond, child) if eligibleFilter(cond, allowRange = true) =>
+          parquetInput(child)
+        case scan: LogicalRelation => parquet(scan)
+        case _ => false
+      }
+
+      source match {
+        case Project(Seq(out: Attribute), Filter(cond,
+            agg @ Aggregate(Seq(group: Attribute), _, child, _))) =>
+          reusable(source) && out.semanticEquals(key) && group.semanticEquals(key) &&
+            canPruneGroups(agg) && LookupFilter.selective(cond, reuse = true) &&
+            parquetInput(child)
+        case _ => false
+      }
+    }
+
     def renamedKey(
         outputs: Seq[org.apache.spark.sql.catalyst.expressions.NamedExpression],
         key: Attribute): Option[Attribute] = {
@@ -2477,7 +2500,7 @@ object RapidsPipelinedExchangeUtils {
         lookupInput match {
           case p if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
-                selectiveLookup(p) &&
+                (selectiveLookup(p) || selectiveHaving(source, buildKey)) &&
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
                    build.outputSet.size == build.output.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>

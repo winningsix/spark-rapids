@@ -3696,6 +3696,74 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Late membership reuses the keys that survive HAVING before a composite shuffle") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Max
+    import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
+    import org.apache.spark.sql.execution.LocalTableScanExec
+    import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
+    import org.apache.spark.sql.internal.SQLConf
+
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-membership")
+    try {
+      withCustomSession(baseGpuConf("local[2]")) { spark =>
+        def input(name: String, rows: String, size: Long): LogicalRelation = {
+          val path = dir.resolve(name).toString
+          spark.sql(s"SELECT * FROM VALUES $rows").write.parquet(path)
+          scanWithSize(spark, path, size)
+        }
+        val a = input("a", "(1,2), (1,3), (2,1), (NULL,1) AS t(i,j)", 3L << 30)
+        val b = input("b", "(1,2), (1,2), (2,1), (NULL,1) AS t(k,l)", 3L << 30)
+        // Both groups contain a 1, but only the first group has a maximum of 1.
+        val dim = input("dim", "(1,1), (1,1), (2,1), (2,2), (NULL,1) AS t(id,flag)", 1L << 20)
+        val Seq(i, j) = a.output
+        val Seq(k, l) = b.output
+        val Seq(id, flag) = dim.output
+        val peak = Alias(Max(flag).toAggregateExpression(), "peak")()
+        val flags = Aggregate(Seq(id), Seq(id, peak), dim)
+        val keys = Project(Seq(id), Filter(EqualTo(peak.toAttribute, Literal(1)), flags))
+        val broadcast = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+        def facts(build: LogicalPlan, hint: JoinHint) = {
+          val probe = Join(a, build, Inner, Some(EqualTo(id, i)), hint)
+          Join(Project(a.output, probe), b, Inner,
+            Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
+        }
+        def prune(plan: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneJoinInputs(plan)
+        val original = facts(keys, JoinHint.NONE)
+        val semi = Join(b, keys, LeftSemi, Some(EqualTo(k, id)), JoinHint.NONE)
+        val expected = original.copy(right = semi)
+        assert(prune(original) == expected)
+        assert(prune(expected) == expected)
+        val stage = LogicalQueryStage(keys, LocalTableScanExec(keys.output, Nil, None))
+        val staged = facts(stage, broadcast)
+        assert(RapidsPipelinedExchangeUtils.pruneJoinInputs(staged, hintedOnly = true) ==
+          staged.copy(right = semi.copy(right = stage, hint = broadcast)))
+        val broad = Project(Seq(id), Filter(GreaterThan(peak.toAttribute, Literal(0)), flags))
+        Seq(broad, Project(Seq(id), flags)).foreach { build =>
+          val plan = facts(build, JoinHint.NONE)
+          assert(prune(plan) == plan)
+        }
+        Seq("spark.sql.autoBroadcastJoinThreshold" -> "-1",
+          "spark.sql.exchange.reuse" -> "false").foreach { case (name, value) =>
+          val conf = new SQLConf
+          conf.setConfString(name, value)
+          SQLConf.withExistingConf(conf) {
+            assert(prune(original) == original)
+          }
+        }
+        val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+        def collectRows(plan: LogicalPlan) =
+          org.apache.spark.sql.classic.Dataset.ofRows(session, plan).collect().toList
+        spark.conf.set("spark.cudf.sql.enabled", "false")
+        val cpu = collectRows(original)
+        assert(cpu == List.fill(2)(Row(1, 2, 1, 2)))
+        spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(collectRows(expected) == cpu)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
     import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
