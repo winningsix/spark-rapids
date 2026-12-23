@@ -2595,7 +2595,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val right = grouped(3, "3 AND 4")
         val cases = Seq(
           (Seq(first + " AND v > 1", residual), 1),
-          (Seq(first + " AND v > 0", residual), 2),
+          (Seq(first + " AND v > 0", residual), 1),
+          (Seq(first + " AND v > 2", second + " AND spare > 1"), 1),
+          (Seq(later + " AND v > 0", earlier + " AND spare = 9"), 1),
+          (Seq(last + " AND v > 0", earlier + " AND v < 2"), 1),
+          (Seq(first + " AND v > 0", first + " AND spare = 9"), 2),
+          ((1 to 9).map(i => s"SELECT v FROM facts WHERE k = $i AND v > $i"), 9),
           (Seq(earlier + " AND v > 0", later + " AND v > 0"), 1),
           (Seq(high + " AND v IS NOT NULL", low + " AND v IS NOT NULL"), 1),
           (Seq(low + " AND v > 0", low + " AND v > 0"), 2),
@@ -2626,13 +2631,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           ((0 until 9).map(i => s"SELECT v FROM facts WHERE k BETWEEN ${3 * i} AND ${3 * i + 1}"),
             9),
           (Seq(low, "SELECT v FROM facts WHERE k >= 3 AND v < 5"), 2),
-          (Seq(low, high + " AND v = 1"), 2),
+          (Seq(low, high + " AND v = 1"), 1),
           (Seq(first, second, "SELECT v FROM facts WHERE k = 3"), 1),
           (Seq(first, second, first), 2),
           (Seq(first, "SELECT v FROM facts WHERE v = 2"), 2),
           (Seq(first, "SELECT k FROM facts WHERE k = 2"), 2),
           (Seq(first, "SELECT v FROM facts WHERE k >= 1"), 2),
-          (Seq(first, residual), 2))
+          (Seq(first, residual), 1))
         def check(branches: Seq[String], scans: Int): LogicalPlan = {
           def query = spark.sql(branches.mkString(" UNION ALL "))
           spark.conf.set("spark.rapids.sql.enabled", "false")
@@ -2649,6 +2654,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         cases.foreach { case (branches, scans) => check(branches, scans) }
         val shared = check(Seq(right, left, grouped(4, "7 AND 8")), 1)
         assert(!shared.exists(_.isInstanceOf[Expand]), shared)
+        val filtered = check(Seq(grouped(3, "3 AND 4 AND v > 1"),
+          grouped(5, "1 AND 2 AND v > 0")), 1)
+        assert(!filtered.exists(_.isInstanceOf[Expand]), filtered)
         // The existing filtered aggregate path can still share the scan,
         // but must expand the result when grouping by label would lose rows.
         Seq(

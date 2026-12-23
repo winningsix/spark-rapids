@@ -3348,19 +3348,22 @@ object RapidsPipelinedExchangeUtils {
         project: Project,
         scan: LogicalRelation,
         interval: Interval,
+        condition: Expression,
         residual: Option[Expression]) {
       // Filters can retain a table qualifier that the relation output lacks.
       def keyOrdinal: Int = scan.output.indexWhere(_.exprId == interval.key.exprId)
 
       // UNION aligns columns by position. Compare label types and positions
       // independently of the values, which are recovered from the scan key.
-      // Keep other filters in the plan compared by sameResult, so branches
-      // must agree on their predicates and the input columns they reference.
       def columns: Project = project.copy(projectList = project.projectList.map {
         case Alias(a: Attribute, _) => a
         case a @ Alias(v: Literal, _) => relabel(a, Literal(null, v.dataType))
         case other => other
-      }, child = residual.map(Filter(_, scan)).getOrElse(scan))
+      }, child = scan)
+
+      // Compare residuals in their scan context so matching column positions
+      // compare equal across different expression IDs.
+      lazy val filteredScan: LogicalPlan = residual.map(Filter(_, scan)).getOrElse(scan)
     }
 
     def interval(condition: Expression): Option[Interval] = condition match {
@@ -3381,7 +3384,20 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
+    val maxScanRanges = 8
     object Predicates extends PredicateHelper {
+      // Keep each residual paired with its own range. A branch may refer to
+      // different columns or use different expression IDs for the same column.
+      def combined(branches: Seq[Branch], scan: LogicalRelation): Expression = {
+        import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Or}
+
+        val tests = branches.map { b =>
+          val mapping = AttributeMap(b.scan.output.zip(scan.output))
+          b.condition.transform { case a: Attribute => mapping(a) }
+        }
+        buildBalancedPredicate(tests, Or.apply)
+      }
+
       def split(condition: Expression, scan: LogicalRelation)
           : Option[(Interval, Option[Expression])] = {
         val terms = splitConjunctivePredicates(condition)
@@ -3424,7 +3440,7 @@ object RapidsPipelinedExchangeUtils {
               case (i @ Interval(k, lo, hi), residual) if isIntegralOrDateType(k.dataType) &&
                   lo.dataType == k.dataType && hi.dataType == k.dataType &&
                   lo.value != null && hi.value != null && i.lower <= i.upper =>
-                Branch(p, scan, i, residual)
+                Branch(p, scan, i, cond, residual)
             }
           case _ => None
         }
@@ -3440,6 +3456,9 @@ object RapidsPipelinedExchangeUtils {
         // but should not prevent sharing in the rest of the union.
         val original = u.children.toIndexedSeq
         val inputs = original.map(branch)
+        // Bound the number of complete predicates evaluated per row. Larger
+        // unions may still use the compact IN or range with a common residual.
+        val requireCommon = inputs.size > maxScanRanges
         val result = Seq.newBuilder[LogicalPlan]
         var start = 0
         while (start < inputs.size) {
@@ -3451,7 +3470,8 @@ object RapidsPipelinedExchangeUtils {
             // position because each reference can have different attribute IDs.
             def compatible(b: Branch): Boolean =
               (b.scan.relation eq first.scan.relation) &&
-                b.keyOrdinal == ordinal && b.columns.sameResult(columns)
+                b.keyOrdinal == ordinal && b.columns.sameResult(columns) &&
+                (!requireCommon || b.filteredScan.sameResult(first.filteredScan))
 
             while (ordinal >= 0 && end < inputs.size && inputs(end).exists(compatible)) {
               end += 1
@@ -3470,7 +3490,7 @@ object RapidsPipelinedExchangeUtils {
               val key = first.interval.key
               val sorted = indices.map(branches)
               val spans = sorted.map(_.interval)
-              val condition = if (ranges.isEmpty) {
+              lazy val condition = if (ranges.isEmpty) {
                 In(key, spans.map(_.lo))
               } else {
                 ranges.map[Expression] { case (lo, hi) =>
@@ -3489,7 +3509,12 @@ object RapidsPipelinedExchangeUtils {
                   relabel(a, CaseWhen(cases, Some(labels.last)))
                 case (other, _) => other
               }
-              val predicate = first.residual.map(And(condition, _)).getOrElse(condition)
+              val predicate = if (!requireCommon &&
+                  sorted.exists(b => !b.filteredScan.sameResult(first.filteredScan))) {
+                Predicates.combined(sorted, first.scan)
+              } else {
+                first.residual.map(And(condition, _)).getOrElse(condition)
+              }
               Project(outputs, Filter(predicate, first.scan))
             }
             val spans = ordered.map(i => branches(i).interval)
@@ -3521,7 +3546,6 @@ object RapidsPipelinedExchangeUtils {
               // Chains start in key order. Share a scan across gaps only if no
               // row can match two chains. Bound the per-row OR predicate and
               // retain one pair of comparisons per contiguous run.
-              val maxScanRanges = 8
               def bounds(chain: mutable.ArrayBuffer[Int]): (Literal, Literal) =
                 (branches(chain.head).interval.lo, branches(chain.last).interval.hi)
 
