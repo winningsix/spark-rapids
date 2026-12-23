@@ -3027,6 +3027,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }.nonEmpty)
           val onBuild = direct.copy(condition = Some(EqualTo(other, join.right.output.head)))
           assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(onBuild) == onBuild)
+
+          val renamed = Project(Seq(Alias(id, "probe")(), Alias(date, "dayKey")(),
+            Alias(other, "optional")()), outer)
+          val Seq(probeId, dayKey, optional) = renamed.output
+          def lookupOn(bound: Attribute): Join = direct.copy(left = renamed,
+            condition = Some(And(EqualTo(dayKey, join.right.output.head),
+              GreaterThan(join.right.output.last, bound))))
+          val aliased = lookupOn(probeId)
+          val moved = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(aliased)
+          assert(moved.resolved && moved.output == aliased.output)
+          assert(moved.collect { case j: Join => j.joinType } == Seq(LeftOuter, join.joinType))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(moved) == moved)
+          val actual = org.apache.spark.sql.classic.Dataset.ofRows(session, moved)
+          assert(actual.collect().toList.sortBy(_.toString) == rows)
+          val unsafe = lookupOn(optional)
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(unsafe) == unsafe)
         }
         // A key inside OR cannot complete a composite uniqueness proof.
         val uniquePairs = Aggregate(dates.output, dates.output, dates)

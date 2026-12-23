@@ -2094,7 +2094,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, IsNull, Or}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, IsNull, Or}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
     import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
 
@@ -2175,17 +2175,30 @@ object RapidsPipelinedExchangeUtils {
           dim, LeftSemi | LeftAnti | Inner, Some(keys), JoinHint.NONE)
           if j.duplicateResolved && lookup.duplicateResolved &&
             j.condition.exists(supported(_, j, allowResidual = false)) &&
-            cols.forall(_.isInstanceOf[Attribute]) &&
-            keys.references.intersect(p.outputSet).subsetOf(j.left.outputSet) &&
+            cols.forall {
+              case _: Attribute | Alias(_: Attribute, _) => true
+              case _ => false
+            } &&
             supported(keys, lookup, allowResidual = true) &&
             j.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
             lookup.deterministic && canFilter(lookup, keys) =>
-        // Keep the residual with its hash key and restore the original column
-        // order, including any dimension payload after the outer join columns.
-        val joined = j.copy(left = lookup.copy(left = j.left))
-        p.copy(projectList = lookup.output, child = filter.map(_.copy(child = joined))
-          .getOrElse(joined))
+        // Resolve both hash keys and residuals before testing which side supplies
+        // them. Keep the aliases above the outer join to preserve their IDs.
+        val aliases = AttributeMap(cols.collect {
+          case a @ Alias(source: Attribute, _) => a.toAttribute -> source
+        })
+        val condition = keys.transform {
+          case a: Attribute if aliases.contains(a) => aliases(a)
+        }
+        if (condition.references.subsetOf(j.left.outputSet ++ dim.outputSet)) {
+          val early = lookup.copy(left = j.left, condition = Some(condition))
+          val joined = j.copy(left = early)
+          p.copy(projectList = cols ++ lookup.output.drop(cols.size),
+            child = filter.map(_.copy(child = joined)).getOrElse(joined))
+        } else {
+          lookup
+        }
     }
   }
 
