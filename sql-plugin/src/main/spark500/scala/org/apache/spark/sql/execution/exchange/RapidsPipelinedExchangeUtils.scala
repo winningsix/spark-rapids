@@ -3349,9 +3349,12 @@ object RapidsPipelinedExchangeUtils {
         scan: LogicalRelation,
         bounds: Seq[(Int, Interval)],
         condition: Expression,
-        residual: Option[Expression]) {
+        terms: Seq[Expression]) {
       def keyOrdinal: Int = bounds.head._1
       def interval: Interval = bounds.head._2
+      // Only the selected interval subsumes the null check and bounds on its key.
+      lazy val residual: Option[Expression] =
+        terms.filterNot(_.references.contains(interval.key)).reduceLeftOption(And)
 
       // A different column may separate each pair of branches. Match columns
       // by scan ordinal because the relation references have distinct IDs.
@@ -3447,11 +3450,28 @@ object RapidsPipelinedExchangeUtils {
                 }
             }
           }
-          bounds.headOption.map { case (_, span) =>
-            val other = terms.filterNot(_.references.contains(span.key))
-            Branch(project, scan, bounds, condition, other.reduceLeftOption(And))
-          }
+          Option.when(bounds.nonEmpty)(Branch(project, scan, bounds, condition, terms))
         } else None
+      }
+    }
+
+    // The peak number of overlapping intervals is the number of scans needed
+    // when routing rows by one key. It can increase only at a lower endpoint.
+    // Try every common key for small unions, retaining schema order on ties.
+    def chooseKey(group: IndexedSeq[Branch]): IndexedSeq[Branch] = {
+      if (group.size > maxScanRanges || group.exists(_.bounds.size == 1)) {
+        group
+      } else {
+        val byKey = group.flatMap(_.bounds).groupMap(_._1)(_._2)
+        val common = byKey.iterator.filter(_._2.size == group.size)
+        val ordinal = common.minBy { case (index, spans) =>
+          val peak = spans.map { s =>
+            spans.count(i => i.lower <= s.lower && s.lower <= i.upper)
+          }.max
+          (peak, index)
+        }._1
+        if (ordinal == group.head.keyOrdinal) group
+        else group.map(b => b.copy(bounds = b.bounds.sortBy(_._1 != ordinal)))
       }
     }
 
@@ -3517,7 +3537,7 @@ object RapidsPipelinedExchangeUtils {
           if (end == start + 1) {
             result += original(start)
           } else {
-            val branches = inputs.slice(start, end).flatten
+            val branches = chooseKey(inputs.slice(start, end).flatten)
             val ordered = branches.indices.sortBy(i => branches(i).interval.lower)
 
             def shared(

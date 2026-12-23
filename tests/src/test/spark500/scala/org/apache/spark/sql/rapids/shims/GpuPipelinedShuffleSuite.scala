@@ -2596,6 +2596,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val byValue = "SELECT v AS amount FROM facts WHERE k = 3"
         val byKey = "SELECT k AS metric FROM facts WHERE k = 1"
         val cases = Seq(
+          // All four ranges overlap on k, but only two overlap on v. Keep
+          // the different k filters even when v selects the branch label.
+          (Seq("SELECT 'b' AS band, k AS x FROM facts WHERE k BETWEEN 1 AND 4 AND v = 2",
+            "SELECT 'a', v AS y FROM facts WHERE v BETWEEN 1 AND 2 AND k BETWEEN 1 AND 3",
+            "SELECT 'c', spare AS y FROM facts WHERE k BETWEEN 1 AND 2 AND v = 1",
+            "SELECT 'd', k AS y FROM facts WHERE k BETWEEN 1 AND 4 AND v = 3"), 2),
           // Out-of-order windows overlap at their endpoints. Preserve all copies
           // and use the first branch's names even when it goes in the second scan.
           (Seq("SELECT 'b' AS band, v AS amount FROM facts WHERE k BETWEEN 2 AND 3",
