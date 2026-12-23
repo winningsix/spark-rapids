@@ -2134,7 +2134,7 @@ object RapidsPipelinedExchangeUtils {
       plan: LogicalPlan,
       hintedOnly: Boolean = false): LogicalPlan = {
     import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo}
-    import org.apache.spark.sql.catalyst.expressions.{Contains, In, InSet, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{Contains, In, InSet, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
     val broadcast = Some(HintInfo(strategy = Some(BROADCAST)))
@@ -2176,16 +2176,31 @@ object RapidsPipelinedExchangeUtils {
       // range alone. Long lists may cover most of the dimension.
       private val maxChoices = 10
 
-      private def restricts(e: Expression): Boolean = e match {
-        case EqualTo(_: Attribute, _: Literal) | Contains(_: Attribute, _: Literal) => true
-        case In(_: Attribute, values) =>
-          values.size <= maxChoices && values.forall(_.isInstanceOf[Literal])
-        case InSet(_: Attribute, values) => values.size <= maxChoices
-        case _ => false
+      // Keep the entire predicate on one shared lookup. Splitting overlapping
+      // alternatives into separate joins could duplicate matches. Bound the
+      // number of alternatives just like an IN list, and require an equality
+      // in every branch, even when Catalyst has inferred extra null checks.
+      private def boundedAlternatives(e: Or): Boolean = {
+        val branches = splitDisjunctivePredicates(e)
+        branches.size <= maxChoices && branches.forall { branch =>
+          val terms = splitConjunctivePredicates(branch)
+          terms.exists(_.isInstanceOf[EqualTo]) && terms.forall {
+            case EqualTo(_: Attribute, _: Literal) => true
+            case term => eligibleFilter(term, allowRange = true)
+          }
+        }
       }
 
-      def selective(e: Expression): Boolean = {
+      def selective(e: Expression, reuse: Boolean): Boolean = {
         val terms = splitConjunctivePredicates(e)
+        def restricts(term: Expression): Boolean = term match {
+          case EqualTo(_: Attribute, _: Literal) | Contains(_: Attribute, _: Literal) => true
+          case In(_: Attribute, values) =>
+            values.size <= maxChoices && values.forall(_.isInstanceOf[Literal])
+          case InSet(_: Attribute, values) => values.size <= maxChoices
+          case alternatives: Or => reuse && boundedAlternatives(alternatives)
+          case _ => false
+        }
         terms.exists(restricts) && terms.forall {
           case IsNotNull(_: Attribute) | GreaterThanOrEqual(_: Attribute, _: Literal) |
               LessThanOrEqual(_: Attribute, _: Literal) => true
@@ -2228,7 +2243,8 @@ object RapidsPipelinedExchangeUtils {
 
     def selectiveLookup(input: LogicalPlan): Boolean = input match {
       case Project(cols, Filter(cond, scan: LogicalRelation)) =>
-        cols.forall(_.isInstanceOf[Attribute]) && parquet(scan) && LookupFilter.selective(cond)
+        cols.forall(_.isInstanceOf[Attribute]) && parquet(scan) &&
+          LookupFilter.selective(cond, reusable(input))
       // A match can come from any branch. Reuse the complete key union once,
       // leaving overlapping keys in the original join for their multiplicity.
       case u: Union if !u.byName && u.children.size > 1 && reusable(u) =>

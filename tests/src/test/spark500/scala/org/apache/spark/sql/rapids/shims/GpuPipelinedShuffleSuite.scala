@@ -3077,7 +3077,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
-    import org.apache.spark.sql.catalyst.expressions.Expression
+    import org.apache.spark.sql.catalyst.expressions.{Expression, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Union}
@@ -3639,6 +3639,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val bounds = And(GreaterThanOrEqual(v, Literal(8)), LessThanOrEqual(v, Literal(9)))
         def withLookup(lookup: Project) =
           facts.copy(left = Project(a.output, probe.copy(left = lookup)))
+        // The alternatives overlap at v = 8. Only the last admits id = 2.
+        val firstChoice = EqualTo(flag, Literal(1))
+        val alternatives = Or(firstChoice, And(EqualTo(v, Literal(8)), IsNotNull(id)))
+        val either = Or(alternatives, EqualTo(v, Literal(9)))
+        val alternativeKeys = keys.copy(child = Filter(And(IsNotNull(id), either), dim))
+        val alternativeJoin = withLookup(alternativeKeys)
+        val reducedJoin = alternativeJoin.copy(right = semi.copy(right = alternativeKeys))
+        assert(prune(alternativeJoin) == reducedJoin)
+        assert(prune(reducedJoin) == reducedJoin)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(alternativeJoin) == alternativeJoin)
+          }
+        }
+        val tooMany = (1 to 11).map(n => EqualTo(v, Literal(n)): Expression).reduce(Or(_, _))
+        Seq(Or(firstChoice, bounds), tooMany).foreach { pred =>
+          val unchanged = withLookup(keys.copy(child = Filter(pred, dim)))
+          assert(prune(unchanged) == unchanged)
+        }
         val choices = Seq(Literal(1), Literal(3), Literal.create(null, IntegerType))
         val listedKeys = keys.copy(child = Filter(And(In(flag, choices), bounds), dim))
         val listed = withLookup(listedKeys)
@@ -3754,6 +3773,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedOptional.map(_._2.values.sum) == Seq(18, 18, 12))
         val expectedBranches = counts(branches)
         val expectedBuild = counts(unionBuild)
+        val expectedAlternatives = counts(alternativeJoin)
+        assert(expectedAlternatives == Map(Row(1, 2, 1, 2) -> 4, Row(2, 1, 2, 1) -> 1))
         assert(expectedBuild == Map(Row(1, 2, 1, 2) -> 6, Row(2, 1, 2, 1) -> 1))
         assert(expectedBranches == Map(Row(1, 2, 1, 2) -> 8))
         val expectedShared = counts(shared)
@@ -3864,6 +3885,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(counts(reducedBranches) == expectedBranches)
         assert(counts(reducedBuild) == expectedBuild)
+        assert(counts(reducedJoin) == expectedAlternatives)
         assert(counts(late(shared)) == expectedShared)
         assert(counts(prunedUnion) == expectedCombined)
         assert(counts(late(unionJoin)) == expectedUnion)
