@@ -3287,6 +3287,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(prune(plan) == plan.copy(right = semi))
           assert(prune(prune(plan)) == prune(plan))
         }
+        // Restrict the dimension by value, then reuse its IDs on the other
+        // fact. The two qualifying rows share an ID but have different values.
+        val values = Project(Seq(extra.output(2)), Filter(EqualTo(extraKey, Literal(1)), extra))
+        val candidates = Project(Seq(id, v), Filter(IsNotNull(id), dim))
+        val selectedIds = Project(Seq(id), Join(candidates, values, LeftSemi,
+          Some(EqualTo(v, extra.output(2))), JoinHint.NONE))
+        val snowflake = raw.copy(left = Project(a.output, probe.copy(left = selectedIds)))
+        val prunedSnowflake = snowflake.copy(right = semi.copy(right = selectedIds))
+        assert(prune(snowflake) == prunedSnowflake)
+        assert(prune(prunedSnowflake) == prunedSnowflake)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(snowflake) == snowflake)
+          }
+        }
+        val limitedIds = selectedIds.copy(child = LocalLimit(Literal(1), selectedIds.child))
+        val limitedKeys = raw.copy(left = Project(a.output, probe.copy(left = limitedIds)))
+        assert(prune(limitedKeys) == limitedKeys)
         val unsafeRawRange = raw.copy(condition =
           Some(And(EqualTo(k, i), GreaterThan(SparkPartitionID(), l))))
         assert(prune(unsafeRawRange) == unsafeRawRange)
@@ -3738,6 +3756,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(expectedNullable.map(_._2.values.sum) == Seq(4, 18, 8, 19))
         assert(expectedNullable.last._2(Row(null, 1, null, 1)) == 1)
+        val expectedSnowflake = counts(snowflake)
         val expectedRaw = (rawPlans ++ Seq(rawRight, rangeRight)).map(plan => plan -> counts(plan))
         assert(expectedRaw.map(_._2.values.sum) == Seq(18, 18, 6, 0, 4, 8, 2, 4, 18, 8))
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
@@ -3797,6 +3816,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(prunedSnowflake) == expectedSnowflake)
         (expectedRaw ++ expectedNullable).foreach { case (plan, rows) =>
           assert(counts(prune(plan)) == rows)
         }

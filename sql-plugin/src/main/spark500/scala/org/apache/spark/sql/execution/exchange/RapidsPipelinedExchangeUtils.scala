@@ -2226,6 +2226,24 @@ object RapidsPipelinedExchangeUtils {
     def reusable(build: LogicalPlan): Boolean =
       build.output.size == 1 && SQLConf.get.exchangeReuseEnabled
 
+    def selectiveLookup(input: LogicalPlan): Boolean = input match {
+      case Project(cols, Filter(cond, scan: LogicalRelation)) =>
+        cols.forall(_.isInstanceOf[Attribute]) && parquet(scan) && LookupFilter.selective(cond)
+      // A dimension may itself be filtered by a smaller lookup on a different
+      // key. Reuse the filtered dimension, never the inner lookup's key set.
+      case Project(Seq(_: Attribute), Join(
+          left @ Project(cols, Filter(bounds, dim: LogicalRelation)),
+          right @ Project(Seq(_: Attribute), _: Filter),
+          LeftSemi, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE))
+          if !hintedOnly && reusable(input) =>
+        cols.forall(_.isInstanceOf[Attribute]) && eligibleFilter(bounds, allowRange = true) &&
+          eq.references.intersect(left.outputSet).size == 1 &&
+          eq.references.intersect(right.outputSet).size == 1 &&
+          parquet(dim) && selectiveLookup(right) &&
+          right.stats.sizeInBytes <= broadcastLimit
+      case _ => false
+    }
+
     def lookup(
         p: LogicalPlan,
         key: Attribute): Option[(LogicalPlan, Attribute)] = p match {
@@ -2294,11 +2312,9 @@ object RapidsPipelinedExchangeUtils {
           case _ => source
         }
         lookupInput match {
-          case Project(cols, Filter(cond, scan: LogicalRelation))
-              if (a.semanticEquals(key) || b.semanticEquals(key)) &&
+          case p: Project if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
-                cols.forall(_.isInstanceOf[Attribute]) &&
-                parquet(scan) && LookupFilter.selective(cond) &&
+                selectiveLookup(p) &&
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&
                    build.outputSet.size == build.output.size
                  else build.stats.sizeInBytes <= broadcastLimit) =>
