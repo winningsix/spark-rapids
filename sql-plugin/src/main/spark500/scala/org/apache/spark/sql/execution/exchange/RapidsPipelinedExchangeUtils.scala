@@ -2666,10 +2666,20 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
+    // A summary of an outer join can also be the lookup probe. Only enter
+    // through groups over an outer chain, leaving standalone aggregates alone.
+    // pruneOuterChain checks each reduction and traces the preserved key.
+    @scala.annotation.tailrec
+    def outerProbe(input: LogicalPlan): Boolean = input match {
+      case Project(_, OuterInput(_, _)) => true
+      case Grouped(a) => outerProbe(a.child)
+      case _ => false
+    }
+
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
-      case join @ Join(p @ Project(_, OuterInput(_, _)), dim, Inner,
+      case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
-          if !hintedOnly && join.duplicateResolved && reusable(dim) &&
+          if !hintedOnly && outerProbe(p) && join.duplicateResolved && reusable(dim) &&
             eq.references.intersect(dim.outputSet).size == 1 &&
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
         val key = if (dim.outputSet.contains(a)) b else a

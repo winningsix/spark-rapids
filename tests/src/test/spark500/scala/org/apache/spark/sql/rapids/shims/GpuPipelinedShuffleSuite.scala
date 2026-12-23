@@ -4414,6 +4414,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prunedAliases.resolved && prunedAliases.output == renamedGroupsPlan.output)
         assert(prune(prunedAliases) == prunedAliases)
 
+        // Group after both outer joins. The lookup must not multiply the
+        // four matched rows until after HAVING has tested their count.
+        def summary(plan: Join, measure: Alias, key: Attribute): Join = {
+          val group = Alias(key, "group_key")(exprId = vendor.exprId)
+          val agg = Aggregate(Seq(key, j), Seq(group, j, measure), plan.left)
+          plan.copy(left = Filter(GreaterThan(measure.toAttribute, Literal(1L)), agg),
+            condition = Some(EqualTo(group.toAttribute, id)))
+        }
+        val totals = summary(original, count, i)
+        val prunedTotals = prune(totals)
+        assert(prunedTotals == summary(early, count, i))
+        assert(prunedTotals.resolved && prunedTotals.output == totals.output)
+        assert(prune(prunedTotals) == prunedTotals)
+        val optionalGroups = summary(original, count, l)
+        assert(optionalGroups.resolved && prune(optionalGroups) == optionalGroups)
+        val unsafeTotals = summary(original, probeSum, i)
+        assert(unsafeTotals.resolved && prune(unsafeTotals) == unsafeTotals)
+
         val aliased = chain(probe, first, second, i, Some(renamed))
         val reduced = prune(aliased)
         assert(reduced == chain(restrict(probe, i), restrict(first, k), restrict(second, m),
@@ -4432,6 +4450,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expected = frame(original).collect().toList
         val expectedGroups = frame(grouped).collect().toList
         val expectedAliases = frame(renamedGroupsPlan).collect().toList
+        val expectedTotals = frame(totals).collect().toList
+        assert(expectedTotals == List.fill(2)(Row(1, 2, 4L, 1)))
         assert(expectedAliases.size == 8)
         val expectedProbe = frame(groupedProbe).collect().toList
         assert(expectedProbe.size == 12)
@@ -4443,6 +4463,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(prunedTotals).collect().toList == expectedTotals)
         assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
           expectedAliases.sortBy(_.toString))
         assert(frame(prunedProbe).collect().toList.sortBy(_.toString) ==
