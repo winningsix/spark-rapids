@@ -4458,6 +4458,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prunedPrices == summary(early, count, i).copy(right = prices))
         assert(prunedPrices.resolved && prunedPrices.output == priced.output)
         assert(prune(prunedPrices) == prunedPrices)
+        // Either input can supply the grouping key of an inner join. The two
+        // matches must survive HAVING before the price lookup duplicates them.
+        def matched(a: LogicalPlan, b: LogicalPlan, key: Attribute): Join = {
+          val facts = Join(a, b, Inner, Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
+          summary(priced.copy(left = Project(Seq(key, j), facts)), count, key)
+        }
+        val matches = Seq(i, k).map { key =>
+          val input = matched(probe, first, key)
+          val result = prune(input)
+          assert(result == matched(restrict(probe, i), restrict(first, k), key))
+          assert(result.resolved && result.output == input.output)
+          assert(prune(result) == result)
+          val blocked = input.transformUp {
+            case fact: Join if fact.left == probe => fact.copy(condition = Some(EqualTo(j, l)))
+          }
+          assert(blocked.resolved && prune(blocked) == blocked)
+          (input, result)
+        }
         val optionalGroups = summary(original, count, l)
         assert(optionalGroups.resolved && prune(optionalGroups) == optionalGroups)
         val unsafeTotals = summary(original, probeSum, i)
@@ -4482,6 +4500,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGroups = frame(grouped).collect().toList
         val expectedAliases = frame(renamedGroupsPlan).collect().toList
         val expectedTotals = frame(totals).collect().toList
+        val expectedMatches = matches.map { case (input, _) =>
+          frame(input).collect().toList.sortBy(_.getInt(3))
+        }
+        assert(expectedMatches.forall(_ == List(Row(1, 2, 2L, 7, 1), Row(1, 2, 2L, 8, 1))))
         val expectedPrices = frame(priced).collect().toList.sortBy(_.getInt(3))
         assert(expectedPrices == List(Row(1, 2, 4L, 7, 1), Row(1, 2, 4L, 8, 1)))
         assert(expectedTotals == List.fill(2)(Row(1, 2, 4L, 1)))
@@ -4497,6 +4519,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(frame(prunedTotals).collect().toList == expectedTotals)
+        matches.zip(expectedMatches).foreach { case ((_, result), rows) =>
+          assert(frame(result).collect().toList.sortBy(_.getInt(3)) == rows)
+        }
         assert(frame(prunedPrices).collect().toList.sortBy(_.getInt(3)) == expectedPrices)
         assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
           expectedAliases.sortBy(_.toString))

@@ -2626,46 +2626,59 @@ object RapidsPipelinedExchangeUtils {
       case _ => prune(probe, target, keys, requireReuse = keys.size == 1)
     }
 
-    // A later inner lookup restricts the probe keys that can survive. For
-    // each surviving key keep every possible match, including for anti joins
-    // where dropping the last match would incorrectly admit a probe row.
-    def pruneLeftJoin(
+    // A later lookup restricts both inputs of an inner join on the same key.
+    // For outer, semi and anti joins it must constrain the preserved left side.
+    // Keep every possible match for a surviving key, including for anti joins.
+    def pruneJoin(
         join: Join,
         dim: LogicalPlan,
         key: Attribute): Option[Join] = join match {
-      case Join(left, right, LeftOuter | LeftSemi | LeftAnti,
+      case Join(left, right, Inner | LeftOuter | LeftSemi | LeftAnti,
           Some(JoinKeys(pairs)), JoinHint.NONE)
-          if join.duplicateResolved && left.outputSet.contains(key) &&
+          if join.duplicateResolved && (left.outputSet.contains(key) ||
+            (join.joinType == Inner && right.outputSet.contains(key))) &&
             left.outputSet.intersect(dim.outputSet).isEmpty &&
             right.outputSet.intersect(dim.outputSet).isEmpty =>
-        val members = Join(left, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE)
+        val fromLeft = left.outputSet.contains(key)
+        val (probe, target) = if (fromLeft) (left, right) else (right, left)
+        val members = Join(probe, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE)
         for {
-          matches <- prune(members, right, pairs, requireReuse = true)
-          preserved <- pruneLeftChain(left, dim, key)
-        } yield join.copy(left = preserved, right = matches)
+          matches <- prune(members, target, pairs, requireReuse = true)
+          reduced <- pruneChain(probe, dim, key)
+        } yield {
+          if (fromLeft) join.copy(left = reduced, right = matches)
+          else join.copy(left = matches, right = reduced)
+        }
       case _ => None
     }
 
-    def pruneLeftChain(
+    object ProjectedJoin {
+      def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
+        case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) => Some((j, None))
+        case _ => OuterInput.unapply(input)
+      }
+    }
+
+    def pruneChain(
         input: LogicalPlan,
         dim: LogicalPlan,
         key: Attribute): Option[LogicalPlan] = input match {
-      case j @ Join(_, _, LeftSemi | LeftAnti, _, _) =>
-        pruneLeftJoin(j, dim, key)
-      case p @ Project(cols, OuterInput(outer, filter))
+      case j @ Join(_, _, Inner | LeftSemi | LeftAnti, _, _) =>
+        pruneJoin(j, dim, key)
+      case p @ Project(cols, ProjectedJoin(join, filter))
           if filter.forall(_.condition.deterministic) && p.outputSet.contains(key) &&
             cols.forall {
               case _: Attribute | Alias(_: Attribute, _) => true
               case _ => false
             } =>
         val source = renamedKey(cols, key).getOrElse(key)
-        pruneLeftJoin(outer, dim, source).map { pruned =>
+        pruneJoin(join, dim, source).map { pruned =>
           p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned))
         }
       // A lookup on a preserved grouping key rejects whole groups. Test it
       // before the shuffle, keeping HAVING and every surviving group intact.
       case Grouped(a) if Grouped.prunable(a) =>
-        Grouped.inputKey(a, key).flatMap(pruneLeftChain(a.child, dim, _))
+        Grouped.inputKey(a, key).flatMap(pruneChain(a.child, dim, _))
           .map(Grouped.rebuild(input, a, _))
       case _ if largeInput(input, reuseOnly = true) &&
           input.outputSet.intersect(dim.outputSet).isEmpty =>
@@ -2675,16 +2688,16 @@ object RapidsPipelinedExchangeUtils {
 
     // Enter through joins or summaries of joins, leaving standalone aggregates alone.
     @scala.annotation.tailrec
-    def leftJoinProbe(input: LogicalPlan): Boolean = input match {
-      case Project(_, OuterInput(_, _)) | Join(_, _, LeftSemi | LeftAnti, _, _) => true
-      case Grouped(a) => leftJoinProbe(a.child)
+    def joinProbe(input: LogicalPlan): Boolean = input match {
+      case Project(_, ProjectedJoin(_, _)) | Join(_, _, Inner | LeftSemi | LeftAnti, _, _) => true
+      case Grouped(a) => joinProbe(a.child)
       case _ => false
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
-          if !hintedOnly && leftJoinProbe(p) && join.duplicateResolved &&
+          if !hintedOnly && joinProbe(p) && join.duplicateResolved &&
             eq.references.intersect(dim.outputSet).size == 1 &&
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
         val (key, buildKey) = if (dim.outputSet.contains(a)) (b, a) else (a, b)
@@ -2696,7 +2709,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => dim
         }
         if (reusable(members)) {
-          pruneLeftChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
+          pruneChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
         } else {
           join
         }
