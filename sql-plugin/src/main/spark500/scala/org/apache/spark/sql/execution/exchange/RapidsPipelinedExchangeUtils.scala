@@ -2109,15 +2109,15 @@ object RapidsPipelinedExchangeUtils {
     plan.transformUpWithSubqueries {
       case membership @ Join(p @ Project(cols, f @ Filter(IsNull(k: Attribute),
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
-          dim, LeftSemi | LeftAnti, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
           if right.outputSet.contains(k) && cond.references.contains(k) && equiKeys(cond, j) &&
             cols.forall(_.isInstanceOf[Attribute]) && p.references.subsetOf(left.outputSet) &&
-            equiKeys(eq, membership) && left.outputSet.intersect(dim.outputSet).isEmpty &&
+            equiKeys(keys, membership) && left.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
             membership.deterministic =>
-        // Each preserved row either passes the semi or anti join intact or is
-        // removed. Test it once before the shuffle, keeping the unmatched-row
-        // predicate above the outer join, including for null probe keys.
+        // All membership keys come from the preserved side. Move the complete
+        // conjunction before the shuffle so each key tuple must still match
+        // a single dimension row. Keep the null test above the outer join.
         p.copy(child = f.copy(child = j.copy(left = membership.copy(left = left))))
     }
   }

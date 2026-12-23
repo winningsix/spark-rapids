@@ -2810,7 +2810,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7), " +
             "(3,1,9), (4,1,NULL) AS t(id,i,d)")
         val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
-        val dim = input("dim", "(7), (7), (8), (NULL) AS t(day)")
+        val dim = input("dim", "(7,2), (7,2), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
         val missing = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j"), "left_outer").where("k IS NULL")
           .select("id", "d")
@@ -2819,6 +2819,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             .collect().toList.sortBy(_.toString)
         val expected = expectedRows("left_semi")
         val excluded = expectedRows("left_anti")
+        def expectedPairs(kind: String): List[Row] =
+          missing.join(dim, missing("d") === dim("day") && dim("ref") === missing("id"), kind)
+            .collect().toList.sortBy(_.toString)
+        val pairs = expectedPairs("left_semi")
+        val others = expectedPairs("left_anti")
+        assert(pairs == List(Row(2, 7), Row(2, 7)))
         assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
         spark.conf.set("spark.rapids.sql.enabled", "true")
@@ -2858,6 +2864,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val filtered = org.apache.spark.sql.classic.Dataset.ofRows(session, pushed)
         assert(filtered.collect().toList.sortBy(_.toString) == excluded)
         checkUnmatchedJoin(filtered)
+
+        val keys = And(EqualTo(date, dates.output.head), EqualTo(dates.output.last, id))
+        Seq(semi -> pairs, anti -> others).foreach { case (join, rows) =>
+          val composite = join.copy(condition = Some(keys))
+          val early = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(composite)
+          assert(early == project.copy(child = Filter(IsNull(key),
+            outer.copy(left = composite.copy(left = left)))))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(early) == early)
+          val result = org.apache.spark.sql.classic.Dataset.ofRows(session, early)
+          assert(result.collect().toList.sortBy(_.toString) == rows)
+          val plan = result.queryExecution.executedPlan
+          assert(collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == join.joinType &&
+                j.leftKeys.size == 2 => j
+          }.size == (if (join.joinType == LeftAnti) 2 else 1), plan)
+        }
+        val mixed = semi.copy(condition =
+          Some(And(keys.left, EqualNullSafe(id, dates.output.last))))
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(mixed) == mixed)
         val nullSafe = anti.copy(condition = Some(EqualNullSafe(date, dates.output.head)))
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(nullSafe) == nullSafe)
         Seq(outer.copy(condition = Some(EqualNullSafe(id, key))),
