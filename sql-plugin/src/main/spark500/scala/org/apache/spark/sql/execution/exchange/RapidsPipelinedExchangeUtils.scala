@@ -3282,7 +3282,19 @@ object RapidsPipelinedExchangeUtils {
   private def mergeGroupedScans(u: Union): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
-    case class Grouped(template: Aggregate, position: Int, label: Int, input: Project)
+    case class Grouped(
+        template: Aggregate,
+        position: Int,
+        label: Int,
+        input: Project,
+        filter: Filter,
+        scan: LogicalRelation) {
+      val keys: Seq[Attribute] = template.groupingExpressions.collect { case a: Attribute => a }
+      def bind(target: Seq[Attribute]): Expression = {
+        val mapping = org.apache.spark.sql.catalyst.expressions.AttributeMap(keys.zip(target))
+        filter.condition.transform { case a: Attribute => mapping(a) }
+      }
+    }
 
     def supported(e: Expression): Boolean = e match {
       case _: Attribute | Alias(_: Attribute, _) => true
@@ -3297,7 +3309,8 @@ object RapidsPipelinedExchangeUtils {
 
     def grouped(child: LogicalPlan): Option[Grouped] = child match {
       // A global aggregate must still emit a row for an empty branch.
-      case a @ Aggregate(keys, outputs, p @ Project(cols, Filter(_, scan: LogicalRelation)), None)
+      case a @ Aggregate(keys, outputs,
+          p @ Project(cols, f @ Filter(_, scan: LogicalRelation)), None)
           if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) &&
             cols.forall(_.isInstanceOf[Attribute]) =>
         outputs.zipWithIndex.collectFirst {
@@ -3307,9 +3320,54 @@ object RapidsPipelinedExchangeUtils {
             // merger separately checks the original filters and file identity.
             val template = a.copy(aggregateExpressions = outputs.patch(i, Nil, 1),
               child = p.copy(child = scan))
-            Grouped(template, i, id, p.copy(projectList = cols :+ alias))
+            Grouped(template, i, id, p.copy(projectList = cols :+ alias), f, scan)
         }
       case _ => None
+    }
+
+    // A predicate on grouping keys accepts or rejects a whole group. For
+    // overlapping windows, aggregate the union of the selected rows once,
+    // then emit each group once per matching label. No per-row masks or
+    // separate aggregate buffers are needed for the individual windows.
+    def shareKeyGroups(groups: Seq[Grouped]): Option[LogicalPlan] = {
+      import org.apache.spark.sql.catalyst.plans.logical.Expand
+      import org.apache.spark.sql.types.BooleanType
+
+      val first = groups.head
+      val template = first.template
+      val keys = first.keys
+      val maxWindows = 8
+      val parquet = first.scan.relation match {
+        case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
+        case _ => false
+      }
+      if (!parquet || groups.size > maxWindows || !groups.forall { g =>
+          (g.scan.relation eq first.scan.relation) && canFuseWithDomain(g.filter.condition) &&
+            g.filter.condition.references.subsetOf(AttributeSet(g.keys))
+        }) {
+        None
+      } else {
+        // Matching templates establish grouping order across expression IDs.
+        val selected = groups.map(_.bind(keys)).reduceLeft(
+          org.apache.spark.sql.catalyst.expressions.Or)
+        val input = first.input.copy(projectList = first.input.projectList.dropRight(1),
+          child = first.filter.copy(condition = selected))
+        // Keep hidden grouping keys available to the filter and give Expand
+        // fresh inputs even when a visible key supplies a union output ID.
+        val outputs = template.aggregateExpressions.map {
+          case a: Attribute => Alias(a, a.name)()
+          case measure => measure.newInstance()
+        }
+        val agg = template.copy(aggregateExpressions = keys.map(k => Alias(k, k.name)()) ++
+          outputs, child = input)
+        val (hidden, visible) = agg.output.splitAt(keys.size)
+        val rows = groups.map { g =>
+          visible.patch(g.position, Seq(Literal(g.label)), 0) :+ g.bind(hidden)
+        }
+        val keep = AttributeReference("_matches_group", BooleanType)()
+        val expanded = Expand(rows, u.output :+ keep, agg)
+        Some(Project(u.output, Filter(keep, expanded)))
+      }
     }
 
     val groups = u.children.flatMap(grouped)
@@ -3325,7 +3383,7 @@ object RapidsPipelinedExchangeUtils {
             agg.copy(groupingExpressions = agg.groupingExpressions :+ label,
               aggregateExpressions = agg.aggregateExpressions.patch(first.position, Seq(label), 0),
               child = scan)
-          case _ => u
+          case _ => shareKeyGroups(groups).getOrElse(u)
         }
       case _ => u
     }

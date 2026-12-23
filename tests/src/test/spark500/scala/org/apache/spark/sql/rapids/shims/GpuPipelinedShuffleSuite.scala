@@ -2680,6 +2680,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           gpu.queryExecution.optimizedPlan
         }
         cases.foreach { case (branches, scans) => check(branches, scans) }
+        // The hidden key can match several labels, even for an all-null measure.
+        def window(id: Int, lo: Int, hi: Int): String =
+          s"SELECT $id AS band, COUNT(*), MIN(v), MAX(v) FROM facts " +
+            s"WHERE k BETWEEN $lo AND $hi GROUP BY k"
+        val windows = check(Seq(window(2, 2, 4), window(1, 1, 3), window(3, 1, 2)), 1)
+        assert(windows.exists(_.isInstanceOf[Expand]), windows)
+        def measureCount(plan: LogicalPlan): Int = plan.collect {
+          case a: Aggregate => a.aggregateExpressions.count(_.exists(
+            _.isInstanceOf[AggregateExpression]))
+        }.sum
+        assert(measureCount(windows) == 3, windows)
+        val visible = check(Seq(
+          "SELECT k, 1 AS band, COUNT(v) FROM facts WHERE k BETWEEN 1 AND 3 GROUP BY k",
+          "SELECT k, 2 AS band, COUNT(v) FROM facts WHERE k IS NOT NULL GROUP BY k"), 1)
+        assert(measureCount(visible) == 1, visible)
+        // A condition on the measure can split a group. Retain separate buffers.
+        val split = check(Seq(window(1, 1, 3), window(2, 2, 4).replace(
+          "GROUP BY", "AND v > 1 GROUP BY")), 1)
+        assert(measureCount(split) > 3, split)
         val shared = check(Seq(right, left, grouped(4, "7 AND 8")), 1)
         assert(!shared.exists(_.isInstanceOf[Expand]), shared)
         val filtered = check(Seq(grouped(3, "3 AND 4 AND v > 1"),
