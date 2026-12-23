@@ -2159,23 +2159,33 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // A projection can expose the optional payload directly, without testing
+    // it first. In either shape the lookup must depend only on preserved rows.
+    object OuterInput {
+      def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
+        case f @ Filter(test, j @ Join(_, right, LeftOuter, Some(cond), JoinHint.NONE))
+            if supportedFilter(test, cond, right.outputSet) => Some((j, Some(f)))
+        case j @ Join(_, _, LeftOuter, Some(_), JoinHint.NONE) => Some((j, None))
+        case _ => None
+      }
+    }
+
     plan.transformUpWithSubqueries {
-      case lookup @ Join(p @ Project(cols, f @ Filter(test,
-          j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
+      case lookup @ Join(p @ Project(cols, OuterInput(j, filter)),
           dim, LeftSemi | LeftAnti | Inner, Some(keys), JoinHint.NONE)
           if j.duplicateResolved && lookup.duplicateResolved &&
-            supportedFilter(test, cond, right.outputSet) &&
-            supported(cond, j, allowResidual = false) &&
+            j.condition.exists(supported(_, j, allowResidual = false)) &&
             cols.forall(_.isInstanceOf[Attribute]) &&
-            keys.references.intersect(p.outputSet).subsetOf(left.outputSet) &&
+            keys.references.intersect(p.outputSet).subsetOf(j.left.outputSet) &&
             supported(keys, lookup, allowResidual = true) &&
             j.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
             lookup.deterministic && canFilter(lookup, keys) =>
         // Keep the residual with its hash key and restore the original column
         // order, including any dimension payload after the outer join columns.
-        p.copy(projectList = lookup.output,
-          child = f.copy(child = j.copy(left = lookup.copy(left = left))))
+        val joined = j.copy(left = lookup.copy(left = j.left))
+        p.copy(projectList = lookup.output, child = filter.map(_.copy(child = joined))
+          .getOrElse(joined))
     }
   }
 

@@ -2863,6 +2863,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val bandAnti = optionalRows("left_anti", bands)
         val grouped = dim.groupBy("day").max("ref").toDF("day", "ref")
         val bandInner = optionalRows("inner", bands, grouped)
+        val allSemi = optionalRows("left_semi", "true")
+        val allAnti = optionalRows("left_anti", "true")
+        val allInner = optionalRows("inner", "true", grouped)
+        assert(allInner.count(_ == Row(1, 7, 1, 7, 10)) == 2)
+        assert(allInner.contains(Row(2, 8, 2, 8, 3)))
         assert(bandInner.contains(Row(1, 7, 1, 7, 10)))
         assert(bandInner.count(_ == Row(2, 7, null, 7, 10)) == 2)
         assert(bandSemi.count(_ == Row(1, 7, 1)) == 1)
@@ -3007,6 +3012,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collect(joined.queryExecution.executedPlan) {
           case j: GpuBroadcastHashJoinExecBase if j.joinType == Inner => j
         }.nonEmpty)
+        // Without a post-join filter both matches and null-extended rows survive.
+        Seq(semi -> allSemi, anti -> allAnti, inner -> allInner).foreach { case (join, rows) =>
+          val direct = join.copy(left = withBuild.copy(child = outer),
+            condition = Some(And(EqualTo(date, join.right.output.head),
+              GreaterThan(join.right.output.last, id))))
+          val early = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(direct)
+          assert(early.output == direct.output)
+          assert(early.collect { case j: Join => j.joinType } == Seq(LeftOuter, join.joinType))
+          val result = org.apache.spark.sql.classic.Dataset.ofRows(session, early)
+          assert(result.collect().toList.sortBy(_.toString) == rows)
+          assert(collect(result.queryExecution.executedPlan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == join.joinType => j
+          }.nonEmpty)
+          val onBuild = direct.copy(condition = Some(EqualTo(other, join.right.output.head)))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(onBuild) == onBuild)
+        }
         // A key inside OR cannot complete a composite uniqueness proof.
         val uniquePairs = Aggregate(dates.output, dates.output, dates)
         Seq(dates, uniquePairs).foreach { buildSide =>
