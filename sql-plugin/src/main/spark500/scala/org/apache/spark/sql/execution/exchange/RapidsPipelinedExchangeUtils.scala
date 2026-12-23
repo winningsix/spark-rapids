@@ -2626,39 +2626,46 @@ object RapidsPipelinedExchangeUtils {
       case _ => prune(probe, target, keys, requireReuse = keys.size == 1)
     }
 
-    // A later inner lookup constrains every match along a chain of left joins
-    // on the same preserved key. Test membership once per input. Keep each
-    // filter above its join and let only the final lookup multiply rows.
-    def pruneOuterChain(
+    // A later inner lookup restricts the probe keys that can survive. For
+    // each surviving key keep every possible match, including for anti joins
+    // where dropping the last match would incorrectly admit a probe row.
+    def pruneLeftJoin(
+        join: Join,
+        dim: LogicalPlan,
+        key: Attribute): Option[Join] = join match {
+      case Join(left, right, LeftOuter | LeftSemi | LeftAnti,
+          Some(JoinKeys(pairs)), JoinHint.NONE)
+          if join.duplicateResolved && left.outputSet.contains(key) &&
+            left.outputSet.intersect(dim.outputSet).isEmpty &&
+            right.outputSet.intersect(dim.outputSet).isEmpty =>
+        val members = Join(left, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE)
+        for {
+          matches <- prune(members, right, pairs, requireReuse = true)
+          preserved <- pruneLeftChain(left, dim, key)
+        } yield join.copy(left = preserved, right = matches)
+      case _ => None
+    }
+
+    def pruneLeftChain(
         input: LogicalPlan,
         dim: LogicalPlan,
         key: Attribute): Option[LogicalPlan] = input match {
-      case p @ Project(cols, OuterInput(outer @ Join(left, right, LeftOuter,
-          Some(JoinKeys(pairs)), JoinHint.NONE), filter))
-          if outer.duplicateResolved && filter.forall(_.condition.deterministic) &&
+      case j @ Join(_, _, LeftSemi | LeftAnti, _, _) =>
+        pruneLeftJoin(j, dim, key)
+      case p @ Project(cols, OuterInput(outer, filter))
+          if filter.forall(_.condition.deterministic) && p.outputSet.contains(key) &&
             cols.forall {
               case _: Attribute | Alias(_: Attribute, _) => true
               case _ => false
-            } && p.outputSet.contains(key) &&
-            outer.outputSet.intersect(dim.outputSet).isEmpty =>
-        // Resolve a rename at each projection before checking which side supplied
-        // the key. Leave the original aliases and their output IDs in place.
+            } =>
         val source = renamedKey(cols, key).getOrElse(key)
-        for {
-          probe <- Option.when(left.outputSet.contains(source))(source)
-          members = Join(left, dim, LeftSemi, Some(EqualTo(probe, dim.output.head)), JoinHint.NONE)
-          // Let prune check the scan below any aggregates on the optional side.
-          // It can drop whole groups only if the key survives every grouping.
-          matches <- prune(members, right, pairs, requireReuse = true)
-          preserved <- pruneOuterChain(left, dim, probe)
-        } yield {
-          val pruned = outer.copy(left = preserved, right = matches)
+        pruneLeftJoin(outer, dim, source).map { pruned =>
           p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned))
         }
       // A lookup on a preserved grouping key rejects whole groups. Test it
       // before the shuffle, keeping HAVING and every surviving group intact.
       case Grouped(a) if Grouped.prunable(a) =>
-        Grouped.inputKey(a, key).flatMap(pruneOuterChain(a.child, dim, _))
+        Grouped.inputKey(a, key).flatMap(pruneLeftChain(a.child, dim, _))
           .map(Grouped.rebuild(input, a, _))
       case _ if largeInput(input, reuseOnly = true) &&
           input.outputSet.intersect(dim.outputSet).isEmpty =>
@@ -2666,20 +2673,18 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
-    // A summary of an outer join can also be the lookup probe. Only enter
-    // through groups over an outer chain, leaving standalone aggregates alone.
-    // pruneOuterChain checks each reduction and traces the preserved key.
+    // Enter through joins or summaries of joins, leaving standalone aggregates alone.
     @scala.annotation.tailrec
-    def outerProbe(input: LogicalPlan): Boolean = input match {
-      case Project(_, OuterInput(_, _)) => true
-      case Grouped(a) => outerProbe(a.child)
+    def leftJoinProbe(input: LogicalPlan): Boolean = input match {
+      case Project(_, OuterInput(_, _)) | Join(_, _, LeftSemi | LeftAnti, _, _) => true
+      case Grouped(a) => leftJoinProbe(a.child)
       case _ => false
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
-          if !hintedOnly && outerProbe(p) && join.duplicateResolved &&
+          if !hintedOnly && leftJoinProbe(p) && join.duplicateResolved &&
             eq.references.intersect(dim.outputSet).size == 1 &&
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
         val (key, buildKey) = if (dim.outputSet.contains(a)) (b, a) else (a, b)
@@ -2691,7 +2696,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => dim
         }
         if (reusable(members)) {
-          pruneOuterChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
+          pruneLeftChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
         } else {
           join
         }

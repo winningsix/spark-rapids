@@ -4066,6 +4066,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(postLookup) == earlyLookup)
         assert(prune(earlyLookup) == earlyLookup)
         assert(earlyLookup.resolved && earlyLookup.output == postLookup.output)
+        // The same lookup can follow an existence test. Prune both inputs,
+        // keeping null probes on the anti side and duplicate lookup matches.
+        val existenceLookups = Seq(LeftSemi, LeftAnti).map { kind =>
+          val test = outer.copy(left = a, joinType = kind)
+          val plan = postLookup.copy(left = test)
+          val reduced = plan.copy(left = test.copy(left = membership, right = semi))
+          assert(prune(plan) == reduced)
+          assert(prune(reduced) == reduced)
+          assert(reduced.resolved && reduced.output == plan.output)
+          val unrelated = plan.copy(left = test.copy(condition = Some(EqualTo(j, l))))
+          assert(prune(unrelated) == unrelated)
+          val hintedTest = plan.copy(left = test.copy(hint = buildRight))
+          assert(prune(hintedTest) == hintedTest)
+          SQLConf.withExistingConf(noReuse) {
+            assert(prune(plan) == plan)
+          }
+          plan
+        }
         def afterFilter(test: Expression, input: LogicalPlan) =
           postLookup.copy(left = projected.copy(child = Filter(test, input)))
         // Reject every actual match for key 1. Pushing this predicate into
@@ -4147,6 +4165,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedFilteredLookup = counts(filteredLookup)
         assert(expectedFilteredLookup == Map(Row(1, 3, null, null, 1) -> 2,
           Row(1, null, null, null, 1) -> 2))
+        val expectedExistence = existenceLookups.map(counts)
+        assert(expectedExistence == Seq(Map(Row(1, 2, 1) -> 2),
+          Map(Row(1, 3, 1) -> 2, Row(1, null, 1) -> 2)))
         val expectedPostLookup = counts(postLookup)
         assert(expectedPostLookup == Map(Row(1, 2, 1, 2, 1) -> 4,
           Row(1, 3, null, null, 1) -> 2, Row(1, null, null, null, 1) -> 2))
@@ -4223,6 +4244,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(existenceLookups.map(p => counts(prune(p))) == expectedExistence)
         assert(counts(earlyLookup) == expectedPostLookup)
         assert(counts(earlyFiltered) == expectedFilteredLookup)
         assert(counts(prunedSnowflake) == expectedSnowflake)
