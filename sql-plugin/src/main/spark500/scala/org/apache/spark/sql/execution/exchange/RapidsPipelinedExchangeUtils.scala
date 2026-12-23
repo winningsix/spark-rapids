@@ -2229,6 +2229,13 @@ object RapidsPipelinedExchangeUtils {
     def selectiveLookup(input: LogicalPlan): Boolean = input match {
       case Project(cols, Filter(cond, scan: LogicalRelation)) =>
         cols.forall(_.isInstanceOf[Attribute]) && parquet(scan) && LookupFilter.selective(cond)
+      // A match can come from any branch. Reuse the complete key union once,
+      // leaving overlapping keys in the original join for their multiplicity.
+      case u: Union if !u.byName && u.children.size > 1 && reusable(u) =>
+        u.children.forall {
+          case branch @ Project(Seq(_: Attribute), _: Filter) => selectiveLookup(branch)
+          case _ => false
+        }
       // A dimension may itself be filtered by a smaller lookup on a different
       // key. Reuse the filtered dimension, never the inner lookup's key set.
       case Project(Seq(_: Attribute), Join(
@@ -2312,7 +2319,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => source
         }
         lookupInput match {
-          case p: Project if (a.semanticEquals(key) || b.semanticEquals(key)) &&
+          case p if (a.semanticEquals(key) || b.semanticEquals(key)) &&
                 build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) &&
                 selectiveLookup(p) &&
                 (if (hintedOnly) hint == buildHint && build.output == source.output &&

@@ -3232,6 +3232,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // On the probe side, all branches must imply membership in the same
         // broadcast column, even when both build columns have the same type.
         val Seq(otherId, otherFlag, otherValue) = extra.output
+        // On the build side, use all branches together. The second branch
+        // contributes both a new key and another copy of the first key.
+        val moreKeys = Project(Seq(otherId), Filter(
+          In(otherValue, Seq(Literal(7), Literal(9))),
+          extra))
+        val keyUnion = Union(Seq(keys, moreKeys))
+        val unionBuild = hinted(probe.copy(left = keyUnion))
+        val reducedBuild = unionBuild.copy(right = semi.copy(right = keyUnion))
+        assert(prune(unionBuild) == reducedBuild)
+        assert(prune(reducedBuild) == reducedBuild)
+        val mixedBuild = hinted(probe.copy(left = Union(Seq(keys, Project(Seq(otherId), extra)))))
+        assert(prune(mixedBuild) == mixedBuild)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(unionBuild) == unionBuild)
+          }
+        }
+
         def branch(value: Int, key: Attribute, staged: Boolean = false) = {
           val lookup = Project(Seq(otherValue, otherId),
             Filter(EqualTo(otherFlag, Literal(value)), extra))
@@ -3735,6 +3753,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedOptional = optionalLookups.map(plan => plan -> counts(plan))
         assert(expectedOptional.map(_._2.values.sum) == Seq(18, 18, 12))
         val expectedBranches = counts(branches)
+        val expectedBuild = counts(unionBuild)
+        assert(expectedBuild == Map(Row(1, 2, 1, 2) -> 6, Row(2, 1, 2, 1) -> 1))
         assert(expectedBranches == Map(Row(1, 2, 1, 2) -> 8))
         val expectedShared = counts(shared)
         assert(expectedShared == expectedOneKey.map { case (row, n) => row -> (2 * n) })
@@ -3843,6 +3863,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(counts(late(plan)) == rows)
         }
         assert(counts(reducedBranches) == expectedBranches)
+        assert(counts(reducedBuild) == expectedBuild)
         assert(counts(late(shared)) == expectedShared)
         assert(counts(prunedUnion) == expectedCombined)
         assert(counts(late(unionJoin)) == expectedUnion)
