@@ -2094,7 +2094,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{IsNull, Or}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, IsNull, Or}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
     import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
 
@@ -2123,12 +2123,22 @@ object RapidsPipelinedExchangeUtils {
 
     // A filter may keep both unmatched rows and selected matches. Leave it
     // above the outer join so rejected matches never become null-extended rows.
-    def keepsUnmatched(test: Expression, cond: Expression, right: AttributeSet): Boolean = {
+    def supportedFilter(test: Expression, cond: Expression, right: AttributeSet): Boolean = {
       def missing(e: Expression): Boolean = e match {
         case IsNull(k: Attribute) => right.contains(k) && cond.references.contains(k)
         case _ => false
       }
+      // A default can apply to a missing row or to a null payload on a match.
+      // Neither case changes membership on the preserved side. Only move past
+      // literal defaults and bounds so we never skip evaluating a user function.
+      def defaulted(e: Expression): Boolean = e match {
+        case Coalesce(Seq(a: Attribute, _: Literal)) => right.contains(a)
+        case _ => false
+      }
       test match {
+        case c: BinaryComparison if !c.throwable =>
+          (defaulted(c.left) && c.right.isInstanceOf[Literal]) ||
+            (defaulted(c.right) && c.left.isInstanceOf[Literal])
         case Or(a, b) => (missing(a) || missing(b)) && !test.throwable &&
           !SubqueryExpression.hasSubquery(test)
         case _ => missing(test)
@@ -2140,7 +2150,7 @@ object RapidsPipelinedExchangeUtils {
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
           dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
           if j.duplicateResolved && membership.duplicateResolved &&
-            keepsUnmatched(test, cond, right.outputSet) &&
+            supportedFilter(test, cond, right.outputSet) &&
             supported(cond, j, allowResidual = false) &&
             cols.forall(_.isInstanceOf[Attribute]) &&
             keys.references.intersect(p.outputSet).subsetOf(left.outputSet) &&

@@ -2793,7 +2793,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Filter unmatched probe rows before shuffling on the outer join keys") {
-    import org.apache.spark.sql.catalyst.expressions.{Or, ScalarSubquery}
+    import org.apache.spark.sql.catalyst.expressions.{Coalesce, Or, ScalarSubquery}
     import org.apache.spark.sql.catalyst.plans.LeftAnti
 
     val dir = Files.createTempDirectory(tmpRoot, "unmatched")
@@ -2810,7 +2810,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probe = input("probe",
           "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7), " +
             "(3,1,9), (4,1,NULL) AS t(id,i,d)")
-        val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
+        val build = input("build",
+          "(1,1,NULL), (1,1,1), (2,2,2), (NULL,1,0) AS t(k,j,v)")
         val dim = input("dim",
           "(7,2), (7,2), (7,3), (7,10), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
         val missing = probe.join(build, probe("id") === build("k") &&
@@ -2842,10 +2843,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(pairs == List(Row(2, 7), Row(2, 7)))
         assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
-        def optionalRows(kind: String): List[Row] = {
+        def optionalRows(kind: String, predicate: String = "k IS NULL OR j = 1"): List[Row] = {
           val optional = probe.join(build, probe("id") === build("k") &&
             probe("i") === build("j"), "left_outer")
-            .where("k IS NULL OR j = 1").select("id", "d", "j")
+            .where(predicate).select("id", "d", "j")
           optional.join(dim, optional("d") === dim("day") && dim("ref") > optional("id"), kind)
             .collect().toList.sortBy(_.toString)
         }
@@ -2853,12 +2854,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val optionalAnti = optionalRows("left_anti")
         assert(optionalSemi.count(_ == Row(1, 7, 1)) == 2)
         assert(!optionalSemi.exists(_.get(1) == 8))
+        val defaultSemi = optionalRows("left_semi", "coalesce(v, 0) <= 1")
+        val defaultAnti = optionalRows("left_anti", "1 >= coalesce(v, 0)")
+        assert(defaultSemi == optionalSemi && defaultAnti == optionalAnti)
         spark.conf.set("spark.rapids.sql.enabled", "true")
         val left = probe.queryExecution.analyzed
         val right = build.queryExecution.analyzed
         val dates = dim.queryExecution.analyzed
         val Seq(id, item, date) = left.output
-        val Seq(key, other) = right.output
+        val Seq(key, other, value) = right.output
         val outer = Join(left, right, LeftOuter,
           Some(And(EqualTo(id, key), EqualTo(item, other))), JoinHint.NONE)
         val project = Project(Seq(id, date), Filter(IsNull(key), outer))
@@ -2953,8 +2957,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // The lookup can depend on the probe even if the output includes a
         // nullable build column. A rejected match must not reappear as missing.
         val selected = EqualTo(other, Literal(1))
-        Seq(semi -> optionalSemi, anti -> optionalAnti).foreach { case (join, rows) =>
-          val test = if (join == semi) Or(IsNull(key), selected) else Or(selected, IsNull(key))
+        val defaulted = Coalesce(Seq(value, Literal(0)))
+        Seq(
+          (semi, Or(IsNull(key), selected), optionalSemi),
+          (anti, Or(selected, IsNull(key)), optionalAnti),
+          (semi, LessThanOrEqual(defaulted, Literal(1)), defaultSemi),
+          (anti, GreaterThanOrEqual(Literal(1), defaulted), defaultAnti)
+        ).foreach { case (join, test, rows) =>
           val optional = withBuild.copy(child = Filter(test, outer))
           // A residual keeps the lookup from collapsing into a scan range.
           val lookup = join.copy(left = optional, condition = Some(And(range, keys.left)))
@@ -2976,6 +2985,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val unsafe = Or(IsNull(key), EqualTo(other, expr))
           val keep = semi.copy(left = withBuild.copy(child = Filter(unsafe, outer)))
           assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
+          val dynamic = EqualTo(Coalesce(Seq(value, expr)), Literal(1))
+          val unchanged = semi.copy(left = withBuild.copy(child = Filter(dynamic, outer)))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(unchanged) == unchanged)
         }
         val buildKey = semi.copy(left = withBuild,
           condition = Some(EqualTo(other, dates.output.head)))
