@@ -3279,7 +3279,7 @@ object RapidsPipelinedExchangeUtils {
   // A single scan preserves UNION ALL multiplicity only if each input row
   // qualifies for at most one branch. Keep duplicate rows within each branch.
   private def mergeDisjointScans(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, In}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, CaseWhen, In, PredicateHelper}
     import org.apache.spark.sql.catalyst.trees.TreePattern.UNION
 
     case class Interval(key: Attribute, lo: Literal, hi: Literal) {
@@ -3289,22 +3289,26 @@ object RapidsPipelinedExchangeUtils {
     def relabel(a: Alias, value: Expression): Alias =
       a.copy(child = value)(a.exprId, a.qualifier, a.explicitMetadata, a.nonInheritableMetadataKeys)
 
-    case class Branch(project: Project, scan: LogicalRelation, interval: Interval) {
+    case class Branch(
+        project: Project,
+        scan: LogicalRelation,
+        interval: Interval,
+        residual: Option[Expression]) {
       // Filters can retain a table qualifier that the relation output lacks.
       def keyOrdinal: Int = scan.output.indexWhere(_.exprId == interval.key.exprId)
 
       // UNION aligns columns by position. Compare label types and positions
       // independently of the values, which are recovered from the scan key.
+      // Keep other filters in the plan compared by sameResult, so branches
+      // must agree on their predicates and the input columns they reference.
       def columns: Project = project.copy(projectList = project.projectList.map {
         case Alias(a: Attribute, _) => a
         case a @ Alias(v: Literal, _) => relabel(a, Literal(null, v.dataType))
         case other => other
-      })
+      }, child = residual.map(Filter(_, scan)).getOrElse(scan))
     }
 
     def interval(condition: Expression): Option[Interval] = condition match {
-      case And(IsNotNull(k: Attribute), rest) =>
-        interval(rest).filter(_.key.semanticEquals(k))
       case EqualTo(k: Attribute, v: Literal) => Some(Interval(k, v, v))
       case EqualTo(v: Literal, k: Attribute) => Some(Interval(k, v, v))
       case And(GreaterThanOrEqual(k: Attribute, lo: Literal),
@@ -3322,6 +3326,36 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
+    object Predicates extends PredicateHelper {
+      def split(condition: Expression, scan: LogicalRelation)
+          : Option[(Interval, Option[Expression])] = {
+        val terms = splitConjunctivePredicates(condition)
+        // Sharing can change evaluation order. Only accept non-throwing tests
+        // on scan columns, never casts, UDFs or subqueries.
+        def safe(term: Expression): Boolean = term match {
+          case IsNotNull(_: Attribute) => true
+          case c: BinaryComparison => (c.left, c.right) match {
+            case (a: Attribute, _: Literal) => isIntegralOrDateType(a.dataType)
+            case (_: Literal, a: Attribute) => isIntegralOrDateType(a.dataType)
+            case _ => false
+          }
+          case _ => false
+        }
+        if (terms.forall(safe)) {
+          // Choose in schema order, independent of the branch's expression IDs.
+          val byKey = terms.groupBy(_.references.head.exprId)
+          scan.output.iterator.flatMap(a => byKey.get(a.exprId)).flatMap { tests =>
+            // The interval itself already rejects nulls on this key.
+            tests.filterNot(_.isInstanceOf[IsNotNull]).reduceLeftOption(And)
+              .flatMap(interval)
+          }.nextOption().map { span =>
+            val other = terms.filterNot(_.references.contains(span.key))
+            (span, other.reduceLeftOption(And))
+          }
+        } else None
+      }
+    }
+
     def branch(child: LogicalPlan): Option[Branch] = child match {
       case p @ Project(cols, Filter(cond, scan: LogicalRelation)) if cols.forall {
           case _: Attribute | Alias(_: Attribute, _) => true
@@ -3331,11 +3365,11 @@ object RapidsPipelinedExchangeUtils {
         } =>
         scan.relation match {
           case fs: HadoopFsRelation if fs.fileFormat.getClass == classOf[ParquetFileFormat] =>
-            interval(cond).collect {
-              case i @ Interval(k, lo, hi) if isIntegralOrDateType(k.dataType) &&
+            Predicates.split(cond, scan).collect {
+              case (i @ Interval(k, lo, hi), residual) if isIntegralOrDateType(k.dataType) &&
                   lo.dataType == k.dataType && hi.dataType == k.dataType &&
                   lo.value != null && hi.value != null && i.lower <= i.upper =>
-                Branch(p.copy(child = scan), scan, i)
+                Branch(p, scan, i, residual)
             }
           case _ => None
         }
@@ -3397,7 +3431,8 @@ object RapidsPipelinedExchangeUtils {
                   relabel(a, CaseWhen(cases, Some(labels.last)))
                 case (other, _) => other
               }
-              Project(outputs, Filter(condition, first.scan))
+              val predicate = first.residual.map(And(condition, _)).getOrElse(condition)
+              Project(outputs, Filter(predicate, first.scan))
             }
             val spans = ordered.map(i => branches(i).interval)
             if (spans.forall(i => i.lower == i.upper) &&

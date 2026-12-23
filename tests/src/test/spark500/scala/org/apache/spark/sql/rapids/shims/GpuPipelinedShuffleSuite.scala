@@ -2588,6 +2588,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val middle = "SELECT 'mid', v, 5 FROM facts WHERE k BETWEEN 2 AND 3"
         val last = "SELECT 'end', v, 6 FROM facts WHERE k BETWEEN 3 AND 4"
         val cases = Seq(
+          (Seq(first + " AND v > 1", residual), 1),
+          (Seq(first + " AND v > 0", residual), 2),
+          (Seq(earlier + " AND v > 0", later + " AND v > 0"), 1),
+          (Seq(high + " AND v IS NOT NULL", low + " AND v IS NOT NULL"), 1),
+          (Seq(low + " AND v > 0", low + " AND v > 0"), 2),
+          (Seq(first + " AND v + 1 > 1", second + " AND v + 1 > 1"), 2),
           (Seq(last, middle, earlier), 2),
           (Seq(earlier, earlier, last, last), 2),
           (Seq(middle, earlier, last), 2),
