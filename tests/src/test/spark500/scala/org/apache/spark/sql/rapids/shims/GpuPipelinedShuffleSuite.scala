@@ -4066,6 +4066,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(postLookup) == earlyLookup)
         assert(prune(earlyLookup) == earlyLookup)
         assert(earlyLookup.resolved && earlyLookup.output == postLookup.output)
+        def afterFilter(test: Expression, input: LogicalPlan) =
+          postLookup.copy(left = projected.copy(child = Filter(test, input)))
+        // Reject every actual match for key 1. Pushing this predicate into
+        // the optional input would incorrectly retain the (1, 2) probe.
+        val keepMissing = Or(IsNull(k), GreaterThan(l, Literal(2)))
+        val filteredLookup = afterFilter(keepMissing, projected.child)
+        val earlyFiltered = afterFilter(keepMissing, outer.copy(left = membership, right = semi))
+        assert(prune(filteredLookup) == earlyFiltered)
+        assert(prune(earlyFiltered) == earlyFiltered)
+        assert(earlyFiltered.resolved && earlyFiltered.output == filteredLookup.output)
+        val unstableFilter =
+          afterFilter(Or(IsNull(k), EqualTo(SparkPartitionID(), l)), projected.child)
+        assert(prune(unstableFilter) == unstableFilter)
         Seq(EqualTo(k, id), EqualNullSafe(i, id)).foreach { cond =>
           val keep = postLookup.copy(condition = Some(cond))
           assert(prune(keep) == keep)
@@ -4131,6 +4144,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(expectedNullable.map(_._2.values.sum) == Seq(4, 18, 8, 19))
         assert(expectedNullable.last._2(Row(null, 1, null, 1)) == 1)
+        val expectedFilteredLookup = counts(filteredLookup)
+        assert(expectedFilteredLookup == Map(Row(1, 3, null, null, 1) -> 2,
+          Row(1, null, null, null, 1) -> 2))
         val expectedPostLookup = counts(postLookup)
         assert(expectedPostLookup == Map(Row(1, 2, 1, 2, 1) -> 4,
           Row(1, 3, null, null, 1) -> 2, Row(1, null, null, null, 1) -> 2))
@@ -4208,6 +4224,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counts(earlyLookup) == expectedPostLookup)
+        assert(counts(earlyFiltered) == expectedFilteredLookup)
         assert(counts(prunedSnowflake) == expectedSnowflake)
         enrichedPlans.foreach(plan => assert(counts(prune(plan)) == expectedEnriched))
         expectedChains.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }

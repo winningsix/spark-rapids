@@ -2093,44 +2093,16 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, IsNull, Or}
-    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
-    import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
-
-    def across(a: Attribute, b: Attribute, join: Join): Boolean =
-      (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
-        (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
-
-    // Only conjunctive equalities constrain every match. For an inner lookup
-    // require a unique build key so the lookup cannot multiply shuffle rows.
-    def canFilter(join: Join, condition: Expression): Boolean = {
-      def buildKeys(e: Expression): AttributeSet = e match {
-        case And(a, b) => buildKeys(a) ++ buildKeys(b)
-        case eq: EqualTo => eq.references.intersect(join.right.outputSet)
-        case _ => AttributeSet.empty
-      }
-      val keys = buildKeys(condition)
-      keys.nonEmpty && (join.joinType != Inner || join.right.distinctKeys.exists(_.forall {
-        case a: Attribute => keys.contains(a)
-        case _ => false
-      }))
-    }
-
-    def supported(e: Expression, join: Join, allowResidual: Boolean): Boolean = e match {
-      case And(a, b) => supported(a, join, allowResidual) && supported(b, join, allowResidual)
-      case Or(a, b) if allowResidual => supported(a, join, true) && supported(b, join, true)
-      case EqualTo(a: Attribute, b: Attribute) => across(a, b, join)
-      case LessThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
-      case LessThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
-      case GreaterThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
-      case GreaterThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
-      case _ => false
-    }
+  private object OuterInput {
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, IsNull, Or}
+    import org.apache.spark.sql.catalyst.plans.LeftOuter
 
     // A filter may keep both unmatched rows and selected matches. Leave it
     // above the outer join so rejected matches never become null-extended rows.
-    def supportedFilter(test: Expression, cond: Expression, right: AttributeSet): Boolean = {
+    private def supportedFilter(
+        test: Expression,
+        cond: Expression,
+        right: AttributeSet): Boolean = {
       def missing(e: Expression): Boolean = e match {
         case IsNull(k: Attribute) => right.contains(k) && cond.references.contains(k)
         case _ => false
@@ -2161,13 +2133,46 @@ object RapidsPipelinedExchangeUtils {
 
     // A projection can expose the optional payload directly, without testing
     // it first. In either shape the lookup must depend only on preserved rows.
-    object OuterInput {
-      def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
-        case f @ Filter(test, j @ Join(_, right, LeftOuter, Some(cond), JoinHint.NONE))
-            if supportedFilter(test, cond, right.outputSet) => Some((j, Some(f)))
-        case j @ Join(_, _, LeftOuter, Some(_), JoinHint.NONE) => Some((j, None))
-        case _ => None
+    def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
+      case f @ Filter(test, j @ Join(_, right, LeftOuter, Some(cond), JoinHint.NONE))
+          if supportedFilter(test, cond, right.outputSet) => Some((j, Some(f)))
+      case j @ Join(_, _, LeftOuter, Some(_), JoinHint.NONE) => Some((j, None))
+      case _ => None
+    }
+  }
+
+  private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Or}
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
+
+    def across(a: Attribute, b: Attribute, join: Join): Boolean =
+      (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
+        (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
+
+    // Only conjunctive equalities constrain every match. For an inner lookup
+    // require a unique build key so the lookup cannot multiply shuffle rows.
+    def canFilter(join: Join, condition: Expression): Boolean = {
+      def buildKeys(e: Expression): AttributeSet = e match {
+        case And(a, b) => buildKeys(a) ++ buildKeys(b)
+        case eq: EqualTo => eq.references.intersect(join.right.outputSet)
+        case _ => AttributeSet.empty
       }
+      val keys = buildKeys(condition)
+      keys.nonEmpty && (join.joinType != Inner || join.right.distinctKeys.exists(_.forall {
+        case a: Attribute => keys.contains(a)
+        case _ => false
+      }))
+    }
+
+    def supported(e: Expression, join: Join, allowResidual: Boolean): Boolean = e match {
+      case And(a, b) => supported(a, join, allowResidual) && supported(b, join, allowResidual)
+      case Or(a, b) if allowResidual => supported(a, join, true) && supported(b, join, true)
+      case EqualTo(a: Attribute, b: Attribute) => across(a, b, join)
+      case LessThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case LessThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case GreaterThan(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case GreaterThanOrEqual(a: Attribute, b: Attribute) if allowResidual => across(a, b, join)
+      case _ => false
     }
 
     plan.transformUpWithSubqueries {
@@ -2603,10 +2608,11 @@ object RapidsPipelinedExchangeUtils {
       // A later inner lookup on the preserved key also constrains every possible
       // match on the optional side. Test membership on both inputs before the
       // shuffle, but leave duplicate lookup rows to multiply the final result.
-      case join @ Join(p @ Project(cols, outer @ Join(left, right, LeftOuter,
-          Some(JoinKeys(pairs)), JoinHint.NONE)), dim, Inner,
+      case join @ Join(p @ Project(cols, OuterInput(outer @ Join(left, right, LeftOuter,
+          Some(JoinKeys(pairs)), JoinHint.NONE), filter)), dim, Inner,
           Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
           if !hintedOnly && join.duplicateResolved && outer.duplicateResolved &&
+            filter.forall(_.condition.deterministic) &&
             cols.forall(_.isInstanceOf[Attribute]) && reusable(dim) &&
             eq.references.intersect(left.outputSet).size == 1 &&
             eq.references.intersect(dim.outputSet).size == 1 &&
@@ -2615,7 +2621,10 @@ object RapidsPipelinedExchangeUtils {
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
         val members = Join(left, dim, LeftSemi, Some(eq), JoinHint.NONE)
         prune(members, right, pairs, requireReuse = true).map { matches =>
-          join.copy(left = p.copy(child = outer.copy(left = members, right = matches)))
+          // Keep the filter above the join. A rejected match must not turn into
+          // a null-extended row that passes an unmatched-row test.
+          val pruned = outer.copy(left = members, right = matches)
+          join.copy(left = p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned)))
         }.getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
