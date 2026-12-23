@@ -3280,6 +3280,7 @@ object RapidsPipelinedExchangeUtils {
   // the label keeps identical keys in different branches separate. Require a
   // single shared scan so we don't trade parallel scans for a larger shuffle.
   private def mergeGroupedScans(u: Union): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.PredicateHelper
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
     case class Grouped(
@@ -3288,11 +3289,22 @@ object RapidsPipelinedExchangeUtils {
         label: Int,
         input: Project,
         filter: Filter,
-        scan: LogicalRelation) {
+        scan: LogicalRelation) extends PredicateHelper {
       val keys: Seq[Attribute] = template.groupingExpressions.collect { case a: Attribute => a }
+      // Only key tests can be deferred until after grouping. Compare the other
+      // conjuncts in scan context so column ordinals survive new expression IDs.
+      private lazy val (keyTests, rowTests) = {
+        val keySet = AttributeSet(keys)
+        splitConjunctivePredicates(filter.condition).partition(_.references.subsetOf(keySet))
+      }
+      lazy val rowFilter: Option[Expression] = rowTests.reduceLeftOption(And)
+      lazy val filteredScan: LogicalPlan = rowFilter.map(Filter(_, scan)).getOrElse(scan)
+
       def bind(target: Seq[Attribute]): Expression = {
         val mapping = org.apache.spark.sql.catalyst.expressions.AttributeMap(keys.zip(target))
-        filter.condition.transform { case a: Attribute => mapping(a) }
+        keyTests.reduceLeftOption(And).getOrElse(Literal.TrueLiteral).transform {
+          case a: Attribute => mapping(a)
+        }
       }
     }
 
@@ -3343,7 +3355,7 @@ object RapidsPipelinedExchangeUtils {
       }
       if (!parquet || groups.size > maxWindows || !groups.forall { g =>
           (g.scan.relation eq first.scan.relation) && canFuseWithDomain(g.filter.condition) &&
-            g.filter.condition.references.subsetOf(AttributeSet(g.keys))
+            g.filteredScan.sameResult(first.filteredScan)
         }) {
         None
       } else {
@@ -3351,7 +3363,8 @@ object RapidsPipelinedExchangeUtils {
         val selected = groups.map(_.bind(keys)).reduceLeft(
           org.apache.spark.sql.catalyst.expressions.Or)
         val input = first.input.copy(projectList = first.input.projectList.dropRight(1),
-          child = first.filter.copy(condition = selected))
+          child = first.filter.copy(condition = first.rowFilter.map(And(_, selected))
+            .getOrElse(selected)))
         // Keep hidden grouping keys available to the filter and give Expand
         // fresh inputs even when a visible key supplies a union output ID.
         val outputs = template.aggregateExpressions.map {

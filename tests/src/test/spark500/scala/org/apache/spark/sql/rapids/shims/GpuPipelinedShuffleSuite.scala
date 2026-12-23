@@ -2695,6 +2695,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "SELECT k, 1 AS band, COUNT(v) FROM facts WHERE k BETWEEN 1 AND 3 GROUP BY k",
           "SELECT k, 2 AS band, COUNT(v) FROM facts WHERE k IS NOT NULL GROUP BY k"), 1)
         assert(measureCount(visible) == 1, visible)
+        // A common row filter must run before grouping, even for hidden keys.
+        val common = check(Seq(
+          window(1, 1, 3).replace("WHERE", "WHERE v > 1 AND"),
+          window(2, 2, 4).replace("GROUP BY", "AND v > 1 GROUP BY")), 1)
+        assert(measureCount(common) == 3, common)
+        // A branch without key tests also includes the null key.
+        val unbounded = check(Seq(
+          "SELECT 1 AS band, COUNT(*), MIN(v), MAX(v) FROM facts WHERE v > 1 GROUP BY k",
+          window(2, 2, 4).replace("WHERE", "WHERE v > 1 AND")), 1)
+        assert(measureCount(unbounded) == 3, unbounded)
+        // Different cutoffs on the same column must not share buffers.
+        val different = check(Seq(
+          window(1, 1, 3).replace("WHERE", "WHERE v > 0 AND"),
+          window(2, 2, 4).replace("WHERE", "WHERE v > 1 AND")), 1)
+        assert(measureCount(different) > 3, different)
         // A condition on the measure can split a group. Retain separate buffers.
         val split = check(Seq(window(1, 1, 3), window(2, 2, 4).replace(
           "GROUP BY", "AND v > 1 GROUP BY")), 1)
