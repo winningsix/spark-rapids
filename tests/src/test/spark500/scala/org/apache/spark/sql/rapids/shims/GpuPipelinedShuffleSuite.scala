@@ -3436,6 +3436,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // HAVING must still see every member of each matching group. Dropping
         // the last group must produce a null-extended row in an outer join.
         val having = Filter(GreaterThan(n.toAttribute, Literal(1L)), summary)
+        // The ungrouped probe retains both copies of every matching row.
+        val lookupGroups = single.copy(left = facts.left, right = having)
+        val restricted = having.copy(child = reduced)
+        val groupedLookups = Seq(Inner, LeftOuter, LeftSemi, LeftAnti).map { kind =>
+          val plan = lookupGroups.copy(joinType = kind)
+          assert(prune(plan) == plan.copy(right = restricted))
+          assert(prune(prune(plan)) == prune(plan))
+          plan
+        }
+        val swappedLookup = lookupGroups.copy(left = having, right = facts.left,
+          joinType = RightOuter)
+        assert(prune(swappedLookup) == swappedLookup.copy(left = restricted))
+        val preserved = lookupGroups.copy(joinType = RightOuter)
+        assert(prune(preserved) == preserved)
+        SQLConf.withExistingConf(noReuse) {
+          assert(prune(lookupGroups) == lookupGroups)
+        }
         val withHaving = leftSummary.copy(right = having)
         assert(prune(withHaving) == withHaving.copy(right = having.copy(child = reduced)))
         assert(prune(prune(withHaving)) == prune(withHaving))
@@ -3709,6 +3726,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedLayers == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedPeers = peers.map(plan => plan -> counts(plan))
         assert(expectedPeers.head._2 == Map(Row(1, 10L, 1, 2L) -> 1))
+        val expectedLookups = groupedLookups.map(counts)
+        assert(expectedLookups.head == Map(
+          Row(1, 2, 1, 2, 2L) -> 2, Row(1, 3, 1, 2, 2L) -> 2,
+          Row(1, null, 1, 2, 2L) -> 2))
+        assert(expectedLookups.last.isEmpty)
         val expectedSingle = counts(single)
         assert(expectedSingle == Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1))
         val expectedPairs = counts(compared)
@@ -3764,6 +3786,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(prune(unmatched)) == expectedUnmatched)
         assert(counts(prune(rightSummary)) == expectedReverse)
         assert(counts(prune(leftSummary)) == expectedSingle)
+        assert(groupedLookups.map(p => counts(prune(p))) == expectedLookups)
         assert(counts(prune(single)) == expectedSingle)
         assert(counts(filteredPairs) == expectedPairs)
         assert(counts(prune(details)) == expectedDetails)

@@ -2426,16 +2426,27 @@ object RapidsPipelinedExchangeUtils {
             prune(r, l, Seq(eq)).map(p => j.copy(left = p)).getOrElse(j)
           case _ => j
         }
-      // For single-key fact joins only reuse an existing broadcast when both
-      // inputs exceed the broadcast limit. Never prune a preserved outer side.
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
           Some(JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
-            (keys.size > 1 || (hintedOnly && l.stats.sizeInBytes > broadcastLimit &&
+            (keys.size > 1 || !hintedOnly || (l.stats.sizeInBytes > broadcastLimit &&
               r.stats.sizeInBytes > broadcastLimit)) =>
+        // An ungrouped probe can also restrict a grouped input. For a single
+        // automatic key require a reusable broadcast and an aggregation shuffle
+        // to prune. A plain fact join still needs explicit broadcast hints.
+        def restrict(probe: LogicalPlan, target: LogicalPlan): Option[LogicalPlan] = {
+          if (keys.size > 1 || hintedOnly) {
+            prune(probe, target, keys)
+          } else {
+            target match {
+              case Grouped(_) => prune(probe, target, keys, requireReuse = true)
+              case _ => None
+            }
+          }
+        }
         // For semi and anti joins only the existence of a match matters. Removing
         // impossible matches on the right preserves that test even for null left keys.
-        def pruneRight = prune(l, r, keys).map(next => j.copy(right = next))
-        def pruneLeft = prune(r, l, keys).map(next => j.copy(left = next))
+        def pruneRight = restrict(l, r).map(next => j.copy(right = next))
+        def pruneLeft = restrict(r, l).map(next => j.copy(left = next))
         j.joinType match {
           case LeftOuter | LeftSemi | LeftAnti => pruneRight.getOrElse(j)
           case RightOuter => pruneLeft.getOrElse(j)
