@@ -3326,7 +3326,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val enrichedPlans = Seq(enriched(enrich), enriched(enrichLeft))
         assert(prune(enrichedPlans.head) == enriched(enrich.copy(left = semi)))
         assert(prune(enrichedPlans.last) == enriched(enrichLeft.copy(right = semi)))
-        enrichedPlans.foreach { plan =>
+        // The selective key is the second equality. Keep the first one on
+        // the fact join, including when it references a dimension payload.
+        val compositePlans = enrichedPlans.map(_.copy(condition = facts.condition))
+        val compositeResult = enriched(enrich.copy(left = semi)).copy(condition = facts.condition)
+        assert(prune(compositePlans.head) == compositeResult)
+        assert(prune(compositePlans.last) ==
+          enriched(enrichLeft.copy(right = semi)).copy(condition = facts.condition))
+        val byPayload = Some(And(EqualTo(j, otherValue), EqualTo(k, i)))
+        assert(prune(enriched(enrich).copy(condition = byPayload)) ==
+          compositeResult.copy(condition = byPayload))
+        (enrichedPlans ++ compositePlans).foreach { plan =>
           assert(prune(prune(plan)) == prune(plan))
           Seq(noAuto, noReuse).foreach { conf =>
             SQLConf.withExistingConf(conf) {
@@ -3859,6 +3869,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedSnowflake = counts(snowflake)
         val expectedEnriched = counts(enrichedPlans.head)
         assert(expectedEnriched.values.sum == 36)
+        val expectedComposite = counts(compositePlans.head)
+        assert(expectedComposite.values.sum == 8)
         val expectedRaw = (rawPlans ++ Seq(rawRight, rangeRight)).map(plan => plan -> counts(plan))
         assert(expectedRaw.map(_._2.values.sum) == Seq(18, 18, 6, 0, 4, 8, 2, 4, 18, 8))
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
@@ -3924,6 +3936,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counts(prunedSnowflake) == expectedSnowflake)
         enrichedPlans.foreach(plan => assert(counts(prune(plan)) == expectedEnriched))
+        compositePlans.foreach(plan => assert(counts(prune(plan)) == expectedComposite))
         (expectedRaw ++ expectedNullable).foreach { case (plan, rows) =>
           assert(counts(prune(plan)) == rows)
         }

@@ -2489,20 +2489,23 @@ object RapidsPipelinedExchangeUtils {
           if cols.forall(_.isInstanceOf[Attribute]) && join.duplicateResolved =>
         val factOnLeft = r.stats.sizeInBytes <= broadcastLimit
         val (fact, dim) = if (factOnLeft) (l, r) else (r, l)
-        val (a, b) = keys.head
-        val key = if (probe.outputSet.contains(a)) b else a
-        // A second pass can see the inserted semi join from the opposite
-        // side. Do not feed its membership test back into the original lookup.
         if (dim.stats.sizeInBytes <= broadcastLimit && fact.stats.sizeInBytes > broadcastLimit &&
-            fact.outputSet.contains(key) && largeInput(fact, reuseOnly = true) &&
-            lookup(p, key).isEmpty) {
-          prune(probe, fact, keys, requireReuse = true).map { next =>
+            largeInput(fact, reuseOnly = true) &&
+            (keys.size == 1 || probe.stats.sizeInBytes > broadcastLimit)) {
+          // Any equality in a composite key can rule out a match. Skip keys
+          // supplied by the dimension or already constrained by a lookup, so
+          // a second pass cannot feed a semi join back into its own source.
+          val factKeys = keys.filter { case (a, b) =>
+            val key = if (probe.outputSet.contains(a)) b else a
+            fact.outputSet.contains(key) && lookup(p, key).isEmpty
+          }
+          prune(probe, fact, factKeys, requireReuse = true).map { next =>
             p.copy(child = if (factOnLeft) join.copy(left = next) else join.copy(right = next))
           }
         } else {
           None
         }
-      case _ => prune(probe, target, keys, requireReuse = true)
+      case _ => prune(probe, target, keys, requireReuse = keys.size == 1)
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
@@ -2541,8 +2544,10 @@ object RapidsPipelinedExchangeUtils {
         // aggregation shuffle to prune, skip joins that can broadcast either
         // legal build side. Only inner joins can build on the probe here.
         def restrict(probe: LogicalPlan, target: LogicalPlan): Option[LogicalPlan] = {
-          if (keys.size > 1 || hintedOnly) {
+          if (hintedOnly) {
             prune(probe, target, keys)
+          } else if (keys.size > 1) {
+            pruneBeforeLookup(probe, target, keys)
           } else {
             target match {
               case Grouped(_) => prune(probe, target, keys, requireReuse = true)
