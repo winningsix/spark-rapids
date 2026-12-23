@@ -3303,20 +3303,22 @@ object RapidsPipelinedExchangeUtils {
     }
 
     object Lift extends PredicateHelper {
-      def apply(p: LogicalPlan, key: Attribute): Option[(LogicalPlan, Expression)] = p match {
+      def apply(
+          p: LogicalPlan,
+          keys: AttributeSet): Option[(LogicalPlan, Expression)] = p match {
         case pr @ Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
-          apply(child, key).map { case (base, test) => (pr.copy(child = base), test) }
+          apply(child, keys).map { case (base, test) => (pr.copy(child = base), test) }
         // Only lift a test on the fact side. An inner join may duplicate rows,
         // but every copy of a group has the same key and the join stays intact.
         case j @ Join(left, _, Inner | LeftSemi, Some(EqualTo(_: Attribute, _: Attribute)), _)
-            if left.outputSet.contains(key) =>
-          apply(left, key).map { case (base, test) => (j.copy(left = base), test) }
+            if keys.intersect(left.outputSet).nonEmpty =>
+          apply(left, keys).map { case (base, test) => (j.copy(left = base), test) }
         case Filter(cond, scan: LogicalRelation) if canFuseWithDomain(cond) &&
             scan.relation.isInstanceOf[HadoopFsRelation] &&
             scan.relation.asInstanceOf[HadoopFsRelation]
               .fileFormat.getClass == classOf[ParquetFileFormat] =>
           val (tests, others) = splitConjunctivePredicates(cond).partition { e =>
-            e.references.contains(key)
+            e.references.subsetOf(keys)
           }
           tests.reduceLeftOption(And).map { test =>
             (others.reduceLeftOption(And).map(Filter(_, scan)).getOrElse(scan), test)
@@ -3344,30 +3346,38 @@ object RapidsPipelinedExchangeUtils {
       val peers = groups.flatMap(signature).toSet
       plan.transformUp {
         case a: Aggregate if groups.contains(a) =>
-          val outputs = a.aggregateExpressions.collect {
-            case k: Attribute if a.groupingExpressions.exists(_.semanticEquals(k)) => (k, k)
-            case alias @ Alias(k: Attribute, _)
-                if a.groupingExpressions.exists(_.semanticEquals(k)) => (k, alias.toAttribute)
+          val keys = a.groupingExpressions.collect { case k: Attribute => k }
+          // Try the full key first, then individual columns in case a key
+          // predicate is common to both scans and must stay below the aggregate.
+          val candidates = if (keys.size == 1) {
+            Iterator.single(AttributeSet(keys))
+          } else {
+            Iterator.single(AttributeSet(keys)) ++ keys.iterator.map(k => AttributeSet(Seq(k)))
           }
-          outputs.iterator.flatMap { case (key, out) =>
+          candidates.flatMap { selected =>
             for {
-              (base, test) <- Lift(a.child, key)
+              (base, test) <- Lift(a.child, selected)
               wider = a.copy(child = base)
               if signature(wider).exists(peers)
             } yield {
-              // A later PushDownPredicates pass moves a plain Filter back below
-              // the aggregate. Emit the test alongside each group in a single
-              // Expand projection, preserving the original output IDs above it.
-              val fresh = wider.copy(aggregateExpressions = wider.aggregateExpressions.map {
+              // A grouping column need not be visible in the result. Carry
+              // missing keys only as far as the group test, preserving duplicate
+              // result rows when distinct groups have identical visible values.
+              val visible = wider.aggregateExpressions.map {
                 case k: Attribute => Alias(k, k.name)()
                 case expr => expr.newInstance()
-              })
-              val bound = fresh.output(a.output.indexWhere(_.semanticEquals(out)))
-              val check = test.transform {
-                case k: Attribute if k.semanticEquals(key) => bound
               }
+              val projected = visible.collect { case Alias(k: Attribute, _) => k }
+              val hidden = (test.references -- AttributeSet(projected)).toSeq
+              val outputs = visible ++ hidden.map(k => Alias(k, k.name)())
+              val fresh = wider.copy(aggregateExpressions = outputs)
+              val bindings = org.apache.spark.sql.catalyst.expressions.AttributeMap(
+                outputs.collect { case alias @ Alias(k: Attribute, _) => k -> alias.toAttribute })
+              val check = test.transform { case k: Attribute => bindings(k) }
+              // Expand prevents PushDownPredicates from undoing the rewrite.
               val keep = AttributeReference("_keep_group", BooleanType)()
-              val rows = Expand(Seq(fresh.output :+ check), a.output :+ keep, fresh)
+              val rows = Expand(Seq(fresh.output.take(visible.size) :+ check),
+                a.output :+ keep, fresh)
               Project(a.output, Filter(keep, rows))
             }
           }.nextOption().getOrElse(a)
