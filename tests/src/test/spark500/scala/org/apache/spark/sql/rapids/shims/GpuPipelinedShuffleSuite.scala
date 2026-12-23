@@ -2793,6 +2793,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Filter unmatched probe rows before shuffling on the outer join keys") {
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+
     val dir = Files.createTempDirectory(tmpRoot, "unmatched")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
       .set("spark.sql.autoBroadcastJoinThreshold", "1m")
@@ -2805,13 +2807,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.read.parquet(path)
         }
         val probe = input("probe",
-          "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7) AS t(id,i,d)")
+          "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7), " +
+            "(3,1,9), (4,1,NULL) AS t(id,i,d)")
         val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
         val dim = input("dim", "(7), (7), (8), (NULL) AS t(day)")
-        val expected = probe.join(build, probe("id") === build("k") &&
+        val missing = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j"), "left_outer").where("k IS NULL")
-          .select("id", "d").join(dim, probe("d") === dim("day"), "left_semi")
-          .collect().toList.sortBy(_.toString)
+          .select("id", "d")
+        def expectedRows(kind: String): List[Row] =
+          missing.join(dim, missing("d") === dim("day"), kind)
+            .collect().toList.sortBy(_.toString)
+        val expected = expectedRows("left_semi")
+        val excluded = expectedRows("left_anti")
+        assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         val left = probe.queryExecution.analyzed
@@ -2831,10 +2839,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         val df = org.apache.spark.sql.classic.Dataset.ofRows(session, rewritten)
         assert(df.collect().toList.sortBy(_.toString) == expected)
-        val plan = df.queryExecution.executedPlan
-        assert(collect(plan) {
-          case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftOuter => j
-        }.nonEmpty, plan)
+        // The small composite build lets simplifyUnmatchedRows replace the
+        // outer join and null test with a second membership test during planning.
+        def checkUnmatchedJoin(result: DataFrame): Unit = {
+          val plan = result.queryExecution.executedPlan
+          assert(collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftAnti &&
+                j.leftKeys.size == 2 => j
+          }.nonEmpty, plan)
+        }
+        checkUnmatchedJoin(df)
+        val anti = semi.copy(joinType = LeftAnti)
+        val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
+        assert(pushed == project.copy(child = Filter(IsNull(key),
+          outer.copy(left = anti.copy(left = left)))))
+        assert(pushed.output == anti.output)
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(pushed) == pushed)
+        val filtered = org.apache.spark.sql.classic.Dataset.ofRows(session, pushed)
+        assert(filtered.collect().toList.sortBy(_.toString) == excluded)
+        checkUnmatchedJoin(filtered)
+        val nullSafe = anti.copy(condition = Some(EqualNullSafe(date, dates.output.head)))
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(nullSafe) == nullSafe)
         Seq(outer.copy(condition = Some(EqualNullSafe(id, key))),
           outer.copy(condition = Some(EqualTo(item, other)))).foreach { unsafe =>
           val keep = semi.copy(left = project.copy(child = Filter(IsNull(key), unsafe)))
@@ -2846,6 +2871,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(buildKey) == buildKey)
         spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
         assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(semi) == semi)
+        assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti) == anti)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)

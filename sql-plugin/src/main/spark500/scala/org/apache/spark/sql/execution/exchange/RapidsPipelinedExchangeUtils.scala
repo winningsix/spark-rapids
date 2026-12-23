@@ -2095,7 +2095,7 @@ object RapidsPipelinedExchangeUtils {
 
   private[sql] def filterProbeBeforeOuterJoin(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.IsNull
-    import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
     import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
 
     def equiKeys(e: Expression, join: Join): Boolean = e match {
@@ -2107,17 +2107,18 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUpWithSubqueries {
-      case semi @ Join(p @ Project(cols, f @ Filter(IsNull(k: Attribute),
+      case membership @ Join(p @ Project(cols, f @ Filter(IsNull(k: Attribute),
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
-          dim, LeftSemi, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          dim, LeftSemi | LeftAnti, Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
           if right.outputSet.contains(k) && cond.references.contains(k) && equiKeys(cond, j) &&
             cols.forall(_.isInstanceOf[Attribute]) && p.references.subsetOf(left.outputSet) &&
-            equiKeys(eq, semi) && left.outputSet.intersect(dim.outputSet).isEmpty &&
+            equiKeys(eq, membership) && left.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
-            semi.deterministic =>
-        // Membership depends only on the preserved side. Apply it before the
-        // shuffle, retaining the outer join and its unmatched-row predicate.
-        p.copy(child = f.copy(child = j.copy(left = semi.copy(left = left))))
+            membership.deterministic =>
+        // Each preserved row either passes the semi or anti join intact or is
+        // removed. Test it once before the shuffle, keeping the unmatched-row
+        // predicate above the outer join, including for null probe keys.
+        p.copy(child = f.copy(child = j.copy(left = membership.copy(left = left))))
     }
   }
 
