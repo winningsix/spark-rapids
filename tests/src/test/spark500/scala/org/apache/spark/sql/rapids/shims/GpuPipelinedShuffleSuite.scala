@@ -4308,6 +4308,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Count
+
     val dir = Files.createTempDirectory(tmpRoot, "outer-chain")
     try {
       withCustomSession(baseGpuConf("local[2]")) { spark =>
@@ -4354,6 +4356,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
 
+        // Group the first optional input before joining. HAVING must still see
+        // both copies of (1, 2), and the second join must retain unmatched rows.
+        val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "copies")()
+        def groups(input: LogicalPlan) = Filter(GreaterThan(count.toAttribute, Literal(1L)),
+          Aggregate(Seq(k, l), Seq(k, l, count), input))
+        val grouped = chain(probe, groups(first), second, i)
+        val prunedGroups = prune(grouped)
+        assert(prunedGroups == chain(restrict(probe, i), groups(restrict(first, k)),
+          restrict(second, m), i))
+        assert(prunedGroups.resolved && prunedGroups.output == grouped.output)
+        assert(prune(prunedGroups) == prunedGroups)
+        val sum = Alias(Sum(l).toAggregateExpression(), "total")()
+        val unsafe = chain(probe, Aggregate(Seq(k, l), Seq(k, l, sum), first), second, i)
+        assert(prune(unsafe) == unsafe)
+
         val aliased = chain(probe, first, second, i, Some(renamed))
         val reduced = prune(aliased)
         assert(reduced == chain(restrict(probe, i), restrict(first, k), restrict(second, m),
@@ -4370,12 +4387,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(original).collect().toList
+        val expectedGroups = frame(grouped).collect().toList
+        assert(expectedGroups.count(_ == Row(1, 2, 2, 2, 1)) == 4)
+        assert(expectedGroups.size == 8)
         // Two matches on each optional side and two copies of the lookup key.
         assert(expected.count(_ == Row(1, 2, 2, 2, 1)) == 8)
         assert(expected.count(_ == Row(1, 3, null, null, 1)) == 2)
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(prunedGroups).collect().toList.sortBy(_.toString) ==
+          expectedGroups.sortBy(_.toString))
         assert(frame(reduced).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val df = frame(early)
         assert(df.collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))

@@ -2618,14 +2618,15 @@ object RapidsPipelinedExchangeUtils {
               case _: Attribute | Alias(_: Attribute, _) => true
               case _ => false
             } && p.outputSet.contains(key) &&
-            outer.outputSet.intersect(dim.outputSet).isEmpty &&
-            largeInput(right, reuseOnly = true) =>
+            outer.outputSet.intersect(dim.outputSet).isEmpty =>
         // Resolve a rename at each projection before checking which side supplied
         // the key. Leave the original aliases and their output IDs in place.
         val source = renamedKey(cols, key).getOrElse(key)
         for {
           probe <- Option.when(left.outputSet.contains(source))(source)
           members = Join(left, dim, LeftSemi, Some(EqualTo(probe, dim.output.head)), JoinHint.NONE)
+          // Let prune check the scan below any aggregates on the optional side.
+          // It can drop whole groups only if the key survives every grouping.
           matches <- prune(members, right, pairs, requireReuse = true)
           preserved <- if (largeInput(left, reuseOnly = true)) Some(members)
             else pruneOuterChain(left, dim, probe)
