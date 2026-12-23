@@ -3252,8 +3252,8 @@ object RapidsPipelinedExchangeUtils {
   }
 
   // A detail aggregate can reject whole groups that a summary of the same
-  // input still needs. Delay the key test only when the wider partial aggregate
-  // already exists, so Spark can reuse its shuffle without changing the summary.
+  // input still needs. Share an existing wider partial aggregate or compute
+  // just the union of the groups required by two differently filtered branches.
   private[sql] def shareGroupedInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{EvalMode, MakeDecimal, PredicateHelper, UnscaledValue}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
@@ -3344,43 +3344,83 @@ object RapidsPipelinedExchangeUtils {
       plan
     } else {
       val peers = groups.flatMap(signature).toSet
-      plan.transformUp {
-        case a: Aggregate if groups.contains(a) =>
-          val keys = a.groupingExpressions.collect { case k: Attribute => k }
-          // Try the full key first, then individual columns in case a key
-          // predicate is common to both scans and must stay below the aggregate.
-          val candidates = if (keys.size == 1) {
-            Iterator.single(AttributeSet(keys))
+      def keysOf(a: Aggregate): Seq[Attribute] =
+        a.groupingExpressions.collect { case k: Attribute => k }
+
+      case class Candidate(
+          original: Aggregate,
+          wider: Aggregate,
+          test: Expression,
+          input: LogicalPlan) {
+        def existing: Boolean = peers.contains(input)
+        def restrict(both: Expression): Candidate =
+          copy(wider = wider.copy(child = Filter(both, wider.child)))
+      }
+
+      // First prefer an existing shuffle. Try individual keys if a common
+      // predicate on another key must stay below the aggregate.
+      val candidates = groups.iterator.flatMap { a =>
+        val keys = keysOf(a)
+        def lift(selected: AttributeSet): Option[Candidate] =
+          for {
+            (base, test) <- Lift(a.child, selected)
+            wider = a.copy(child = base)
+            sig <- signature(wider)
+          } yield Candidate(a, wider, test, sig)
+
+        lift(AttributeSet(keys)).map { full =>
+          if (keys.size == 1 || full.existing) {
+            full
           } else {
-            Iterator.single(AttributeSet(keys)) ++ keys.iterator.map(k => AttributeSet(Seq(k)))
+            keys.iterator.flatMap(k => lift(AttributeSet(Seq(k))))
+              .find(_.existing).getOrElse(full)
           }
-          candidates.flatMap { selected =>
-            for {
-              (base, test) <- Lift(a.child, selected)
-              wider = a.copy(child = base)
-              if signature(wider).exists(peers)
-            } yield {
-              // A grouping column need not be visible in the result. Carry
-              // missing keys only as far as the group test, preserving duplicate
-              // result rows when distinct groups have identical visible values.
-              val visible = wider.aggregateExpressions.map {
-                case k: Attribute => Alias(k, k.name)()
-                case expr => expr.newInstance()
-              }
-              val projected = visible.collect { case Alias(k: Attribute, _) => k }
-              val hidden = (test.references -- AttributeSet(projected)).toSeq
-              val outputs = visible ++ hidden.map(k => Alias(k, k.name)())
-              val fresh = wider.copy(aggregateExpressions = outputs)
-              val bindings = org.apache.spark.sql.catalyst.expressions.AttributeMap(
-                outputs.collect { case alias @ Alias(k: Attribute, _) => k -> alias.toAttribute })
-              val check = test.transform { case k: Attribute => bindings(k) }
-              // Expand prevents PushDownPredicates from undoing the rewrite.
-              val keep = AttributeReference("_keep_group", BooleanType)()
-              val rows = Expand(Seq(fresh.output.take(visible.size) :+ check),
-                a.output :+ keep, fresh)
-              Project(a.output, Filter(keep, rows))
-            }
-          }.nextOption().getOrElse(a)
+        }
+      }.toSeq
+
+      // If neither branch covers the other, match the inputs after removing
+      // only whole-group tests. Identical tests already allow exchange reuse.
+      val (existing, unmatched) = candidates.partition(_.existing)
+      val paired = unmatched.groupBy(_.input).valuesIterator.flatMap {
+        case Seq(left, right) =>
+          // Grouping ordinals match, but the scans have independent expression IDs.
+          def bind(e: Expression, from: Aggregate, to: Aggregate): Expression = {
+            val mapping = org.apache.spark.sql.catalyst.expressions.AttributeMap(
+              keysOf(from).zip(keysOf(to)))
+            e.transform { case k: Attribute => mapping(k) }
+          }
+          val other = bind(right.test, right.original, left.original)
+          if (left.test.semanticEquals(other)) {
+            Nil
+          } else {
+            val both = org.apache.spark.sql.catalyst.expressions.Or(left.test, other)
+            Seq(left.restrict(both), right.restrict(bind(both, left.original, right.original)))
+          }
+        case _ => Nil
+      }
+      val shared = (existing.iterator ++ paired).map(c => c.original -> c).toMap
+      plan.transformUp {
+        case a: Aggregate if shared.contains(a) =>
+          val Candidate(_, wider, test, _) = shared(a)
+          // A grouping column need not be visible in the result. Carry
+          // missing keys only as far as the group test, preserving duplicate
+          // result rows when distinct groups have identical visible values.
+          val visible = wider.aggregateExpressions.map {
+            case k: Attribute => Alias(k, k.name)()
+            case expr => expr.newInstance()
+          }
+          val projected = visible.collect { case Alias(k: Attribute, _) => k }
+          val hidden = (test.references -- AttributeSet(projected)).toSeq
+          val outputs = visible ++ hidden.map(k => Alias(k, k.name)())
+          val fresh = wider.copy(aggregateExpressions = outputs)
+          val bindings = org.apache.spark.sql.catalyst.expressions.AttributeMap(
+            outputs.collect { case alias @ Alias(k: Attribute, _) => k -> alias.toAttribute })
+          val check = test.transform { case k: Attribute => bindings(k) }
+          // Expand prevents PushDownPredicates from undoing the rewrite.
+          val keep = AttributeReference("_keep_group", BooleanType)()
+          val rows = Expand(Seq(fresh.output.take(visible.size) :+ check),
+            a.output :+ keep, fresh)
+          Project(a.output, Filter(keep, rows))
       }
     }
   }
