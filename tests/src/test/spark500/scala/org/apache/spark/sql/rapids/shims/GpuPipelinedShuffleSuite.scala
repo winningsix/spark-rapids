@@ -3280,6 +3280,33 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(late(rangedKey)) == late(rangedKey))
         val unhintedRange = facts.copy(condition = Some(And(EqualTo(k, i), range)))
         assert(prune(unhintedRange) == unhintedRange)
+        val raw = facts.copy(condition = Some(EqualTo(k, i)))
+        val rawPlans = Seq(Inner, LeftOuter, LeftSemi, LeftAnti).map { kind =>
+          val plan = raw.copy(joinType = kind)
+          assert(prune(plan) == plan.copy(right = semi))
+          assert(prune(prune(plan)) == prune(plan))
+          plan
+        }
+        // The preserved side of a left outer join cannot be broadcast even
+        // when a selective lookup makes it small enough for an inner join.
+        val tinyProbe = a.copy(relation =
+          scanWithSize(spark, dir.resolve("a").toString, 1L << 20).relation)
+        val filteredProbe = Join(tinyProbe, keys, LeftSemi, Some(EqualTo(i, id)), JoinHint.NONE)
+        val smallInner = raw.copy(left = filteredProbe)
+        val smallOuter = smallInner.copy(joinType = LeftOuter)
+        assert(prune(smallInner) == smallInner)
+        assert(prune(smallOuter) == smallOuter.copy(right = semi))
+        val rawRight = raw.copy(left = b, right = raw.left, joinType = RightOuter)
+        assert(prune(rawRight) == rawRight.copy(left = semi))
+        val rawPreserved = raw.copy(joinType = RightOuter)
+        assert(prune(rawPreserved) == rawPreserved)
+        val rawWide = raw.copy(left = Project(a.output, probe.copy(left = payload)))
+        assert(prune(rawWide) == rawWide)
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(raw) == raw)
+          }
+        }
         val inequalities = oneKey.copy(condition = Some(And(range, GreaterThan(k, id))))
         assert(late(inequalities) == inequalities)
         val unsafeKey = oneKey.copy(condition =
@@ -3689,6 +3716,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val membershipPlans = Seq(oneKey, noMatch, rangedKey).flatMap { plan =>
           Seq(LeftOuter, LeftSemi, LeftAnti).map(kind => plan.copy(joinType = kind))
         } :+ rightOuter
+        val expectedRaw = (rawPlans :+ rawRight).map(plan => plan -> counts(plan))
+        assert(expectedRaw.map(_._2.values.sum) == Seq(18, 18, 6, 0, 18))
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
         assert(expectedMembership.map(_._2.values.sum) == Seq(18, 6, 0, 6, 0, 6, 8, 2, 4, 18))
         val expectedChained = counts(chained)
@@ -3746,6 +3775,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        expectedRaw.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
         expectedMembership.foreach { case (plan, rows) =>
           assert(late(plan) != plan)
           assert(counts(late(plan)) == rows)

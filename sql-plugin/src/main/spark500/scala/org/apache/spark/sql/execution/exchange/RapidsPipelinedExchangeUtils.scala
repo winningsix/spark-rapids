@@ -2427,18 +2427,21 @@ object RapidsPipelinedExchangeUtils {
           case _ => j
         }
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
-          Some(JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
+          Some(cond @ JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
             (keys.size > 1 || !hintedOnly || (l.stats.sizeInBytes > broadcastLimit &&
               r.stats.sizeInBytes > broadcastLimit)) =>
-        // An ungrouped probe can also restrict a grouped input. For a single
-        // automatic key require a reusable broadcast and an aggregation shuffle
-        // to prune. A plain fact join still needs explicit broadcast hints.
+        // Reuse a key-only broadcast for a single automatic key. Without an
+        // aggregation shuffle to prune, skip joins that can broadcast either
+        // legal build side. Only inner joins can build on the probe here.
         def restrict(probe: LogicalPlan, target: LogicalPlan): Option[LogicalPlan] = {
           if (keys.size > 1 || hintedOnly) {
             prune(probe, target, keys)
           } else {
             target match {
               case Grouped(_) => prune(probe, target, keys, requireReuse = true)
+              case _ if cond.isInstanceOf[EqualTo] && target.stats.sizeInBytes > broadcastLimit &&
+                  (j.joinType != Inner || probe.stats.sizeInBytes > broadcastLimit) =>
+                prune(probe, target, keys, requireReuse = true)
               case _ => None
             }
           }
