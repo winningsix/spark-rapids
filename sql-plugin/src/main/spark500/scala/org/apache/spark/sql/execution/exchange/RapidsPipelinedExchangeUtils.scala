@@ -2427,7 +2427,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => j
         }
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
-          Some(cond @ JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
+          Some(JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
             (keys.size > 1 || !hintedOnly || (l.stats.sizeInBytes > broadcastLimit &&
               r.stats.sizeInBytes > broadcastLimit)) =>
         // Reuse a key-only broadcast for a single automatic key. Without an
@@ -2439,7 +2439,9 @@ object RapidsPipelinedExchangeUtils {
           } else {
             target match {
               case Grouped(_) => prune(probe, target, keys, requireReuse = true)
-              case _ if cond.isInstanceOf[EqualTo] && target.stats.sizeInBytes > broadcastLimit &&
+              // A range comparison can reject equal-key pairs, but cannot
+              // match a missing key. Keep all comparisons on the original join.
+              case _ if target.stats.sizeInBytes > broadcastLimit &&
                   (j.joinType != Inner || probe.stats.sizeInBytes > broadcastLimit) =>
                 prune(probe, target, keys, requireReuse = true)
               case _ => None
