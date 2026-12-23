@@ -2781,6 +2781,49 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped summary retains null keys when sharing a filtered detail shuffle") {
+    val dir = Files.createTempDirectory(tmpRoot, "grouped-input")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("facts").toString
+        spark.sql("""SELECT * FROM VALUES (NULL,1), (NULL,1), (NULL,1),
+          |(1,1), (2,1), (2,1), (3,2) t(k,g)""".stripMargin).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        val query = """SELECT a.*, b.peak FROM
+          |(SELECT k AS id, g, count(*) n FROM facts WHERE k >= 2 GROUP BY k,g) a
+          |CROSS JOIN (SELECT max(n) peak FROM
+          | (SELECT count(*) n FROM facts GROUP BY k,g) t) b ORDER BY id""".stripMargin
+        def rewrite(p: LogicalPlan): LogicalPlan =
+          RapidsPipelinedExchangeUtils.shareGroupedInputs(p)
+        val original = spark.sql(query).queryExecution.optimizedPlan
+        val updated = rewrite(original)
+        assert(updated.resolved && updated != original, updated.toString)
+        assertResult(original.output)(updated.output)
+        assertResult(updated)(rewrite(updated))
+        spark.conf.set("spark.sql.exchange.reuse", "false")
+        assertResult(original)(rewrite(original))
+        spark.conf.set("spark.sql.exchange.reuse", "true")
+        Seq(query.replace("SELECT count(*)", "SELECT count(k)"),
+          query.replace("WHERE k >= 2", "WHERE k >= 2 AND g = 1"),
+          query.replace("GROUP BY k,g) t", "GROUP BY g,k) t")).foreach { sql =>
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assertResult(plan)(rewrite(plan))
+        }
+        val expected = spark.sql(query).collect().toList
+        assertResult(List(Row(2, 1, 2L, 3L), Row(3, 2, 1L, 3L)))(expected)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val gpu = spark.sql(query)
+        assertResult(expected)(gpu.collect().toList)
+        assert(collect(gpu.queryExecution.executedPlan) {
+          case reused: ReusedExchangeExec => reused
+        }.nonEmpty, gpu.queryExecution.executedPlan.toString)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Unmatched rows use an anti join only for a required right equality key") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
     import org.apache.spark.sql.catalyst.plans.LeftAnti

@@ -3251,6 +3251,116 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A detail aggregate can reject whole groups that a summary of the same
+  // input still needs. Delay the key test only when the wider partial aggregate
+  // already exists, so Spark can reuse its shuffle without changing the summary.
+  private[sql] def shareGroupedInputs(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{EvalMode, MakeDecimal, PredicateHelper, UnscaledValue}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+    import org.apache.spark.sql.catalyst.plans.logical.Expand
+    import org.apache.spark.sql.types.{BooleanType, DecimalType}
+
+    def measure(e: Expression): Boolean = e match {
+      case MakeDecimal(child, _, _, true) => measure(child)
+      case AggregateExpression(fn, Complete, false, None, _) => fn match {
+        case Count(Seq(_: Attribute)) | Count(Seq(_: Literal)) => true
+        case Min(a: Attribute) => isIntegralOrDateType(a.dataType)
+        case Max(a: Attribute) => isIntegralOrDateType(a.dataType)
+        case s: Sum if s.evalContext.evalMode == EvalMode.LEGACY =>
+          s.child match {
+            case UnscaledValue(_: Attribute) => true
+            case a: Attribute =>
+              isIntegralOrDateType(a.dataType) || a.dataType.isInstanceOf[DecimalType]
+            case _ => false
+          }
+        case _ => false
+      }
+      case _ => false
+    }
+
+    // The final projections may expose different keys. Compare the grouping
+    // order, measures and complete input by ordinal, including any semi joins.
+    def signature(a: Aggregate): Option[LogicalPlan] = {
+      val measures = a.aggregateExpressions.filterNot {
+        case _: Attribute | Alias(_: Attribute, _) => true
+        case _ => false
+      }
+      Option.when(measures.nonEmpty && measures.forall {
+        case Alias(e, _) => measure(e)
+        case _ => false
+      })(a.copy(aggregateExpressions = measures).canonicalized)
+    }
+
+    object Lift extends PredicateHelper {
+      def apply(p: LogicalPlan, key: Attribute): Option[(LogicalPlan, Expression)] = p match {
+        case pr @ Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+          apply(child, key).map { case (base, test) => (pr.copy(child = base), test) }
+        case j @ Join(left, _, LeftSemi, Some(EqualTo(_: Attribute, _: Attribute)), _) =>
+          apply(left, key).map { case (base, test) => (j.copy(left = base), test) }
+        case Filter(cond, scan: LogicalRelation) if canFuseWithDomain(cond) &&
+            scan.relation.isInstanceOf[HadoopFsRelation] &&
+            scan.relation.asInstanceOf[HadoopFsRelation]
+              .fileFormat.getClass == classOf[ParquetFileFormat] =>
+          val (tests, others) = splitConjunctivePredicates(cond).partition { e =>
+            e.references.contains(key)
+          }
+          tests.reduceLeftOption(And).map { test =>
+            (others.reduceLeftOption(And).map(Filter(_, scan)).getOrElse(scan), test)
+          }
+        case _ => None
+      }
+    }
+
+    // Avoid canonicalizing unrelated joins and nested aggregations.
+    def scanInput(p: LogicalPlan): Boolean = p match {
+      case Project(_, child) => scanInput(child)
+      case Join(left, _, LeftSemi, _, _) => scanInput(left)
+      case Filter(_, _: LogicalRelation) | _: LogicalRelation => true
+      case _ => false
+    }
+
+    val groups = plan.collect {
+      case a: Aggregate if a.groupingExpressions.nonEmpty && scanInput(a.child) &&
+          a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          a.deterministic && a.subqueriesAll.isEmpty => a
+    }.toSet
+    if (groups.size < 2 || !SQLConf.get.exchangeReuseEnabled) {
+      plan
+    } else {
+      val peers = groups.flatMap(signature).toSet
+      plan.transformUp {
+        case a: Aggregate if groups.contains(a) =>
+          val outputs = a.aggregateExpressions.collect {
+            case k: Attribute if a.groupingExpressions.exists(_.semanticEquals(k)) => (k, k)
+            case alias @ Alias(k: Attribute, _)
+                if a.groupingExpressions.exists(_.semanticEquals(k)) => (k, alias.toAttribute)
+          }
+          outputs.iterator.flatMap { case (key, out) =>
+            for {
+              (base, test) <- Lift(a.child, key)
+              wider = a.copy(child = base)
+              if signature(wider).exists(peers)
+            } yield {
+              // A later PushDownPredicates pass moves a plain Filter back below
+              // the aggregate. Emit the test alongside each group in a single
+              // Expand projection, preserving the original output IDs above it.
+              val fresh = wider.copy(aggregateExpressions = wider.aggregateExpressions.map {
+                case k: Attribute => Alias(k, k.name)()
+                case expr => expr.newInstance()
+              })
+              val bound = fresh.output(a.output.indexWhere(_.semanticEquals(out)))
+              val check = test.transform {
+                case k: Attribute if k.semanticEquals(key) => bound
+              }
+              val keep = AttributeReference("_keep_group", BooleanType)()
+              val rows = Expand(Seq(fresh.output :+ check), a.output :+ keep, fresh)
+              Project(a.output, Filter(keep, rows))
+            }
+          }.nextOption().getOrElse(a)
+      }
+    }
+  }
+
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.IsNull
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
@@ -4375,7 +4485,7 @@ object RapidsPipelinedExchangeUtils {
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
         val pruned = pruneJoinInputs(constrained)
         val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(pruned))
-        val shared = mergeDisjointScans(restricted)
+        val shared = shareGroupedInputs(mergeDisjointScans(restricted))
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
         val merged = pruneAggregateKeys(groupUnionSums(fused))
