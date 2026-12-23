@@ -3605,6 +3605,27 @@ object RapidsPipelinedExchangeUtils {
                   pair.head.disjoint(pair.last)
                 }) {
                 result += shared(ordered, Nil, multiKey = true)
+              } else if (!requireCommon) {
+                // Overlapping windows need separate scans only where they overlap.
+                // In lower-bound order, start a scan only when every existing
+                // scan still covers this key. This preserves UNION ALL duplicates
+                // with one scan per level of overlap, even across gaps.
+                // Keep adjacent intervals together for compact range filters.
+                type Chain = mutable.ArrayBuffer[Int]
+                val scans = mutable.ArrayBuffer.empty[mutable.ArrayBuffer[Chain]]
+                chains.foreach { chain =>
+                  val lower = branches(chain.head).interval.lower
+                  scans.find(s => branches(s.last.last).interval.upper < lower) match {
+                    case Some(scan) => scan += chain
+                    case None => scans += mutable.ArrayBuffer(chain)
+                  }
+                }
+                // The earliest branch supplies the union's output attributes.
+                scans.sortBy(_.iterator.flatten.min).foreach { scan =>
+                  val indices = scan.toSeq.flatten
+                  if (indices.size == 1) result += original(start + indices.head)
+                  else result += shared(indices, scan.toSeq.map(bounds))
+                }
               } else {
                 chains.sortBy(_.min).foreach { indices =>
                   if (indices.size == 1) result += original(start + indices.head)
