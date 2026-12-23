@@ -3253,7 +3253,7 @@ object RapidsPipelinedExchangeUtils {
 
   // A detail aggregate can reject whole groups that a summary of the same
   // input still needs. Share an existing wider partial aggregate or compute
-  // just the union of the groups required by two differently filtered branches.
+  // just the union of the groups required by differently filtered branches.
   private[sql] def shareGroupedInputs(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{EvalMode, MakeDecimal, PredicateHelper, UnscaledValue}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
@@ -3339,7 +3339,7 @@ object RapidsPipelinedExchangeUtils {
       case a: Aggregate if a.groupingExpressions.nonEmpty && scanInput(a.child) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
           a.deterministic && a.subqueriesAll.isEmpty => a
-    }.toSet
+    }.distinct
     if (groups.size < 2 || !SQLConf.get.exchangeReuseEnabled) {
       plan
     } else {
@@ -3353,8 +3353,8 @@ object RapidsPipelinedExchangeUtils {
           test: Expression,
           input: LogicalPlan) {
         def existing: Boolean = peers.contains(input)
-        def restrict(both: Expression): Candidate =
-          copy(wider = wider.copy(child = Filter(both, wider.child)))
+        def restrict(condition: Expression): Candidate =
+          copy(wider = wider.copy(child = Filter(condition, wider.child)))
       }
 
       // First prefer an existing shuffle. Try individual keys if a common
@@ -3378,27 +3378,32 @@ object RapidsPipelinedExchangeUtils {
         }
       }.toSeq
 
-      // If neither branch covers the other, match the inputs after removing
-      // only whole-group tests. Identical tests already allow exchange reuse.
+      // Each consumer carries a copy of the combined predicate until exchange
+      // reuse. Bound the quadratic plan growth for large families of aggregates.
+      val maxConsumers = 8
       val (existing, unmatched) = candidates.partition(_.existing)
-      val paired = unmatched.groupBy(_.input).valuesIterator.flatMap {
-        case Seq(left, right) =>
-          // Grouping ordinals match, but the scans have independent expression IDs.
+      val combined = unmatched.groupBy(_.input).valuesIterator.flatMap {
+        case branches if branches.size >= 2 && branches.size <= maxConsumers =>
+          // Compare tests in one key space, then bind the same disjunction
+          // back to each branch. Preserve plan order for stable expressions.
           def bind(e: Expression, from: Aggregate, to: Aggregate): Expression = {
             val mapping = org.apache.spark.sql.catalyst.expressions.AttributeMap(
               keysOf(from).zip(keysOf(to)))
             e.transform { case k: Attribute => mapping(k) }
           }
-          val other = bind(right.test, right.original, left.original)
-          if (left.test.semanticEquals(other)) {
+          val first = branches.head.original
+          val tests = branches.map(c => bind(c.test, c.original, first))
+            .distinctBy(_.canonicalized)
+          if (tests.size == 1) {
+            // Identical filters already allow exchange reuse.
             Nil
           } else {
-            val both = org.apache.spark.sql.catalyst.expressions.Or(left.test, other)
-            Seq(left.restrict(both), right.restrict(bind(both, left.original, right.original)))
+            val any = tests.reduceLeft(org.apache.spark.sql.catalyst.expressions.Or.apply)
+            branches.map(c => c.restrict(bind(any, first, c.original)))
           }
         case _ => Nil
       }
-      val shared = (existing.iterator ++ paired).map(c => c.original -> c).toMap
+      val shared = (existing.iterator ++ combined).map(c => c.original -> c).toMap
       plan.transformUp {
         case a: Aggregate if shared.contains(a) =>
           val Candidate(_, wider, test, _) = shared(a)

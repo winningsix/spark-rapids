@@ -2909,6 +2909,56 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped summary shares one shuffle across three filtered consumers") {
+    val dir = Files.createTempDirectory(tmpRoot, "three-group-filters")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("facts").toString
+        spark.sql("""SELECT * FROM VALUES (NULL,1), (1,1), (1,1), (2,1), (3,1),
+          |(4,2), (4,2), (4,2), (4,2) t(k,g)""".stripMargin).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        def branches(count: Int): LogicalPlan = {
+          val sql = (1 to count).map { limit =>
+            s"SELECT count(*) n FROM facts WHERE k < $limit GROUP BY k,g"
+          }.mkString(" UNION ALL ")
+          spark.sql(sql).queryExecution.optimizedPlan
+        }
+        val shared = RapidsPipelinedExchangeUtils.shareGroupedInputs(branches(8))
+        assert(shared.resolved && shared.collect { case e: Expand => e }.size == 8)
+        val large = branches(9)
+        assertResult(large)(RapidsPipelinedExchangeUtils.shareGroupedInputs(large))
+
+        def query(last: String): String =
+          s"""SELECT a.n, b.peak, c.total FROM
+             |(SELECT count(*) n FROM facts WHERE k >= 2 AND g < 2 GROUP BY k,g) a
+             |CROSS JOIN (SELECT max(n) peak FROM
+             | (SELECT count(*) n FROM facts WHERE k <= 2 GROUP BY k,g) t) b
+             |CROSS JOIN (SELECT sum(n) total FROM
+             | (SELECT count(*) n FROM facts WHERE $last GROUP BY k,g) t) c""".stripMargin
+        Seq("k > 3" -> 4L, "k >= 2 AND g < 2" -> 2L).foreach { case (last, total) =>
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          val cpu = spark.sql(query(last))
+          val original = cpu.queryExecution.optimizedPlan
+          val updated = RapidsPipelinedExchangeUtils.shareGroupedInputs(original)
+          assert(updated.resolved && updated != original, updated.toString)
+          assertResult(original.output)(updated.output)
+          assertResult(updated)(RapidsPipelinedExchangeUtils.shareGroupedInputs(updated))
+          val expected = cpu.collect().toList
+          assertResult(List.fill(2)(Row(1L, 2L, total)))(expected)
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          val gpu = spark.sql(query(last))
+          assertResult(expected)(gpu.collect().toList)
+          val plan = gpu.queryExecution.executedPlan
+          assert(collect(plan) { case f: GpuFileSourceScanExec => f }.size == 1, plan)
+          assert(collect(plan) { case r: ReusedExchangeExec => r }.size >= 2, plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped summary shares decimal sums through a non-unique inner join") {
     import org.apache.spark.sql.catalyst.optimizer.DecimalAggregates
 
