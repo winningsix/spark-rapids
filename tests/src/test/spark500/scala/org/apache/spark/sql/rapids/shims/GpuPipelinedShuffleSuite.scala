@@ -2570,7 +2570,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     try {
       withCustomSession(conf) { spark =>
         val path = dir.resolve("input").toString
-        spark.sql("SELECT * FROM VALUES (1,2), (1,2), (2,1), (3,NULL), (NULL,2) AS t(k,v)")
+        spark.sql("SELECT *, 9 AS spare FROM VALUES (1,2), (1,2), (2,1), (3,NULL), " +
+          "(NULL,2), (4,2) AS t(k,v)")
           .write.parquet(path)
         spark.read.parquet(path).createOrReplaceTempView("facts")
         val first = "SELECT v FROM facts WHERE k = 1"
@@ -2587,6 +2588,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val residual = "SELECT v FROM facts WHERE k = 2 AND v > 1"
         val middle = "SELECT 'mid', v, 5 FROM facts WHERE k BETWEEN 2 AND 3"
         val last = "SELECT 'end', v, 6 FROM facts WHERE k BETWEEN 3 AND 4"
+        def grouped(label: Int, range: String, measure: String = "MAX(k)"): String =
+          s"SELECT v, $label AS band, COUNT(*), MIN(k), $measure FROM facts " +
+            s"WHERE k BETWEEN $range GROUP BY v"
+        val left = grouped(5, "1 AND 2")
+        val right = grouped(3, "3 AND 4")
         val cases = Seq(
           (Seq(first + " AND v > 1", residual), 1),
           (Seq(first + " AND v > 0", residual), 2),
@@ -2627,7 +2633,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           (Seq(first, "SELECT k FROM facts WHERE k = 2"), 2),
           (Seq(first, "SELECT v FROM facts WHERE k >= 1"), 2),
           (Seq(first, residual), 2))
-        cases.foreach { case (branches, scans) =>
+        def check(branches: Seq[String], scans: Int): LogicalPlan = {
           def query = spark.sql(branches.mkString(" UNION ALL "))
           spark.conf.set("spark.rapids.sql.enabled", "false")
           val cpu = query
@@ -2638,6 +2644,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(gpu.collect().toList.sortBy(_.toString) == expected)
           val plan = gpu.queryExecution.executedPlan
           assert(collect(plan) { case f: GpuFileSourceScanExec => f }.size == scans, plan)
+          gpu.queryExecution.optimizedPlan
+        }
+        cases.foreach { case (branches, scans) => check(branches, scans) }
+        val shared = check(Seq(right, left, grouped(4, "7 AND 8")), 1)
+        assert(!shared.exists(_.isInstanceOf[Expand]), shared)
+        // The existing filtered aggregate path can still share the scan,
+        // but must expand the result when grouping by label would lose rows.
+        Seq(
+          Seq(left, grouped(5, "3 AND 4")),
+          Seq(left, grouped(3, "2 AND 4")),
+          Seq(left, grouped(3, "3 AND 4", "MIN(k)")),
+          Seq(left, grouped(3, "3 AND 4", "MAX(v)")),
+          Seq("SELECT 1, COUNT(*) FROM facts WHERE k = 1",
+            "SELECT 2, COUNT(*) FROM facts WHERE k = 8")).foreach { branches =>
+          val expanded = check(branches, 1)
+          assert(expanded.exists(_.isInstanceOf[Expand]), expanded)
         }
       }
     } finally {

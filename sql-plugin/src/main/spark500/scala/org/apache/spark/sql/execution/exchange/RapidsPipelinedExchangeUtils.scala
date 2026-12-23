@@ -3276,6 +3276,61 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Move distinct branch labels below matching grouped aggregates. Grouping by
+  // the label keeps identical keys in different branches separate. Require a
+  // single shared scan so we don't trade parallel scans for a larger shuffle.
+  private def mergeGroupedScans(u: Union): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
+
+    case class Grouped(template: Aggregate, position: Int, label: Int, input: Project)
+
+    def supported(e: Expression): Boolean = e match {
+      case _: Attribute | Alias(_: Attribute, _) => true
+      case Alias(AggregateExpression(fn, Complete, false, None, _), _) => fn match {
+        case Count(Seq(_: Attribute)) | Count(Seq(_: Literal)) => true
+        case Min(a: Attribute) => isIntegralOrDateType(a.dataType)
+        case Max(a: Attribute) => isIntegralOrDateType(a.dataType)
+        case _ => false
+      }
+      case _ => false
+    }
+
+    def grouped(child: LogicalPlan): Option[Grouped] = child match {
+      // A global aggregate must still emit a row for an empty branch.
+      case a @ Aggregate(keys, outputs, p @ Project(cols, Filter(_, scan: LogicalRelation)), None)
+          if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) &&
+            cols.forall(_.isInstanceOf[Attribute]) =>
+        outputs.zipWithIndex.collectFirst {
+          case (alias @ Alias(Literal(id: Int, IntegerType), _), i)
+              if outputs.patch(i, Nil, 1).forall(supported) =>
+            // Compare the grouping and measures by input ordinal. The scan
+            // merger separately checks the original filters and file identity.
+            val template = a.copy(aggregateExpressions = outputs.patch(i, Nil, 1),
+              child = p.copy(child = scan))
+            Grouped(template, i, id, p.copy(projectList = cols :+ alias))
+        }
+      case _ => None
+    }
+
+    val groups = u.children.flatMap(grouped)
+    groups.headOption match {
+      case Some(first) if groups.size == u.children.size &&
+          groups.map(_.label).distinct.size == groups.size &&
+          groups.tail.forall(g => g.position == first.position &&
+            g.template.sameResult(first.template)) =>
+        mergeDisjointScans(u.copy(children = groups.map(_.input))) match {
+          case scan: Project =>
+            val label = scan.output.last
+            val agg = first.template
+            agg.copy(groupingExpressions = agg.groupingExpressions :+ label,
+              aggregateExpressions = agg.aggregateExpressions.patch(first.position, Seq(label), 0),
+              child = scan)
+          case _ => u
+        }
+      case _ => u
+    }
+  }
+
   // A single scan preserves UNION ALL multiplicity only if each input row
   // qualifies for at most one branch. Keep duplicate rows within each branch.
   private def mergeDisjointScans(plan: LogicalPlan): LogicalPlan = {
@@ -3377,6 +3432,9 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUpWithPruning(_.containsPattern(UNION)) {
+      case u: Union if !u.byName && !u.allowMissingCol && u.children.size > 1 &&
+          u.children.forall(_.isInstanceOf[Aggregate]) =>
+        mergeGroupedScans(u)
       case u: Union if !u.byName && u.children.size > 1 =>
         // A different source, projection or unsupported branch ends a run,
         // but should not prevent sharing in the rest of the union.
