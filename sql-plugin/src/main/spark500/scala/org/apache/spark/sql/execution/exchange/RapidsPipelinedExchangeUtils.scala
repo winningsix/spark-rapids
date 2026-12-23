@@ -2325,8 +2325,19 @@ object RapidsPipelinedExchangeUtils {
           hint) if hint == JoinHint.NONE || hintedOnly =>
         // The outer equality can refer to either side of d = a. When the build is
         // hinted, follow the hint even if the outer join uses d directly.
+        val keyOnLeft = l.outputSet.contains(key)
         val buildLeft = if (hint == JoinHint.NONE) {
-          !l.outputSet.contains(key)
+          // An inner join can project the dimension key instead of the fact key.
+          // Follow that side only for a reusable key-only broadcast when the
+          // opposite input is too large to be the automatic build.
+          val (owner, other) = if (keyOnLeft) (l, r) else (r, l)
+          if (kind == Inner && (a.semanticEquals(key) || b.semanticEquals(key)) &&
+              reusable(owner) && owner.stats.sizeInBytes <= broadcastLimit &&
+              other.stats.sizeInBytes > broadcastLimit) {
+            keyOnLeft
+          } else {
+            !keyOnLeft
+          }
         } else {
           kind == Inner && hint.leftHint.isDefined
         }
@@ -2370,7 +2381,7 @@ object RapidsPipelinedExchangeUtils {
           case _ if hintedOnly && hint == buildHint && probe.outputSet.contains(key) &&
               build.outputSet.contains(buildKey) && probe.outputSet.contains(probeKey) =>
             lookup(probe, key)
-          case _ if hint == JoinHint.NONE => lookup(probe, key)
+          case _ if hint == JoinHint.NONE => lookup(if (keyOnLeft) l else r, key)
           case _ => None
         }
       case _ => None

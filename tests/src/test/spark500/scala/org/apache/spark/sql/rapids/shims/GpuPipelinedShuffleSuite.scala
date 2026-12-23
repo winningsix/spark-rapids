@@ -3194,6 +3194,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val nonKey = plan.copy(condition = Some(And(EqualTo(j, l), EqualTo(v, k))))
           assert(late(nonKey) == nonKey)
         }
+        // Without hints, the second join can still use the dimension key
+        // from either side of an inner join. Keep all duplicate build rows.
+        val fromBuild = facts.copy(left = Project(Seq(id, j), probe),
+          condition = Some(And(EqualTo(j, l), EqualTo(k, id))))
+        val fromRight = fromBuild.copy(left = Project(Seq(id, j),
+          Join(a, keys, Inner, Some(EqualTo(i, id)), JoinHint.NONE)))
+        Seq(fromBuild, fromRight).foreach { plan =>
+          assert(prune(plan) == plan.copy(right = semi))
+          assert(prune(prune(plan)) == prune(plan))
+          Seq(noAuto, noReuse).foreach { conf =>
+            SQLConf.withExistingConf(conf) {
+              assert(prune(plan) == plan)
+            }
+          }
+        }
+        val wideBuild = fromBuild.copy(left = Project(Seq(id, j), probe.copy(left = payload)))
+        assert(prune(wideBuild) == wideBuild)
+        val preservedLookup = fromBuild.copy(left = Project(Seq(id, j),
+          probe.copy(joinType = LeftOuter)))
+        assert(prune(preservedLookup) == preservedLookup)
         // A second dimension lookup on another attribute can sit between the
         // selective broadcast and the fact join. Trace id through the probe only.
         val extra = dim.newInstance()
@@ -3873,6 +3893,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedPaired = counts(paired)
         assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
+        assert(counts(fromBuild) == expectedInner)
+        assert(counts(fromRight) == expectedInner)
         assert(counts(renamedFacts) == expectedInner)
         assert(counts(renamedGroups) == expectedGrouped)
         assert(counts(boundedGroups) == expectedGrouped)
@@ -3929,6 +3951,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(filteredPairs) == expectedPairs)
         assert(counts(prune(details)) == expectedDetails)
         assert(counts(prune(paired)) == expectedPaired)
+        assert(counts(prune(fromBuild)) == expectedInner)
+        assert(counts(prune(fromRight)) == expectedInner)
         assert(counts(prune(renamedFacts)) == expectedInner)
         assert(counts(prune(renamedGroups)) == expectedGrouped)
         assert(counts(prune(grouped)) == expectedGrouped)
