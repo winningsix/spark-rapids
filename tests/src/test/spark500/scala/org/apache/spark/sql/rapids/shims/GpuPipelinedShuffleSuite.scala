@@ -3496,6 +3496,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val unstable = leftSummary.copy(right = filteredDetail(
           EqualTo(SparkPartitionID(), Literal(0))))
         assert(prune(unstable) == unstable)
+        // Keep both copies for the ordinary count, but count the non-null
+        // detail only once in the distinct count.
+        def uniqueDetails(value: Expression) = {
+          val unique = Alias(Count(Seq(value)).toAggregateExpression()
+            .copy(isDistinct = true), "unique")()
+          peer.copy(aggregateExpressions = Seq(k, n, unique))
+        }
+        val mixed = uniqueDetails(l)
+        val mixedCounts = leftSummary.copy(right = mixed)
+        val prunedMixed = mixedCounts.copy(right = mixed.copy(child = semi))
+        assert(prune(mixedCounts) == prunedMixed)
+        assert(prune(prunedMixed) == prunedMixed)
+        val unstableDistinct = leftSummary.copy(right = uniqueDetails(SparkPartitionID()))
+        assert(prune(unstableDistinct) == unstableDistinct)
         val maximum = Alias(Max(k).toAggregateExpression(), "k")()
         val byMax = grouped.copy(right = Aggregate(Seq(l), Seq(maximum, l), b),
           condition = Some(And(EqualTo(j, l), EqualTo(maximum.toAttribute, i))))
@@ -3684,6 +3698,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedCounts = Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1)
         assert(counts(measured) == expectedCounts)
         assert(counts(prunedCounts) == expectedCounts)
+        val expectedMixed = Map(Row(1, 10L, 1, 2L, 1L) -> 1)
+        assert(counts(mixedCounts) == expectedMixed)
+        assert(counts(prunedMixed) == expectedMixed)
         expectedPeers.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
         assert(counts(reducedMember) == expectedMember)
         boundedFacts.foreach(plan => assert(counts(prune(plan)) == expectedInner))

@@ -1196,7 +1196,10 @@ object RapidsPipelinedExchangeUtils {
 
   // Changing which groups reach the aggregate must not add or suppress
   // errors from expressions such as overflowing sums.
-  private def canPruneGroups(a: Aggregate, allowFilters: Boolean = false): Boolean = {
+  private def canPruneGroups(
+      a: Aggregate,
+      allowFilters: Boolean = false,
+      allowDistinctCount: Boolean = false): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, IsNull, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
@@ -1215,6 +1218,15 @@ object RapidsPipelinedExchangeUtils {
     a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
       a.aggregateExpressions.forall {
         case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
+        // Before a join we discard whole groups, so Spark can still deduplicate
+        // the original tuples within each surviving group. Shared scans that
+        // merge partial counts cannot assume those tuples are disjoint.
+        case Alias(AggregateExpression(c: Count, Complete, true, None, _), _)
+            if allowDistinctCount =>
+          c.children.forall {
+            case a: Attribute => isIntegralOrDateType(a.dataType)
+            case _ => false
+          }
         case Alias(AggregateExpression(f, Complete, false, filter, _), _)
             if filter.forall(p => allowFilters && safeFilter(p) &&
               p.references.subsetOf(a.child.outputSet)) =>
@@ -2343,7 +2355,8 @@ object RapidsPipelinedExchangeUtils {
         p match {
           // A measure's FILTER controls its contribution, not group existence.
           // Keep it on the reduction so a retained group can still count zero.
-          case Grouped(a) if canPruneGroups(a, allowFilters = true) =>
+          case Grouped(a) if canPruneGroups(a, allowFilters = true,
+              allowDistinctCount = true) =>
             descend(a.child, (p, a) :: layers)
           case _ => (p, layers)
         }
