@@ -2267,10 +2267,26 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    def renamedKey(
+        outputs: Seq[org.apache.spark.sql.catalyst.expressions.NamedExpression],
+        key: Attribute): Option[Attribute] = {
+      outputs.filter(_.exprId == key.exprId) match {
+        case Seq(Alias(source: Attribute, _)) => Some(source)
+        case _ => None
+      }
+    }
+
     def lookup(
         p: LogicalPlan,
         key: Attribute): Option[(LogicalPlan, Attribute)] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => lookup(child, key)
+      // A rename preserves membership. Trace the output by expression ID, keeping
+      // the alias on the probe and the original key on the shared exchange.
+      case Project(cols, child) if cols.forall {
+          case _: Attribute | Alias(_: Attribute, _) => true
+          case _ => false
+        } =>
+        renamedKey(cols, key).flatMap(lookup(child, _)).filter(p => reusable(p._1))
       // A union key is constrained only if every branch uses the same broadcast
       // column. Match both the union key and the build key by position because
       // different branches can assign different expression IDs to each.
@@ -2293,6 +2309,10 @@ object RapidsPipelinedExchangeUtils {
       case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
           a.aggregateExpressions.exists(_.semanticEquals(key)) =>
         lookup(a.child, key)
+      case Grouped(a) =>
+        renamedKey(a.aggregateExpressions, key)
+          .filter(source => a.groupingExpressions.exists(_.semanticEquals(source)))
+          .flatMap(lookup(a.child, _)).filter(p => reusable(p._1))
       // An outer or anti join does not require a match in its build. Only
       // carry an earlier membership constraint through the preserved probe.
       case Join(l, _, LeftOuter | LeftAnti, _, hint) if hintedOnly &&

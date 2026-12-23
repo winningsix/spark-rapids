@@ -3077,7 +3077,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Selective composite join keys prune the opposite shuffle without multiplying rows") {
-    import org.apache.spark.sql.catalyst.expressions.{Expression, Or}
+    import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, Union}
@@ -3450,6 +3450,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val grouped = facts.copy(left = groups)
         assert(prune(grouped) == grouped.copy(right = semi))
         assert(prune(prune(grouped)) == prune(grouped))
+        // The new key has the other column's name. Follow its expression ID
+        // through both a projection and a grouped output.
+        val renamed = Alias(i, j.name)()
+        val renamedFacts = facts.copy(left = Project(Seq(renamed, j), probe),
+          condition = Some(And(EqualTo(j, l), EqualTo(k, renamed.toAttribute))))
+        val renamedGroups = renamedFacts.copy(left = groups.copy(
+          aggregateExpressions = Seq(renamed, j, total)))
+        Seq(renamedFacts, renamedGroups).foreach { plan =>
+          val filtered = plan.copy(right = semi)
+          assert(prune(plan) == filtered)
+          assert(prune(filtered) == filtered)
+          SQLConf.withExistingConf(noReuse) {
+            assert(prune(plan) == plan)
+          }
+        }
+        val shiftedKey = Alias(Add(i, Literal(1)), j.name)()
+        val computedFacts = renamedFacts.copy(left = Project(Seq(shiftedKey, j), probe),
+          condition = Some(And(EqualTo(j, l), EqualTo(k, shiftedKey.toAttribute))))
+        assert(prune(computedFacts) == computedFacts)
         // HAVING removes groups but cannot introduce a new value of i. Reuse
         // the original lookup below the aggregate for the range-filtered side.
         val keptGroups = Filter(GreaterThan(total.toAttribute, Literal(3L)), groups)
@@ -3854,6 +3873,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedPaired = counts(paired)
         assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
+        assert(counts(renamedFacts) == expectedInner)
+        assert(counts(renamedGroups) == expectedGrouped)
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
@@ -3908,6 +3929,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(filteredPairs) == expectedPairs)
         assert(counts(prune(details)) == expectedDetails)
         assert(counts(prune(paired)) == expectedPaired)
+        assert(counts(prune(renamedFacts)) == expectedInner)
+        assert(counts(prune(renamedGroups)) == expectedGrouped)
         assert(counts(prune(grouped)) == expectedGrouped)
         assert(counts(reducedGroups) == expectedGrouped)
         assert(counts(prune(ranged)) == expectedRange)
