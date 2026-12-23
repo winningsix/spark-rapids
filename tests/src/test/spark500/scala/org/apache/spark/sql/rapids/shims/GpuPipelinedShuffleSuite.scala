@@ -4057,6 +4057,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         val wideMember = boundedMember.copy(left = membership.copy(right = payload))
         assert(prune(wideMember) == wideMember)
+        // A non-unique lookup after a left outer join can filter both shuffles.
+        // Only the original inner lookup should multiply the unmatched rows.
+        val projected = Project(Seq(i, j, k, l), outer.copy(left = a))
+        val postLookup = Join(projected, keys, Inner, Some(EqualTo(i, id)), JoinHint.NONE)
+        val earlyLookup = postLookup.copy(left = projected.copy(
+          child = outer.copy(left = membership, right = semi)))
+        assert(prune(postLookup) == earlyLookup)
+        assert(prune(earlyLookup) == earlyLookup)
+        assert(earlyLookup.resolved && earlyLookup.output == postLookup.output)
+        Seq(EqualTo(k, id), EqualNullSafe(i, id)).foreach { cond =>
+          val keep = postLookup.copy(condition = Some(cond))
+          assert(prune(keep) == keep)
+        }
+        Seq(noAuto, noReuse).foreach { conf =>
+          SQLConf.withExistingConf(conf) {
+            assert(prune(postLookup) == postLookup)
+          }
+        }
         val filtered = prune(memberFacts)
         assert(filtered == memberFacts.copy(right = semi))
         assert(prune(filtered) == filtered)
@@ -4113,6 +4131,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(expectedNullable.map(_._2.values.sum) == Seq(4, 18, 8, 19))
         assert(expectedNullable.last._2(Row(null, 1, null, 1)) == 1)
+        val expectedPostLookup = counts(postLookup)
+        assert(expectedPostLookup == Map(Row(1, 2, 1, 2, 1) -> 4,
+          Row(1, 3, null, null, 1) -> 2, Row(1, null, null, null, 1) -> 2))
         val expectedSnowflake = counts(snowflake)
         val expectedEnriched = counts(enrichedPlans.head)
         assert(expectedEnriched.values.sum == 36)
@@ -4186,6 +4207,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counts(earlyLookup) == expectedPostLookup)
         assert(counts(prunedSnowflake) == expectedSnowflake)
         enrichedPlans.foreach(plan => assert(counts(prune(plan)) == expectedEnriched))
         expectedChains.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }

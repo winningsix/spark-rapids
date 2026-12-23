@@ -2600,6 +2600,23 @@ object RapidsPipelinedExchangeUtils {
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
+      // A later inner lookup on the preserved key also constrains every possible
+      // match on the optional side. Test membership on both inputs before the
+      // shuffle, but leave duplicate lookup rows to multiply the final result.
+      case join @ Join(p @ Project(cols, outer @ Join(left, right, LeftOuter,
+          Some(JoinKeys(pairs)), JoinHint.NONE)), dim, Inner,
+          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          if !hintedOnly && join.duplicateResolved && outer.duplicateResolved &&
+            cols.forall(_.isInstanceOf[Attribute]) && reusable(dim) &&
+            eq.references.intersect(left.outputSet).size == 1 &&
+            eq.references.intersect(dim.outputSet).size == 1 &&
+            outer.outputSet.intersect(dim.outputSet).isEmpty &&
+            largeInput(left, reuseOnly = true) && largeInput(right, reuseOnly = true) &&
+            dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
+        val members = Join(left, dim, LeftSemi, Some(eq), JoinHint.NONE)
+        prune(members, right, pairs, requireReuse = true).map { matches =>
+          join.copy(left = p.copy(child = outer.copy(left = members, right = matches)))
+        }.getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
