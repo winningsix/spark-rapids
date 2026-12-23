@@ -2610,21 +2610,25 @@ object RapidsPipelinedExchangeUtils {
     def pruneOuterChain(
         input: LogicalPlan,
         dim: LogicalPlan,
-        eq: EqualTo): Option[LogicalPlan] = input match {
+        key: Attribute): Option[LogicalPlan] = input match {
       case p @ Project(cols, OuterInput(outer @ Join(left, right, LeftOuter,
           Some(JoinKeys(pairs)), JoinHint.NONE), filter))
           if outer.duplicateResolved && filter.forall(_.condition.deterministic) &&
-            cols.forall(_.isInstanceOf[Attribute]) &&
-            eq.references.intersect(left.outputSet).size == 1 &&
+            cols.forall {
+              case _: Attribute | Alias(_: Attribute, _) => true
+              case _ => false
+            } && p.outputSet.contains(key) &&
             outer.outputSet.intersect(dim.outputSet).isEmpty &&
             largeInput(right, reuseOnly = true) =>
-        // Derive the restriction for this optional side from the same lookup,
-        // even when the preserved input still has joins below it.
-        val members = Join(left, dim, LeftSemi, Some(eq), JoinHint.NONE)
+        // Resolve a rename at each projection before checking which side supplied
+        // the key. Leave the original aliases and their output IDs in place.
+        val source = renamedKey(cols, key).getOrElse(key)
         for {
+          probe <- Option.when(left.outputSet.contains(source))(source)
+          members = Join(left, dim, LeftSemi, Some(EqualTo(probe, dim.output.head)), JoinHint.NONE)
           matches <- prune(members, right, pairs, requireReuse = true)
           preserved <- if (largeInput(left, reuseOnly = true)) Some(members)
-            else pruneOuterChain(left, dim, eq)
+            else pruneOuterChain(left, dim, probe)
         } yield {
           val pruned = outer.copy(left = preserved, right = matches)
           p.copy(child = filter.map(_.copy(child = pruned)).getOrElse(pruned))
@@ -2634,11 +2638,12 @@ object RapidsPipelinedExchangeUtils {
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       case join @ Join(p @ Project(_, OuterInput(_, _)), dim, Inner,
-          Some(eq @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
           if !hintedOnly && join.duplicateResolved && reusable(dim) &&
             eq.references.intersect(dim.outputSet).size == 1 &&
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
-        pruneOuterChain(p, dim, eq).map(next => join.copy(left = next)).getOrElse(join)
+        val key = if (dim.outputSet.contains(a)) b else a
+        pruneOuterChain(p, dim, key).map(next => join.copy(left = next)).getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,

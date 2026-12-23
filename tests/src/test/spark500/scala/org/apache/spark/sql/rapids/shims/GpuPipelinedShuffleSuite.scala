@@ -4327,13 +4327,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
         def restrict(p: LogicalPlan, key: Attribute) =
           Join(p, keys, LeftSemi, Some(EqualTo(key, id)), JoinHint.NONE)
-        def chain(a: LogicalPlan, b: LogicalPlan, c: LogicalPlan, key: Attribute): Join = {
+        val renamed = Alias(i, "probe_key")()
+        val resultKey = Alias(renamed.toAttribute, "result_key")()
+        def chain(
+            a: LogicalPlan,
+            b: LogicalPlan,
+            c: LogicalPlan,
+            key: Attribute,
+            alias: Option[Alias] = None): Join = {
           val inner = Join(a, b, LeftOuter,
             Some(And(EqualTo(j, l), EqualTo(k, i))), JoinHint.NONE)
-          val outer = Join(Project(Seq(i, j, k, l), inner), c, LeftOuter,
-            Some(And(EqualTo(j, n), EqualTo(key, m))), JoinHint.NONE)
-          Join(Project(Seq(key, j, l, n), outer), keys, Inner,
-            Some(EqualTo(key, id)), JoinHint.NONE)
+          val projected = Project(Seq(alias.getOrElse(i), j, k, l), inner)
+          val middle = alias.map(_.toAttribute).getOrElse(key)
+          val outer = Join(projected, c, LeftOuter,
+            Some(And(EqualTo(j, n), EqualTo(middle, m))), JoinHint.NONE)
+          val output = alias.map(_ => resultKey).getOrElse(key)
+          Join(Project(Seq(output, j, l, n), outer), keys, Inner,
+            Some(EqualTo(id, output.toAttribute)), JoinHint.NONE)
         }
         def prune(p: LogicalPlan) = RapidsPipelinedExchangeUtils.pruneJoinInputs(p)
         val original = chain(probe, first, second, i)
@@ -4343,6 +4353,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(early) == early)
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
+
+        val aliased = chain(probe, first, second, i, Some(renamed))
+        val reduced = prune(aliased)
+        assert(reduced == chain(restrict(probe, i), restrict(first, k), restrict(second, m),
+          i, Some(renamed)))
+        assert(reduced.resolved && reduced.output == aliased.output)
+        assert(prune(reduced) == reduced)
+        Seq(k, SparkPartitionID()).foreach { source =>
+          val alias = Alias(source, renamed.name)(exprId = renamed.exprId)
+          val blocked = chain(probe, first, second, i, Some(alias))
+          assert(prune(blocked) == blocked)
+        }
 
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
@@ -4354,6 +4376,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(reduced).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val df = frame(early)
         assert(df.collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         assert(collect(df.queryExecution.executedPlan) {
