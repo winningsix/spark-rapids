@@ -2477,6 +2477,34 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // An inner lookup can duplicate a fact row but cannot change its key.
+    // Test membership before the lookup as well as the shuffle. Only follow
+    // the large input, never a key supplied by the lookup.
+    def pruneBeforeLookup(
+        probe: LogicalPlan,
+        target: LogicalPlan,
+        keys: Seq[(Attribute, Attribute)]): Option[LogicalPlan] = target match {
+      case p @ Project(cols, join @ Join(l, r, Inner,
+          Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE))
+          if cols.forall(_.isInstanceOf[Attribute]) && join.duplicateResolved =>
+        val factOnLeft = r.stats.sizeInBytes <= broadcastLimit
+        val (fact, dim) = if (factOnLeft) (l, r) else (r, l)
+        val (a, b) = keys.head
+        val key = if (probe.outputSet.contains(a)) b else a
+        // A second pass can see the inserted semi join from the opposite
+        // side. Do not feed its membership test back into the original lookup.
+        if (dim.stats.sizeInBytes <= broadcastLimit && fact.stats.sizeInBytes > broadcastLimit &&
+            fact.outputSet.contains(key) && largeInput(fact, reuseOnly = true) &&
+            lookup(p, key).isEmpty) {
+          prune(probe, fact, keys, requireReuse = true).map { next =>
+            p.copy(child = if (factOnLeft) join.copy(left = next) else join.copy(right = next))
+          }
+        } else {
+          None
+        }
+      case _ => prune(probe, target, keys, requireReuse = true)
+    }
+
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
@@ -2522,7 +2550,7 @@ object RapidsPipelinedExchangeUtils {
               // match a missing key. Keep all comparisons on the original join.
               case _ if target.stats.sizeInBytes > broadcastLimit &&
                   (j.joinType != Inner || probe.stats.sizeInBytes > broadcastLimit) =>
-                prune(probe, target, keys, requireReuse = true)
+                pruneBeforeLookup(probe, target, keys)
               case _ => None
             }
           }

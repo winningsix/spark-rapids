@@ -3318,6 +3318,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(late(late(rangedKey)) == late(rangedKey))
         val unhintedRange = facts.copy(condition = Some(And(EqualTo(k, i), range)))
         val raw = facts.copy(condition = Some(EqualTo(k, i)))
+        // Test membership before enriching the second fact. Duplicate lookup
+        // rows must still multiply the surviving rows in both join orders.
+        val enrich = Join(b, extra, Inner, Some(EqualTo(k, otherId)), JoinHint.NONE)
+        def enriched(join: Join) = raw.copy(right = Project(Seq(k, l, otherValue), join))
+        val enrichLeft = enrich.copy(left = extra, right = b)
+        val enrichedPlans = Seq(enriched(enrich), enriched(enrichLeft))
+        assert(prune(enrichedPlans.head) == enriched(enrich.copy(left = semi)))
+        assert(prune(enrichedPlans.last) == enriched(enrichLeft.copy(right = semi)))
+        enrichedPlans.foreach { plan =>
+          assert(prune(prune(plan)) == prune(plan))
+          Seq(noAuto, noReuse).foreach { conf =>
+            SQLConf.withExistingConf(conf) {
+              assert(prune(plan) == plan)
+            }
+          }
+        }
+        val lookupValue = enriched(enrich).copy(condition = Some(EqualTo(otherValue, i)))
+        val outerLookup = enriched(enrich.copy(joinType = LeftOuter))
+        val hintedLookup = enriched(enrich.copy(hint = buildRight))
+        Seq(lookupValue, outerLookup, hintedLookup).foreach(plan => assert(prune(plan) == plan))
         val rawPlans = Seq(raw, unhintedRange).flatMap { join =>
           Seq(Inner, LeftOuter, LeftSemi, LeftAnti).map(kind => join.copy(joinType = kind))
         }
@@ -3837,6 +3857,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedNullable.map(_._2.values.sum) == Seq(4, 18, 8, 19))
         assert(expectedNullable.last._2(Row(null, 1, null, 1)) == 1)
         val expectedSnowflake = counts(snowflake)
+        val expectedEnriched = counts(enrichedPlans.head)
+        assert(expectedEnriched.values.sum == 36)
         val expectedRaw = (rawPlans ++ Seq(rawRight, rangeRight)).map(plan => plan -> counts(plan))
         assert(expectedRaw.map(_._2.values.sum) == Seq(18, 18, 6, 0, 4, 8, 2, 4, 18, 8))
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
@@ -3901,6 +3923,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counts(prunedSnowflake) == expectedSnowflake)
+        enrichedPlans.foreach(plan => assert(counts(prune(plan)) == expectedEnriched))
         (expectedRaw ++ expectedNullable).foreach { case (plan, rows) =>
           assert(counts(prune(plan)) == rows)
         }
