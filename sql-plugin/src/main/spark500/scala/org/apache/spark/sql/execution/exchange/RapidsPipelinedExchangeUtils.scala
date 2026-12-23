@@ -2402,14 +2402,15 @@ object RapidsPipelinedExchangeUtils {
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
-      // A single-key summary can restrict groups on the other side. For outer
+      // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
           Some(eq: EqualTo), JoinHint.NONE) if j.duplicateResolved =>
         (left.groupingExpressions.size, right.groupingExpressions.size) match {
-          case (1, 1) =>
-            // Peer summaries need no extra grouping keys. Reuse a selective
-            // broadcast before the opposite aggregate to skip entire groups.
+          case (m, n) if (m == 1 && n == 1) || (m > 1 && n > 1) =>
+            // Either side may have finer groups than the join key. Reuse a
+            // key-only broadcast before grouping, leaving the original join
+            // to produce every matching pair of detail groups.
             def pruneRight = prune(l, r, Seq(eq), requireReuse = true)
               .map(next => j.copy(right = next))
             def pruneLeft = prune(r, l, Seq(eq), requireReuse = true)

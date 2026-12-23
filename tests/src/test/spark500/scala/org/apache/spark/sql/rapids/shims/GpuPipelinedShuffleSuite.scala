@@ -3460,6 +3460,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(prune(plan) == expected)
           assert(prune(expected) == expected)
         }
+        // Two independent detail dimensions share only the lookup key.
+        // Retain the full product of matching groups, including null details.
+        val details = paired.copy(condition = Some(EqualTo(i, k)))
+        val mirroredDetails = details.copy(left = summary, right = groups, joinType = RightOuter)
+        assert(prune(details) == details.copy(right = reduced))
+        assert(prune(prune(details)) == prune(details))
+        assert(prune(mirroredDetails) == mirroredDetails.copy(left = reduced))
+        val preservedDetails = details.copy(joinType = RightOuter)
+        assert(prune(preservedDetails) == preservedDetails)
+        SQLConf.withExistingConf(noReuse) {
+          assert(prune(details) == details)
+        }
         val widePeer = sameLevel.copy(left = rollup.copy(child = wideLookup.left))
         Seq(widePeer, sameLevel.copy(joinType = RightOuter),
           reversedPeer.copy(joinType = LeftOuter)).foreach(p => assert(prune(p) == p))
@@ -3684,6 +3696,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedPeers.head._2 == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedSingle = counts(single)
         assert(expectedSingle == Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1))
+        val expectedDetails = counts(details)
+        assert(expectedDetails.values.sum == 6)
+        assert(expectedDetails(Row(1, null, null, 1, null, 0L)) == 1)
         val expectedPaired = counts(paired)
         assert(expectedPaired == Map(Row(1, 2, 4L, 1, 2, 2L) -> 1))
         val expectedGrouped = counts(grouped)
@@ -3731,6 +3746,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(prune(rightSummary)) == expectedReverse)
         assert(counts(prune(leftSummary)) == expectedSingle)
         assert(counts(prune(single)) == expectedSingle)
+        assert(counts(prune(details)) == expectedDetails)
         assert(counts(prune(paired)) == expectedPaired)
         assert(counts(prune(grouped)) == expectedGrouped)
         assert(counts(reducedGroups) == expectedGrouped)
