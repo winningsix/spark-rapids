@@ -2477,17 +2477,18 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
-    // An inner lookup can duplicate a fact row but cannot change its key.
-    // Test membership before the lookup as well as the shuffle. Only follow
-    // the large input, never a key supplied by the lookup.
+    // Test membership before the lookup as well as the shuffle. An optional
+    // lookup can duplicate a fact row or add null dimension values, but the
+    // preserved fact key is unchanged even for rows without a match.
     def pruneBeforeLookup(
         probe: LogicalPlan,
         target: LogicalPlan,
         keys: Seq[(Attribute, Attribute)]): Option[LogicalPlan] = target match {
-      case p @ Project(cols, join @ Join(l, r, Inner,
+      case p @ Project(cols, join @ Join(l, r, kind @ (Inner | LeftOuter | RightOuter),
           Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE))
           if cols.forall(_.isInstanceOf[Attribute]) && join.duplicateResolved =>
-        val factOnLeft = r.stats.sizeInBytes <= broadcastLimit
+        val factOnLeft = kind == LeftOuter ||
+          (kind == Inner && r.stats.sizeInBytes <= broadcastLimit)
         val (fact, dim) = if (factOnLeft) (l, r) else (r, l)
         if (dim.stats.sizeInBytes <= broadcastLimit && fact.stats.sizeInBytes > broadcastLimit &&
             largeInput(fact, reuseOnly = true) &&

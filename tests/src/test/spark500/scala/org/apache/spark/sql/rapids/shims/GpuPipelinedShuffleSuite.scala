@@ -3336,7 +3336,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val byPayload = Some(And(EqualTo(j, otherValue), EqualTo(k, i)))
         assert(prune(enriched(enrich).copy(condition = byPayload)) ==
           compositeResult.copy(condition = byPayload))
-        (enrichedPlans ++ compositePlans).foreach { plan =>
+        // A missing dimension row must still leave the fact row with a null
+        // payload. Only push through the preserved side of the lookup.
+        val optional = enrich.copy(joinType = LeftOuter, condition = Some(EqualTo(l, otherId)))
+        val optionalRight = optional.copy(left = extra, right = b, joinType = RightOuter)
+        val optionalPlans = Seq(enriched(optional), enriched(optionalRight))
+        assert(prune(optionalPlans.head) == enriched(optional.copy(left = semi)))
+        assert(prune(optionalPlans.last) == enriched(optionalRight.copy(right = semi)))
+        (enrichedPlans ++ compositePlans ++ optionalPlans).foreach { plan =>
           assert(prune(prune(plan)) == prune(plan))
           Seq(noAuto, noReuse).foreach { conf =>
             SQLConf.withExistingConf(conf) {
@@ -3345,9 +3352,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }
         }
         val lookupValue = enriched(enrich).copy(condition = Some(EqualTo(otherValue, i)))
-        val outerLookup = enriched(enrich.copy(joinType = LeftOuter))
         val hintedLookup = enriched(enrich.copy(hint = buildRight))
-        Seq(lookupValue, outerLookup, hintedLookup).foreach(plan => assert(prune(plan) == plan))
+        Seq(lookupValue, hintedLookup, enriched(optional.copy(joinType = RightOuter)),
+          enriched(optionalRight.copy(joinType = LeftOuter)),
+          enriched(optional.copy(joinType = FullOuter)),
+          enriched(optional).copy(condition = lookupValue.condition)).foreach { plan =>
+          assert(prune(plan) == plan)
+        }
         val rawPlans = Seq(raw, unhintedRange).flatMap { join =>
           Seq(Inner, LeftOuter, LeftSemi, LeftAnti).map(kind => join.copy(joinType = kind))
         }
@@ -3869,6 +3880,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedSnowflake = counts(snowflake)
         val expectedEnriched = counts(enrichedPlans.head)
         assert(expectedEnriched.values.sum == 36)
+        val expectedOuterRows = counts(optionalPlans.head)
+        assert(expectedOuterRows.values.sum == 18)
+        assert(expectedOuterRows(Row(1, 2, 1, null, null)) == 2)
         val expectedComposite = counts(compositePlans.head)
         assert(expectedComposite.values.sum == 8)
         val expectedRaw = (rawPlans ++ Seq(rawRight, rangeRight)).map(plan => plan -> counts(plan))
@@ -3936,6 +3950,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counts(prunedSnowflake) == expectedSnowflake)
         enrichedPlans.foreach(plan => assert(counts(prune(plan)) == expectedEnriched))
+        optionalPlans.foreach(plan => assert(counts(prune(plan)) == expectedOuterRows))
         compositePlans.foreach(plan => assert(counts(prune(plan)) == expectedComposite))
         (expectedRaw ++ expectedNullable).foreach { case (plan, rows) =>
           assert(counts(prune(plan)) == rows)
