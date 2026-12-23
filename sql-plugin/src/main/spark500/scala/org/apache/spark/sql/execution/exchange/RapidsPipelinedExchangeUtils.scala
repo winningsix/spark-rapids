@@ -1199,7 +1199,8 @@ object RapidsPipelinedExchangeUtils {
   private def canPruneGroups(
       a: Aggregate,
       allowFilters: Boolean = false,
-      allowDistinctCount: Boolean = false): Boolean = {
+      allowDistinctCount: Boolean = false,
+      allowKeyAliases: Boolean = false): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, IsNull, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
@@ -1218,6 +1219,8 @@ object RapidsPipelinedExchangeUtils {
     a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
       a.aggregateExpressions.forall {
         case key: Attribute => a.groupingExpressions.exists(_.semanticEquals(key))
+        case Alias(key: Attribute, _) if allowKeyAliases =>
+          a.groupingExpressions.exists(_.semanticEquals(key))
         // Before a join we discard whole groups, so Spark can still deduplicate
         // the original tuples within each surviving group. Shared scans that
         // merge partial counts cannot assume those tuples are disjoint.
@@ -2315,6 +2318,18 @@ object RapidsPipelinedExchangeUtils {
         case _ => None
       }
 
+      def prunable(a: Aggregate): Boolean =
+        canPruneGroups(a, allowFilters = true, allowDistinctCount = true, allowKeyAliases = true)
+
+      // Resolve each grouping output by ID. Aliases stay on the aggregate, but
+      // the membership test below it must use the corresponding input column.
+      def inputKey(a: Aggregate, key: Attribute): Option[Attribute] =
+        a.aggregateExpressions.filter(_.exprId == key.exprId) match {
+          case Seq(source: Attribute) => Some(source)
+          case Seq(Alias(source: Attribute, _)) => Some(source)
+          case _ => None
+        }
+
       def rebuild(layer: LogicalPlan, agg: Aggregate, child: LogicalPlan): LogicalPlan = {
         val reduced = agg.copy(child = child)
         layer match {
@@ -2525,8 +2540,7 @@ object RapidsPipelinedExchangeUtils {
         p match {
           // A measure's FILTER controls its contribution, not group existence.
           // Keep it on the reduction so a retained group can still count zero.
-          case Grouped(a) if canPruneGroups(a, allowFilters = true,
-              allowDistinctCount = true) =>
+          case Grouped(a) if Grouped.prunable(a) =>
             descend(a.child, (p, a) :: layers)
           case _ => (p, layers)
         }
@@ -2543,24 +2557,28 @@ object RapidsPipelinedExchangeUtils {
         keys.iterator.flatMap {
           case (a, b) if isIntegralOrDateType(a.dataType) =>
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
-            if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
-                layers.forall(_._2.groupingExpressions.exists(_.semanticEquals(dst)))) {
-              lookup(probe, src).collect {
-                case (build, key) if ((eligible && !reuseOnly) || reusable(build)) &&
-                    build.outputSet.intersect(input.outputSet).isEmpty =>
-                  val relation = build match {
-                    case Project(_, filtered @ Filter(_, _: LogicalRelation))
-                        if !hintedOnly && build.output.size > 1 =>
-                      Project(Seq(key), filtered)
-                    case _ => build
-                  }
-                  val semi = Join(input, relation, LeftSemi, Some(EqualTo(dst, key)), semiHint)
-                  layers.foldLeft[LogicalPlan](semi) { case (child, (layer, agg)) =>
-                    Grouped.rebuild(layer, agg, child)
-                  }
+            // Layers are stored innermost first for rebuilding. Trace the key
+            // in the opposite direction, starting at the join.
+            for {
+              output <- Option.when(probe.outputSet.contains(src) &&
+                target.outputSet.contains(dst))(dst)
+              column <- layers.foldRight(Option(output)) { case ((_, agg), key) =>
+                key.flatMap(Grouped.inputKey(agg, _))
               }
-            } else {
-              None
+              (build, key) <- lookup(probe, src)
+              if ((eligible && !reuseOnly) || reusable(build)) &&
+                build.outputSet.intersect(input.outputSet).isEmpty
+            } yield {
+              val relation = build match {
+                case Project(_, filtered @ Filter(_, _: LogicalRelation))
+                    if !hintedOnly && build.output.size > 1 =>
+                  Project(Seq(key), filtered)
+                case _ => build
+              }
+              val semi = Join(input, relation, LeftSemi, Some(EqualTo(column, key)), semiHint)
+              layers.foldLeft[LogicalPlan](semi) { case (child, (layer, agg)) =>
+                Grouped.rebuild(layer, agg, child)
+              }
             }
           case _ => None
         }.nextOption()
@@ -2639,9 +2657,9 @@ object RapidsPipelinedExchangeUtils {
         }
       // A lookup on a preserved grouping key rejects whole groups. Test it
       // before the shuffle, keeping HAVING and every surviving group intact.
-      case Grouped(a) if a.groupingExpressions.exists(_.semanticEquals(key)) &&
-          canPruneGroups(a, allowFilters = true, allowDistinctCount = true) =>
-        pruneOuterChain(a.child, dim, key).map(Grouped.rebuild(input, a, _))
+      case Grouped(a) if Grouped.prunable(a) =>
+        Grouped.inputKey(a, key).flatMap(pruneOuterChain(a.child, dim, _))
+          .map(Grouped.rebuild(input, a, _))
       case _ if largeInput(input, reuseOnly = true) &&
           input.outputSet.intersect(dim.outputSet).isEmpty =>
         Some(Join(input, dim, LeftSemi, Some(EqualTo(key, dim.output.head)), JoinHint.NONE))

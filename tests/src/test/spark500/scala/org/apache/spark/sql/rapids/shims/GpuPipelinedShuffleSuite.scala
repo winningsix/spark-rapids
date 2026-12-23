@@ -4390,6 +4390,30 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val derived = chain(Aggregate(Seq(j), Seq(maxKey, j), probe), first, second, i)
         assert(derived.resolved && prune(derived) == derived)
 
+        // Both sides rename grouping keys. The second optional grouping
+        // renames the same key again, so the scan needs the innermost ID.
+        val vendor = Alias(i, "vendor")()
+        val supplier = Alias(k, "supplier")()
+        val stock = Alias(supplier.toAttribute, "stock")()
+        def byVendor(input: LogicalPlan) = Filter(EqualTo(count.toAttribute, Literal(1L)),
+          Aggregate(Seq(i, j), Seq(vendor, j, count), input))
+        def byStock(input: LogicalPlan) = Aggregate(Seq(supplier.toAttribute, l), Seq(stock, l),
+          Aggregate(Seq(k, l), Seq(supplier, l), input))
+        def renamedGroups(a: LogicalPlan, b: LogicalPlan, c: LogicalPlan) = {
+          val v = vendor.toAttribute
+          val inner = Join(byVendor(a), byStock(b), LeftOuter,
+            Some(And(EqualTo(j, l), EqualTo(stock.toAttribute, v))), JoinHint.NONE)
+          val outer = Join(Project(Seq(v, j, l), inner), c, LeftOuter,
+            Some(And(EqualTo(j, n), EqualTo(v, m))), JoinHint.NONE)
+          Join(Project(Seq(v, j, l, n), outer), keys, Inner, Some(EqualTo(id, v)), JoinHint.NONE)
+        }
+        val renamedGroupsPlan = renamedGroups(probe, first, second)
+        val prunedAliases = prune(renamedGroupsPlan)
+        assert(prunedAliases == renamedGroups(restrict(probe, i), restrict(first, k),
+          restrict(second, m)))
+        assert(prunedAliases.resolved && prunedAliases.output == renamedGroupsPlan.output)
+        assert(prune(prunedAliases) == prunedAliases)
+
         val aliased = chain(probe, first, second, i, Some(renamed))
         val reduced = prune(aliased)
         assert(reduced == chain(restrict(probe, i), restrict(first, k), restrict(second, m),
@@ -4407,6 +4431,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(original).collect().toList
         val expectedGroups = frame(grouped).collect().toList
+        val expectedAliases = frame(renamedGroupsPlan).collect().toList
+        assert(expectedAliases.size == 8)
         val expectedProbe = frame(groupedProbe).collect().toList
         assert(expectedProbe.size == 12)
         assert(expectedGroups.count(_ == Row(1, 2, 2, 2, 1)) == 4)
@@ -4417,6 +4443,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
+          expectedAliases.sortBy(_.toString))
         assert(frame(prunedProbe).collect().toList.sortBy(_.toString) ==
           expectedProbe.sortBy(_.toString))
         assert(frame(prunedGroups).collect().toList.sortBy(_.toString) ==
