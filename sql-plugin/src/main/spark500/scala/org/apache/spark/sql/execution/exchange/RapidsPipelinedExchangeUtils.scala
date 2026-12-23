@@ -2679,11 +2679,22 @@ object RapidsPipelinedExchangeUtils {
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
       case join @ Join(p, dim, Inner,
           Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
-          if !hintedOnly && outerProbe(p) && join.duplicateResolved && reusable(dim) &&
+          if !hintedOnly && outerProbe(p) && join.duplicateResolved &&
             eq.references.intersect(dim.outputSet).size == 1 &&
             dim.stats.sizeInBytes <= broadcastLimit && selectiveLookup(dim) =>
-        val key = if (dim.outputSet.contains(a)) b else a
-        pruneOuterChain(p, dim, key).map(next => join.copy(left = next)).getOrElse(join)
+        val (key, buildKey) = if (dim.outputSet.contains(a)) (b, a) else (a, b)
+        // A lookup can also supply payload columns. Share just its keys across
+        // the early semi joins and keep all payloads and duplicates at the final join.
+        val members = dim match {
+          case Project(cols, filtered: Filter) if cols.size > 1 =>
+            Project(Seq(buildKey), filtered)
+          case _ => dim
+        }
+        if (reusable(members)) {
+          pruneOuterChain(p, members, key).map(next => join.copy(left = next)).getOrElse(join)
+        } else {
+          join
+        }
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,

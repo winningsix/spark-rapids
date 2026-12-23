@@ -4321,11 +4321,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probe = input("probe", "(1,2), (1,3), (2,1), (NULL,1), (1,NULL) AS t(i,j)", 3L << 30)
         val first = input("first", "(1,2), (1,2), (1,NULL), (2,1) AS t(k,l)", 3L << 30)
         val second = first.newInstance()
-        val dim = input("dim", "(1,1), (1,1), (2,0), (NULL,1) AS t(id,flag)", 1L << 20)
+        val dim = input("dim",
+          "(1,1,7), (1,1,8), (2,0,9), (NULL,1,10) AS t(id,flag,price)", 1L << 20)
         val Seq(i, j) = probe.output
         val Seq(k, l) = first.output
         val Seq(m, n) = second.output
-        val Seq(id, flag) = dim.output
+        val Seq(id, flag, price) = dim.output
         val keys = Project(Seq(id), Filter(EqualTo(flag, Literal(1)), dim))
         def restrict(p: LogicalPlan, key: Attribute) =
           Join(p, keys, LeftSemi, Some(EqualTo(key, id)), JoinHint.NONE)
@@ -4427,6 +4428,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prunedTotals == summary(early, count, i))
         assert(prunedTotals.resolved && prunedTotals.output == totals.output)
         assert(prune(prunedTotals) == prunedTotals)
+        // The lookup key is not the first column. Only the final join should
+        // attach the two different prices to each surviving group.
+        val prices = Project(Seq(price, id), keys.child)
+        val priced = totals.copy(right = prices)
+        val prunedPrices = prune(priced)
+        assert(prunedPrices == summary(early, count, i).copy(right = prices))
+        assert(prunedPrices.resolved && prunedPrices.output == priced.output)
+        assert(prune(prunedPrices) == prunedPrices)
         val optionalGroups = summary(original, count, l)
         assert(optionalGroups.resolved && prune(optionalGroups) == optionalGroups)
         val unsafeTotals = summary(original, probeSum, i)
@@ -4451,6 +4460,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedGroups = frame(grouped).collect().toList
         val expectedAliases = frame(renamedGroupsPlan).collect().toList
         val expectedTotals = frame(totals).collect().toList
+        val expectedPrices = frame(priced).collect().toList.sortBy(_.getInt(3))
+        assert(expectedPrices == List(Row(1, 2, 4L, 7, 1), Row(1, 2, 4L, 8, 1)))
         assert(expectedTotals == List.fill(2)(Row(1, 2, 4L, 1)))
         assert(expectedAliases.size == 8)
         val expectedProbe = frame(groupedProbe).collect().toList
@@ -4464,6 +4475,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(frame(prunedTotals).collect().toList == expectedTotals)
+        assert(frame(prunedPrices).collect().toList.sortBy(_.getInt(3)) == expectedPrices)
         assert(frame(prunedAliases).collect().toList.sortBy(_.toString) ==
           expectedAliases.sortBy(_.toString))
         assert(frame(prunedProbe).collect().toList.sortBy(_.toString) ==
