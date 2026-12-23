@@ -2810,7 +2810,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(1,1,7), (2,1,7), (2,1,7), (2,2,8), (3,1,9), (NULL,1,7), " +
             "(3,1,9), (4,1,NULL) AS t(id,i,d)")
         val build = input("build", "(1,1), (1,1), (2,2), (NULL,1) AS t(k,j)")
-        val dim = input("dim", "(7,2), (7,2), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
+        val dim = input("dim", "(7,2), (7,2), (7,3), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
         val missing = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j"), "left_outer").where("k IS NULL")
           .select("id", "d")
@@ -2824,6 +2824,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             .collect().toList.sortBy(_.toString)
         val pairs = expectedPairs("left_semi")
         val others = expectedPairs("left_anti")
+        def expectedRange(kind: String): List[Row] =
+          missing.join(dim, missing("d") === dim("day") && dim("ref") > missing("id"), kind)
+            .collect().toList.sortBy(_.toString)
+        val inRange = expectedRange("left_semi")
+        val outOfRange = expectedRange("left_anti")
         assert(pairs == List(Row(2, 7), Row(2, 7)))
         assert(excluded == List(Row(3, 9), Row(3, 9), Row(4, null)))
         assert(expected == List(Row(2, 7), Row(2, 7), Row(null, 7)))
@@ -2879,6 +2884,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             case j: GpuBroadcastHashJoinExecBase if j.joinType == join.joinType &&
                 j.leftKeys.size == 2 => j
           }.size == (if (join.joinType == LeftAnti) 2 else 1), plan)
+        }
+        val range = GreaterThan(dates.output.last, id)
+        Seq(semi -> inRange, anti -> outOfRange).foreach { case (join, rows) =>
+          val ranged = join.copy(condition = Some(And(range, keys.left)))
+          val early = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(ranged)
+          assert(early == project.copy(child = Filter(IsNull(key),
+            outer.copy(left = ranged.copy(left = left)))))
+          val result = org.apache.spark.sql.classic.Dataset.ofRows(session, early)
+          assert(result.collect().toList.sortBy(_.toString) == rows)
+          val plan = result.queryExecution.executedPlan
+          assert(collect(plan) {
+            case j: GpuBroadcastHashJoinExecBase if j.joinType == join.joinType &&
+                j.leftKeys.size == 1 => j
+          }.nonEmpty, plan)
+        }
+        Seq(range, And(keys.left, GreaterThan(date, id))).foreach { condition =>
+          val keep = semi.copy(condition = Some(condition))
+          assert(RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(keep) == keep)
         }
         val mixed = semi.copy(condition =
           Some(And(keys.left, EqualNullSafe(id, dates.output.last))))

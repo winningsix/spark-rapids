@@ -2098,11 +2098,17 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
     import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint}
 
-    def equiKeys(e: Expression, join: Join): Boolean = e match {
-      case And(a, b) => equiKeys(a, join) && equiKeys(b, join)
-      case EqualTo(a: Attribute, b: Attribute) =>
-        (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
-          (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
+    def across(a: Attribute, b: Attribute, join: Join): Boolean =
+      (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
+        (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
+
+    def supported(e: Expression, join: Join, allowRange: Boolean): Boolean = e match {
+      case And(a, b) => supported(a, join, allowRange) && supported(b, join, allowRange)
+      case EqualTo(a: Attribute, b: Attribute) => across(a, b, join)
+      case LessThan(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
+      case LessThanOrEqual(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
+      case GreaterThan(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
+      case GreaterThanOrEqual(a: Attribute, b: Attribute) if allowRange => across(a, b, join)
       case _ => false
     }
 
@@ -2110,14 +2116,17 @@ object RapidsPipelinedExchangeUtils {
       case membership @ Join(p @ Project(cols, f @ Filter(IsNull(k: Attribute),
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
           dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
-          if right.outputSet.contains(k) && cond.references.contains(k) && equiKeys(cond, j) &&
+          if right.outputSet.contains(k) && cond.references.contains(k) &&
+            supported(cond, j, allowRange = false) &&
             cols.forall(_.isInstanceOf[Attribute]) && p.references.subsetOf(left.outputSet) &&
-            equiKeys(keys, membership) && left.outputSet.intersect(dim.outputSet).isEmpty &&
+            supported(keys, membership, allowRange = true) &&
+            keys.exists(_.isInstanceOf[EqualTo]) &&
+            left.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
             membership.deterministic =>
-        // All membership keys come from the preserved side. Move the complete
-        // conjunction before the shuffle so each key tuple must still match
-        // a single dimension row. Keep the null test above the outer join.
+        // Require an equality for the broadcast hash lookup. Move its range
+        // predicates with it so a single dimension row must satisfy every
+        // comparison, including for anti joins with duplicate build keys.
         p.copy(child = f.copy(child = j.copy(left = membership.copy(left = left))))
     }
   }
