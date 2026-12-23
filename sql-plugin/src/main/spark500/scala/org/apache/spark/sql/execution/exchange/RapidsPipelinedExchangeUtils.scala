@@ -2121,13 +2121,29 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // A filter may keep both unmatched rows and selected matches. Leave it
+    // above the outer join so rejected matches never become null-extended rows.
+    def keepsUnmatched(test: Expression, cond: Expression, right: AttributeSet): Boolean = {
+      def missing(e: Expression): Boolean = e match {
+        case IsNull(k: Attribute) => right.contains(k) && cond.references.contains(k)
+        case _ => false
+      }
+      test match {
+        case Or(a, b) => (missing(a) || missing(b)) && !test.throwable &&
+          !SubqueryExpression.hasSubquery(test)
+        case _ => missing(test)
+      }
+    }
+
     plan.transformUpWithSubqueries {
-      case membership @ Join(p @ Project(cols, f @ Filter(IsNull(k: Attribute),
+      case membership @ Join(p @ Project(cols, f @ Filter(test,
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE))),
           dim, LeftSemi | LeftAnti, Some(keys), JoinHint.NONE)
-          if right.outputSet.contains(k) && cond.references.contains(k) &&
+          if j.duplicateResolved && membership.duplicateResolved &&
+            keepsUnmatched(test, cond, right.outputSet) &&
             supported(cond, j, allowResidual = false) &&
-            cols.forall(_.isInstanceOf[Attribute]) && p.references.subsetOf(left.outputSet) &&
+            cols.forall(_.isInstanceOf[Attribute]) &&
+            keys.references.intersect(p.outputSet).subsetOf(left.outputSet) &&
             supported(keys, membership, allowResidual = true) && hasHashKey(keys) &&
             left.outputSet.intersect(dim.outputSet).isEmpty &&
             dim.stats.sizeInBytes <= SQLConf.get.autoBroadcastJoinThreshold &&
