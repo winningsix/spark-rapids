@@ -2321,26 +2321,35 @@ object RapidsPipelinedExchangeUtils {
     // predicates. Leave the full condition on the join. Avoid changing which
     // rows evaluate arbitrary expressions, including casts that can throw.
     object JoinKeys extends PredicateHelper {
+      import org.apache.spark.sql.catalyst.expressions.EqualNullSafe
+
       private def simpleComparison(e: Expression): Boolean = e match {
-        case _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual | _: LessThan |
-            _: LessThanOrEqual => e.children.forall(_.isInstanceOf[Attribute])
+        case _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual |
+            _: LessThan | _: LessThanOrEqual => e.children.forall(_.isInstanceOf[Attribute])
         case _ => false
       }
 
-      def unapply(cond: Expression): Option[Seq[EqualTo]] = cond match {
-        case eq @ EqualTo(_: Attribute, _: Attribute) => Some(Seq(eq))
+      // lookup requires ordinary equality in an inner or semi join. Its
+      // surviving probe keys cannot be null, so a null target key cannot
+      // match even under null-safe equality.
+      private val keyPair: PartialFunction[Expression, (Attribute, Attribute)] = {
+        case EqualTo(a: Attribute, b: Attribute) => (a, b)
+        case EqualNullSafe(a: Attribute, b: Attribute) => (a, b)
+      }
+
+      def unapply(cond: Expression): Option[Seq[(Attribute, Attribute)]] = cond match {
         case _: And =>
           val terms = splitConjunctivePredicates(cond)
-          val keys = terms.collect { case e: EqualTo => e }
+          val keys = terms.collect(keyPair)
           Option.when(keys.nonEmpty && terms.forall(simpleComparison))(keys)
-        case _ => None
+        case _ => keyPair.lift(cond).map(Seq(_))
       }
     }
 
     def prune(
         probe: LogicalPlan,
         target: LogicalPlan,
-        keys: Seq[EqualTo],
+        keys: Seq[(Attribute, Attribute)],
         requireReuse: Boolean = false): Option[LogicalPlan] = {
       // A key carried unchanged through successive GROUP BYs partitions every
       // level into independent groups. Filter once before the first shuffle,
@@ -2368,7 +2377,7 @@ object RapidsPipelinedExchangeUtils {
         None
       } else {
         keys.iterator.flatMap {
-          case EqualTo(a: Attribute, b: Attribute) if isIntegralOrDateType(a.dataType) =>
+          case (a, b) if isIntegralOrDateType(a.dataType) =>
             val (src, dst) = if (probe.outputSet.contains(a)) (a, b) else (b, a)
             if (probe.outputSet.contains(src) && target.outputSet.contains(dst) &&
                 layers.forall(_._2.groupingExpressions.exists(_.semanticEquals(dst)))) {

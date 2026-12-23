@@ -3634,7 +3634,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           swapped.copy(joinType = LeftAnti), facts.copy(joinType = FullOuter))
           .foreach(p => assert(prune(p) == p))
         val nullable = facts.copy(condition = Some(And(EqualTo(j, l), EqualNullSafe(i, k))))
-        assert(prune(nullable) == nullable)
+        assert(prune(nullable) == nullable.copy(right = semi))
+        val nullSafe = raw.copy(condition = Some(EqualNullSafe(k, i)), joinType = LeftOuter)
+        val nullRange = nullSafe.copy(condition = Some(And(EqualNullSafe(i, k), range)))
+        Seq(nullSafe, nullRange).foreach { plan =>
+          assert(prune(plan) == plan.copy(right = semi))
+          assert(prune(prune(plan)) == prune(plan))
+        }
+        // A null-safe lookup can itself retain null keys. An ordinary semi
+        // join would then remove a valid null/null match from the second fact.
+        val nullLookup = nullSafe.copy(left = Project(a.output,
+          probe.copy(condition = Some(EqualNullSafe(id, i)))))
+        assert(prune(nullLookup) == nullLookup)
         val limited = facts.copy(left = probe.copy(left = LocalLimit(Literal(1), keys)))
         assert(prune(limited) == limited)
         val wide = facts.copy(left = Project(a.output :+ v, probe.copy(left = payload)))
@@ -3722,6 +3733,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val membershipPlans = Seq(oneKey, noMatch, rangedKey).flatMap { plan =>
           Seq(LeftOuter, LeftSemi, LeftAnti).map(kind => plan.copy(joinType = kind))
         } :+ rightOuter
+        val expectedNullable = Seq(nullable, nullSafe, nullRange, nullLookup).map { plan =>
+          plan -> counts(plan)
+        }
+        assert(expectedNullable.map(_._2.values.sum) == Seq(4, 18, 8, 19))
+        assert(expectedNullable.last._2(Row(null, 1, null, 1)) == 1)
         val expectedRaw = (rawPlans ++ Seq(rawRight, rangeRight)).map(plan => plan -> counts(plan))
         assert(expectedRaw.map(_._2.values.sum) == Seq(18, 18, 6, 0, 4, 8, 2, 4, 18, 8))
         val expectedMembership = membershipPlans.map(plan => plan -> counts(plan))
@@ -3781,7 +3797,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(boundedGroups) == expectedGrouped)
         assert(expectedGrouped == Map(Row(1, 2, 4L, 1, 2) -> 2))
         spark.conf.set("spark.cudf.sql.enabled", "true")
-        expectedRaw.foreach { case (plan, rows) => assert(counts(prune(plan)) == rows) }
+        (expectedRaw ++ expectedNullable).foreach { case (plan, rows) =>
+          assert(counts(prune(plan)) == rows)
+        }
         expectedMembership.foreach { case (plan, rows) =>
           assert(late(plan) != plan)
           assert(counts(late(plan)) == rows)
