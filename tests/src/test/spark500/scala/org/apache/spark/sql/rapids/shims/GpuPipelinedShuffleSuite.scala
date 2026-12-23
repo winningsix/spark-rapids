@@ -3472,6 +3472,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         SQLConf.withExistingConf(noReuse) {
           assert(prune(details) == details)
         }
+        // Only one of the six pairs passes the residual. The other two
+        // left groups must still produce null-extended rows.
+        val compared = details.copy(joinType = LeftOuter,
+          condition = Some(And(GreaterThan(j, l), EqualTo(i, k))))
+        val filteredPairs = compared.copy(right = reduced)
+        assert(prune(compared) == filteredPairs)
+        assert(prune(filteredPairs) == filteredPairs)
+        val mirroredPairs = compared.copy(left = summary, right = groups, joinType = RightOuter)
+        assert(prune(mirroredPairs) == mirroredPairs.copy(left = reduced))
+        val volatile = compared.copy(condition =
+          Some(And(EqualTo(i, k), GreaterThan(SparkPartitionID(), l))))
+        assert(prune(volatile) == volatile)
+        SQLConf.withExistingConf(noReuse) {
+          assert(prune(compared) == compared)
+        }
         val widePeer = sameLevel.copy(left = rollup.copy(child = wideLookup.left))
         Seq(widePeer, sameLevel.copy(joinType = RightOuter),
           reversedPeer.copy(joinType = LeftOuter)).foreach(p => assert(prune(p) == p))
@@ -3696,6 +3711,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedPeers.head._2 == Map(Row(1, 10L, 1, 2L) -> 1))
         val expectedSingle = counts(single)
         assert(expectedSingle == Map(Row(1, 10L, 1, 2, 2L) -> 1, Row(1, 10L, 1, null, 0L) -> 1))
+        val expectedPairs = counts(compared)
+        assert(expectedPairs.values.sum == 3)
+        assert(expectedPairs(Row(1, 3, 6L, 1, 2, 2L)) == 1)
+        assert(expectedPairs(Row(1, 2, 4L, null, null, null)) == 1)
         val expectedDetails = counts(details)
         assert(expectedDetails.values.sum == 6)
         assert(expectedDetails(Row(1, null, null, 1, null, 0L)) == 1)
@@ -3746,6 +3765,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(counts(prune(rightSummary)) == expectedReverse)
         assert(counts(prune(leftSummary)) == expectedSingle)
         assert(counts(prune(single)) == expectedSingle)
+        assert(counts(filteredPairs) == expectedPairs)
         assert(counts(prune(details)) == expectedDetails)
         assert(counts(prune(paired)) == expectedPaired)
         assert(counts(prune(grouped)) == expectedGrouped)

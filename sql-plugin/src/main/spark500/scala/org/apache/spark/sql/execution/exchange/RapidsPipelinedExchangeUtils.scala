@@ -2328,14 +2328,11 @@ object RapidsPipelinedExchangeUtils {
       }
 
       def unapply(cond: Expression): Option[Seq[EqualTo]] = cond match {
-        case eq @ EqualTo(_: Attribute, _: Attribute) if hintedOnly => Some(Seq(eq))
+        case eq @ EqualTo(_: Attribute, _: Attribute) => Some(Seq(eq))
         case _: And =>
           val terms = splitConjunctivePredicates(cond)
           val keys = terms.collect { case e: EqualTo => e }
-          // A residual comparison can reject a pair but cannot match a missing key.
-          // As for a lone equality, require an existing broadcast for one key.
-          val enoughKeys = keys.size >= 2 || (hintedOnly && keys.nonEmpty)
-          Option.when(enoughKeys && terms.forall(simpleComparison))(keys)
+          Option.when(keys.nonEmpty && terms.forall(simpleComparison))(keys)
         case _ => None
       }
     }
@@ -2405,9 +2402,12 @@ object RapidsPipelinedExchangeUtils {
       // A shared key can restrict whole groups on the other side. For outer
       // joins only the non-preserved side can lose groups.
       case j @ Join(l @ Grouped(left), r @ Grouped(right), Inner | LeftOuter | RightOuter,
-          Some(eq: EqualTo), JoinHint.NONE) if j.duplicateResolved =>
+          Some(cond @ JoinKeys(Seq(eq))), JoinHint.NONE) if j.duplicateResolved =>
         (left.groupingExpressions.size, right.groupingExpressions.size) match {
-          case (m, n) if (m == 1 && n == 1) || (m > 1 && n > 1) =>
+          // A residual comparison may reject some pairs within a key. Keep it
+          // on the join and require broadcast reuse even for a summary lookup.
+          case (m, n) if m > 0 && n > 0 &&
+              (cond.isInstanceOf[And] || (m == 1) == (n == 1)) =>
             // Either side may have finer groups than the join key. Reuse a
             // key-only broadcast before grouping, leaving the original join
             // to produce every matching pair of detail groups.
@@ -2430,7 +2430,7 @@ object RapidsPipelinedExchangeUtils {
       // inputs exceed the broadcast limit. Never prune a preserved outer side.
       case j @ Join(l, r, Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti,
           Some(JoinKeys(keys)), JoinHint.NONE) if j.duplicateResolved &&
-            (keys.size > 1 || (l.stats.sizeInBytes > broadcastLimit &&
+            (keys.size > 1 || (hintedOnly && l.stats.sizeInBytes > broadcastLimit &&
               r.stats.sizeInBytes > broadcastLimit)) =>
         // For semi and anti joins only the existence of a match matters. Removing
         // impossible matches on the right preserves that test even for null left keys.
