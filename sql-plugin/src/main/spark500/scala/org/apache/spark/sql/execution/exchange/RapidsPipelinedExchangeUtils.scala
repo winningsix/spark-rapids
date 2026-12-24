@@ -2676,14 +2676,24 @@ object RapidsPipelinedExchangeUtils {
           case (a, b) if a.semanticEquals(key) && target.outputSet.contains(b) => b
           case (a, b) if b.semanticEquals(key) && target.outputSet.contains(a) => a
         }
-        for {
-          other <- targetKey if isIntegralOrDateType(key.dataType) &&
-            (pairs.size == 1 || probe.stats.sizeInBytes > broadcastLimit)
-          matches <- pruneChain(target, dim, other)
-          reduced <- pruneChain(probe, dim, key)
-        } yield {
-          if (fromLeft) join.copy(left = reduced, right = matches)
-          else join.copy(left = matches, right = reduced)
+        targetKey match {
+          case Some(other) if isIntegralOrDateType(key.dataType) &&
+              (pairs.size == 1 || probe.stats.sizeInBytes > broadcastLimit) =>
+            for {
+              matches <- pruneChain(target, dim, other)
+              reduced <- pruneChain(probe, dim, key)
+            } yield {
+              if (fromLeft) join.copy(left = reduced, right = matches)
+              else join.copy(left = matches, right = reduced)
+            }
+          // An intervening inner join may use a different key. Only follow
+          // the side carrying the lookup key, and only to an earlier join
+          // where multiple inputs can share the broadcast.
+          case None if join.joinType == Inner && joinProbe(probe) =>
+            pruneChain(probe, dim, key).map { reduced =>
+              if (fromLeft) join.copy(left = reduced) else join.copy(right = reduced)
+            }
+          case _ => None
         }
       case _ => None
     }
