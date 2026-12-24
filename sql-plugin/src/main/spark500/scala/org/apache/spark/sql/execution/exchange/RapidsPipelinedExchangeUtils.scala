@@ -3572,16 +3572,20 @@ object RapidsPipelinedExchangeUtils {
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        // Every supported leaf passes on a null-extended row. On a match only
-        // required keys are guaranteed non-null. An AND needs one such rejection,
-        // an OR needs both. Propagate None if either branch is unsupported.
+        // Check constraints before the outer join makes the build output nullable.
+        // A filtered payload can witness a match just like a required equality key.
+        def nonNullOnMatch(a: Attribute): Boolean =
+          keys.exists(_.semanticEquals(a)) || j.right.constraints.contains(IsNotNull(a))
+
+        // Every supported leaf passes on a null-extended row. An AND needs one
+        // rejection on matches, an OR needs both. Reject unsupported branches.
         def rejectsMatches(test: Expression): Option[Boolean] = test match {
-          case IsNull(a: Attribute) if right.contains(a) => Some(keys.exists(_.semanticEquals(a)))
+          case IsNull(a: Attribute) if right.contains(a) => Some(nonNullOnMatch(a))
           // COALESCE is null exactly when all its inputs are null. A probe column
           // or a non-null default could also reject an unmatched row.
           case IsNull(c: Coalesce) if c.children.forall(_.isInstanceOf[Attribute]) &&
               c.references.subsetOf(right) =>
-            Some(keys.exists(c.references.contains))
+            Some(c.references.exists(nonNullOnMatch))
           case And(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x || _))
           case Or(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
           case _ => None
@@ -3712,13 +3716,13 @@ object RapidsPipelinedExchangeUtils {
     plan.transformUp {
       case p @ Project(_, Filter(test,
           j @ Join(left, right, kind @ (LeftOuter | RightOuter), Some(cond), JoinHint.NONE)))
-          if j.duplicateResolved && cond.references.intersect(test.references).nonEmpty =>
+          if j.duplicateResolved && test.references.nonEmpty =>
         // The preserved input must probe the anti join. The condition and projection
         // reference attributes by ID, so neither depends on the original input order.
         val (probe, build) = if (kind == LeftOuter) (left, right) else (right, left)
         val exclusion = j.copy(left = probe, right = build, joinType = LeftAnti)
         Lookup(exclusion, cond, Some(test)).map { anti =>
-          // The key test rejects every match, so all projected build columns are
+          // The null test rejects every match, so all projected build columns are
           // null. Restore them below the original projection to preserve expressions
           // such as coalesce(build.value, probe.value) and their output identities.
           val missing = build.output.filter(p.references.contains).map { a =>
