@@ -78,17 +78,16 @@ case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
               data.close()
             }
           case s: GpuScalar =>
-            // scalar now takes over
-            if (runningResult != null) {
-              runningResult.close()
-              runningResult = null
+            // A null scalar can appear after late projection folding. It must
+            // leave the fallback from the arguments to its right intact.
+            withResource(s) { scalar =>
+              if (scalar.isValid) {
+                runningResult.safeClose()
+                runningResult = null
+                runningScalar.safeClose()
+                runningScalar = scalar.incRefCount
+              }
             }
-
-            if (runningScalar != null) {
-              runningScalar.close()
-              runningScalar = null
-            }
-            runningScalar = s
           case null => // NOOP does not matter the current state is unchanged
           case u => throw new IllegalStateException(s"Unexpected data type ${u.getClass}")
         }

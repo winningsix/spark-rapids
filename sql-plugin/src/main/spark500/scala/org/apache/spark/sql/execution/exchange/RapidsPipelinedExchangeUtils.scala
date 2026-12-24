@@ -3556,7 +3556,7 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
 
     // With ordinary equality, a matched row cannot have a null build key.
-    // For probe-only output we need just one witness per key. For example,
+    // We need just one witness per key. For example,
     // some build value exceeds the probe iff the maximum exceeds it. An
     // all-null group cannot match, and neither can its null extremum.
     object Lookup extends PredicateHelper {
@@ -3697,10 +3697,19 @@ object RapidsPipelinedExchangeUtils {
     plan.transformUp {
       case p @ Project(_, Filter(IsNull(key: Attribute),
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
-          if p.references.subsetOf(left.outputSet) && right.outputSet.contains(key) &&
-            j.duplicateResolved && cond.references.contains(key) =>
-        Lookup(j.copy(joinType = LeftAnti), cond, Some(key))
-          .map(anti => p.copy(child = anti)).getOrElse(p)
+          if right.outputSet.contains(key) && j.duplicateResolved &&
+            cond.references.contains(key) =>
+        Lookup(j.copy(joinType = LeftAnti), cond, Some(key)).map { anti =>
+          // The key test rejects every match, so all projected build columns are
+          // null. Restore them below the original projection to preserve expressions
+          // such as coalesce(build.value, probe.value) and their output identities.
+          val missing = right.output.filter(p.references.contains).map { a =>
+            Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId,
+              qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
+          }
+          val child = if (missing.isEmpty) anti else Project(left.output ++ missing, anti)
+          p.copy(child = child)
+        }.getOrElse(p)
 
       // Explicit semi and anti joins already discard build columns and multiplicity.
       // Preserve their polarity and only group when it enables a broadcast.

@@ -3020,7 +3020,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Unmatched rows use an anti join only for a required right equality key") {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Or}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Coalesce, Or}
     import org.apache.spark.sql.catalyst.plans.LeftAnti
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     import org.apache.spark.sql.internal.SQLConf
@@ -3049,7 +3049,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     SQLConf.withExistingConf(disabled) {
       assertResult(probe)(rewrite(probe))
     }
-    Seq(probe.copy(projectList = Seq(x, b)), probe.copy(child = Filter(IsNull(b), single)),
+    val value = Alias(Coalesce(Seq(b, y)), "v")()
+    val projected = probe.copy(projectList = Seq(x, b, value))
+    val restored = rewrite(projected)
+    val Project(outputs, Project(columns, anti: Join)) = restored
+    assertResult(single.copy(joinType = LeftAnti))(anti)
+    assertResult(Seq(x, y, Alias(Literal.create(null, LongType), b.name)(
+      exprId = b.exprId, explicitMetadata = Some(b.metadata))))(columns)
+    assertResult(projected.projectList)(outputs)
+    assert(restored.resolved && restored.output == projected.output)
+    assertResult(restored)(rewrite(restored))
+
+    Seq(probe.copy(child = Filter(IsNull(b), single)),
       probe.copy(child = Filter(IsNull(x), single)),
       probe.copy(child = Filter(IsNull(a), join.copy(joinType = Inner))),
       probe.copy(child = Filter(IsNull(a), join.copy(condition = Some(Or(eq, other))))),
@@ -3383,9 +3394,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           "(1,1,NULL), (1,1,1), (2,2,2), (NULL,1,0) AS t(k,j,v)")
         val dim = input("dim",
           "(7,2), (7,2), (7,3), (7,10), (8,3), (NULL,4), (7,NULL) AS t(day,ref)")
-        val missing = probe.join(build, probe("id") === build("k") &&
+        def unmatched = probe.join(build, probe("id") === build("k") &&
           probe("i") === build("j"), "left_outer").where("k IS NULL")
-          .select("id", "d")
+        def withPayload = unmatched.selectExpr("id", "v", "coalesce(v, d) AS result")
+        val expectedPayload = withPayload.collect().toList.sortBy(_.toString)
+        val missing = unmatched.select("id", "d")
         def expectedRows(kind: String): List[Row] =
           missing.join(dim, missing("d") === dim("day"), kind)
             .collect().toList.sortBy(_.toString)
@@ -3470,6 +3483,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }.nonEmpty, plan)
         }
         checkUnmatchedJoin(df)
+        val withNulls = withPayload
+        assertResult(expectedPayload)(withNulls.collect().toList.sortBy(_.toString))
+        checkUnmatchedJoin(withNulls)
         val anti = semi.copy(joinType = LeftAnti)
         val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
         assert(pushed == project.copy(child = Filter(IsNull(key),
