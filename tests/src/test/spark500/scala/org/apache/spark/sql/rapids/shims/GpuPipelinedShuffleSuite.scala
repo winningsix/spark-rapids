@@ -3527,6 +3527,32 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             And(GreaterThan(limitsByKey.output(2), y), LessThan(x, Literal(9L)))))))
         assertResult(reduced)(rewrite(reduced))
 
+        // A common build guard must mask both extrema. A common probe guard
+        // must not discard an unmatched probe from an anti join.
+        locally {
+          val choices = Or(LessThan(b, x), GreaterThan(b, y))
+          val common = And(first, guard)
+          val original = paired(And(common, choices))
+          val result = rewrite(original)
+          val Join(_, bounds: Aggregate, actual, Some(predicate), _) = result
+          assert(result.resolved && result.output == probes.output && actual == kind)
+          assertResult(Seq(Min(If(first, b, missing)), Max(If(first, b, missing)))) {
+            bounds.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          val Seq(_, low, high) = bounds.output
+          assert(predicate == And(EqualTo(x, a),
+            Or(And(LessThan(low, x), guard), And(GreaterThan(high, y), guard))))
+          assertResult(result)(rewrite(result))
+
+          val nested = paired(Or(And(first, choices), IsNull(y)))
+          assert(rewrite(nested).children.last.isInstanceOf[Aggregate])
+          val unsupported = paired(And(first, Or(LessThan(b, x), EqualTo(b, y))))
+          val multiple = paired(And(common, And(choices, Or(IsNull(c), IsNull(y)))))
+          Seq(unsupported, multiple).foreach(p => assertResult(p)(rewrite(p)))
+        }
+
         // A probe-only alternative needs a matching key but no build measure.
         val optional = And(GreaterThan(x, Literal(4L)), IsNull(y))
         val withNull = paired(Or(optional, Or(IsNull(b), LessThan(b, y))))

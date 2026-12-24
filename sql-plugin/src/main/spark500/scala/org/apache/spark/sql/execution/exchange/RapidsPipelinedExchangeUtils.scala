@@ -3907,11 +3907,26 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
+          // A guard on a disjunction must restrict every witness. Distribute
+          // only side-local guards over a single OR, so two disjunctions never
+          // produce a cross product of alternatives.
+          def guardedAlternatives(test: Expression): Seq[Expression] = {
+            val (guards, rest) = splitConjunctivePredicates(test).partition { e =>
+              isGuard(e, left) || isGuard(e, right)
+            }
+            rest match {
+              case Seq(options: Or) if guards.nonEmpty =>
+                val guard = guards.reduceLeft(And)
+                splitDisjunctivePredicates(options).map(And(guard, _))
+              case _ => Seq(test)
+            }
+          }
+
           // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
             // For a probe-only alternative the group itself proves a build row
             // exists. Keep the test on the join so an absent key never matches.
-            val (probeOnly, remaining) = tests.partition { test =>
+            val (probeOnly, remaining) = tests.flatMap(guardedAlternatives).partition { test =>
               splitConjunctivePredicates(test).forall(isGuard(_, left))
             }
             val witnesses = remaining.map(witnessesFor)
