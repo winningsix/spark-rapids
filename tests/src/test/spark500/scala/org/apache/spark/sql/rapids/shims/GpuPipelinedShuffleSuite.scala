@@ -3211,7 +3211,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assertResult(flags)(rewrite(flags))
         val mixedRange = rewrite(paired(Or(first, LessThan(b, x))))
         assert(mixedRange.resolved && mixedRange.children.last.isInstanceOf[Aggregate])
-        Seq(Or(guard, first), And(guard, LessThan(b, x))).foreach { p =>
+        val guardedRange = paired(Or(And(guard, And(first, LessThan(b, x))),
+          And(GreaterThan(b, y), LessThan(x, Literal(9L)))))
+        val reduced = rewrite(guardedRange)
+        val Join(_, limitsByKey: Aggregate, reducedKind, reducedTest, _) = reduced
+        assert(reduced.resolved && reduced.output == probes.output && reducedKind == kind)
+        assertResult(Seq(Min(If(first, b, missing)), Max(b))) {
+          limitsByKey.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+        }
+        assert(reducedTest.contains(And(EqualTo(x, a),
+          Or(And(LessThan(limitsByKey.output(1), x), guard),
+            And(GreaterThan(limitsByKey.output(2), y), LessThan(x, Literal(9L)))))))
+        assertResult(reduced)(rewrite(reduced))
+        Seq(Or(guard, first), And(guard, And(LessThan(b, x), GreaterThan(b, y)))).foreach { p =>
           assertResult(paired(p))(rewrite(paired(p)))
         }
 

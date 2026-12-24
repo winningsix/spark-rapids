@@ -3620,16 +3620,19 @@ object RapidsPipelinedExchangeUtils {
           // qualify, the null bound cannot satisfy any range comparison.
           def witnessFor(test: Expression): Option[(Alias, Expression)] = {
             val (guards, terms) = splitConjunctivePredicates(test).partition(isGuard(_, right))
-            // For a separable branch, record whether any single build row passed
-            // all its tests. Keep the probe tests inside this OR branch, since
-            // filtering the probe would drop unmatched rows from an anti join.
-            if (guards.nonEmpty && terms.forall(isGuard(_, left))) {
+            val (probeGuards, comparisons) = terms.partition(isGuard(_, left))
+            val result = if (guards.nonEmpty && comparisons.isEmpty) {
               val flag = Max(If(guards.reduceLeft(And), Literal(1), Literal(0)))
               val witness = Alias(flag.toAggregateExpression(), "witness")()
-              val matched = EqualTo(witness.toAttribute, Literal(1))
-              Some(witness -> terms.foldLeft[Expression](matched)(And.apply))
+              Some(witness -> EqualTo(witness.toAttribute, Literal(1)))
             } else {
-              rangeWitness(guards, terms)
+              rangeWitness(guards, comparisons)
+            }
+            // A probe test is constant across all build rows for this probe.
+            // Keep it inside its OR branch, including when testing an extremum.
+            // Pushing it below an anti join would discard unmatched probes.
+            result.map { case (witness, matched) =>
+              witness -> probeGuards.foldLeft[Expression](matched)(And.apply)
             }
           }
 
