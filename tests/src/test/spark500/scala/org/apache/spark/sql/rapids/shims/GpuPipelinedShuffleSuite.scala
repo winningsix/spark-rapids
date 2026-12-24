@@ -3175,6 +3175,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         })
         assert(testEither.contains(And(EqualTo(x, a),
           Or(LessThan(limits.output(1), x), LessThanOrEqual(x, limits.output(2))))))
+
+        // A different subset of build rows supplies each bound.
+        import org.apache.spark.sql.catalyst.expressions.If
+        val first = GreaterThan(c, Literal(4L))
+        val second = EqualTo(Literal(2L), c)
+        val guarded = paired(Or(And(first, GreaterThan(b, x)), And(LessThan(b, y), second)))
+        val optimized = rewrite(guarded)
+        val Join(_, grouped: Aggregate, polarity, check, _) = optimized
+        assert(optimized.resolved && polarity == kind && optimized.output == probes.output)
+        val missing = Literal.create(null, LongType)
+        assertResult(Seq(Max(If(first, b, missing)), Min(If(second, b, missing)))) {
+          grouped.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+        }
+        assert(check.contains(And(EqualTo(x, a),
+          Or(GreaterThan(grouped.output(1), x), LessThan(grouped.output(2), y)))))
+        assertResult(optimized)(rewrite(optimized))
+        // A guard alone has no range witness. Never move a probe test into the build.
+        Seq(Or(first, LessThan(b, x)), And(GreaterThan(y, Literal(4L)), LessThan(b, x)))
+          .foreach(p => assertResult(paired(p))(rewrite(paired(p))))
+
         val mixed = membership.copy(condition = Some(And(EqualTo(x, a),
           Or(LessThan(b, x), EqualTo(x, b)))))
         assertResult(mixed)(rewrite(mixed))

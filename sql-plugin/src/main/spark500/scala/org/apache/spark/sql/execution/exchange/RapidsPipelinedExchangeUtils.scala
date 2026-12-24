@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{IsNull, Not, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, If, IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
 
@@ -3601,18 +3601,34 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
-          // An AND needs one build row satisfying every comparison. If all
-          // comparisons use the same column and direction, its extremum is
-          // such a row whenever any row qualifies. Keep each strictness and
-          // null check by substituting that value in the original predicate.
+          // A build-side guard within an OR branch cannot filter the whole build.
+          // Only move simple comparisons that are safe to evaluate on every row.
+          def isGuard(term: Expression): Boolean = term match {
+            case cmp: BinaryComparison =>
+              def safe(a: Expression, b: Expression): Boolean = (a, b) match {
+                case (attr: Attribute, lit: Literal) =>
+                  right.contains(attr) && attr.dataType == lit.dataType &&
+                    isIntegralOrDateType(attr.dataType)
+                case _ => false
+              }
+              safe(cmp.left, cmp.right) || safe(cmp.right, cmp.left)
+            case _ => false
+          }
+
+          // An AND needs one build row satisfying every comparison. Compute the
+          // extremum over just the rows passing this branch's guards. If none
+          // qualify, the null bound cannot satisfy any range comparison.
           def witnessFor(test: Expression): Option[(Alias, Expression)] = {
-            val terms = splitConjunctivePredicates(test)
-            range(terms.head).filter { bound =>
+            val (guards, terms) = splitConjunctivePredicates(test).partition(isGuard)
+            terms.headOption.flatMap(range).filter { bound =>
               terms.tail.forall(term => range(term).contains(bound))
             }.map { case (value, minimum) =>
-              val fn = if (minimum) Min(value) else Max(value)
+              val input = guards.reduceLeftOption(And).fold[Expression](value) { guard =>
+                If(guard, value, Literal.create(null, value.dataType))
+              }
+              val fn = if (minimum) Min(input) else Max(input)
               val witness = Alias(fn.toAggregateExpression(), "witness")()
-              val comparison = test.transform {
+              val comparison = terms.reduceLeft(And).transform {
                 case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
               }
               witness -> comparison
