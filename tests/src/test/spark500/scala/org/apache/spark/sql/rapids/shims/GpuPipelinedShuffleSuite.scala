@@ -4832,6 +4832,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
+    import org.apache.spark.sql.catalyst.expressions.Or
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.Union
@@ -4882,6 +4883,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(early) == early)
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
+
+        // The alternative can reject matches, but every match still needs
+        // i = k. Do not infer that equality if it occurs only inside the OR.
+        def conditional(a: LogicalPlan, b: LogicalPlan) = {
+          val residual = Or(GreaterThan(j, Literal(2)), EqualTo(l, Literal(2)))
+          val facts = Join(a, b, LeftOuter, Some(And(EqualTo(i, k), residual)), JoinHint.NONE)
+          Join(Project(Seq(i, j, l), facts), keys, Inner, Some(EqualTo(i, id)), JoinHint.NONE)
+        }
+        val conditionalJoin = conditional(probe, first)
+        val conditionalResult = prune(conditionalJoin)
+        assert(conditionalResult == conditional(restrict(probe, i), restrict(first, k)))
+        assert(conditionalResult.resolved && conditionalResult.output == conditionalJoin.output)
+        assert(prune(conditionalResult) == conditionalResult)
+        val alternativeKey = conditionalJoin.transformUp {
+          case join: Join if join.joinType == LeftOuter =>
+            join.copy(condition = Some(And(EqualTo(j, l),
+              Or(EqualTo(i, k), GreaterThan(j, Literal(1))))))
+        }
+        assert(prune(alternativeKey) == alternativeKey)
 
         // Mirror both joins while keeping the same projection order. Only
         // the preserved right key can restrict the optional inputs.
@@ -5088,6 +5108,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expectedConditional = frame(conditionalJoin).collect().toList.sortBy(_.toString)
         val expected = frame(original).collect().toList
         assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val expectedGroups = frame(grouped).collect().toList
@@ -5126,6 +5147,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(conditionalResult).collect().toList.sortBy(_.toString) ==
+          expectedConditional)
         assert(frame(prunedTotals).collect().toList == expectedTotals)
         matches.zip(expectedMatches).foreach { case ((_, result), rows) =>
           assert(frame(result).collect().toList.sortBy(_.getInt(3)) == rows)

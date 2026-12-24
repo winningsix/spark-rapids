@@ -2530,9 +2530,17 @@ object RapidsPipelinedExchangeUtils {
     object JoinKeys extends PredicateHelper {
       import org.apache.spark.sql.catalyst.expressions.EqualNullSafe
 
-      private def simpleComparison(e: Expression): Boolean = e match {
+      // A residual can reject a pair, but cannot supply a required key.
+      // Only collect equalities from top-level conjuncts, never from an OR.
+      // Restrict skipped comparisons to attributes and literals.
+      private def safePredicate(e: Expression): Boolean = e match {
+        case And(l, r) => safePredicate(l) && safePredicate(r)
+        case Or(l, r) => safePredicate(l) && safePredicate(r)
         case _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual |
-            _: LessThan | _: LessThanOrEqual => e.children.forall(_.isInstanceOf[Attribute])
+            _: LessThan | _: LessThanOrEqual => e.children.forall {
+          case _: Attribute | _: Literal => true
+          case _ => false
+        }
         case _ => false
       }
 
@@ -2548,7 +2556,7 @@ object RapidsPipelinedExchangeUtils {
         case _: And =>
           val terms = splitConjunctivePredicates(cond)
           val keys = terms.collect(keyPair)
-          Option.when(keys.nonEmpty && terms.forall(simpleComparison))(keys)
+          Option.when(keys.nonEmpty && terms.forall(safePredicate))(keys)
         case _ => keyPair.lift(cond).map(Seq(_))
       }
     }
