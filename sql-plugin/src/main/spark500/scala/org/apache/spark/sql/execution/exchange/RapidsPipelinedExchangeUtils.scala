@@ -3596,27 +3596,39 @@ object RapidsPipelinedExchangeUtils {
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        // Only a direct operand of ordinary equality must be non-null on a match.
-        // A defaulted column, like a null-safe key, can match when null.
-        val required = equalities.collect { case eq: EqualTo => eq }
-        // Check constraints before the outer join makes the build output nullable.
-        // A filtered payload can witness a match just like a required equality key.
-        def nonNullOnMatch(a: Attribute): Boolean =
-          required.exists(_.children.exists(_.semanticEquals(a))) ||
-            j.right.constraints.contains(IsNotNull(a))
+        // A match requires both operands of ordinary equality to be non-null.
+        // A bucket propagates nulls, but COALESCE can use any non-null alternative.
+        // Only inspect expressions already validated by supportedKey.
+        def forcedNull(e: Expression, nulls: AttributeSet): Boolean = e match {
+          case a: Attribute => nulls.contains(a)
+          case Coalesce(inputs) => inputs.forall(forcedNull(_, nulls))
+          case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
+            forcedNull(bucket.children.head, nulls)
+          case _ => false
+        }
 
-        // Every supported leaf passes on a null-extended row. An AND needs one
-        // rejection on matches, an OR needs both. Reject unsupported branches.
-        def rejectsMatches(test: Expression): Option[Boolean] = test match {
-          case IsNull(a: Attribute) if right.contains(a) => Some(nonNullOnMatch(a))
-          // COALESCE is null exactly when all its inputs are null. A probe column
-          // or a non-null default could also reject an unmatched row.
-          case IsNull(c: Coalesce) if c.children.forall(_.isInstanceOf[Attribute]) &&
-              c.references.subsetOf(right) =>
-            Some(c.references.exists(nonNullOnMatch))
-          case And(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x || _))
-          case Or(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
-          case _ => None
+        val required = equalities.collect { case eq: EqualTo => eq }.flatMap(_.children)
+        def impossible(nulls: AttributeSet): Boolean =
+          required.exists(forcedNull(_, nulls)) ||
+            nulls.exists(a => j.right.constraints.contains(IsNotNull(a)))
+
+        // Every supported test passes on a null-extended row. Track the columns
+        // forced null together so separate conjuncts can rule out a fallback key.
+        // For OR, each branch must reject matches independently.
+        def rejectsMatches(test: Expression): Option[Boolean] = {
+          val terms = splitConjunctivePredicates(test)
+          val nulls = terms.collect {
+            case IsNull(a: Attribute) if right.contains(a) => AttributeSet(Seq(a))
+            case IsNull(c: Coalesce) if c.children.forall(_.isInstanceOf[Attribute]) &&
+                c.references.subsetOf(right) => c.references
+          }
+          val alternatives = terms.collect { case Or(l, r) =>
+            rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
+          }
+          Option.when(nulls.size + alternatives.size == terms.size &&
+              alternatives.forall(_.isDefined)) {
+            alternatives.exists(_.contains(true)) || impossible(AttributeSet(nulls.flatten))
+          }
         }
 
         // Grouping treats nulls as equal, just like <=>. Even when every key is
