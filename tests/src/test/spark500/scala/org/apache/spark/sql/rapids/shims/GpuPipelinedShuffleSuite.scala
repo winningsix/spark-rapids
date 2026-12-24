@@ -3481,6 +3481,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         import org.apache.spark.sql.catalyst.expressions.If
         val first = GreaterThan(c, Literal(4L))
         val second = EqualTo(Literal(2L), c)
+        locally {
+          import org.apache.spark.sql.catalyst.expressions.{Greatest, Least}
+          val complete = And(IsNotNull(b), IsNotNull(c))
+          val absent = Literal.create(null, LongType)
+          val upper = paired(And(LessThan(b, y), GreaterThan(y, c)))
+          val lower = paired(And(GreaterThanOrEqual(b, y), LessThanOrEqual(y, c)))
+          Seq(upper -> Min(If(complete, Greatest(Seq(b, c)), absent)),
+              lower -> Max(If(complete, Least(Seq(b, c)), absent))).foreach {
+            case (original, expected) =>
+              val result = rewrite(original)
+              val Join(_, summary: Aggregate, `kind`, Some(condition), _) = result
+              assert(result.resolved && result.output == probes.output)
+              val Seq(_, Alias(fn: AggregateExpression, _)) = summary.aggregateExpressions
+              assert(fn.aggregateFunction == expected)
+              val bound = summary.output.last
+              val test = if (original == upper) LessThan(bound, y) else GreaterThanOrEqual(bound, y)
+              assert(condition == And(EqualTo(x, a), test))
+              assertResult(result)(rewrite(result))
+          }
+          val mixed = paired(And(LessThan(b, y), LessThanOrEqual(c, y)))
+          assertResult(mixed)(rewrite(mixed))
+        }
         val guarded = paired(Or(And(first, GreaterThan(b, x)), And(LessThan(b, y), second)))
         val optimized = rewrite(guarded)
         val Join(_, grouped: Aggregate, polarity, check, _) = optimized

@@ -3805,18 +3805,42 @@ object RapidsPipelinedExchangeUtils {
           def rangeWitness(
               guards: Seq[Expression],
               terms: Seq[Expression]): Option[(Alias, Expression)] = {
-            terms.headOption.flatMap(range).filter { bound =>
-              terms.tail.forall(term => range(term).contains(bound))
-            }.map { case (value, minimum) =>
-              val input = guards.reduceLeftOption(And).fold[Expression](value) { guard =>
+            import org.apache.spark.sql.catalyst.expressions.{Greatest, Least}
+
+            def summarize(value: Expression, minimum: Boolean, filters: Seq[Expression],
+                test: Expression, replace: Expression): (Alias, Expression) = {
+              val input = filters.reduceLeftOption(And).fold[Expression](value) { guard =>
                 If(guard, value, Literal.create(null, value.dataType))
               }
               val fn = if (minimum) Min(input) else Max(input)
               val witness = Alias(fn.toAggregateExpression(), "witness")()
-              val comparison = terms.reduceLeft(And).transformDown {
-                case e if e == value => witness.toAttribute
+              val comparison = test.transformDown {
+                case e if e == replace => witness.toAttribute
               }
               witness -> comparison
+            }
+
+            val bounds = terms.flatMap(range)
+            bounds.headOption.filter(_ => bounds.size == terms.size).flatMap {
+              case (value, minimum) if bounds.forall(_._1 == value) =>
+                Option.when(bounds.forall(_._2 == minimum)) {
+                  summarize(value, minimum, guards, terms.reduceLeft(And), value)
+                }
+              case (value, minimum) =>
+                // For b < x AND c < x, the same row must satisfy both tests.
+                // Take MIN(GREATEST(b, c)) over complete rows only, since
+                // GREATEST and LEAST skip nulls. Reverse both for lower bounds.
+                def strict(e: Expression): Boolean =
+                  e.isInstanceOf[LessThan] || e.isInstanceOf[GreaterThan]
+                val probe = terms.head.children.find(_.references.subsetOf(left))
+                Option.when(bounds.forall(_._2 == minimum) && probe.exists { p =>
+                    terms.forall(t => strict(t) == strict(terms.head) && t.children.contains(p))
+                  }) {
+                  val values = bounds.map(_._1).distinct
+                  val limit = if (minimum) Greatest(values) else Least(values)
+                  val complete = guards ++ values.filter(_.nullable).map(IsNotNull.apply)
+                  summarize(limit, minimum, complete, terms.head, value)
+                }
             }
           }
 
