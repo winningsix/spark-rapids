@@ -3797,6 +3797,16 @@ object RapidsPipelinedExchangeUtils {
           def bucketSize(key: Expression): Option[BigInt] = key match {
             case BitwiseAnd(_, Literal(n: Long, LongType)) if n >= 0 =>
               Some(BigInt(1) << java.lang.Long.bitCount(n))
+            // DIV by a positive constant is monotone. Divide each endpoint
+            // separately to truncate toward zero, even across zero. Subtract
+            // in BigInt since the span can exceed Long.MaxValue.
+            case op @ IntegralDivide(input: Attribute, _, _) => for {
+              width <- positiveDivisor(op)
+              stats <- j.right.stats.attributeStats.get(input)
+              min <- stats.min.collect { case n: Long => BigInt(n) }
+              max <- stats.max.collect { case n: Long => BigInt(n) }
+              if min <= max
+            } yield max / width - min / width + 1
             case op: Pmod => positiveDivisor(op)
             case op: Remainder => positiveDivisor(op).map(_ * 2 - 1)
             case _ => None

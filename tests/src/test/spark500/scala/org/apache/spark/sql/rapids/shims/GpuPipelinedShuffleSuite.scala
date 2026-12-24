@@ -3307,7 +3307,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     val right = new LocalRelation(Seq(a, b, c)) {
       override def computeStats(): Statistics = {
         val keyStats = ColumnStat(distinctCount = Some(2), nullCount = Some(0))
-        Statistics(3200, Some(100), AttributeMap(Seq(a -> keyStats)))
+        val span = ColumnStat(min = Some(-8L), max = Some(5L))
+        Statistics(3200, Some(100), AttributeMap(Seq(a -> keyStats, b -> span)))
       }
     }
     val join = Join(left, right, LeftOuter, Some(EqualTo(x, a)), JoinHint.NONE)
@@ -3498,7 +3499,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
       }
 
-      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Pmod, Remainder}
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, IntegralDivide, Pmod, Remainder}
       val bound = GreaterThan(c, x)
       def bucketJoin(key: org.apache.spark.sql.catalyst.expressions.Expression): Join =
         join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, key)), bound)))
@@ -3506,7 +3507,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       // Three groups for a, including null, at 32 bytes per summary row.
       // With divisor 3, pmod has three values and % has five, plus null.
       val mask = BitwiseAnd(b, Literal(5L))
-      Seq(mask -> 5, Pmod(b, Literal(3L)) -> 4, Remainder(b, Literal(3L)) -> 6).foreach {
+      // DIV truncates [-8, 5] to [-2, 1], giving four values plus null.
+      Seq(mask -> 5, Pmod(b, Literal(3L)) -> 4, Remainder(b, Literal(3L)) -> 6,
+        IntegralDivide(b, Literal(3L)) -> 5).foreach {
         case (key, buckets) =>
           val missing = Project(Seq(x), Filter(IsNull(a), bucketJoin(key)))
           val budget = 3 * buckets * 32
@@ -3543,6 +3546,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val hugeDivisor = Project(Seq(x), Filter(IsNull(a), bucketJoin(Remainder(b,
         Literal(Long.MaxValue)))))
       assertResult(hugeDivisor)(rewrite(hugeDivisor))
+      val unbounded = bucketJoin(IntegralDivide(c, Literal(3L))).copy(joinType = LeftSemi)
+      assertResult(unbounded)(rewrite(unbounded))
       val masked = bucketJoin(mask)
       val unknown = masked.copy(condition = Some(And(And(EqualTo(x, c), EqualTo(x, mask)),
         bound)))
