@@ -3551,40 +3551,73 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.IsNull
+    import org.apache.spark.sql.catalyst.expressions.{IsNull, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
 
-    // A matched row cannot have a null key under ordinary equality. When only
-    // probe columns survive, avoid materializing matches just to discard them.
-    // Only the presence of a key matters. If grouping a large build makes it
-    // broadcastable, shuffle the distinct keys instead of the probe rows.
-    // Otherwise keep the asymmetric outer join for large builds.
-    def equiKeys(e: Expression, left: AttributeSet, right: AttributeSet): Boolean = e match {
-      case And(l, r) => equiKeys(l, left, right) && equiKeys(r, left, right)
-      case EqualTo(l: Attribute, r: Attribute) =>
-        (left.contains(l) && right.contains(r)) || (left.contains(r) && right.contains(l))
-      case _ => false
+    // With ordinary equality, a matched row cannot have a null build key.
+    // For probe-only output we need just one witness per key. For example,
+    // some build value exceeds the probe iff the maximum exceeds it. An
+    // all-null group cannot match, and neither can its null extremum.
+    object Lookup extends PredicateHelper {
+      def apply(j: Join, cond: Expression, key: Attribute): Option[Join] = {
+        val left = j.left.outputSet
+        val right = j.right.outputSet
+        def across(a: Attribute, b: Attribute): Boolean =
+          (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
+
+        val (equalities, residual) = splitConjunctivePredicates(cond).partition {
+          case EqualTo(a: Attribute, b: Attribute) => across(a, b)
+          case _ => false
+        }
+        val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
+        val limit = j.conf.autoBroadcastJoinThreshold
+        if (!keys.exists(_.semanticEquals(key))) {
+          None
+        } else if (j.right.stats.sizeInBytes <= limit) {
+          Option.when(residual.isEmpty)(j.copy(joinType = LeftAnti))
+        } else if (limit > 0 && j.conf.cboEnabled && j.left.stats.sizeInBytes > limit) {
+          def broadcast(summary: Aggregate, test: Expression): Option[Join] =
+            Option.when(summary.stats.sizeInBytes <= limit) {
+              j.copy(right = summary, joinType = LeftAnti, condition = Some(test))
+            }
+
+          def range(low: Expression, high: Expression): Option[Join] = (low, high) match {
+            case (a: Attribute, b: Attribute) if across(a, b) && a.dataType == b.dataType &&
+                isIntegralOrDateType(a.dataType) =>
+              val useMin = right.contains(a)
+              val value = if (useMin) a else b
+              val bound = if (useMin) Min(value) else Max(value)
+              val witness = Alias(bound.toAggregateExpression(), "witness")()
+              val comparison = residual.head.transform {
+                case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
+              }
+              broadcast(Aggregate(keys, keys :+ witness, j.right),
+                And(equalities.reduceLeft(And), comparison))
+            case _ => None
+          }
+
+          // Two comparisons might require different witnesses in the same group.
+          residual match {
+            case Seq() => broadcast(Aggregate(keys, keys, j.right), cond)
+            case Seq(LessThan(a, b)) => range(a, b)
+            case Seq(LessThanOrEqual(a, b)) => range(a, b)
+            case Seq(GreaterThan(a, b)) => range(b, a)
+            case Seq(GreaterThanOrEqual(a, b)) => range(b, a)
+            case _ => None
+          }
+        } else {
+          None
+        }
+      }
     }
+
     plan.transformUp {
       case p @ Project(_, Filter(IsNull(key: Attribute),
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
           if p.references.subsetOf(left.outputSet) && right.outputSet.contains(key) &&
-            j.duplicateResolved && cond.references.contains(key) &&
-            equiKeys(cond, left.outputSet, right.outputSet) =>
-        val limit = j.conf.autoBroadcastJoinThreshold
-        if (right.stats.sizeInBytes <= limit) {
-          p.copy(child = j.copy(joinType = LeftAnti))
-        } else if (limit > 0 && j.conf.cboEnabled && left.stats.sizeInBytes > limit) {
-          val keys = right.output.filter(cond.references.contains)
-          val distinct = Aggregate(keys, keys, right)
-          if (distinct.stats.sizeInBytes <= limit) {
-            p.copy(child = j.copy(right = distinct, joinType = LeftAnti))
-          } else {
-            p
-          }
-        } else {
-          p
-        }
+            j.duplicateResolved && cond.references.contains(key) =>
+        Lookup(j, cond, key).map(anti => p.copy(child = anti)).getOrElse(p)
     }
   }
 

@@ -3089,8 +3089,35 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       assertResult(expected)(rewrite(expected))
       val payload = probe.copy(child = Filter(IsNull(b), join))
       assertResult(payload)(rewrite(payload))
+
+      def ranged(test: org.apache.spark.sql.catalyst.expressions.Expression): Project =
+        probe.copy(child = Filter(IsNull(a), join.copy(
+          condition = Some(And(test, EqualTo(x, a))))))
+
+      import org.apache.spark.sql.catalyst.expressions.LessThan
+      import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+
+      Seq(GreaterThan(b, x) -> Max(b), LessThanOrEqual(x, b) -> Max(b),
+        LessThan(b, x) -> Min(b), GreaterThanOrEqual(x, b) -> Min(b)).foreach {
+        case (test, bound) =>
+          val result = rewrite(ranged(test))
+          val Project(_, Join(_, agg: Aggregate, LeftAnti, Some(condition), _)) = result
+          assert(result.resolved && result.output == probe.output)
+          assert(agg.groupingExpressions == Seq(a))
+          val Alias(expr: AggregateExpression, _) = agg.aggregateExpressions.last
+          assert(expr.aggregateFunction == bound)
+          val comparison = test.transform { case attr: Attribute if attr == b => agg.output.last }
+          assert(condition == And(EqualTo(x, a), comparison))
+          assertResult(result)(rewrite(result))
+      }
+      val interval = ranged(And(GreaterThan(b, x), LessThan(a, x)))
+      val local = ranged(LessThan(a, b))
+      Seq(interval, local).foreach(p => assertResult(p)(rewrite(p)))
+
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "1")
       assertResult(probe)(rewrite(probe))
+      val large = ranged(GreaterThan(b, x))
+      assertResult(large)(rewrite(large))
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
       conf.setConfString("spark.sql.cbo.enabled", "false")
       assertResult(probe)(rewrite(probe))
