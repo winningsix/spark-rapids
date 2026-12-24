@@ -2739,7 +2739,11 @@ object RapidsPipelinedExchangeUtils {
           // probe values. For outer, semi and anti joins the guard above
           // admits only the preserved side. Leave the other input
           // intact, including matches that exclude rows in an anti join.
-          case None if joinProbe(probe) =>
+          // For an outer shuffle we can also filter a large preserved
+          // scan directly when the lookup key is independent of the join condition.
+          case None if joinProbe(probe) || ((kind == LeftOuter || kind == RightOuter) &&
+              !join.references.contains(key) &&
+              target.stats.sizeInBytes > broadcastLimit && largeInput(probe, reuseOnly = true)) =>
             pruneChain(probe, dim, key).map { reduced =>
               if (fromLeft) join.copy(left = reduced) else join.copy(right = reduced)
             }

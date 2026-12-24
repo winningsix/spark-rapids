@@ -4915,6 +4915,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
 
+        // The lookup restricts i, but the outer join shuffles on j alone.
+        // Keep every optional row, even when k is absent from the lookup.
+        def differentKey(a: LogicalPlan, mirror: Boolean): Join = {
+          val cond = Some(EqualTo(j, k))
+          val outer = if (mirror) {
+            Join(first, a, RightOuter, cond, JoinHint.NONE)
+          } else {
+            Join(a, first, LeftOuter, cond, JoinHint.NONE)
+          }
+          Join(Project(Seq(i, j, k, l), outer), keys, Inner, Some(EqualTo(i, id)), JoinHint.NONE)
+        }
+        val byOtherKey = Seq(false, true).map { mirror =>
+          val before = differentKey(probe, mirror)
+          val after = differentKey(restrict(probe, i), mirror)
+          assert(prune(before) == after && prune(after) == after)
+          assert(after.resolved && after.output == before.output)
+          val optionalKey = before.copy(condition = Some(EqualTo(k, id)))
+          assert(prune(optionalKey) == optionalKey)
+          (before, after)
+        }
+
         // Two prices for id = 1 survive HAVING. Reuse the projected keys
         // for membership without collapsing the final pair of matches.
         val active = Alias(Max(flag).toAggregateExpression(), "active")()
@@ -5202,6 +5223,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.cudf.sql.enabled", "false")
         def sortedRows(plan: LogicalPlan) = frame(plan).collect().toList.sortBy(_.toString)
         val expectedCounts = counted.map { case (before, _) => sortedRows(before) }
+        val expectedOtherKey = sortedRows(byOtherKey.head._1)
+        assert(expectedOtherKey.size == 6)
+        assert(expectedOtherKey.count(_ == Row(1, 2, 2, 1, 1)) == 2)
         assert(expectedCounts.head.nonEmpty && expectedCounts.head != expectedCounts.last)
         val expectedPaired = frame(paired).collect().toList.sortBy(_.toString)
         val expectedBounded = frame(bounded).collect().toList.sortBy(_.toString)
@@ -5254,6 +5278,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
         assert(counted.map { case (_, after) => sortedRows(after) } == expectedCounts)
+        byOtherKey.foreach { case (_, after) => assert(sortedRows(after) == expectedOtherKey) }
         assert(frame(narrowed).collect().toList.sortBy(_.toString) == expectedPaired)
         assert(frame(reducedBounded).collect().toList.sortBy(_.toString) == expectedBounded)
         assert(frame(reducedDetail).collect().toList.sortBy(_.toString) ==
