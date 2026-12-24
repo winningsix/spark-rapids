@@ -4884,6 +4884,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
 
+        // Two prices for id = 1 survive HAVING. Reuse the projected keys
+        // for membership without collapsing the final pair of matches.
+        val active = Alias(Max(flag).toAggregateExpression(), "active")()
+        val byPrice = Aggregate(Seq(price, id), Seq(id, active), dim)
+        val members = Project(Seq(id), Filter(EqualTo(active.toAttribute, Literal(1)), byPrice))
+        def groupedLookup(plan: LogicalPlan) = plan.transformUp {
+          case p: Project if p == keys => members
+        }
+        val detailed = groupedLookup(original)
+        val reducedDetail = prune(detailed)
+        assert(reducedDetail == groupedLookup(early))
+        assert(reducedDetail.resolved && reducedDetail.output == detailed.output)
+        assert(prune(reducedDetail) == reducedDetail)
+        val measured = original.copy(right = members.copy(projectList = Seq(active.toAttribute)),
+          condition = Some(EqualTo(i, active.toAttribute)))
+        assert(measured.resolved && prune(measured) == measured)
+
         // The alternative can reject matches, but every match still needs
         // i = k. Do not infer that equality if it occurs only inside the OR.
         def conditional(a: LogicalPlan, b: LogicalPlan) = {
@@ -5111,6 +5128,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedConditional = frame(conditionalJoin).collect().toList.sortBy(_.toString)
         val expected = frame(original).collect().toList
         assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
+        assert(frame(detailed).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val expectedGroups = frame(grouped).collect().toList
         val expectedAliases = frame(renamedGroupsPlan).collect().toList
         val expectedTotals = frame(totals).collect().toList
@@ -5147,6 +5165,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(reducedDetail).collect().toList.sortBy(_.toString) ==
+          expected.sortBy(_.toString))
         assert(frame(conditionalResult).collect().toList.sortBy(_.toString) ==
           expectedConditional)
         assert(frame(prunedTotals).collect().toList == expectedTotals)

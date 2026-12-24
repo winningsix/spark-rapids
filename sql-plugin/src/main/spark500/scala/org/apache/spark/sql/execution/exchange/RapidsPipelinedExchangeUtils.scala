@@ -2396,10 +2396,13 @@ object RapidsPipelinedExchangeUtils {
 
       source match {
         case Project(Seq(out: Attribute), Filter(cond,
-            agg @ Aggregate(Seq(group: Attribute), _, child, _))) =>
-          reusable(source) && out.semanticEquals(key) && group.semanticEquals(key) &&
-            canPruneGroups(agg) && LookupFilter.selective(cond, reuse = true) &&
-            parquetInput(child)
+            agg @ Aggregate(groups, _, child, _))) =>
+          // Several surviving groups can project the same lookup key. The
+          // semi join tests existence only. Keep the original grouped build
+          // on the final join so each surviving group still produces a match.
+          reusable(source) && out.semanticEquals(key) &&
+            groups.exists(_.semanticEquals(key)) && canPruneGroups(agg) &&
+            LookupFilter.selective(cond, reuse = true) && parquetInput(child)
         case _ => false
       }
     }
