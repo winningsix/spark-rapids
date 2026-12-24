@@ -42,7 +42,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
 import org.apache.spark.sql.rapids.shims.{PipelinedShuffleShims, StreamingStageGroup}
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
+import org.apache.spark.sql.types.{ByteType, IntegerType, IntegralType, LongType, ShortType, StringType}
 
 /**
  * Row-outputting result wrapper mirroring Spark's `PipelinedShuffleResultExec` for the
@@ -3589,6 +3589,13 @@ object RapidsPipelinedExchangeUtils {
             allowDefaults: Boolean = true): Boolean = e match {
           case a: Attribute => side.contains(a)
           case _: Literal => allowDefaults
+          // Widening and legacy narrowing preserve nulls in both directions.
+          // Keep the cast in the join since narrowing can map distinct keys
+          // to the same value. ANSI narrowing can throw and TRY can add nulls.
+          case c: Cast if c.child.dataType.isInstanceOf[IntegralType] &&
+              c.dataType.isInstanceOf[IntegralType] &&
+              (c.evalMode == EvalMode.LEGACY || Cast.canUpCast(c.child.dataType, c.dataType)) =>
+            supportedKey(c.child, side, allowDefaults)
           case Coalesce(inputs) => inputs.forall(supportedKey(_, side, allowDefaults))
           // A null result identifies a specific null operand only when
           // the other operand is a non-null constant.
@@ -3635,8 +3642,8 @@ object RapidsPipelinedExchangeUtils {
           knownNull(e) || (e match {
             case Coalesce(inputs) => inputs.forall(forcedNull(_, knownNull))
             case op if strictBinary(op) => op.children.exists(forcedNull(_, knownNull))
-            case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
-              forcedNull(bucket.children.head, knownNull)
+            case op @ (_: Cast | _: IntegralDivide | _: Remainder | _: Pmod) =>
+              forcedNull(op.children.head, knownNull)
             case _ => false
           })
 
@@ -3659,8 +3666,8 @@ object RapidsPipelinedExchangeUtils {
             case lit: Literal => lit.value != null
             case Coalesce(inputs) => inputs.exists(presentOnMatch)
             case op if strictBinary(op) => op.children.forall(presentOnMatch)
-            case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
-              presentOnMatch(bucket.children.head)
+            case op @ (_: Cast | _: IntegralDivide | _: Remainder | _: Pmod) =>
+              presentOnMatch(op.children.head)
             case _ => false
           })
 

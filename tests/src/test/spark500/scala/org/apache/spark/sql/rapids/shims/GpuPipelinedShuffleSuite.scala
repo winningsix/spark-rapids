@@ -3019,6 +3019,34 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Unmatched rows use an anti join across null-preserving integral casts") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EvalMode}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+
+    val x = AttributeReference("x", LongType)()
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", IntegerType)()
+    val join = Join(LocalRelation(x), LocalRelation(a, b), LeftOuter,
+      Some(EqualTo(x, a)), JoinHint.NONE)
+    def check(j: Join, test: IsNull, allowed: Boolean): Unit = {
+      val original = Project(Seq(x), Filter(test, j))
+      val expected = if (allowed) Project(Seq(x), j.copy(joinType = LeftAnti)) else original
+      assertResult(expected)(RapidsPipelinedExchangeUtils.simplifyUnmatchedRows(original))
+    }
+
+    Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY).foreach { mode =>
+      val wide = Cast(b, LongType, evalMode = mode)
+      check(join.copy(condition = Some(EqualTo(x, wide))), IsNull(b), allowed = true)
+      val probe = Cast(x, IntegerType, evalMode = mode)
+      val key = Cast(a, IntegerType, evalMode = mode)
+      val narrow = join.copy(condition = Some(EqualTo(probe, key)))
+      check(narrow, IsNull(a), mode == EvalMode.LEGACY)
+      check(join, IsNull(key), mode == EvalMode.LEGACY)
+      check(narrow.copy(condition = Some(EqualNullSafe(probe, key))), IsNull(a), allowed = false)
+    }
+  }
+
   test("Unmatched rows use an anti join for a build column guaranteed non-null on matches") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, Expression, IntegralDivide, Or, Pmod, Remainder}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
