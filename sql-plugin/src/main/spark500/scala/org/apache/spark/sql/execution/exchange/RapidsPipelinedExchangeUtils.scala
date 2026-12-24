@@ -3854,7 +3854,17 @@ object RapidsPipelinedExchangeUtils {
 
           residual match {
             case Seq() =>
-              broadcast(Aggregate(keys, keys, j.right), cond).orElse {
+              // Group by the computed equality keys when the raw inputs have
+              // too many distinct tuples. Catalyst lacks NDV statistics for
+              // these expressions and may otherwise shuffle both sides even
+              // after bucketSummary has checked the broadcast budget.
+              val distinct = broadcast(Aggregate(keys, keys, j.right), cond).orElse {
+                import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo}
+                bucketSummary(Seq.empty, cond).map { reduced =>
+                  reduced.copy(hint = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST)))))
+                }
+              }
+              distinct.orElse {
                 // A shuffled anti join builds on the right. The outer join may
                 // carry payload columns that become null literals above the anti
                 // join. Check the key-only build before rejecting it as too large.

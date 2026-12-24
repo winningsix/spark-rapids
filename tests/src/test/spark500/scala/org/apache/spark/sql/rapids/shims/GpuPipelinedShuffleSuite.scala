@@ -3520,6 +3520,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             GreaterThan(summary.output.last, x)))
           assert(reduced.resolved && reduced.output == missing.output)
           assertResult(reduced)(rewrite(reduced))
+
+          // Equality-only membership needs just the two keys, including a
+          // null bucket for null-safe equality, and no extremum column.
+          val condition = And(EqualTo(x, a), EqualNullSafe(key, x))
+          val keyBudget = 3 * buckets * 24
+          Seq(LeftSemi, LeftAnti).foreach { kind =>
+            val lookup = join.copy(joinType = kind, condition = Some(condition))
+            conf.setConfString("spark.sql.autoBroadcastJoinThreshold", (keyBudget - 1).toString)
+            assertResult(lookup)(rewrite(lookup))
+            conf.setConfString("spark.sql.autoBroadcastJoinThreshold", keyBudget.toString)
+            val result = rewrite(lookup)
+            val Join(_, grouped: Aggregate, `kind`, Some(predicate), hint) = result
+            import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
+            assert(hint == JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST)))))
+            assert(grouped.groupingExpressions == Seq(a, key) && grouped.output.size == 2)
+            assert(predicate == And(EqualTo(x, a), EqualNullSafe(grouped.output.last, x)))
+            assert(result.resolved && result.output == lookup.output)
+            assertResult(result)(rewrite(result))
+          }
       }
       val hugeDivisor = Project(Seq(x), Filter(IsNull(a), bucketJoin(Remainder(b,
         Literal(Long.MaxValue)))))
