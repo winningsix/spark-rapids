@@ -3582,17 +3582,13 @@ object RapidsPipelinedExchangeUtils {
               j.copy(right = summary, condition = Some(test))
             }
 
-          def range(test: Expression): Option[(Alias, Expression)] = {
-            def bound(low: Expression, high: Expression): Option[(Alias, Expression)] =
+          def range(test: Expression): Option[(Attribute, Boolean)] = {
+            // The flag selects MIN when the build value is the lower operand.
+            def bound(low: Expression, high: Expression): Option[(Attribute, Boolean)] =
               (low, high) match {
                 case (a: Attribute, b: Attribute) if across(a, b) && a.dataType == b.dataType &&
                     isIntegralOrDateType(a.dataType) =>
-                  val (value, fn) = if (right.contains(a)) (a, Min(a)) else (b, Max(b))
-                  val witness = Alias(fn.toAggregateExpression(), "witness")()
-                  val comparison = test.transform {
-                    case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
-                  }
-                  Some(witness -> comparison)
+                  Some(if (right.contains(a)) (a, true) else (b, false))
                 case _ => None
               }
 
@@ -3605,10 +3601,27 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
-          // Each alternative can have its own witness, even on a different build
-          // row. This does not hold for AND, which needs one row satisfying both.
+          // An AND needs one build row satisfying every comparison. If all
+          // comparisons use the same column and direction, its extremum is
+          // such a row whenever any row qualifies. Keep each strictness and
+          // null check by substituting that value in the original predicate.
+          def witnessFor(test: Expression): Option[(Alias, Expression)] = {
+            val terms = splitConjunctivePredicates(test)
+            range(terms.head).filter { bound =>
+              terms.tail.forall(term => range(term).contains(bound))
+            }.map { case (value, minimum) =>
+              val fn = if (minimum) Min(value) else Max(value)
+              val witness = Alias(fn.toAggregateExpression(), "witness")()
+              val comparison = test.transform {
+                case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
+              }
+              witness -> comparison
+            }
+          }
+
+          // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
-            val pairs = tests.flatMap(range)
+            val pairs = tests.flatMap(witnessFor)
             if (pairs.size != tests.size) {
               None
             } else {
@@ -3624,7 +3637,7 @@ object RapidsPipelinedExchangeUtils {
               val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
               alternatives(Seq(LessThan(value, probe), GreaterThan(value, probe)))
             case Seq(test) => alternatives(splitDisjunctivePredicates(test))
-            case _ => None
+            case terms => alternatives(Seq(terms.reduceLeft(And)))
           }
         } else {
           None

@@ -3141,6 +3141,31 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Or(LessThan(bounds.output(1), x), GreaterThan(bounds.output(2), x)))))
           assertResult(rewritten)(rewrite(rewritten))
         }
+        val y = AttributeReference("y", LongType)()
+        val probes = LocalRelation(Seq(x, y), Seq.fill(100)(InternalRow(1L, 2L)))
+        def paired(test: org.apache.spark.sql.catalyst.expressions.Expression): Join =
+          membership.copy(left = probes, condition = Some(And(EqualTo(x, a), test)))
+
+        Seq(And(LessThan(b, x), GreaterThanOrEqual(y, b)) -> Min(b),
+          And(GreaterThan(b, y), LessThanOrEqual(x, b)) -> Max(b)).foreach {
+          case (predicate, fn) =>
+            val plan = rewrite(paired(predicate))
+            val Join(_, summary: Aggregate, actualKind, condition, _) = plan
+            assert(plan.resolved && actualKind == kind && plan.output == probes.output)
+            val Seq(_, Alias(e: AggregateExpression, _)) = summary.aggregateExpressions
+            assert(e.aggregateFunction == fn)
+            val expectedTest = predicate.transform {
+              case attr: Attribute if attr == b => summary.output.last
+            }
+            assert(condition.contains(And(EqualTo(x, a), expectedTest)))
+            assertResult(plan)(rewrite(plan))
+        }
+        // Different rows can satisfy the two tests without any row satisfying both.
+        Seq(And(LessThan(b, x), GreaterThan(b, y)),
+          And(LessThan(b, x), LessThan(c, y))).foreach { predicate =>
+          assertResult(paired(predicate))(rewrite(paired(predicate)))
+        }
+
         val outside = Or(LessThan(b, x), LessThanOrEqual(x, c))
         val either = membership.copy(condition = Some(And(EqualTo(x, a), outside)))
         val Join(_, limits: Aggregate, actualKind, testEither, _) = rewrite(either)
