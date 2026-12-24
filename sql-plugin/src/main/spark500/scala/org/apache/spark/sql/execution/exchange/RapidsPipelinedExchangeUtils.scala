@@ -3582,39 +3582,48 @@ object RapidsPipelinedExchangeUtils {
               j.copy(right = summary, condition = Some(test))
             }
 
-          def range(low: Expression, high: Expression): Option[Join] = (low, high) match {
-            case (a: Attribute, b: Attribute) if across(a, b) && a.dataType == b.dataType &&
-                isIntegralOrDateType(a.dataType) =>
-              val useMin = right.contains(a)
-              val value = if (useMin) a else b
-              val bound = if (useMin) Min(value) else Max(value)
-              val witness = Alias(bound.toAggregateExpression(), "witness")()
-              val comparison = residual.head.transform {
-                case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
+          def range(test: Expression): Option[(Alias, Expression)] = {
+            def bound(low: Expression, high: Expression): Option[(Alias, Expression)] =
+              (low, high) match {
+                case (a: Attribute, b: Attribute) if across(a, b) && a.dataType == b.dataType &&
+                    isIntegralOrDateType(a.dataType) =>
+                  val (value, fn) = if (right.contains(a)) (a, Min(a)) else (b, Max(b))
+                  val witness = Alias(fn.toAggregateExpression(), "witness")()
+                  val comparison = test.transform {
+                    case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
+                  }
+                  Some(witness -> comparison)
+                case _ => None
               }
-              broadcast(Aggregate(keys, keys :+ witness, j.right),
-                And(equalities.reduceLeft(And), comparison))
-            case _ => None
+
+            test match {
+              case LessThan(a, b) => bound(a, b)
+              case LessThanOrEqual(a, b) => bound(a, b)
+              case GreaterThan(a, b) => bound(b, a)
+              case GreaterThanOrEqual(a, b) => bound(b, a)
+              case _ => None
+            }
           }
 
-          // Two comparisons might require different witnesses in the same group.
+          // Each alternative can have its own witness, even on a different build
+          // row. This does not hold for AND, which needs one row satisfying both.
+          def alternatives(tests: Seq[Expression]): Option[Join] = {
+            val pairs = tests.flatMap(range)
+            if (pairs.size != tests.size) {
+              None
+            } else {
+              val (bounds, comparisons) = pairs.unzip
+              broadcast(Aggregate(keys, keys ++ bounds, j.right),
+                And(equalities.reduceLeft(And), comparisons.reduceLeft(Or)))
+            }
+          }
+
           residual match {
             case Seq() => broadcast(Aggregate(keys, keys, j.right), cond)
-            // A non-null value differs from the probe iff at least one extremum
-            // differs. Null probes and all-null groups still have no witness.
-            case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) &&
-                a.dataType == b.dataType && isIntegralOrDateType(a.dataType) =>
+            case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) =>
               val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
-              val low = Alias(Min(value).toAggregateExpression(), "low")()
-              val high = Alias(Max(value).toAggregateExpression(), "high")()
-              val differs = Or(LessThan(low.toAttribute, probe),
-                GreaterThan(high.toAttribute, probe))
-              broadcast(Aggregate(keys, keys ++ Seq(low, high), j.right),
-                And(equalities.reduceLeft(And), differs))
-            case Seq(LessThan(a, b)) => range(a, b)
-            case Seq(LessThanOrEqual(a, b)) => range(a, b)
-            case Seq(GreaterThan(a, b)) => range(b, a)
-            case Seq(GreaterThanOrEqual(a, b)) => range(b, a)
+              alternatives(Seq(LessThan(value, probe), GreaterThan(value, probe)))
+            case Seq(test) => alternatives(splitDisjunctivePredicates(test))
             case _ => None
           }
         } else {

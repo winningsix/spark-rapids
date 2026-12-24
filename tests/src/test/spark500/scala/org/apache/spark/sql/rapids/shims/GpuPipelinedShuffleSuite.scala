@@ -3069,10 +3069,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     val a = AttributeReference("a", LongType)()
     val b = AttributeReference("b", LongType)()
     val left = LocalRelation(Seq(x), Seq.fill(100)(InternalRow(1L)))
-    val right = new LocalRelation(Seq(a, b)) {
+    val c = AttributeReference("c", LongType)()
+    val right = new LocalRelation(Seq(a, b, c)) {
       override def computeStats(): Statistics = {
         val keyStats = ColumnStat(distinctCount = Some(2), nullCount = Some(0))
-        Statistics(2400, Some(100), AttributeMap(Seq(a -> keyStats)))
+        Statistics(3200, Some(100), AttributeMap(Seq(a -> keyStats)))
       }
     }
     val join = Join(left, right, LeftOuter, Some(EqualTo(x, a)), JoinHint.NONE)
@@ -3140,6 +3141,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Or(LessThan(bounds.output(1), x), GreaterThan(bounds.output(2), x)))))
           assertResult(rewritten)(rewrite(rewritten))
         }
+        val outside = Or(LessThan(b, x), LessThanOrEqual(x, c))
+        val either = membership.copy(condition = Some(And(EqualTo(x, a), outside)))
+        val Join(_, limits: Aggregate, actualKind, testEither, _) = rewrite(either)
+        assert(actualKind == kind && limits.groupingExpressions == Seq(a))
+        assertResult(Seq(Min(b), Max(c)))(limits.aggregateExpressions.collect {
+          case Alias(e: AggregateExpression, _) => e.aggregateFunction
+        })
+        assert(testEither.contains(And(EqualTo(x, a),
+          Or(LessThan(limits.output(1), x), LessThanOrEqual(x, limits.output(2))))))
+        val mixed = membership.copy(condition = Some(And(EqualTo(x, a),
+          Or(LessThan(b, x), EqualTo(x, b)))))
+        assertResult(mixed)(rewrite(mixed))
+
         val nullSafe = membership.copy(condition = Some(And(EqualTo(x, a),
           Not(EqualNullSafe(x, b)))))
         assertResult(nullSafe)(rewrite(nullSafe))
