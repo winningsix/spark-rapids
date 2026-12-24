@@ -3020,7 +3020,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Unmatched rows use an anti join for a build column guaranteed non-null on matches") {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Coalesce, Expression, IntegralDivide, Or}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Coalesce, Expression, IntegralDivide, Or, Pmod, Remainder}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     import org.apache.spark.sql.internal.SQLConf
@@ -3085,14 +3085,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       rewrite(Project(Seq(x), Filter(IsNull(a), defaulted))))
     val nullableDefault = Project(Seq(x), Filter(IsNull(b), defaulted))
     assertResult(nullableDefault)(rewrite(nullableDefault))
-    def bucketed(width: Expression): Join = join.copy(condition = Some(And(eq,
-      EqualTo(IntegralDivide(y, Literal(5L)), IntegralDivide(b, width)))))
-    val bands = bucketed(Literal(5L))
-    assertResult(Project(Seq(x), bands.copy(joinType = LeftAnti)))(
-      rewrite(Project(Seq(x), Filter(IsNull(a), bands))))
-    Seq(Literal(0L), Literal(-1L), x, a).foreach { divisor =>
-      val original = Project(Seq(x), Filter(IsNull(a), bucketed(divisor)))
-      assertResult(original)(rewrite(original))
+    val buckets = Seq[(Expression, Expression) => Expression](
+      IntegralDivide(_, _), Remainder(_, _), Pmod(_, _))
+    buckets.foreach { bucket =>
+      def bucketed(width: Expression): Join = join.copy(condition = Some(And(eq,
+        EqualTo(bucket(y, Literal(5L)), bucket(b, width)))))
+      val bands = bucketed(Literal(5L))
+      assertResult(Project(Seq(x), bands.copy(joinType = LeftAnti)))(
+        rewrite(Project(Seq(x), Filter(IsNull(a), bands))))
+      Seq(Literal(0L), Literal(-1L), x, a).foreach { divisor =>
+        val original = Project(Seq(x), Filter(IsNull(a), bucketed(divisor)))
+        assertResult(original)(rewrite(original))
+      }
     }
     val composite = projected.copy(child = Filter(eitherNull, join))
     assertResult(projected.copy(child = Project(columns, join.copy(joinType = LeftAnti))))(
@@ -3514,13 +3518,18 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .where("k IS NULL").select("x", "y")
         val expectedDefaulted = defaultedKeys.collect().toList.sortBy(_.toString)
         assert(expectedDefaulted == List(Row(1, null), Row(null, 0)))
-        val quantities = input("quantities", "(1, 4L), (2, 6L), (2, NULL) AS t(x, qty)")
+        val quantities = input("quantities",
+          "(1, 4L), (1, -4L), (2, 6L), (2, NULL) AS t(x, qty)")
         val returns = input("returns", "(1, 1L), (1, 3L), (2, 4L) AS t(k, units)")
-        def bucketedKeys = quantities.join(returns, quantities("x") === returns("k") &&
-          org.apache.spark.sql.functions.expr("qty DIV 5 = units DIV 5"), "left_outer")
-          .where("k IS NULL").select("x", "qty")
-        val expectedBuckets = bucketedKeys.collect().toList.sortBy(_.toString)
-        assert(expectedBuckets == List(Row(2, 6L), Row(2, null)))
+        def bucketedKeys(test: String) = quantities.join(returns,
+          quantities("x") === returns("k") && org.apache.spark.sql.functions.expr(test),
+          "left_outer").where("k IS NULL").select("x", "qty")
+        val bucketTests = Seq("qty DIV 5 = units DIV 5", "qty % 5L = units % 5L",
+          "pmod(qty, 5L) = pmod(units, 5L)")
+        val expectedBuckets = bucketTests.map(bucketedKeys(_).collect().toList.sortBy(_.toString))
+        val missingQty = List(Row(2, 6L), Row(2, null))
+        assertResult(Seq(missingQty, Row(1, -4L) :: Row(1, 4L) :: missingQty,
+          Row(1, 4L) :: missingQty))(expectedBuckets)
         def nullSafeKeys = nullable.join(build, (nullable("x") <=> build("k")) &&
           (nullable("y") <=> build("v")) && build("j").isNotNull, "left_outer")
           .where("j IS NULL").select("x", "y")
@@ -3647,9 +3656,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val defaultedResult = defaultedKeys
         assertResult(expectedDefaulted)(defaultedResult.collect().toList.sortBy(_.toString))
         checkUnmatchedJoin(defaultedResult)
-        val bucketResult = bucketedKeys
-        assertResult(expectedBuckets)(bucketResult.collect().toList.sortBy(_.toString))
-        checkUnmatchedJoin(bucketResult)
+        bucketTests.zip(expectedBuckets).foreach { case (test, expected) =>
+          val result = bucketedKeys(test)
+          assertResult(expected)(result.collect().toList.sortBy(_.toString))
+          checkUnmatchedJoin(result)
+        }
         val nullSafeResult = nullSafeKeys
         assertResult(expectedNullSafe)(nullSafeResult.collect().toList)
         checkUnmatchedJoin(nullSafeResult, keyCount = 4)
