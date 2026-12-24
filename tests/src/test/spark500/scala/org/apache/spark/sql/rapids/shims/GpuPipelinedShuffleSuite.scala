@@ -4881,6 +4881,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(original) == early)
         assert(early.resolved && early.output == original.output)
         assert(prune(early) == early)
+        // The final lookup needs both a matching key and a qualifying row.
+        // Filter all three shuffle inputs by key and retain the range test.
+        val range = GreaterThan(j, id)
+        val required = EqualTo(i, id)
+        val bounded = original.copy(condition = Some(And(range, required)))
+        val reducedBounded = prune(bounded)
+        assert(reducedBounded == early.copy(condition = bounded.condition))
+        assert(reducedBounded.resolved && reducedBounded.output == bounded.output)
+        assert(prune(reducedBounded) == reducedBounded)
+        val reversed = bounded.copy(left = keys, right = original.left)
+        assert(prune(reversed) == reversed.copy(right = early.left))
+        Seq(Or(required, range), And(EqualNullSafe(i, id), range),
+          And(required, GreaterThan(SparkPartitionID(), id))).foreach { cond =>
+          val blocked = original.copy(condition = Some(cond))
+          assert(blocked.resolved && prune(blocked) == blocked)
+        }
+
+        // If the lookup is already below the shuffle, the opposite side
+        // can still share its broadcast, even with a residual comparison.
+        val qualified = Join(probe, keys, Inner, bounded.condition, JoinHint.NONE)
+        val left = Project(Seq(i, j), qualified)
+        val paired = Join(left, first, LeftOuter, Some(And(EqualTo(i, k), EqualTo(j, l))),
+          JoinHint.NONE)
+        val narrowed = paired.copy(right = restrict(first, k))
+        assert(prune(paired) == narrowed)
+        assert(narrowed.resolved && narrowed.output == paired.output)
+        assert(prune(narrowed) == narrowed)
+        val choice = paired.copy(left = left.copy(child =
+          qualified.copy(condition = Some(Or(required, range)))))
+        assert(prune(choice) == choice)
+
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
 
@@ -5125,6 +5156,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
+        val expectedPaired = frame(paired).collect().toList.sortBy(_.toString)
+        val expectedBounded = frame(bounded).collect().toList.sortBy(_.toString)
+        assert(expectedBounded.size == 10)
         val expectedConditional = frame(conditionalJoin).collect().toList.sortBy(_.toString)
         val expected = frame(original).collect().toList
         assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
@@ -5165,6 +5199,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(frame(narrowed).collect().toList.sortBy(_.toString) == expectedPaired)
+        assert(frame(reducedBounded).collect().toList.sortBy(_.toString) == expectedBounded)
         assert(frame(reducedDetail).collect().toList.sortBy(_.toString) ==
           expected.sortBy(_.toString))
         assert(frame(conditionalResult).collect().toList.sortBy(_.toString) ==

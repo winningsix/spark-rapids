@@ -2461,8 +2461,9 @@ object RapidsPipelinedExchangeUtils {
       case Join(_, r, RightOuter, _, hint) if hintedOnly &&
           hint == JoinHint(broadcast, None) && r.outputSet.contains(key) =>
         lookup(r, key)
-      case Join(l, r, kind @ (Inner | LeftSemi), Some(EqualTo(a: Attribute, b: Attribute)),
-          hint) if hint == JoinHint.NONE || hintedOnly =>
+      case Join(l, r, kind @ (Inner | LeftSemi),
+          Some(JoinKeys.LookupKey(EqualTo(a: Attribute, b: Attribute))), hint)
+          if hint == JoinHint.NONE || hintedOnly =>
         // The outer equality can refer to either side of d = a. When the build is
         // hinted, follow the hint even if the outer join uses d directly.
         val keyOnLeft = l.outputSet.contains(key)
@@ -2553,6 +2554,21 @@ object RapidsPipelinedExchangeUtils {
       private val keyPair: PartialFunction[Expression, (Attribute, Attribute)] = {
         case EqualTo(a: Attribute, b: Attribute) => (a, b)
         case EqualNullSafe(a: Attribute, b: Attribute) => (a, b)
+      }
+
+      // A range or disjunction can reject a pair after the lookup. Only an
+      // ordinary equality required by every match permits a null-rejecting
+      // membership test. Leave the full predicate on the original lookup.
+      object LookupKey {
+        def unapply(cond: Expression): Option[EqualTo] = cond match {
+          case eq @ EqualTo(_: Attribute, _: Attribute) => Some(eq)
+          case _: And if safePredicate(cond) =>
+            splitConjunctivePredicates(cond).filter(keyPair.isDefinedAt) match {
+              case Seq(eq: EqualTo) => Some(eq)
+              case _ => None
+            }
+          case _ => None
+        }
       }
 
       def unapply(cond: Expression): Option[Seq[(Attribute, Attribute)]] = cond match {
@@ -2802,11 +2818,11 @@ object RapidsPipelinedExchangeUtils {
         val probe = if (key.semanticEquals(a)) b else a
         pruneJoin(facts, keys, probe).map(next => p.copy(child = next)).getOrElse(join)
       case join @ Join(p, dim, Inner,
-          Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          Some(JoinKeys.LookupKey(eq @ EqualTo(a: Attribute, b: Attribute))), JoinHint.NONE)
           if lateLookup(p, dim, eq) && join.duplicateResolved =>
         pruneWithLookup(p, dim, a, b).map(next => join.copy(left = next)).getOrElse(join)
       case join @ Join(dim, p, Inner,
-          Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          Some(JoinKeys.LookupKey(eq @ EqualTo(a: Attribute, b: Attribute))), JoinHint.NONE)
           if lateLookup(p, dim, eq) && join.duplicateResolved =>
         pruneWithLookup(p, dim, a, b).map(next => join.copy(right = next)).getOrElse(join)
       // A shared key can restrict whole groups on the other side. For outer
