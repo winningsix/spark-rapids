@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, EqualNullSafe, If, IntegralDivide, IsNull, Not, Or, Pmod, PredicateHelper, Remainder}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, If, IntegralDivide, IsNull, Not, Or, Pmod, PredicateHelper, Remainder}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3575,6 +3575,20 @@ object RapidsPipelinedExchangeUtils {
           case a: Attribute => side.contains(a)
           case _: Literal => allowDefaults
           case Coalesce(inputs) => inputs.forall(supportedKey(_, side, allowDefaults))
+          // A null operand forces a null bitwise key. In the reverse direction,
+          // IS NULL identifies which operand was null only for a constant mask.
+          case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
+            if (allowDefaults) {
+              bits.children.forall(supportedKey(_, side))
+            } else {
+              bits.children match {
+                case Seq(input, mask: Literal) if mask.value != null =>
+                  supportedKey(input, side, allowDefaults = false)
+                case Seq(mask: Literal, input) if mask.value != null =>
+                  supportedKey(input, side, allowDefaults = false)
+                case _ => false
+              }
+            }
           // Remainder and pmod differ on negative inputs. Preserve each original
           // expression, including when the two sides use different operators.
           case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
@@ -3605,6 +3619,8 @@ object RapidsPipelinedExchangeUtils {
         def forcedNull(e: Expression, nulls: AttributeSet): Boolean = e match {
           case a: Attribute => nulls.contains(a)
           case Coalesce(inputs) => inputs.forall(forcedNull(_, nulls))
+          case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
+            bits.children.exists(forcedNull(_, nulls))
           case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
             forcedNull(bucket.children.head, nulls)
           case _ => false

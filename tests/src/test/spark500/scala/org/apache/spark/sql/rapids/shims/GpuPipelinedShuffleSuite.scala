@@ -3020,7 +3020,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Unmatched rows use an anti join for a build column guaranteed non-null on matches") {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Coalesce, Expression, IntegralDivide, Or, Pmod, Remainder}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, Expression, IntegralDivide, Or, Pmod, Remainder}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     import org.apache.spark.sql.internal.SQLConf
@@ -3117,6 +3117,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val unsafe = join.copy(condition = Some(And(eq, EqualTo(y, unsupported))))
       val original = Project(Seq(x), Filter(IsNull(a), unsafe))
       assertResult(original)(rewrite(original))
+    }
+    val bitwise = Seq[(Expression, Expression) => Expression](
+      BitwiseAnd(_, _), BitwiseOr(_, _), BitwiseXor(_, _))
+    bitwise.foreach { op =>
+      val masked = op(Literal(15L), fallbackKey)
+      val lookup = join.copy(condition = Some(EqualTo(op(x, Literal(7L)), masked)))
+      Seq(IsNull(masked), IsNull(op(fallbackKey, Literal(3L))), bothNull).foreach { test =>
+        val original = Project(Seq(x), Filter(test, lookup))
+        assertResult(Project(Seq(x), lookup.copy(joinType = LeftAnti)))(rewrite(original))
+      }
+      val combined = join.copy(condition = Some(EqualTo(y, op(a, b))))
+      val missing = Project(Seq(x), Filter(IsNull(b), combined))
+      assertResult(Project(Seq(x), combined.copy(joinType = LeftAnti)))(rewrite(missing))
+      Seq(op(a, b), op(a, x), op(a, Literal.create(null, LongType))).foreach { expr =>
+        val original = Project(Seq(x), Filter(IsNull(expr), single))
+        assertResult(original)(rewrite(original))
+      }
     }
     val buckets = Seq[(Expression, Expression) => Expression](
       IntegralDivide(_, _), Remainder(_, _), Pmod(_, _))
