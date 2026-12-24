@@ -2865,6 +2865,51 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Adjacent rank joins preserve null sums and partition boundaries") {
+    import org.apache.spark.sql.execution.exchange.FoldRankJoins
+
+    val dir = Files.createTempDirectory(tmpRoot, "rank-joins")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.ansi.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("facts").toString
+        spark.sql("""SELECT * FROM VALUES (1, 1, NULL), (1, 2, 2), (1, 2, 3),
+          |(1, 4, 7), (2, 1, 9), (NULL, 1, 2), (NULL, 2, 3), (NULL, 3, 4)
+          |AS data(k, t, v)""".stripMargin).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView("facts")
+        val query = """WITH ranked AS (SELECT k, t, sum(v) s,
+          |rank() OVER (PARTITION BY k ORDER BY t) r FROM facts GROUP BY k, t)
+          |SELECT a.k, a.t, a.s, b.s AS prev, c.s AS following_value FROM ranked a
+          |JOIN ranked b ON a.k = b.k AND a.r = b.r + 1
+          |JOIN ranked c ON a.k = c.k AND a.r = c.r - 1 WHERE a.t = 2""".stripMargin
+        val original = spark.sql(query).queryExecution.optimizedPlan
+        val updated = FoldRankJoins(original)
+        assert(updated.resolved)
+        assertResult(original.output)(updated.output)
+        assert(updated.collect { case j: Join => j }.isEmpty, updated)
+        assertResult(updated)(FoldRankJoins(updated))
+        Seq(query.replace("GROUP BY k, t", "GROUP BY k, t, v"),
+          query.replace("a.k =", "a.k <=>"),
+          query.replace("a.r = b.r + 1", "a.r = b.r + 1 AND a.s > b.s"),
+          query.replace(" + 1", " + 2").replace(" - 1", " - 2"),
+          query.replace("sum(v)", "first(v)")).foreach { sql =>
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assertResult(plan)(FoldRankJoins(plan))
+        }
+        val expected = spark.sql(query).collect().toList
+        assertResult(List(Row(1, 2, 5L, null, 7L)))(expected)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        val actual = spark.sql(query)
+        assertResult(expected)(spark.sql(query.replace(" WHERE a.t = 2", "")).collect().toList)
+        assertResult(expected)(actual.collect().toList)
+        assert(actual.queryExecution.optimizedPlan.collect { case j: Join => j }.isEmpty)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped summary uses the detail membership only on a shared grouping key") {
     val dir = Files.createTempDirectory(tmpRoot, "grouped-summary")
     val conf = baseGpuConf("local[2]").set("spark.sql.autoBroadcastJoinThreshold", "4k")

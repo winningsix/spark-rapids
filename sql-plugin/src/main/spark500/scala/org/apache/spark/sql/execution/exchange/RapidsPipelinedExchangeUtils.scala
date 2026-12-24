@@ -5193,7 +5193,7 @@ object RapidsPipelinedExchangeUtils {
     val basePlan = if (semiPlan.resolved && !semiPlan.isStreaming) {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
-        val pruned = pruneJoinInputs(constrained)
+        val pruned = pruneJoinInputs(FoldRankJoins(constrained))
         val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(pruned))
         val shared = shareGroupedInputs(mergeDisjointScans(restricted))
         // Try scan sharing before combining shuffles across distinct sources.
