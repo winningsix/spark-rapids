@@ -3500,6 +3500,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       }
 
       import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, IntegralDivide, Pmod, Remainder}
+      import org.apache.spark.sql.catalyst.expressions.{Add, EvalMode, NumericEvalContext, Subtract}
+      val legacy = NumericEvalContext(EvalMode.LEGACY)
       val bound = GreaterThan(c, x)
       def bucketJoin(key: org.apache.spark.sql.catalyst.expressions.Expression): Join =
         join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, key)), bound)))
@@ -3509,7 +3511,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val mask = BitwiseAnd(b, Literal(5L))
       // DIV truncates [-8, 5] to [-2, 1], giving four values plus null.
       Seq(mask -> 5, Pmod(b, Literal(3L)) -> 4, Remainder(b, Literal(3L)) -> 6,
-        IntegralDivide(b, Literal(3L)) -> 5).foreach {
+        IntegralDivide(b, Literal(3L)) -> 5,
+        IntegralDivide(Subtract(b, Literal(2L), legacy), Literal(3L)) -> 6,
+        IntegralDivide(Subtract(Literal(2L), b, legacy), Literal(3L)) -> 6,
+        IntegralDivide(Add(b, Literal(2L), legacy), Literal(3L)) -> 6).foreach {
         case (key, buckets) =>
           val missing = Project(Seq(x), Filter(IsNull(a), bucketJoin(key)))
           val budget = 3 * buckets * 32
@@ -3548,6 +3553,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       assertResult(hugeDivisor)(rewrite(hugeDivisor))
       val unbounded = bucketJoin(IntegralDivide(c, Literal(3L))).copy(joinType = LeftSemi)
       assertResult(unbounded)(rewrite(unbounded))
+      // Even if the final offset cancels, the intermediate sum can wrap.
+      val offset = Literal(Long.MaxValue)
+      val wrapped = Subtract(Add(b, offset, legacy), offset, legacy)
+      val unsafe = bucketJoin(IntegralDivide(wrapped, offset)).copy(joinType = LeftSemi)
+      assertResult(unsafe)(rewrite(unsafe))
       val masked = bucketJoin(mask)
       val unknown = masked.copy(condition = Some(And(And(EqualTo(x, c), EqualTo(x, mask)),
         bound)))
