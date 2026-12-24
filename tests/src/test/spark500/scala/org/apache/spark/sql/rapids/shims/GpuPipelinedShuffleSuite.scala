@@ -3411,18 +3411,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           GreaterThan(diffBounds.output(2), threshold))))
         assertResult(reducedDiff)(rewrite(reducedDiff))
 
-        // Null-safe inequality needs a third aggregate. The two bounds alone
-        // fit the original budget, but the complete summary must fit as well.
-        locally {
-          val mismatch = Not(EqualNullSafe(measure, threshold))
-          val guarded = paired(And(required, mismatch))
-          assertResult(guarded)(rewrite(guarded))
+        // Two bounds fit the original budget. A third aggregate for a
+        // presence flag requires a larger threshold.
+        def rewriteWithFlag(original: Join): LogicalPlan = {
+          assertResult(original)(rewrite(original))
           conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "80")
-          val reduced = try {
-            rewrite(guarded)
+          try {
+            rewrite(original)
           } finally {
             conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
           }
+        }
+
+        locally {
+          val mismatch = Not(EqualNullSafe(measure, threshold))
+          val reduced = rewriteWithFlag(paired(And(required, mismatch)))
           val Join(_, summary: Aggregate, polarity, Some(check), _) = reduced
           assert(reduced.resolved && polarity == kind && reduced.output == probes.output)
           val hasNull = org.apache.spark.sql.catalyst.expressions.If(
@@ -3528,11 +3531,33 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             EqualTo(limits.output(2), Literal(1)))))
           assert(optional.resolved && optional.output == probes.output)
           assertResult(optional)(rewrite(optional))
+          val inclusiveC = LessThanOrEqual(c, y)
+          val mixedOptional = rewriteWithFlag(paired(And(optionalB, Or(IsNull(c), inclusiveC))))
+          val Join(_, both: Aggregate, `kind`, Some(matchEither), _) = mixedOptional
+          assertResult(Seq(Min(If(Or(IsNull(c), useStrict), b, absent)),
+              Min(If(Or(IsNull(b), Not(useStrict)), c, absent)),
+              Max(If(unbounded, Literal(1), Literal(0))))) {
+            both.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          assert(matchEither == And(EqualTo(x, a),
+            Or(Or(LessThan(both.output(1), y), LessThanOrEqual(both.output(2), y)),
+              EqualTo(both.output(3), Literal(1)))))
+          assert(mixedOptional.resolved && mixedOptional.output == probes.output)
+          assertResult(mixedOptional)(rewrite(mixedOptional))
+
+          // A missing required limit must reject the row, even if b is present.
+          val required = rewrite(paired(And(optionalB, LessThan(c, y))))
+          val Join(_, one: Aggregate, `kind`, Some(matchOne), _) = required
+          val Seq(_, Alias(bound: AggregateExpression, _)) = one.aggregateExpressions
+          assert(bound.aggregateFunction == Min(If(IsNotNull(c), Greatest(Seq(b, c)), absent)))
+          assert(matchOne == And(EqualTo(x, a), LessThan(one.output(1), y)))
+          assertResult(required)(rewrite(required))
           Seq(Or(IsNull(c), LessThan(c, x)), Or(IsNull(c), GreaterThan(c, y)),
-            Or(IsNull(b), LessThan(c, y)), Or(IsNull(c), LessThanOrEqual(c, y))).foreach {
-            other =>
-              val incompatible = paired(And(optionalB, other))
-              assertResult(incompatible)(rewrite(incompatible))
+            Or(IsNull(b), LessThan(c, y))).foreach { other =>
+            val incompatible = paired(And(optionalB, other))
+            assertResult(incompatible)(rewrite(incompatible))
           }
           val unrelated = paired(And(LessThan(b, y), LessThanOrEqual(c, x)))
           assertResult(unrelated)(rewrite(unrelated))

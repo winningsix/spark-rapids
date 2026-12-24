@@ -3829,33 +3829,30 @@ object RapidsPipelinedExchangeUtils {
               case _ => None
             }
 
-            val comparisons = terms.flatMap(optional)
-            val tests = if (comparisons.size == terms.size) comparisons else terms
+            val optionalTests = terms.map(optional)
+            val tests = terms.zip(optionalTests).map { case (term, cmp) => cmp.getOrElse(term) }
             val bounds = tests.flatMap(range)
             bounds.headOption.toSeq.flatMap { case (value, minimum) =>
               val values = bounds.map(_._1).distinct
               val probe = tests.head.children.find(_.references.subsetOf(left))
               if (bounds.size != tests.size || !bounds.forall(_._2 == minimum)) {
                 Seq.empty
-              } else if (comparisons.nonEmpty) {
-                def strict(e: Expression): Boolean =
-                  e.isInstanceOf[LessThan] || e.isInstanceOf[GreaterThan]
-                if (values.size < 2 || !probe.exists(p => tests.forall(_.children.contains(p))) ||
-                    !tests.forall(e => strict(e) == strict(tests.head))) {
-                  Seq.empty
-                } else {
-                  // LEAST and GREATEST ignore missing limits. A row with no
-                  // limits matches even a null probe, unlike an empty group.
-                  val limit = if (minimum) Greatest(values) else Least(values)
-                  val unrestricted = (guards ++ values.map(IsNull.apply)).reduceLeft(And)
-                  Seq(summarize(limit, minimum, guards, tests.head, value)) ++
-                    witnessesFor(unrestricted)
-                }
-              } else if (values.size == 1) {
+              } else if (values.size == 1 && optionalTests.forall(_.isEmpty)) {
                 Seq(summarize(value, minimum, guards, tests.reduceLeft(And), value))
-              } else if (probe.exists(p => tests.forall(_.children.contains(p)))) {
-                // GREATEST and LEAST skip nulls, but all comparisons must hold on one row.
-                val complete = guards ++ values.filter(_.nullable).map(IsNotNull.apply)
+              } else if (values.size > 1 &&
+                  probe.exists(p => tests.forall(_.children.contains(p)))) {
+                // LEAST and GREATEST skip absent limits. Only required comparisons
+                // must reject the whole row when their operand is null.
+                val required = bounds.zip(optionalTests).collect {
+                  case ((v, _), None) => v
+                }.distinct
+                val complete = guards ++ required.filter(_.nullable).map(IsNotNull.apply)
+                // With no required limits, an unrestricted row matches even a null probe.
+                val unrestricted = if (required.isEmpty) {
+                  witnessesFor((guards ++ values.map(IsNull.apply)).reduceLeft(And))
+                } else {
+                  Seq.empty
+                }
                 def limit(inputs: Seq[Expression]): Expression = inputs.distinct match {
                   case Seq(single) => single
                   case many => if (minimum) Greatest(many) else Least(many)
@@ -3863,7 +3860,7 @@ object RapidsPipelinedExchangeUtils {
                 val (strict, inclusive) = tests.zip(bounds.map(_._1)).partition {
                   case (test, _) => test.isInstanceOf[LessThan] || test.isInstanceOf[GreaterThan]
                 }
-                if (strict.isEmpty || inclusive.isEmpty) {
+                val constrained = if (strict.isEmpty || inclusive.isEmpty) {
                   Seq(summarize(limit(values), minimum, complete, tests.head, value))
                 } else {
                   // For b < x AND c <= x, use b < x on rows where b >= c and
@@ -3873,10 +3870,16 @@ object RapidsPipelinedExchangeUtils {
                   val closed = limit(inclusive.map(_._2))
                   val useOpen = if (minimum) GreaterThanOrEqual(open, closed)
                     else LessThanOrEqual(open, closed)
-                  Seq(summarize(open, minimum, complete :+ useOpen, strict.head._1, strict.head._2),
-                    summarize(closed, minimum, complete :+ Not(useOpen),
+                  // When one side has no limit, use the other. If both are
+                  // absent, neither null contributes to MIN or MAX.
+                  def select(other: Expression, wins: Expression): Expression =
+                    if (optionalTests.exists(_.isDefined)) Or(IsNull(other), wins) else wins
+                  Seq(summarize(open, minimum, complete :+ select(closed, useOpen),
+                      strict.head._1, strict.head._2),
+                    summarize(closed, minimum, complete :+ select(open, Not(useOpen)),
                       inclusive.head._1, inclusive.head._2))
                 }
+                constrained ++ unrestricted
               } else {
                 Seq.empty
               }
