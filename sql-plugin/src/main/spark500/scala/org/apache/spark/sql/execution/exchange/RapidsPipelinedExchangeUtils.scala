@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, If, IsNull, Not, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, EqualNullSafe, If, IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3568,14 +3568,18 @@ object RapidsPipelinedExchangeUtils {
 
         val (equalities, residual) = splitConjunctivePredicates(cond).partition {
           case EqualTo(a: Attribute, b: Attribute) => across(a, b)
+          case EqualNullSafe(a: Attribute, b: Attribute) => across(a, b)
           case _ => false
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
+        // Null-safe keys belong in the grouping and join condition, but a null
+        // can match another null. Only ordinary equality proves a key non-null.
+        val required = equalities.collect { case eq: EqualTo => eq }
         // Check constraints before the outer join makes the build output nullable.
         // A filtered payload can witness a match just like a required equality key.
         def nonNullOnMatch(a: Attribute): Boolean =
-          keys.exists(_.semanticEquals(a)) || j.right.constraints.contains(IsNotNull(a))
+          required.exists(_.references.contains(a)) || j.right.constraints.contains(IsNotNull(a))
 
         // Every supported leaf passes on a null-extended row. An AND needs one
         // rejection on matches, an OR needs both. Reject unsupported branches.
@@ -3591,7 +3595,7 @@ object RapidsPipelinedExchangeUtils {
           case _ => None
         }
 
-        if (keys.isEmpty || !nullFilter.forall(test => rejectsMatches(test).contains(true))) {
+        if (required.isEmpty || !nullFilter.forall(test => rejectsMatches(test).contains(true))) {
           None
         } else if (j.right.stats.sizeInBytes <= limit) {
           Option.when(nullFilter.isDefined && residual.isEmpty)(j)

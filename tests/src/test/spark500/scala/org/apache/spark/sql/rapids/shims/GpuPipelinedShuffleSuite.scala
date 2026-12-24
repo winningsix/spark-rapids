@@ -3069,6 +3069,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
     val bothNull = And(IsNull(b), IsNull(a))
     val eitherNull = Or(IsNull(a), IsNull(b))
+    val mixed = join.copy(condition = Some(And(eq, EqualNullSafe(b, y))))
+    val antiMixed = Project(columns, mixed.copy(joinType = LeftAnti))
+    Seq(IsNull(a), bothNull).foreach { test =>
+      assertResult(projected.copy(child = antiMixed))(
+        rewrite(projected.copy(child = Filter(test, mixed))))
+    }
+    Seq(IsNull(b), eitherNull).foreach { test =>
+      val unchanged = projected.copy(child = Filter(test, mixed))
+      assertResult(unchanged)(rewrite(unchanged))
+    }
     val composite = projected.copy(child = Filter(eitherNull, join))
     assertResult(projected.copy(child = Project(columns, join.copy(joinType = LeftAnti))))(
       rewrite(composite))
@@ -3342,6 +3352,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         condition = Some(And(EqualTo(x, a), GreaterThan(b, y))))))
       assertResult(residual)(rewrite(residual))
 
+      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "256")
+      val lookup = new LocalRelation(Seq(a, b)) {
+        override def computeStats(): Statistics = {
+          val stats = ColumnStat(distinctCount = Some(2), nullCount = Some(1))
+          Statistics(2400, Some(100), AttributeMap(Seq(a -> stats, b -> stats)))
+        }
+      }
+      val mixed = pair.copy(right = lookup, condition = Some(And(EqualTo(x, a),
+        EqualNullSafe(y, b))))
+      val grouped = Aggregate(Seq(a, b), Seq(a, b), lookup)
+      assertResult(Project(Seq(x), mixed.copy(right = grouped, joinType = LeftAnti)))(
+        rewrite(Project(Seq(x), Filter(IsNull(a), mixed))))
+
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
       conf.setConfString("spark.sql.cbo.enabled", "false")
       assertResult(probe)(rewrite(probe))
@@ -3448,6 +3471,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .where("v IS NULL").selectExpr("id", "v", "coalesce(v, d) AS result")
         val expectedByValue = byValue.collect().toList.sortBy(_.toString)
         assert(expectedByValue.contains(Row(1, null, 7)))
+        val nullable = input("nullable", "(1,NULL), (2,NULL), (2,2), (NULL,0) AS t(x,y)")
+        def mixedKeys = nullable.join(build, nullable("x") === build("k") &&
+          (nullable("y") <=> build("v")), "left_outer")
+          .where("k IS NULL").select("x", "y")
+        val expectedMixed = mixedKeys.collect().toList.sortBy(_.toString)
+        assert(expectedMixed == List(Row(2, null), Row(null, 0)))
         val missing = unmatched.select("id", "d")
         def expectedRows(kind: String): List[Row] =
           missing.join(dim, missing("d") === dim("day"), kind)
@@ -3525,11 +3554,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(df.collect().toList.sortBy(_.toString) == expected)
         // The small composite build lets simplifyUnmatchedRows replace the
         // outer join and null test with a second membership test during planning.
-        def checkUnmatchedJoin(result: DataFrame): Unit = {
+        def checkUnmatchedJoin(result: DataFrame, keyCount: Int = 2): Unit = {
           val plan = result.queryExecution.executedPlan
           assert(collect(plan) {
             case j: GpuBroadcastHashJoinExecBase if j.joinType == LeftAnti &&
-                j.leftKeys.size == 2 => j
+                j.leftKeys.size == keyCount => j
           }.nonEmpty, plan)
         }
         checkUnmatchedJoin(df)
@@ -3562,6 +3591,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val byPayload = byValue
         assertResult(expectedByValue)(byPayload.collect().toList.sortBy(_.toString))
         checkUnmatchedJoin(byPayload)
+        val mixedResult = mixedKeys
+        assertResult(expectedMixed)(mixedResult.collect().toList.sortBy(_.toString))
+        // Spark expands null-safe equality into a value and a null indicator.
+        checkUnmatchedJoin(mixedResult, keyCount = 3)
         val anti = semi.copy(joinType = LeftAnti)
         val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
         assert(pushed == project.copy(child = Filter(IsNull(key),
