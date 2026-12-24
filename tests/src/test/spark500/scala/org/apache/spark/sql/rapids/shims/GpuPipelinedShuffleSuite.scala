@@ -3096,6 +3096,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       Seq(Literal(0L), Literal(-1L), x, a).foreach { divisor =>
         val original = Project(Seq(x), Filter(IsNull(a), bucketed(divisor)))
         assertResult(original)(rewrite(original))
+        val nested = join.copy(condition = Some(And(eq, EqualTo(y,
+          Coalesce(Seq(bucket(b, divisor), Literal(0L)))))))
+        val invalid = Project(Seq(x), Filter(IsNull(a), nested))
+        assertResult(invalid)(rewrite(invalid))
       }
     }
     val composite = projected.copy(child = Filter(eitherNull, join))
@@ -3525,11 +3529,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           quantities("x") === returns("k") && org.apache.spark.sql.functions.expr(test),
           "left_outer").where("k IS NULL").select("x", "qty")
         val bucketTests = Seq("qty DIV 5 = units DIV 5", "qty % 5L = units % 5L",
-          "pmod(qty, 5L) = pmod(units, 5L)")
+          "pmod(qty, 5L) = pmod(units, 5L)",
+          "coalesce(qty, 9L) % 5L = coalesce(units, 9L) % 5L",
+          "coalesce(pmod(qty, 5L), 9L) = coalesce(pmod(units, 5L), 9L)")
         val expectedBuckets = bucketTests.map(bucketedKeys(_).collect().toList.sortBy(_.toString))
         val missingQty = List(Row(2, 6L), Row(2, null))
-        assertResult(Seq(missingQty, Row(1, -4L) :: Row(1, 4L) :: missingQty,
-          Row(1, 4L) :: missingQty))(expectedBuckets)
+        val byRemainder = Row(1, -4L) :: Row(1, 4L) :: missingQty
+        val byPmod = Row(1, 4L) :: missingQty
+        // A default of 9 maps to bucket 4 before modulo and stays 9 after it.
+        assertResult(Seq(missingQty, byRemainder, byPmod,
+          byRemainder.filterNot(_.isNullAt(1)), byPmod))(expectedBuckets)
         def nullSafeKeys = nullable.join(build, (nullable("x") <=> build("k")) &&
           (nullable("y") <=> build("v")) && build("j").isNotNull, "left_outer")
           .where("j IS NULL").select("x", "y")

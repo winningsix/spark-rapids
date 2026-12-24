@@ -3571,13 +3571,15 @@ object RapidsPipelinedExchangeUtils {
         // existence matters. Positive divisors rule out both zero and overflow.
         def keyColumn(e: Expression): Option[Attribute] = e match {
           case a: Attribute => Some(a)
-          case Coalesce(Seq(a: Attribute, _: Literal)) => Some(a)
+          // Defaults may apply before or after bucketing. Walk only the input
+          // to recover the grouping column, preserving the order on the join.
+          case Coalesce(Seq(input, _: Literal)) => keyColumn(input)
           // Remainder and pmod differ on negative inputs. Preserve each original
           // expression, including when the two sides use different operators.
           case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
             bucket.children match {
-              case Seq(a: Attribute, Literal(width: Long, LongType))
-                  if a.dataType == LongType && width > 0 => Some(a)
+              case Seq(input, Literal(width: Long, LongType))
+                  if input.dataType == LongType && width > 0 => keyColumn(input)
               case _ => None
             }
           case _ => None
