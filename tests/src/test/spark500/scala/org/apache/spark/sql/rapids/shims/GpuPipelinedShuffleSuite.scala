@@ -3114,6 +3114,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val local = ranged(LessThan(a, b))
       Seq(interval, local).foreach(p => assertResult(p)(rewrite(p)))
 
+      Seq(LeftSemi, LeftAnti).foreach { kind =>
+        val membership = join.copy(joinType = kind)
+        assertResult(membership.copy(right = keys))(rewrite(membership))
+        val test = GreaterThan(b, x)
+        val range = membership.copy(condition = Some(And(EqualTo(x, a), test)))
+        val result = rewrite(range)
+        val Join(_, agg: Aggregate, actual, condition, _) = result
+        assert(actual == kind && result.resolved && result.output == left.output)
+        assert(condition.contains(And(EqualTo(x, a), GreaterThan(agg.output.last, x))))
+        assertResult(result)(rewrite(result))
+        Seq(test, EqualNullSafe(x, a), And(range.condition.get, LessThan(b, x))).foreach { c =>
+          val unsupported = membership.copy(condition = Some(c))
+          assertResult(unsupported)(rewrite(unsupported))
+        }
+      }
+
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "1")
       assertResult(probe)(rewrite(probe))
       val large = ranged(GreaterThan(b, x))

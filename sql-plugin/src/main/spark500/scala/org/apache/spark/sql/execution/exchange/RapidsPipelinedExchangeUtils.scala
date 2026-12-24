@@ -3560,7 +3560,7 @@ object RapidsPipelinedExchangeUtils {
     // some build value exceeds the probe iff the maximum exceeds it. An
     // all-null group cannot match, and neither can its null extremum.
     object Lookup extends PredicateHelper {
-      def apply(j: Join, cond: Expression, key: Attribute): Option[Join] = {
+      def apply(j: Join, cond: Expression, nullKey: Option[Attribute]): Option[Join] = {
         val left = j.left.outputSet
         val right = j.right.outputSet
         def across(a: Attribute, b: Attribute): Boolean =
@@ -3572,14 +3572,14 @@ object RapidsPipelinedExchangeUtils {
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        if (!keys.exists(_.semanticEquals(key))) {
+        if (keys.isEmpty || nullKey.exists(key => !keys.exists(_.semanticEquals(key)))) {
           None
         } else if (j.right.stats.sizeInBytes <= limit) {
-          Option.when(residual.isEmpty)(j.copy(joinType = LeftAnti))
+          Option.when(nullKey.isDefined && residual.isEmpty)(j)
         } else if (limit > 0 && j.conf.cboEnabled && j.left.stats.sizeInBytes > limit) {
           def broadcast(summary: Aggregate, test: Expression): Option[Join] =
             Option.when(summary.stats.sizeInBytes <= limit) {
-              j.copy(right = summary, joinType = LeftAnti, condition = Some(test))
+              j.copy(right = summary, condition = Some(test))
             }
 
           def range(low: Expression, high: Expression): Option[Join] = (low, high) match {
@@ -3617,7 +3617,14 @@ object RapidsPipelinedExchangeUtils {
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
           if p.references.subsetOf(left.outputSet) && right.outputSet.contains(key) &&
             j.duplicateResolved && cond.references.contains(key) =>
-        Lookup(j, cond, key).map(anti => p.copy(child = anti)).getOrElse(p)
+        Lookup(j.copy(joinType = LeftAnti), cond, Some(key))
+          .map(anti => p.copy(child = anti)).getOrElse(p)
+
+      // Explicit semi and anti joins already discard build columns and multiplicity.
+      // Preserve their polarity and only group when it enables a broadcast.
+      case j @ Join(_, _, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE)
+          if j.duplicateResolved && j.conf.cboEnabled && j.conf.autoBroadcastJoinThreshold > 0 =>
+        Lookup(j, cond, None).getOrElse(j)
     }
   }
 
