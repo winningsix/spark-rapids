@@ -3136,9 +3136,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val pair = join.copy(condition = Some(EqualTo(maskedPair, y)))
       val missingPair = Project(Seq(x), Filter(IsNull(maskedPair), pair))
       assertResult(Project(Seq(x), pair.copy(joinType = LeftAnti)))(rewrite(missingPair))
+      // Testing the inner expression also rules out the masked key. For
+      // COALESCE we need evidence that every alternative is null.
+      val inner = IsNull(op(a, b))
+      assertResult(Project(Seq(x), pair.copy(joinType = LeftAnti)))(
+        rewrite(Project(Seq(x), Filter(inner, pair))))
+      val alt = AttributeReference("alt", LongType)()
+      val choice = pair.copy(right = LocalRelation(a, b, alt),
+        condition = Some(EqualTo(Coalesce(Seq(maskedPair, alt)), y)))
+      val partial = Project(Seq(x), Filter(inner, choice))
+      assertResult(partial)(rewrite(partial))
+      assertResult(Project(Seq(x), choice.copy(joinType = LeftAnti)))(
+        rewrite(Project(Seq(x), Filter(And(inner, IsNull(alt)), choice))))
       val ambiguous = Project(Seq(x), Filter(And(IsNull(maskedPair), IsNull(x)), pair))
       assertResult(ambiguous)(rewrite(ambiguous))
       val safe = pair.copy(condition = Some(EqualNullSafe(maskedPair, y)))
+      val nullableInner = Project(Seq(x), Filter(inner, safe))
+      assertResult(nullableInner)(rewrite(nullableInner))
       val nullable = Project(Seq(x), Filter(IsNull(maskedPair), safe))
       assertResult(nullable)(rewrite(nullable))
       val fallback = Coalesce(Seq(maskedPair, Literal(0L)))

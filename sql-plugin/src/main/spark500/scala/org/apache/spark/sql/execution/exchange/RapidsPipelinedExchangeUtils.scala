@@ -3616,46 +3616,47 @@ object RapidsPipelinedExchangeUtils {
         // A match requires both operands of ordinary equality to be non-null.
         // A bucket propagates nulls, but COALESCE can use any non-null alternative.
         // Only inspect expressions already validated by supportedKey.
-        def forcedNull(e: Expression, nulls: AttributeSet): Boolean = e match {
-          case a: Attribute => nulls.contains(a)
-          case Coalesce(inputs) => inputs.forall(forcedNull(_, nulls))
-          case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
-            bits.children.exists(forcedNull(_, nulls))
-          case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
-            forcedNull(bucket.children.head, nulls)
-          case _ => false
-        }
+        def forcedNull(e: Expression, knownNull: Expression => Boolean): Boolean =
+          knownNull(e) || (e match {
+            case Coalesce(inputs) => inputs.forall(forcedNull(_, knownNull))
+            case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
+              bits.children.exists(forcedNull(_, knownNull))
+            case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
+              forcedNull(bucket.children.head, knownNull)
+            case _ => false
+          })
 
         val required = equalities.collect { case eq: EqualTo => eq }.flatMap(_.children)
-        def impossible(nulls: AttributeSet): Boolean =
-          required.exists(forcedNull(_, nulls)) ||
+        def impossible(missing: Seq[Expression]): Boolean = {
+          // A null bucket with a positive divisor or a constant mask implies
+          // a null input. A null COALESCE implies every alternative is null.
+          val nulls = AttributeSet(missing.filter(supportedKey(_, right, allowDefaults = false))
+            .flatMap(_.references))
+          // A computed operand can be null without identifying which input
+          // was null. Propagate this fact through enclosing keys as well.
+          def knownNull(e: Expression): Boolean = e match {
+            case a: Attribute => nulls.contains(a)
+            case _ => missing.exists(_.semanticEquals(e))
+          }
+          required.exists(forcedNull(_, knownNull)) ||
             nulls.exists(a => j.right.constraints.contains(IsNotNull(a)))
+        }
 
-        // Every supported test passes on a null-extended row. Track the columns
+        // Every supported test must pass on a null-extended row. Track expressions
         // forced null together so separate conjuncts can rule out a fallback key.
         // For OR, each branch must reject matches independently.
         def rejectsMatches(test: Expression): Option[Boolean] = {
-          // A computed key can be null without identifying any one null input.
-          // Test the whole expression against ordinary equality, and separately
-          // ensure that null padding makes it null (a default may prevent this).
-          val (missingKeys, terms) = splitConjunctivePredicates(test).partition {
-            case IsNull(e) if !e.isInstanceOf[Attribute] && supportedKey(e, right) =>
-              required.exists(_.semanticEquals(e)) && forcedNull(e, right)
-            case _ => false
-          }
-          val nulls = terms.collect {
-            // With a positive constant divisor, a long bucket is null exactly
-            // when its input is null. Without literal defaults, this extends
-            // through COALESCE to every referenced build column.
-            case IsNull(e) if supportedKey(e, right, allowDefaults = false) => e.references
+          val terms = splitConjunctivePredicates(test)
+          val missing = terms.collect {
+            case IsNull(e) if supportedKey(e, right) &&
+                forcedNull(e, _.isInstanceOf[Attribute]) => e
           }
           val alternatives = terms.collect { case Or(l, r) =>
             rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
           }
-          Option.when(nulls.size + alternatives.size == terms.size &&
+          Option.when(missing.size + alternatives.size == terms.size &&
               alternatives.forall(_.isDefined)) {
-            missingKeys.nonEmpty || alternatives.exists(_.contains(true)) ||
-              impossible(AttributeSet(nulls.flatten))
+            alternatives.exists(_.contains(true)) || impossible(missing)
           }
         }
 
