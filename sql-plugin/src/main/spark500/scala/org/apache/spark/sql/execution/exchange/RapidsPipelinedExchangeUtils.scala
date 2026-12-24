@@ -2401,7 +2401,10 @@ object RapidsPipelinedExchangeUtils {
           // semi join tests existence only. Keep the original grouped build
           // on the final join so each surviving group still produces a match.
           reusable(source) && out.semanticEquals(key) &&
-            groups.exists(_.semanticEquals(key)) && canPruneGroups(agg) &&
+            groups.exists(_.semanticEquals(key)) &&
+            // Share the completed lookup, including FILTER and DISTINCT.
+            // A zero filtered count can itself qualify a group for membership.
+            canPruneGroups(agg, allowFilters = true, allowDistinctCount = true) &&
             LookupFilter.selective(cond, reuse = true) && parquetInput(child)
         case _ => false
       }

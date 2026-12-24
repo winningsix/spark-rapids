@@ -4832,7 +4832,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
-    import org.apache.spark.sql.catalyst.expressions.Or
+    import org.apache.spark.sql.catalyst.expressions.{Add, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.Union
@@ -4928,6 +4928,30 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(reducedDetail == groupedLookup(early))
         assert(reducedDetail.resolved && reducedDetail.output == detailed.output)
         assert(prune(reducedDetail) == reducedDetail)
+        // A zero count must keep the group even though no row passed FILTER.
+        // COUNT(DISTINCT) must count the two identical flags only once.
+        val rows = Count(Seq(Literal(1))).toAggregateExpression()
+        val zero = Alias(rows.copy(filter = Some(EqualTo(flag, Literal(0)))), "zeros")()
+        val unique = Alias(Count(Seq(flag)).toAggregateExpression(isDistinct = true), "n")()
+        def withMeasure(measure: Alias, value: Long) = {
+          val agg = Aggregate(Seq(id), Seq(id, measure), dim)
+          val surviving = Filter(EqualTo(measure.toAttribute, Literal(value)), agg)
+          def replace(plan: LogicalPlan) = plan.transformUp {
+            case p: Project if p == keys => Project(Seq(id), surviving)
+          }
+          (replace(original), replace(early))
+        }
+        val counted = Seq(withMeasure(zero, 0L), withMeasure(unique, 1L))
+        counted.foreach { case (before, after) =>
+          assert(prune(before) == after)
+          assert(after.resolved && after.output == before.output)
+          assert(prune(after) == after)
+        }
+        val computed = Alias(rows.copy(filter = Some(EqualTo(Add(flag, price), Literal(8)))),
+          "computed")()
+        val (unsafeLookup, _) = withMeasure(computed, 1L)
+        assert(prune(unsafeLookup) == unsafeLookup)
+
         val measured = original.copy(right = members.copy(projectList = Seq(active.toAttribute)),
           condition = Some(EqualTo(i, active.toAttribute)))
         assert(measured.resolved && prune(measured) == measured)
@@ -5156,6 +5180,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
+        def sortedRows(plan: LogicalPlan) = frame(plan).collect().toList.sortBy(_.toString)
+        val expectedCounts = counted.map { case (before, _) => sortedRows(before) }
+        assert(expectedCounts.head.nonEmpty && expectedCounts.head != expectedCounts.last)
         val expectedPaired = frame(paired).collect().toList.sortBy(_.toString)
         val expectedBounded = frame(bounded).collect().toList.sortBy(_.toString)
         assert(expectedBounded.size == 10)
@@ -5199,6 +5226,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expected.count(_ == Row(1, null, null, null, 1)) == 2)
         assert(expected.size == 12)
         spark.conf.set("spark.cudf.sql.enabled", "true")
+        assert(counted.map { case (_, after) => sortedRows(after) } == expectedCounts)
         assert(frame(narrowed).collect().toList.sortBy(_.toString) == expectedPaired)
         assert(frame(reducedBounded).collect().toList.sortBy(_.toString) == expectedBounded)
         assert(frame(reducedDetail).collect().toList.sortBy(_.toString) ==
