@@ -3124,6 +3124,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(actual == kind && result.resolved && result.output == left.output)
         assert(condition.contains(And(EqualTo(x, a), GreaterThan(agg.output.last, x))))
         assertResult(result)(rewrite(result))
+
+        import org.apache.spark.sql.catalyst.expressions.Or
+        Seq(EqualTo(x, b), EqualTo(b, x)).foreach { comparison =>
+          val different = membership.copy(condition = Some(And(EqualTo(x, a), Not(comparison))))
+          val rewritten = rewrite(different)
+          val Join(_, bounds: Aggregate, polarity, predicate, _) = rewritten
+          assert(polarity == kind && rewritten.resolved && rewritten.output == left.output)
+          assert(bounds.groupingExpressions == Seq(a))
+          val functions = bounds.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+          assertResult(Seq(Min(b), Max(b)))(functions)
+          assert(predicate.contains(And(EqualTo(x, a),
+            Or(LessThan(bounds.output(1), x), GreaterThan(bounds.output(2), x)))))
+          assertResult(rewritten)(rewrite(rewritten))
+        }
+        val nullSafe = membership.copy(condition = Some(And(EqualTo(x, a),
+          Not(EqualNullSafe(x, b)))))
+        assertResult(nullSafe)(rewrite(nullSafe))
         Seq(test, EqualNullSafe(x, a), And(range.condition.get, LessThan(b, x))).foreach { c =>
           val unsupported = membership.copy(condition = Some(c))
           assertResult(unsupported)(rewrite(unsupported))

@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{IsNull, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
 
@@ -3600,6 +3600,17 @@ object RapidsPipelinedExchangeUtils {
           // Two comparisons might require different witnesses in the same group.
           residual match {
             case Seq() => broadcast(Aggregate(keys, keys, j.right), cond)
+            // A non-null value differs from the probe iff at least one extremum
+            // differs. Null probes and all-null groups still have no witness.
+            case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) &&
+                a.dataType == b.dataType && isIntegralOrDateType(a.dataType) =>
+              val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
+              val low = Alias(Min(value).toAggregateExpression(), "low")()
+              val high = Alias(Max(value).toAggregateExpression(), "high")()
+              val differs = Or(LessThan(low.toAttribute, probe),
+                GreaterThan(high.toAttribute, probe))
+              broadcast(Aggregate(keys, keys ++ Seq(low, high), j.right),
+                And(equalities.reduceLeft(And), differs))
             case Seq(LessThan(a, b)) => range(a, b)
             case Seq(LessThanOrEqual(a, b)) => range(a, b)
             case Seq(GreaterThan(a, b)) => range(b, a)
