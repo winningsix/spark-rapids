@@ -3501,7 +3501,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               assertResult(result)(rewrite(result))
           }
           val mixed = paired(And(LessThan(b, y), LessThanOrEqual(c, y)))
-          assertResult(mixed)(rewrite(mixed))
+          val split = rewrite(mixed)
+          val Join(_, summary: Aggregate, `kind`, Some(condition), _) = split
+          val useStrict = GreaterThanOrEqual(b, c)
+          assertResult(Seq(Min(If(And(complete, useStrict), b, absent)),
+              Min(If(And(complete, Not(useStrict)), c, absent)))) {
+            summary.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          assert(condition == And(EqualTo(x, a),
+            Or(LessThan(summary.output(1), y), LessThanOrEqual(summary.output(2), y))))
+          assertResult(split)(rewrite(split))
+          val unrelated = paired(And(LessThan(b, y), LessThanOrEqual(c, x)))
+          assertResult(unrelated)(rewrite(unrelated))
         }
         val guarded = paired(Or(And(first, GreaterThan(b, x)), And(LessThan(b, y), second)))
         val optimized = rewrite(guarded)

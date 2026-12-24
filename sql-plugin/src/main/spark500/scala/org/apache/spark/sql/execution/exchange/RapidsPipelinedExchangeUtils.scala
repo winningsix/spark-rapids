@@ -3791,7 +3791,7 @@ object RapidsPipelinedExchangeUtils {
               comparisons match {
                 case Seq(Not(cmp: EqualTo)) => differenceWitnesses(guards, cmp)
                 case Seq(Not(cmp: EqualNullSafe)) => differenceWitnesses(guards, cmp)
-                case _ => rangeWitness(guards, comparisons).toSeq
+                case _ => rangeWitnesses(guards, comparisons)
               }
             }
             // A probe test is constant across all build rows for this probe.
@@ -3802,9 +3802,9 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
-          def rangeWitness(
+          def rangeWitnesses(
               guards: Seq[Expression],
-              terms: Seq[Expression]): Option[(Alias, Expression)] = {
+              terms: Seq[Expression]): Seq[(Alias, Expression)] = {
             import org.apache.spark.sql.catalyst.expressions.{Greatest, Least}
 
             def summarize(value: Expression, minimum: Boolean, filters: Seq[Expression],
@@ -3821,26 +3821,40 @@ object RapidsPipelinedExchangeUtils {
             }
 
             val bounds = terms.flatMap(range)
-            bounds.headOption.filter(_ => bounds.size == terms.size).flatMap {
-              case (value, minimum) if bounds.forall(_._1 == value) =>
-                Option.when(bounds.forall(_._2 == minimum)) {
-                  summarize(value, minimum, guards, terms.reduceLeft(And), value)
+            bounds.headOption.toSeq.flatMap { case (value, minimum) =>
+              val values = bounds.map(_._1).distinct
+              val probe = terms.head.children.find(_.references.subsetOf(left))
+              if (bounds.size != terms.size || !bounds.forall(_._2 == minimum)) {
+                Seq.empty
+              } else if (values.size == 1) {
+                Seq(summarize(value, minimum, guards, terms.reduceLeft(And), value))
+              } else if (probe.exists(p => terms.forall(_.children.contains(p)))) {
+                // GREATEST and LEAST skip nulls, but all comparisons must hold on one row.
+                val complete = guards ++ values.filter(_.nullable).map(IsNotNull.apply)
+                def limit(inputs: Seq[Expression]): Expression = inputs.distinct match {
+                  case Seq(single) => single
+                  case many => if (minimum) Greatest(many) else Least(many)
                 }
-              case (value, minimum) =>
-                // For b < x AND c < x, the same row must satisfy both tests.
-                // Take MIN(GREATEST(b, c)) over complete rows only, since
-                // GREATEST and LEAST skip nulls. Reverse both for lower bounds.
-                def strict(e: Expression): Boolean =
-                  e.isInstanceOf[LessThan] || e.isInstanceOf[GreaterThan]
-                val probe = terms.head.children.find(_.references.subsetOf(left))
-                Option.when(bounds.forall(_._2 == minimum) && probe.exists { p =>
-                    terms.forall(t => strict(t) == strict(terms.head) && t.children.contains(p))
-                  }) {
-                  val values = bounds.map(_._1).distinct
-                  val limit = if (minimum) Greatest(values) else Least(values)
-                  val complete = guards ++ values.filter(_.nullable).map(IsNotNull.apply)
-                  summarize(limit, minimum, complete, terms.head, value)
+                val (strict, inclusive) = terms.zip(bounds.map(_._1)).partition {
+                  case (test, _) => test.isInstanceOf[LessThan] || test.isInstanceOf[GreaterThan]
                 }
+                if (strict.isEmpty || inclusive.isEmpty) {
+                  Seq(summarize(limit(values), minimum, complete, terms.head, value))
+                } else {
+                  // For b < x AND c <= x, use b < x on rows where b >= c and
+                  // c <= x elsewhere. Group the two sets separately and OR the
+                  // results. This avoids incrementing a bound that could overflow.
+                  val open = limit(strict.map(_._2))
+                  val closed = limit(inclusive.map(_._2))
+                  val useOpen = if (minimum) GreaterThanOrEqual(open, closed)
+                    else LessThanOrEqual(open, closed)
+                  Seq(summarize(open, minimum, complete :+ useOpen, strict.head._1, strict.head._2),
+                    summarize(closed, minimum, complete :+ Not(useOpen),
+                      inclusive.head._1, inclusive.head._2))
+                }
+              } else {
+                Seq.empty
+              }
             }
           }
 
@@ -3856,17 +3870,17 @@ object RapidsPipelinedExchangeUtils {
             } else {
               (comparison.right, comparison.left)
             }
-            val minimum = rangeWitness(guards, Seq(LessThan(value, probe)))
-            val maximum = rangeWitness(guards, Seq(GreaterThan(value, probe)))
+            val minimum = rangeWitnesses(guards, Seq(LessThan(value, probe)))
+            val maximum = rangeWitnesses(guards, Seq(GreaterThan(value, probe)))
             (minimum, maximum) match {
-              case (Some(lo), Some(hi)) if comparison.isInstanceOf[EqualNullSafe] =>
+              case (Seq(lo), Seq(hi)) if comparison.isInstanceOf[EqualNullSafe] =>
                 val hasNull = guards.foldLeft[Expression](IsNull(value))(And.apply)
                 val flag = Max(If(hasNull, Literal(1), Literal(0)))
                 val found = Alias(flag.toAggregateExpression(), "witness")()
                 val mismatch = Or(And(IsNull(probe), IsNotNull(lo._1.toAttribute)),
                   And(IsNotNull(probe), EqualTo(found.toAttribute, Literal(1))))
                 Seq(lo, hi, found -> mismatch)
-              case (Some(lo), Some(hi)) => Seq(lo, hi)
+              case (Seq(lo), Seq(hi)) => Seq(lo, hi)
               case _ => Seq.empty
             }
           }
