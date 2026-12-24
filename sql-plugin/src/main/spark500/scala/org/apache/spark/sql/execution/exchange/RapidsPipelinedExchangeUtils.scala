@@ -3754,15 +3754,19 @@ object RapidsPipelinedExchangeUtils {
           // An AND needs one build row satisfying every comparison. Compute the
           // extremum over just the rows passing this branch's guards. If none
           // qualify, the null bound cannot satisfy any range comparison.
-          def witnessFor(test: Expression): Option[(Alias, Expression)] = {
+          def witnessesFor(test: Expression): Seq[(Alias, Expression)] = {
             val (guards, terms) = splitConjunctivePredicates(test).partition(isGuard(_, right))
             val (probeGuards, comparisons) = terms.partition(isGuard(_, left))
             val result = if (guards.nonEmpty && comparisons.isEmpty) {
               val flag = Max(If(guards.reduceLeft(And), Literal(1), Literal(0)))
               val witness = Alias(flag.toAggregateExpression(), "witness")()
-              Some(witness -> EqualTo(witness.toAttribute, Literal(1)))
+              Seq(witness -> EqualTo(witness.toAttribute, Literal(1)))
             } else {
-              rangeWitness(guards, comparisons)
+              comparisons match {
+                case Seq(Not(cmp: EqualTo)) => differenceWitnesses(guards, cmp)
+                case Seq(Not(cmp: EqualNullSafe)) => differenceWitnesses(guards, cmp)
+                case _ => rangeWitness(guards, comparisons).toSeq
+              }
             }
             // A probe test is constant across all build rows for this probe.
             // Keep it inside its OR branch, including when testing an extremum.
@@ -3787,6 +3791,33 @@ object RapidsPipelinedExchangeUtils {
                 case e if e == value => witness.toAttribute
               }
               witness -> comparison
+            }
+          }
+
+          // A non-null value differs from the probe iff it is smaller or larger.
+          // For null-safe inequality a null probe also matches any non-null bound.
+          // Track actual nulls separately: an empty guarded set has null extrema
+          // but must never match, even when the probe is non-null.
+          def differenceWitnesses(
+              guards: Seq[Expression],
+              comparison: BinaryComparison): Seq[(Alias, Expression)] = {
+            val (value, probe) = if (comparison.left.references.subsetOf(right)) {
+              (comparison.left, comparison.right)
+            } else {
+              (comparison.right, comparison.left)
+            }
+            val minimum = rangeWitness(guards, Seq(LessThan(value, probe)))
+            val maximum = rangeWitness(guards, Seq(GreaterThan(value, probe)))
+            (minimum, maximum) match {
+              case (Some(lo), Some(hi)) if comparison.isInstanceOf[EqualNullSafe] =>
+                val hasNull = guards.foldLeft[Expression](IsNull(value))(And.apply)
+                val flag = Max(If(hasNull, Literal(1), Literal(0)))
+                val found = Alias(flag.toAggregateExpression(), "witness")()
+                val mismatch = Or(And(IsNull(probe), IsNotNull(lo._1.toAttribute)),
+                  And(IsNotNull(probe), EqualTo(found.toAttribute, Literal(1))))
+                Seq(lo, hi, found -> mismatch)
+              case (Some(lo), Some(hi)) => Seq(lo, hi)
+              case _ => Seq.empty
             }
           }
 
@@ -3876,23 +3907,6 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
-          // A non-null value differs from the probe iff it is smaller or larger.
-          // Split only one comparison per branch and keep its guards on both
-          // extrema. rangeWitness checks the operand types and expression safety.
-          def expandDifference(test: Expression): Seq[Expression] = {
-            val (guards, terms) = splitConjunctivePredicates(test).partition { e =>
-              isGuard(e, left) || isGuard(e, right)
-            }
-            terms match {
-              case Seq(Not(EqualTo(a, b))) =>
-                val (value, probe) = if (a.references.subsetOf(right)) (a, b) else (b, a)
-                Seq(LessThan(value, probe), GreaterThan(value, probe)).map { cmp =>
-                  guards.foldLeft[Expression](cmp)(And.apply)
-                }
-              case _ => Seq(test)
-            }
-          }
-
           // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
             // For a probe-only alternative the group itself proves a build row
@@ -3900,12 +3914,11 @@ object RapidsPipelinedExchangeUtils {
             val (probeOnly, remaining) = tests.partition { test =>
               splitConjunctivePredicates(test).forall(isGuard(_, left))
             }
-            val expanded = remaining.flatMap(expandDifference)
-            val pairs = expanded.flatMap(witnessFor)
-            if (pairs.size != expanded.size) {
+            val witnesses = remaining.map(witnessesFor)
+            if (witnesses.exists(_.isEmpty)) {
               None
             } else {
-              val (bounds, comparisons) = pairs.unzip
+              val (bounds, comparisons) = witnesses.flatten.unzip
               val test = And(equalities.reduceLeft(And), (probeOnly ++ comparisons).reduceLeft(Or))
               broadcast(Aggregate(keys, keys ++ bounds, j.right), test)
                 .orElse(bucketSummary(bounds, test))

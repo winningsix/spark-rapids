@@ -3411,6 +3411,34 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           GreaterThan(diffBounds.output(2), threshold))))
         assertResult(reducedDiff)(rewrite(reducedDiff))
 
+        // Null-safe inequality needs a third aggregate. The two bounds alone
+        // fit the original budget, but the complete summary must fit as well.
+        locally {
+          val mismatch = Not(EqualNullSafe(measure, threshold))
+          val guarded = paired(And(required, mismatch))
+          assertResult(guarded)(rewrite(guarded))
+          conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "80")
+          val reduced = try {
+            rewrite(guarded)
+          } finally {
+            conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
+          }
+          val Join(_, summary: Aggregate, polarity, Some(check), _) = reduced
+          assert(reduced.resolved && polarity == kind && reduced.output == probes.output)
+          val hasNull = org.apache.spark.sql.catalyst.expressions.If(
+            And(IsNull(measure), required), Literal(1), Literal(0))
+          assertResult(Seq(Min(input), Max(input), Max(hasNull))) {
+            summary.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          val Seq(_, low, high, flag) = summary.output
+          assert(check == And(EqualTo(x, a),
+            Or(Or(LessThan(low, threshold), GreaterThan(high, threshold)),
+              Or(And(IsNull(threshold), IsNotNull(low)),
+                And(IsNotNull(threshold), EqualTo(flag, Literal(1)))))))
+        }
+
         val unsafe = Add(b, Literal(1L), NumericEvalContext(EvalMode.ANSI))
         Seq(Not(EqualTo(unsafe, y)), Not(EqualTo(Add(b, x, legacy), y)),
           And(different, Not(EqualTo(c, x))), Not(EqualTo(b, c)),
