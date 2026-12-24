@@ -3079,6 +3079,17 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val unchanged = projected.copy(child = Filter(test, mixed))
       assertResult(unchanged)(rewrite(unchanged))
     }
+    // A null-safe key can witness a match when its probe is never null.
+    val filteredProbe = mixed.copy(left = Filter(IsNotNull(y), mixed.left))
+    val filled = single.copy(condition = Some(EqualNullSafe(Coalesce(Seq(y, Literal(0L))), b)))
+    Seq(filteredProbe, filled).foreach { lookup =>
+      val missing = Project(Seq(x), Filter(IsNull(b), lookup))
+      assertResult(Project(Seq(x), lookup.copy(joinType = LeftAnti)))(rewrite(missing))
+    }
+    val nullableProbe = single.copy(condition = Some(EqualNullSafe(Coalesce(Seq(y, x)), b)))
+    val keepNullPairs = Project(Seq(x), Filter(IsNull(b), nullableProbe))
+    assertResult(keepNullPairs)(rewrite(keepNullPairs))
+
     val defaulted = join.copy(condition = Some(And(eq, EqualTo(
       Coalesce(Seq(y, Literal(1L))), Coalesce(Seq(b, Literal(1L)))))))
     assertResult(Project(Seq(x), defaulted.copy(joinType = LeftAnti)))(

@@ -3640,7 +3640,15 @@ object RapidsPipelinedExchangeUtils {
             case _ => false
           })
 
-        val required = equalities.collect { case eq: EqualTo => eq }.flatMap(_.children)
+        // A null-safe equality can only match a null build key if the probe
+        // key can also be null. Keep the original comparison in the anti join.
+        lazy val required = equalities.flatMap {
+          case eq: EqualTo => eq.children
+          case EqualNullSafe(l, r) =>
+            val (probe, build) = if (l.references.subsetOf(left)) (l, r) else (r, l)
+            Option.when(!probe.nullable || j.left.constraints.contains(IsNotNull(probe)))(build)
+          case _ => None
+        }
 
         // A null test can combine inputs from separate join keys. For example,
         // a + b cannot be null on a match if both a and b are required, even
