@@ -3560,7 +3560,7 @@ object RapidsPipelinedExchangeUtils {
     // some build value exceeds the probe iff the maximum exceeds it. An
     // all-null group cannot match, and neither can its null extremum.
     object Lookup extends PredicateHelper {
-      def apply(j: Join, cond: Expression, nullKey: Option[Attribute]): Option[Join] = {
+      def apply(j: Join, cond: Expression, nullFilter: Option[Expression]): Option[Join] = {
         val left = j.left.outputSet
         val right = j.right.outputSet
         def across(a: Attribute, b: Attribute): Boolean =
@@ -3572,10 +3572,18 @@ object RapidsPipelinedExchangeUtils {
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        if (keys.isEmpty || nullKey.exists(key => !keys.exists(_.semanticEquals(key)))) {
+        // Every null test must pass on the null-extended row. One required build
+        // key suffices to reject every match, even if the other tests are on payloads.
+        def selectsUnmatched(test: Expression): Boolean =
+          keys.exists(test.references.contains) && splitConjunctivePredicates(test).forall {
+            case IsNull(a: Attribute) => right.contains(a)
+            case _ => false
+          }
+
+        if (keys.isEmpty || !nullFilter.forall(selectsUnmatched)) {
           None
         } else if (j.right.stats.sizeInBytes <= limit) {
-          Option.when(nullKey.isDefined && residual.isEmpty)(j)
+          Option.when(nullFilter.isDefined && residual.isEmpty)(j)
         } else if (limit > 0 && j.conf.cboEnabled && j.left.stats.sizeInBytes > limit) {
           def broadcast(summary: Aggregate, test: Expression): Option[Join] =
             Option.when(summary.stats.sizeInBytes <= limit) {
@@ -3679,7 +3687,7 @@ object RapidsPipelinedExchangeUtils {
                 // Even when distinct keys cannot broadcast, a shuffled anti join avoids
                 // producing all matched pairs just to discard them in the null filter.
                 // It builds on the right, so avoid forcing the larger input to build.
-                Option.when(nullKey.isDefined &&
+                Option.when(nullFilter.isDefined &&
                   j.right.stats.sizeInBytes <= j.left.stats.sizeInBytes)(j)
               }
             case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) =>
@@ -3695,14 +3703,14 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
-      case p @ Project(_, Filter(IsNull(key: Attribute),
+      case p @ Project(_, Filter(test,
           j @ Join(left, right, kind @ (LeftOuter | RightOuter), Some(cond), JoinHint.NONE)))
-          if j.duplicateResolved && cond.references.contains(key) =>
+          if j.duplicateResolved && cond.references.intersect(test.references).nonEmpty =>
         // The preserved input must probe the anti join. The condition and projection
         // reference attributes by ID, so neither depends on the original input order.
         val (probe, build) = if (kind == LeftOuter) (left, right) else (right, left)
         val exclusion = j.copy(left = probe, right = build, joinType = LeftAnti)
-        Lookup(exclusion, cond, Some(key)).map { anti =>
+        Lookup(exclusion, cond, Some(test)).map { anti =>
           // The key test rejects every match, so all projected build columns are
           // null. Restore them below the original projection to preserve expressions
           // such as coalesce(build.value, probe.value) and their output identities.
