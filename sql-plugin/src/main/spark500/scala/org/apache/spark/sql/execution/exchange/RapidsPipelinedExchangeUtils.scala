@@ -3566,27 +3566,28 @@ object RapidsPipelinedExchangeUtils {
         def across(a: Attribute, b: Attribute): Boolean =
           (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
 
-        // Keep the expression on the join and group by the original column.
-        // Multiple groups can map to the same default or bucket since only
-        // existence matters. Positive divisors rule out both zero and overflow.
-        def keyColumn(e: Expression): Option[Attribute] = e match {
-          case a: Attribute => Some(a)
-          // Defaults may apply before or after bucketing. Walk only the input
-          // to recover the grouping column, preserving the order on the join.
-          case Coalesce(Seq(input, _: Literal)) => keyColumn(input)
+        // Group by every build input of the key, including fallback columns.
+        // Several groups can map to the same key since only existence matters.
+        def supportedKey(e: Expression, side: AttributeSet): Boolean = e match {
+          case a: Attribute => side.contains(a)
+          case _: Literal => true
+          case Coalesce(inputs) => inputs.forall(supportedKey(_, side))
           // Remainder and pmod differ on negative inputs. Preserve each original
           // expression, including when the two sides use different operators.
           case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
             bucket.children match {
               case Seq(input, Literal(width: Long, LongType))
-                  if input.dataType == LongType && width > 0 => keyColumn(input)
-              case _ => None
+                  if input.dataType == LongType && width > 0 =>
+                supportedKey(input, side)
+              case _ => false
             }
-          case _ => None
+          case _ => false
         }
 
         def lookupKeys(l: Expression, r: Expression): Boolean =
-          keyColumn(l).exists(a => keyColumn(r).exists(b => across(a, b)))
+          l.references.nonEmpty && r.references.nonEmpty &&
+            ((supportedKey(l, left) && supportedKey(r, right)) ||
+              (supportedKey(l, right) && supportedKey(r, left)))
 
         val (equalities, residual) = splitConjunctivePredicates(cond).partition {
           case EqualTo(l, r) => lookupKeys(l, r)

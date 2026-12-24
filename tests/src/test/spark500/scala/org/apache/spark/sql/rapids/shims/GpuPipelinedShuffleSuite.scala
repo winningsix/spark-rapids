@@ -3085,6 +3085,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       rewrite(Project(Seq(x), Filter(IsNull(a), defaulted))))
     val nullableDefault = Project(Seq(x), Filter(IsNull(b), defaulted))
     assertResult(nullableDefault)(rewrite(nullableDefault))
+    val fallbackKeys = join.copy(condition = Some(And(eq, EqualTo(
+      Coalesce(Seq(b, a)), Coalesce(Seq(y, x, Literal(0L)))))))
+    assertResult(Project(Seq(x), fallbackKeys.copy(joinType = LeftAnti)))(
+      rewrite(Project(Seq(x), Filter(IsNull(a), fallbackKeys))))
+    Seq(Coalesce(Seq(b, x)), Coalesce(Seq(b, Remainder(a, Literal(0L)))),
+        Literal(1L)).foreach { unsupported =>
+      val unsafe = join.copy(condition = Some(And(eq, EqualTo(y, unsupported))))
+      val original = Project(Seq(x), Filter(IsNull(a), unsafe))
+      assertResult(original)(rewrite(original))
+    }
     val buckets = Seq[(Expression, Expression) => Expression](
       IntegralDivide(_, _), Remainder(_, _), Pmod(_, _))
     buckets.foreach { bucket =>
@@ -3523,7 +3533,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val expectedDefaulted = defaultedKeys.collect().toList.sortBy(_.toString)
         assert(expectedDefaulted == List(Row(1, null), Row(null, 0)))
         val quantities = input("quantities",
-          "(1, 4L), (1, -4L), (2, 6L), (2, NULL) AS t(x, qty)")
+          "(1, 4L, 0L), (1, -4L, 1L), (2, 6L, 0L), (2, NULL, 4L) AS t(x, qty, alt)")
         val returns = input("returns", "(1, 1L), (1, 3L), (2, 4L) AS t(k, units)")
         def bucketedKeys(test: String) = quantities.join(returns,
           quantities("x") === returns("k") && org.apache.spark.sql.functions.expr(test),
@@ -3531,14 +3541,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val bucketTests = Seq("qty DIV 5 = units DIV 5", "qty % 5L = units % 5L",
           "pmod(qty, 5L) = pmod(units, 5L)",
           "coalesce(qty, 9L) % 5L = coalesce(units, 9L) % 5L",
-          "coalesce(pmod(qty, 5L), 9L) = coalesce(pmod(units, 5L), 9L)")
+          "coalesce(pmod(qty, 5L), 9L) = coalesce(pmod(units, 5L), 9L)",
+          "coalesce(qty, alt) % 5L = units % 5L")
         val expectedBuckets = bucketTests.map(bucketedKeys(_).collect().toList.sortBy(_.toString))
         val missingQty = List(Row(2, 6L), Row(2, null))
         val byRemainder = Row(1, -4L) :: Row(1, 4L) :: missingQty
         val byPmod = Row(1, 4L) :: missingQty
         // A default of 9 maps to bucket 4 before modulo and stays 9 after it.
         assertResult(Seq(missingQty, byRemainder, byPmod,
-          byRemainder.filterNot(_.isNullAt(1)), byPmod))(expectedBuckets)
+          byRemainder.filterNot(_.isNullAt(1)), byPmod,
+          byRemainder.filterNot(_.isNullAt(1))))(expectedBuckets)
         def nullSafeKeys = nullable.join(build, (nullable("x") <=> build("k")) &&
           (nullable("y") <=> build("v")) && build("j").isNotNull, "left_outer")
           .where("j IS NULL").select("x", "y")
