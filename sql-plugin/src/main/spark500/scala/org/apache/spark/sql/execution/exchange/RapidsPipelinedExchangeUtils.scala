@@ -3572,15 +3572,17 @@ object RapidsPipelinedExchangeUtils {
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        // Every null test must pass on the null-extended row. One required build
-        // key suffices to reject every match, even if the other tests are on payloads.
-        def selectsUnmatched(test: Expression): Boolean =
-          keys.exists(test.references.contains) && splitConjunctivePredicates(test).forall {
-            case IsNull(a: Attribute) => right.contains(a)
-            case _ => false
-          }
+        // Every supported leaf passes on a null-extended row. On a match only
+        // required keys are guaranteed non-null. An AND needs one such rejection,
+        // an OR needs both. Propagate None if either branch is unsupported.
+        def rejectsMatches(test: Expression): Option[Boolean] = test match {
+          case IsNull(a: Attribute) if right.contains(a) => Some(keys.exists(_.semanticEquals(a)))
+          case And(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x || _))
+          case Or(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
+          case _ => None
+        }
 
-        if (keys.isEmpty || !nullFilter.forall(selectsUnmatched)) {
+        if (keys.isEmpty || !nullFilter.forall(test => rejectsMatches(test).contains(true))) {
           None
         } else if (j.right.stats.sizeInBytes <= limit) {
           Option.when(nullFilter.isDefined && residual.isEmpty)(j)
