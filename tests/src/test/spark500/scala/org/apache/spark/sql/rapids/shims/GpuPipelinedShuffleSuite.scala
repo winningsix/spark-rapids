@@ -3499,7 +3499,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
       }
 
-      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, IntegralDivide, Pmod, Remainder}
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Coalesce, IntegralDivide, Pmod, Remainder}
       import org.apache.spark.sql.catalyst.expressions.{Add, EvalMode, NumericEvalContext, Subtract}
       val legacy = NumericEvalContext(EvalMode.LEGACY)
       val bound = GreaterThan(c, x)
@@ -3511,6 +3511,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val mask = BitwiseAnd(b, Literal(5L))
       // DIV truncates [-8, 5] to [-2, 1], giving four values plus null.
       Seq(mask -> 5, Pmod(b, Literal(3L)) -> 4, Remainder(b, Literal(3L)) -> 6,
+        Coalesce(Seq(mask, Literal(-1L))) -> 6,
+        Coalesce(Seq(Pmod(b, Literal(3L)), mask)) -> 8,
+        Coalesce(Seq(mask, a)) -> 7,
         IntegralDivide(b, Literal(3L)) -> 5,
         IntegralDivide(Subtract(b, Literal(2L), legacy), Literal(3L)) -> 6,
         IntegralDivide(Subtract(Literal(2L), b, legacy), Literal(3L)) -> 6,
@@ -3558,6 +3561,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val wrapped = Subtract(Add(b, offset, legacy), offset, legacy)
       val unsafe = bucketJoin(IntegralDivide(wrapped, offset)).copy(joinType = LeftSemi)
       assertResult(unsafe)(rewrite(unsafe))
+      val fallback = bucketJoin(Coalesce(Seq(mask, c))).copy(joinType = LeftSemi)
+      assertResult(fallback)(rewrite(fallback))
       val masked = bucketJoin(mask)
       val unknown = masked.copy(condition = Some(And(And(EqualTo(x, c), EqualTo(x, mask)),
         bound)))

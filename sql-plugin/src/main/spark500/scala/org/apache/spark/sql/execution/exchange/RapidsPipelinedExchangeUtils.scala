@@ -3818,6 +3818,15 @@ object RapidsPipelinedExchangeUtils {
           // Estimate the number of non-null values without changing how Spark
           // evaluates the key. In particular, % preserves the dividend's sign.
           def bucketSize(key: Expression): Option[BigInt] = key match {
+            case a: Attribute if isIntegralOrDateType(a.dataType) =>
+              j.right.stats.attributeStats.get(a).flatMap(_.distinctCount)
+            case Literal(value, LongType) => Some(BigInt(if (value == null) 0 else 1))
+            // COALESCE can only select a value from one of its inputs. Count
+            // overlapping domains separately and let bucketSummary add null
+            // once. An unknown fallback must disable the broadcast estimate.
+            case Coalesce(inputs) =>
+              val sizes = inputs.flatMap(bucketSize)
+              Option.when(sizes.size == inputs.size)(sizes.sum)
             case BitwiseAnd(_, Literal(n: Long, LongType)) if n >= 0 =>
               Some(BigInt(1) << java.lang.Long.bitCount(n))
             // DIV by a positive constant is monotone. Divide each endpoint
@@ -3840,10 +3849,14 @@ object RapidsPipelinedExchangeUtils {
           def bucketSummary(bounds: Seq[Alias], test: Expression): Option[Join] = {
             val inputs = equalities.flatMap(_.children.filter(_.references.subsetOf(right)))
               .distinct
-            val groups = inputs.flatMap {
-              case a: Attribute if isIntegralOrDateType(a.dataType) =>
-                j.right.stats.attributeStats.get(a).flatMap(_.distinctCount).map(a -> _)
-              case key => bucketSize(key).map(Alias(key, "bucket_key")() -> _)
+            val groups = inputs.flatMap { key =>
+              bucketSize(key).map { size =>
+                val output = key match {
+                  case a: Attribute => a
+                  case _ => Alias(key, "bucket_key")()
+                }
+                output -> size
+              }
             }
             val (outputs, sizes) = groups.unzip
             if (outputs.size != inputs.size || !outputs.exists(_.isInstanceOf[Alias])) {
