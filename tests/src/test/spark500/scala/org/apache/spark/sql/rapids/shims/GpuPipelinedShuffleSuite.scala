@@ -3395,8 +3395,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           GreaterThanOrEqual(x, extrema.output.last))))
         assertResult(reducedRange)(rewrite(reducedRange))
 
+        val different = Not(EqualTo(threshold, measure))
+        val required = GreaterThan(c, Literal(2L))
+        val reducedDiff = rewrite(paired(And(required, different)))
+        val Join(_, diffBounds: Aggregate, diffKind, Some(checkDiff), _) = reducedDiff
+        assert(reducedDiff.resolved && diffKind == kind && reducedDiff.output == probes.output)
+        val input = org.apache.spark.sql.catalyst.expressions.If(
+          required, measure, Literal.create(null, LongType))
+        assertResult(Seq(Min(input), Max(input))) {
+          diffBounds.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+        }
+        assert(checkDiff == And(EqualTo(x, a), Or(LessThan(diffBounds.output(1), threshold),
+          GreaterThan(diffBounds.output(2), threshold))))
+        assertResult(reducedDiff)(rewrite(reducedDiff))
+
         val unsafe = Add(b, Literal(1L), NumericEvalContext(EvalMode.ANSI))
-        Seq(LessThan(unsafe, y), LessThan(Add(b, x, legacy), y),
+        Seq(Not(EqualTo(unsafe, y)), Not(EqualTo(Add(b, x, legacy), y)),
+          And(different, Not(EqualTo(c, x))), Not(EqualTo(b, c)),
+          LessThan(unsafe, y), LessThan(Add(b, x, legacy), y),
           And(LessThan(measure, y), LessThan(b, x))).foreach { test =>
           assertResult(paired(test))(rewrite(paired(test)))
         }

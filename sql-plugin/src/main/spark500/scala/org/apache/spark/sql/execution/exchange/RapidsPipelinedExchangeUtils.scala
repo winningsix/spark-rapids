@@ -3563,8 +3563,6 @@ object RapidsPipelinedExchangeUtils {
       def apply(j: Join, cond: Expression, nullFilter: Option[Expression]): Option[Join] = {
         val left = j.left.outputSet
         val right = j.right.outputSet
-        def across(a: Attribute, b: Attribute): Boolean =
-          (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
 
         // These operators return null exactly when an operand is null. Only
         // legacy integer arithmetic wraps on overflow. ANSI can throw and TRY
@@ -3878,6 +3876,23 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
+          // A non-null value differs from the probe iff it is smaller or larger.
+          // Split only one comparison per branch and keep its guards on both
+          // extrema. rangeWitness checks the operand types and expression safety.
+          def expandDifference(test: Expression): Seq[Expression] = {
+            val (guards, terms) = splitConjunctivePredicates(test).partition { e =>
+              isGuard(e, left) || isGuard(e, right)
+            }
+            terms match {
+              case Seq(Not(EqualTo(a, b))) =>
+                val (value, probe) = if (a.references.subsetOf(right)) (a, b) else (b, a)
+                Seq(LessThan(value, probe), GreaterThan(value, probe)).map { cmp =>
+                  guards.foldLeft[Expression](cmp)(And.apply)
+                }
+              case _ => Seq(test)
+            }
+          }
+
           // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
             // For a probe-only alternative the group itself proves a build row
@@ -3885,8 +3900,9 @@ object RapidsPipelinedExchangeUtils {
             val (probeOnly, remaining) = tests.partition { test =>
               splitConjunctivePredicates(test).forall(isGuard(_, left))
             }
-            val pairs = remaining.flatMap(witnessFor)
-            if (pairs.size != remaining.size) {
+            val expanded = remaining.flatMap(expandDifference)
+            val pairs = expanded.flatMap(witnessFor)
+            if (pairs.size != expanded.size) {
               None
             } else {
               val (bounds, comparisons) = pairs.unzip
@@ -3923,9 +3939,6 @@ object RapidsPipelinedExchangeUtils {
                   }
                 }
               }
-            case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) =>
-              val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
-              alternatives(Seq(LessThan(value, probe), GreaterThan(value, probe)))
             case Seq(test) => alternatives(splitDisjunctivePredicates(test))
             case terms => alternatives(Seq(terms.reduceLeft(And)))
           }
