@@ -1187,6 +1187,94 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Share a total with a second total over the same rows and one extra lookup.
+  // A left join to per-key counts contributes once to the first sum and once
+  // per match to the second. An absent count gives NULL, including for null keys.
+  private def shareLookupTotals(detail: Aggregate, total: Aggregate): Option[LogicalPlan] = {
+    import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, DecimalAggregates}
+
+    def simple(p: LogicalPlan): Boolean = p match {
+      case Project(cols, child) => cols.forall(_.isInstanceOf[Attribute]) && simple(child)
+      case Filter(cond, child) => safe(cond) && simple(child)
+      case Join(l, r, Inner, Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE) =>
+        simple(l) && simple(r)
+      case r: LogicalRelation => r.relation match {
+        case fs: HadoopFsRelation => fs.fileFormat.getClass == classOf[ParquetFileFormat]
+        case _ => false
+      }
+      case _ => false
+    }
+
+    def sum(col: Expression): Option[Sum] = col match {
+      case Alias(e, _) => sum(e)
+      case MakeDecimal(e, _, _, true) => sum(e)
+      case AggregateExpression(s: Sum, Complete, false, None, _)
+          if s.evalContext.evalMode == EvalMode.LEGACY && s.dataType == LongType =>
+        s.child match {
+          case _: Attribute | UnscaledValue(_: Attribute) => Some(s)
+          case _ => None
+        }
+      case _ => None
+    }
+
+    // Projection widths differ below the extra join. Compare complete normalized
+    // aggregates so that the measure, every other join and all filters must agree.
+    def strip(p: LogicalPlan): LogicalPlan = p.transformUp {
+      case Project(_, child) => child
+    }
+
+    def combine(a: Aggregate, s: Sum, lookup: Join): Option[LogicalPlan] = {
+      val right = lookup.right
+      for {
+        cond <- lookup.condition
+        (key, probe) <- lookupKey(cond, lookup.left, right)
+        if key.dataType.isInstanceOf[IntegralType] && right.output.size == 1
+        if right.stats.sizeInBytes <= detail.conf.autoBroadcastJoinThreshold
+        common = strip(a.child.transformDown {
+          case j: Join if j eq lookup => j.left
+        }).transformUp {
+          case Filter(predicate, child) =>
+            val rest = splitConjunctivePredicates(predicate)
+              .filterNot(_.semanticEquals(IsNotNull(probe)))
+            rest.reduceLeftOption(And).map(Filter(_, child)).getOrElse(child)
+        }
+        plain = a.copy(child = common)
+        if plain.resolved && !plain.exists(_.missingInput.nonEmpty) &&
+          common.outputSet.contains(probe) &&
+          plain.sameResult(DecimalAggregates(total.copy(child = strip(total.child))))
+      } yield {
+        val n = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
+        val counts = Aggregate(Seq(key), Seq(key, n), right)
+        val joined = Join(common, counts, LeftOuter, Some(cond), JoinHint.NONE)
+        // In legacy long arithmetic multiplication equals repeated addition,
+        // including wraparound. Preserve the final decimal conversion, if any.
+        val weighted = a.aggregateExpressions.head.transformUp {
+          case _: AggregateExpression =>
+            val product = Multiply(s.child, joined.output.last, s.evalContext)
+            Sum(product, s.evalContext).toAggregateExpression()
+        }.asInstanceOf[NamedExpression]
+        val original = a.aggregateExpressions.head.asInstanceOf[Alias]
+        val out = total.output.head
+        val unweighted = Alias(original.child, out.name)(exprId = out.exprId)
+        ColumnPruning(a.copy(aggregateExpressions = Seq(weighted, unweighted), child = joined))
+      }
+    }
+
+    def single(a: Aggregate): Boolean = a.groupingExpressions.isEmpty && a.hint.isEmpty &&
+      a.aggregateExpressions.size == 1 && a.aggregateExpressions.head.isInstanceOf[Alias] &&
+      a.deterministic && simple(a.child)
+
+    if (single(detail) && single(total) && detail.child.exists(_.isInstanceOf[Join])) {
+      val a = DecimalAggregates(detail).asInstanceOf[Aggregate]
+      sum(a.aggregateExpressions.head).flatMap { s =>
+        val lookups = a.child.collect { case j: Join => j }
+        lookups.iterator.flatMap(combine(a, s, _)).nextOption()
+      }
+    } else {
+      None
+    }
+  }
+
   private def mergeTotals(root: Join): LogicalPlan = {
     // A cross join of filtered totals has one row iff every HAVING is true.
     // Keep hidden measures through the filter, then restore the original
@@ -1203,7 +1291,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (outputs.map(_.exprId).distinct.size != outputs.size) {
       root
     } else {
-      mergeTotals(inputs).map { merged =>
+      val shared = inputs match {
+        case Seq(a: Aggregate, b: Aggregate) if !root.isStreaming && root.resolved =>
+          shareLookupTotals(a, b).orElse(shareLookupTotals(b, a))
+        case _ => None
+      }
+      shared.orElse(mergeTotals(inputs)).map { merged =>
         val conditions = parts.collect { case Filter(cond, _) => cond }
         val filtered = conditions.reduceLeftOption(And).map(Filter(_, merged)).getOrElse(merged)
         if (filtered.output == root.output) filtered else Project(root.output, filtered)

@@ -2865,6 +2865,57 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Lookup totals preserve duplicates, missing keys and empty matches") {
+    import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
+
+    val dir = Files.createTempDirectory(tmpRoot, "lookup-totals")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.sql.optimizer.runtime.bloomFilter.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("facts", """SELECT * FROM VALUES
+          |(1, 5L), (1, -2L), (1, NULL), (2, 4L), (3, 9L), (NULL, 1L) f(k, v)""".stripMargin)
+        input("dim", "SELECT * FROM VALUES (1,1), (1,1), (2,0), (NULL,1) d(x,flag)")
+        val detail = "SELECT sum(v) s FROM facts JOIN dim ON k = x WHERE flag = 1"
+        val total = "SELECT sum(v) t FROM facts"
+        def pair(a: String, b: String): String = s"SELECT * FROM ($a) CROSS JOIN ($b)"
+        val query = pair(detail, total)
+        val decimal = query.replace("sum(v)", "sum(cast(v as decimal(7,2)))")
+        val cases = Seq(query, pair(total, detail), query.replace("flag = 1", "flag = 2"))
+        val expected = (cases :+ decimal).map(sql => spark.sql(sql).collect().toList)
+        assertResult(List(Row(6L, 17L)))(expected.head)
+        assertResult(List(Row(null, 17L)))(expected(2))
+        cases.foreach { sql =>
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          val merged = FuseScalarAggregates(plan)
+          assert(merged.resolved && merged != plan, merged)
+          assertResult(plan.output)(merged.output)
+          assertResult(merged)(FuseScalarAggregates(merged))
+        }
+        Seq(pair(detail, total + " WHERE k > 1"), query.replace("k = x", "k <=> x"),
+          query.replace("sum(v)", "sum(DISTINCT v)")).foreach { sql =>
+          val plan = spark.sql(sql).queryExecution.optimizedPlan
+          assertResult(plan)(FuseScalarAggregates(plan))
+        }
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        (cases :+ decimal).zip(expected).foreach { case (sql, rows) =>
+          assertResult(rows)(spark.sql(sql).collect().toList)
+        }
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        val ansi = spark.sql(query).queryExecution.optimizedPlan
+        assertResult(ansi)(FuseScalarAggregates(ansi))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Adjacent rank joins preserve null sums and partition boundaries") {
     import org.apache.spark.sql.execution.exchange.FoldRankJoins
 
