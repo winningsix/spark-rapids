@@ -5018,6 +5018,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(prune(result) == result)
           (input, result)
         }
+        // Only the first join shares the lookup key. The second must still
+        // match both copies of n = 2 and handle j = 3 and null as unmatched.
+        val preserved = Seq(LeftOuter, LeftSemi, LeftAnti).map { kind =>
+          def through(a: LogicalPlan, b: LogicalPlan): Join = {
+            val sales = Join(a, b, LeftOuter, Some(And(EqualTo(i, k), EqualTo(j, l))),
+              JoinHint.NONE)
+            val middle = Join(Project(Seq(i, j, l), sales), second, kind,
+              Some(EqualTo(j, n)), JoinHint.NONE)
+            val cols = if (kind == LeftOuter) Seq(i, j, n) else Seq(i, j)
+            Join(Project(cols, middle), prices, Inner, Some(EqualTo(i, id)), JoinHint.NONE)
+          }
+          val input = through(probe, first)
+          val result = prune(input)
+          assert(result == through(restrict(probe, i), restrict(first, k)))
+          assert(result.resolved && result.output == input.output)
+          assert(prune(result) == result)
+          (input, result)
+        }
         // The lookup key comes from the other branch of the inner join.
         // Prune both inputs of the anti join without losing any exclusions.
         def remaining(a: LogicalPlan, b: LogicalPlan) =
@@ -5067,6 +5085,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         assert(before.forall(_ == List.fill(4)(Row(1, 2, 2, 7, 1)) ++
           List.fill(4)(Row(1, 2, 2, 8, 1))))
+        val expectedPreserved = preserved.map { case (input, _) =>
+          frame(input).collect().toList.sortBy(_.toString)
+        }
+        assert(expectedPreserved.map(_.size) == Seq(12, 4, 4))
         val expectedNested = frame(nested).collect().toList.sortBy(_.getInt(3))
         assert(expectedNested == expectedMatches.head)
         assert(frame(excluded).collect().isEmpty)
@@ -5095,6 +5117,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(frame(prunedNested).collect().toList.sortBy(_.getInt(3)) == expectedNested)
         intervening.zip(before).foreach { case ((_, result), rows) =>
           assert(frame(result).collect().toList.sortBy(_.getInt(3)) == rows)
+        }
+        preserved.zip(expectedPreserved).foreach { case ((_, result), rows) =>
+          assert(frame(result).collect().toList.sortBy(_.toString) == rows)
         }
         assert(frame(prune(excluded)).collect().isEmpty)
         assert(frame(prunedPrices).collect().toList.sortBy(_.getInt(3)) == expectedPrices)

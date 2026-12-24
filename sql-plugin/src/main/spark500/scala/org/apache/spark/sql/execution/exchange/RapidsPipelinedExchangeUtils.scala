@@ -2686,10 +2686,11 @@ object RapidsPipelinedExchangeUtils {
               if (fromLeft) join.copy(left = reduced, right = matches)
               else join.copy(left = matches, right = reduced)
             }
-          // An intervening inner join may use a different key. Only follow
-          // the side carrying the lookup key, and only to an earlier join
-          // where multiple inputs can share the broadcast.
-          case None if join.joinType == Inner && joinProbe(probe) =>
+          // An intervening join on a different key cannot introduce new
+          // probe values. For outer, semi and anti joins the guard above
+          // admits only the preserved left side. Leave the other input
+          // intact, including matches that exclude rows in an anti join.
+          case None if joinProbe(probe) =>
             pruneChain(probe, dim, key).map { reduced =>
               if (fromLeft) join.copy(left = reduced) else join.copy(right = reduced)
             }
@@ -2700,7 +2701,8 @@ object RapidsPipelinedExchangeUtils {
 
     object ProjectedJoin {
       def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
-        case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) => Some((j, None))
+        case j @ Join(_, _, Inner | LeftSemi | LeftAnti, Some(_), JoinHint.NONE) =>
+          Some((j, None))
         case _ => OuterInput.unapply(input)
       }
     }
