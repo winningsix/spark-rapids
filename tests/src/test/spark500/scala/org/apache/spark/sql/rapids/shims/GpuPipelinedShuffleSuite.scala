@@ -3498,25 +3498,36 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
       }
 
-      import org.apache.spark.sql.catalyst.expressions.BitwiseAnd
-      val mask = BitwiseAnd(b, Literal(5L))
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Pmod, Remainder}
       val bound = GreaterThan(c, x)
-      val masked = join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, mask)), bound)))
-      val missing = Project(Seq(x), Filter(IsNull(a), masked))
-      // Two set bits give four buckets. Allow one null for each grouping key.
-      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "479")
-      assertResult(missing)(rewrite(missing))
-      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "480")
-      val reduced = rewrite(missing)
-      val Project(_, Join(_, summary: Aggregate, LeftAnti, Some(test), _)) = reduced
-      assert(summary.groupingExpressions == Seq(a, mask))
-      assert(test == And(And(EqualTo(x, a), EqualTo(x, summary.output(1))),
-        GreaterThan(summary.output.last, x)))
-      assert(reduced.resolved && reduced.output == missing.output)
-      assertResult(reduced)(rewrite(reduced))
+      def bucketJoin(key: org.apache.spark.sql.catalyst.expressions.Expression): Join =
+        join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, key)), bound)))
+
+      // Three groups for a, including null, at 32 bytes per summary row.
+      // With divisor 3, pmod has three values and % has five, plus null.
+      val mask = BitwiseAnd(b, Literal(5L))
+      Seq(mask -> 5, Pmod(b, Literal(3L)) -> 4, Remainder(b, Literal(3L)) -> 6).foreach {
+        case (key, buckets) =>
+          val missing = Project(Seq(x), Filter(IsNull(a), bucketJoin(key)))
+          val budget = 3 * buckets * 32
+          conf.setConfString("spark.sql.autoBroadcastJoinThreshold", (budget - 1).toString)
+          assertResult(missing)(rewrite(missing))
+          conf.setConfString("spark.sql.autoBroadcastJoinThreshold", budget.toString)
+          val reduced = rewrite(missing)
+          val Project(_, Join(_, summary: Aggregate, LeftAnti, Some(test), _)) = reduced
+          assert(summary.groupingExpressions == Seq(a, key))
+          assert(test == And(And(EqualTo(x, a), EqualTo(x, summary.output(1))),
+            GreaterThan(summary.output.last, x)))
+          assert(reduced.resolved && reduced.output == missing.output)
+          assertResult(reduced)(rewrite(reduced))
+      }
+      val hugeDivisor = Project(Seq(x), Filter(IsNull(a), bucketJoin(Remainder(b,
+        Literal(Long.MaxValue)))))
+      assertResult(hugeDivisor)(rewrite(hugeDivisor))
+      val masked = bucketJoin(mask)
       val unknown = masked.copy(condition = Some(And(And(EqualTo(x, c), EqualTo(x, mask)),
         bound)))
-      val unchanged = missing.copy(child = Filter(IsNull(c), unknown))
+      val unchanged = Project(Seq(x), Filter(IsNull(c), unknown))
       assertResult(unchanged)(rewrite(unchanged))
 
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "1")

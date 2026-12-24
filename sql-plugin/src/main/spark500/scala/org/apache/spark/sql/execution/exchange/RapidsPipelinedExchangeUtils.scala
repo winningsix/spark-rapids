@@ -3791,33 +3791,40 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
-          // Grouping on the inputs of a masked key can leave many witnesses
-          // per lookup. Group on its actual value when the reduced domain fits
-          // the broadcast budget. AQE still decides how to join the result.
-          def maskedSummary(bounds: Seq[Alias], test: Expression): Option[Join] = {
+          // Group by the computed key when many inputs can share a witness.
+          // Estimate the number of non-null values without changing how Spark
+          // evaluates the key. In particular, % preserves the dividend's sign.
+          def bucketSize(key: Expression): Option[BigInt] = key match {
+            case BitwiseAnd(_, Literal(n: Long, LongType)) if n >= 0 =>
+              Some(BigInt(1) << java.lang.Long.bitCount(n))
+            case op: Pmod => positiveDivisor(op)
+            case op: Remainder => positiveDivisor(op).map(_ * 2 - 1)
+            case _ => None
+          }
+
+          def positiveDivisor(op: BinaryArithmetic): Option[BigInt] = op.right match {
+            case Literal(n: Long, LongType) if n > 0 => Some(BigInt(n))
+            case _ => None
+          }
+
+          def bucketSummary(bounds: Seq[Alias], test: Expression): Option[Join] = {
             val inputs = equalities.flatMap(_.children.filter(_.references.subsetOf(right)))
               .distinct
-            val outputs = inputs.map {
-              case a: Attribute => Some(a)
-              case mask @ BitwiseAnd(_, Literal(n: Long, LongType)) if n >= 0 =>
-                Some(Alias(mask, "masked_key")())
-              case _ => None
-            }.flatten
+            val groups = inputs.flatMap {
+              case a: Attribute if isIntegralOrDateType(a.dataType) =>
+                j.right.stats.attributeStats.get(a).flatMap(_.distinctCount).map(a -> _)
+              case key => bucketSize(key).map(Alias(key, "bucket_key")() -> _)
+            }
+            val (outputs, sizes) = groups.unzip
             if (outputs.size != inputs.size || !outputs.exists(_.isInstanceOf[Alias])) {
               None
             } else {
               // Include a possible null group for each key, including <=>.
-              val sizes = inputs.flatMap {
-                case a: Attribute if isIntegralOrDateType(a.dataType) =>
-                  j.right.stats.attributeStats.get(a).flatMap(_.distinctCount).map(_ + 1)
-                case BitwiseAnd(_, Literal(n: Long, LongType)) =>
-                  Some((BigInt(1) << java.lang.Long.bitCount(n)) + 1)
-                case _ => None
-              }
+              val maxGroups = sizes.map(_ + 1).product
               val summary = Aggregate(inputs, outputs ++ bounds, j.right)
               // Spark's row estimate includes eight bytes of overhead.
               val width = 8L + summary.output.map(_.dataType.defaultSize.toLong).sum
-              Option.when(sizes.size == inputs.size && sizes.product * width <= limit) {
+              Option.when(maxGroups * width <= limit) {
                 val replacements = inputs.zip(outputs.map(_.toAttribute)).toMap
                 val condition = test.transformDown {
                   case e if replacements.contains(e) => replacements(e)
@@ -3841,7 +3848,7 @@ object RapidsPipelinedExchangeUtils {
               val (bounds, comparisons) = pairs.unzip
               val test = And(equalities.reduceLeft(And), (probeOnly ++ comparisons).reduceLeft(Or))
               broadcast(Aggregate(keys, keys ++ bounds, j.right), test)
-                .orElse(maskedSummary(bounds, test))
+                .orElse(bucketSummary(bounds, test))
             }
           }
 
