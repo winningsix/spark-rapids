@@ -3059,6 +3059,44 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Unmatched rows use distinct build keys only when they fit a broadcast") {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, LocalRelation, Statistics}
+    import org.apache.spark.sql.internal.SQLConf
+
+    val x = AttributeReference("x", LongType)()
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val left = LocalRelation(Seq(x), Seq.fill(100)(InternalRow(1L)))
+    val right = new LocalRelation(Seq(a, b)) {
+      override def computeStats(): Statistics = {
+        val keyStats = ColumnStat(distinctCount = Some(2), nullCount = Some(0))
+        Statistics(2400, Some(100), AttributeMap(Seq(a -> keyStats)))
+      }
+    }
+    val join = Join(left, right, LeftOuter, Some(EqualTo(x, a)), JoinHint.NONE)
+    val probe = Project(Seq(x), Filter(IsNull(a), join))
+    val conf = new SQLConf
+    conf.setConfString("spark.sql.cbo.enabled", "true")
+    conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
+    SQLConf.withExistingConf(conf) {
+      def rewrite(p: LogicalPlan): LogicalPlan =
+        RapidsPipelinedExchangeUtils.simplifyUnmatchedRows(p)
+      val keys = Aggregate(Seq(a), Seq(a), right)
+      val expected = Project(Seq(x), join.copy(right = keys, joinType = LeftAnti))
+      assertResult(expected)(rewrite(probe))
+      assertResult(expected)(rewrite(expected))
+      val payload = probe.copy(child = Filter(IsNull(b), join))
+      assertResult(payload)(rewrite(payload))
+      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "1")
+      assertResult(probe)(rewrite(probe))
+      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
+      conf.setConfString("spark.sql.cbo.enabled", "false")
+      assertResult(probe)(rewrite(probe))
+    }
+  }
+
   test("Late membership on a composite join key filters only the matching probe") {
     val dir = Files.createTempDirectory(tmpRoot, "early-membership")
     val conf = baseGpuConf("local[2]")

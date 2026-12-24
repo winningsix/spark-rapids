@@ -3556,8 +3556,9 @@ object RapidsPipelinedExchangeUtils {
 
     // A matched row cannot have a null key under ordinary equality. When only
     // probe columns survive, avoid materializing matches just to discard them.
-    // Keep large builds on the asymmetric outer join path. A shuffled anti
-    // join would instead have to build the right side in every partition.
+    // Only the presence of a key matters. If grouping a large build makes it
+    // broadcastable, shuffle the distinct keys instead of the probe rows.
+    // Otherwise keep the asymmetric outer join for large builds.
     def equiKeys(e: Expression, left: AttributeSet, right: AttributeSet): Boolean = e match {
       case And(l, r) => equiKeys(l, left, right) && equiKeys(r, left, right)
       case EqualTo(l: Attribute, r: Attribute) =>
@@ -3569,9 +3570,21 @@ object RapidsPipelinedExchangeUtils {
           j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
           if p.references.subsetOf(left.outputSet) && right.outputSet.contains(key) &&
             j.duplicateResolved && cond.references.contains(key) &&
-            equiKeys(cond, left.outputSet, right.outputSet) &&
-            right.stats.sizeInBytes <= j.conf.autoBroadcastJoinThreshold =>
-        p.copy(child = j.copy(joinType = LeftAnti))
+            equiKeys(cond, left.outputSet, right.outputSet) =>
+        val limit = j.conf.autoBroadcastJoinThreshold
+        if (right.stats.sizeInBytes <= limit) {
+          p.copy(child = j.copy(joinType = LeftAnti))
+        } else if (limit > 0 && j.conf.cboEnabled && left.stats.sizeInBytes > limit) {
+          val keys = right.output.filter(cond.references.contains)
+          val distinct = Aggregate(keys, keys, right)
+          if (distinct.stats.sizeInBytes <= limit) {
+            p.copy(child = j.copy(right = distinct, joinType = LeftAnti))
+          } else {
+            p
+          }
+        } else {
+          p
+        }
     }
   }
 
