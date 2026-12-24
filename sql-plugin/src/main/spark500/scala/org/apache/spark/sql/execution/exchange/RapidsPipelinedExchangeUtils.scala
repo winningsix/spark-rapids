@@ -3602,8 +3602,10 @@ object RapidsPipelinedExchangeUtils {
           }
 
           // A build-side guard within an OR branch cannot filter the whole build.
-          // Only move simple comparisons that are safe to evaluate on every row.
+          // Only move simple tests that are safe to evaluate on every row.
           def isGuard(term: Expression, side: AttributeSet): Boolean = term match {
+            case IsNull(a: Attribute) => side.contains(a)
+            case IsNotNull(a: Attribute) => side.contains(a)
             case cmp: BinaryComparison =>
               def safe(a: Expression, b: Expression): Boolean = (a, b) match {
                 case (attr: Attribute, lit: Literal) =>
@@ -3656,13 +3658,18 @@ object RapidsPipelinedExchangeUtils {
 
           // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
-            val pairs = tests.flatMap(witnessFor)
-            if (pairs.size != tests.size) {
+            // For a probe-only alternative the group itself proves a build row
+            // exists. Keep the test on the join so an absent key never matches.
+            val (probeOnly, remaining) = tests.partition { test =>
+              splitConjunctivePredicates(test).forall(isGuard(_, left))
+            }
+            val pairs = remaining.flatMap(witnessFor)
+            if (pairs.size != remaining.size) {
               None
             } else {
               val (bounds, comparisons) = pairs.unzip
               broadcast(Aggregate(keys, keys ++ bounds, j.right),
-                And(equalities.reduceLeft(And), comparisons.reduceLeft(Or)))
+                And(equalities.reduceLeft(And), (probeOnly ++ comparisons).reduceLeft(Or)))
             }
           }
 

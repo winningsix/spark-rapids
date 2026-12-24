@@ -3225,7 +3225,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           Or(And(LessThan(limitsByKey.output(1), x), guard),
             And(GreaterThan(limitsByKey.output(2), y), LessThan(x, Literal(9L)))))))
         assertResult(reduced)(rewrite(reduced))
-        Seq(Or(guard, first), And(guard, And(LessThan(b, x), GreaterThan(b, y)))).foreach { p =>
+
+        // A probe-only alternative needs a matching key but no build measure.
+        val optional = And(GreaterThan(x, Literal(4L)), IsNull(y))
+        val withNull = paired(Or(optional, Or(IsNull(b), LessThan(b, y))))
+        val compact = rewrite(withNull)
+        val Join(_, lookup: Aggregate, joinKind, tests, _) = compact
+        assert(compact.resolved && joinKind == kind && compact.output == probes.output)
+        assertResult(Seq(Max(If(IsNull(b), Literal(1), Literal(0))), Min(b))) {
+          lookup.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+        }
+        assert(tests.contains(And(EqualTo(x, a), Or(Or(optional,
+          EqualTo(lookup.output(1), Literal(1))), LessThan(lookup.output(2), y)))))
+        assertResult(compact)(rewrite(compact))
+        val onlyProbe = paired(Or(guard, IsNull(y)))
+        assertResult(onlyProbe.copy(right = keys))(rewrite(onlyProbe))
+        val flagOrProbe = rewrite(paired(Or(guard, first)))
+        assert(flagOrProbe.resolved && flagOrProbe.children.last.output.size == 2)
+        val intervalTest = And(LessThan(b, x), GreaterThan(b, y))
+        Seq(And(guard, intervalTest), Or(guard, intervalTest)).foreach { p =>
           assertResult(paired(p))(rewrite(paired(p)))
         }
 
