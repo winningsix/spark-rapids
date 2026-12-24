@@ -3583,6 +3583,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val correlated = paired(And(In(c, Seq(x, Literal(1L))), choices))
           assertResult(correlated)(rewrite(correlated))
 
+          // Keep the first matching branch, including a null result. The
+          // probe expression must be evaluated against the grouped bound.
+          locally {
+            import org.apache.spark.sql.catalyst.expressions.CaseWhen
+            val value = CaseWhen(Seq(first -> b, eligible -> c))
+            val threshold = If(guard, x, y)
+            val original = paired(LessThan(value, threshold))
+            val result = rewrite(original)
+            val Join(_, summary: Aggregate, `kind`, Some(condition), _) = result
+            assert(result.resolved && result.output == probes.output)
+            val Seq(_, Alias(fn: AggregateExpression, _)) = summary.aggregateExpressions
+            assert(fn.aggregateFunction == Min(value))
+            assert(condition == And(EqualTo(x, a), LessThan(summary.output.last, threshold)))
+            assertResult(result)(rewrite(result))
+
+            Seq(If(guard, b, c), If(first, b, y), value.copy(elseValue = Some(x))).foreach {
+              mixed =>
+                val unsafe = paired(LessThan(mixed, y))
+                assertResult(unsafe)(rewrite(unsafe))
+            }
+          }
+
           val nested = paired(Or(And(first, choices), IsNull(y)))
           assert(rewrite(nested).children.last.isInstanceOf[Aggregate])
           val unsupported = paired(And(first, Or(LessThan(b, x), EqualTo(b, y))))

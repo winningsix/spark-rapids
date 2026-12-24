@@ -3716,13 +3716,28 @@ object RapidsPipelinedExchangeUtils {
             }
 
           def range(test: Expression): Option[(Expression, Boolean)] = {
+            // Evaluate the entire conditional per row before taking the extremum.
+            // Branch order matters when guards overlap, and no branch may read
+            // the other side or throw on rows that would never join.
+            def supportedValue(e: Expression, side: AttributeSet): Boolean = e match {
+              case If(test, yes, no) =>
+                isGuard(test, side) && supportedValue(yes, side) && supportedValue(no, side)
+              case org.apache.spark.sql.catalyst.expressions.CaseWhen(branches, otherwise) =>
+                branches.forall { case (test, value) =>
+                  isGuard(test, side) && supportedValue(value, side)
+                } && otherwise.forall(supportedValue(_, side))
+              case _ => supportedKey(e, side)
+            }
+
             // The flag selects MIN when the build value is the lower operand.
             // Only move side-local, non-throwing expressions into the aggregate.
             // Take the extremum of the result, since the expression need not
             // preserve the input order (e.g. subtraction or remainder).
             def bound(low: Expression, high: Expression): Option[(Expression, Boolean)] =
               Option.when(low.dataType == high.dataType && isIntegralOrDateType(low.dataType) &&
-                  lookupKeys(low, high)) {
+                  low.references.nonEmpty && high.references.nonEmpty &&
+                  ((supportedValue(low, left) && supportedValue(high, right)) ||
+                    (supportedValue(low, right) && supportedValue(high, left)))) {
                 if (low.references.subsetOf(right)) (low, true) else (high, false)
               }
 
