@@ -3498,6 +3498,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
       }
 
+      import org.apache.spark.sql.catalyst.expressions.BitwiseAnd
+      val mask = BitwiseAnd(b, Literal(5L))
+      val bound = GreaterThan(c, x)
+      val masked = join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, mask)), bound)))
+      val missing = Project(Seq(x), Filter(IsNull(a), masked))
+      // Two set bits give four buckets. Allow one null for each grouping key.
+      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "479")
+      assertResult(missing)(rewrite(missing))
+      conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "480")
+      val reduced = rewrite(missing)
+      val Project(_, Join(_, summary: Aggregate, LeftAnti, Some(test), _)) = reduced
+      assert(summary.groupingExpressions == Seq(a, mask))
+      assert(test == And(And(EqualTo(x, a), EqualTo(x, summary.output(1))),
+        GreaterThan(summary.output.last, x)))
+      assert(reduced.resolved && reduced.output == missing.output)
+      assertResult(reduced)(rewrite(reduced))
+      val unknown = masked.copy(condition = Some(And(And(EqualTo(x, c), EqualTo(x, mask)),
+        bound)))
+      val unchanged = missing.copy(child = Filter(IsNull(c), unknown))
+      assertResult(unchanged)(rewrite(unchanged))
+
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "1")
       assertResult(probe)(rewrite(probe))
       val medium = new LocalRelation(Seq(x)) {

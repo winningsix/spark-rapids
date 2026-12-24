@@ -3791,6 +3791,42 @@ object RapidsPipelinedExchangeUtils {
             }
           }
 
+          // Grouping on the inputs of a masked key can leave many witnesses
+          // per lookup. Group on its actual value when the reduced domain fits
+          // the broadcast budget. AQE still decides how to join the result.
+          def maskedSummary(bounds: Seq[Alias], test: Expression): Option[Join] = {
+            val inputs = equalities.flatMap(_.children.filter(_.references.subsetOf(right)))
+              .distinct
+            val outputs = inputs.map {
+              case a: Attribute => Some(a)
+              case mask @ BitwiseAnd(_, Literal(n: Long, LongType)) if n >= 0 =>
+                Some(Alias(mask, "masked_key")())
+              case _ => None
+            }.flatten
+            if (outputs.size != inputs.size || !outputs.exists(_.isInstanceOf[Alias])) {
+              None
+            } else {
+              // Include a possible null group for each key, including <=>.
+              val sizes = inputs.flatMap {
+                case a: Attribute if isIntegralOrDateType(a.dataType) =>
+                  j.right.stats.attributeStats.get(a).flatMap(_.distinctCount).map(_ + 1)
+                case BitwiseAnd(_, Literal(n: Long, LongType)) =>
+                  Some((BigInt(1) << java.lang.Long.bitCount(n)) + 1)
+                case _ => None
+              }
+              val summary = Aggregate(inputs, outputs ++ bounds, j.right)
+              // Spark's row estimate includes eight bytes of overhead.
+              val width = 8L + summary.output.map(_.dataType.defaultSize.toLong).sum
+              Option.when(sizes.size == inputs.size && sizes.product * width <= limit) {
+                val replacements = inputs.zip(outputs.map(_.toAttribute)).toMap
+                val condition = test.transformDown {
+                  case e if replacements.contains(e) => replacements(e)
+                }
+                j.copy(right = summary, condition = Some(condition))
+              }
+            }
+          }
+
           // Each OR alternative can have its own witness on a different build row.
           def alternatives(tests: Seq[Expression]): Option[Join] = {
             // For a probe-only alternative the group itself proves a build row
@@ -3803,8 +3839,9 @@ object RapidsPipelinedExchangeUtils {
               None
             } else {
               val (bounds, comparisons) = pairs.unzip
-              broadcast(Aggregate(keys, keys ++ bounds, j.right),
-                And(equalities.reduceLeft(And), (probeOnly ++ comparisons).reduceLeft(Or)))
+              val test = And(equalities.reduceLeft(And), (probeOnly ++ comparisons).reduceLeft(Or))
+              broadcast(Aggregate(keys, keys ++ bounds, j.right), test)
+                .orElse(maskedSummary(bounds, test))
             }
           }
 
