@@ -3083,6 +3083,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assertResult(projected.copy(child = Project(columns, join.copy(joinType = LeftAnti))))(
       rewrite(composite))
     val filtered = Filter(IsNotNull(b), single.right)
+    val nullSafe = single.copy(right = filtered, condition = Some(EqualNullSafe(x, a)))
+    val witnessed = projected.copy(child = Filter(IsNull(b), nullSafe))
+    assertResult(projected.copy(child = Project(columns, nullSafe.copy(joinType = LeftAnti))))(
+      rewrite(witnessed))
+    val ambiguous = projected.copy(child = Filter(IsNull(a), nullSafe))
+    assertResult(ambiguous)(rewrite(ambiguous))
     val expected = Project(columns, single.copy(right = filtered, joinType = LeftAnti))
     Seq(single.copy(right = filtered), mirrored.copy(left = filtered)).foreach { outer =>
       Seq(IsNull(b), eitherNull).foreach { test =>
@@ -3322,7 +3328,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val nullSafe = membership.copy(condition = Some(And(EqualTo(x, a),
           Not(EqualNullSafe(x, b)))))
         assertResult(nullSafe)(rewrite(nullSafe))
-        Seq(test, EqualNullSafe(x, a), And(range.condition.get, LessThan(b, x))).foreach { c =>
+        val nullableKeys = membership.copy(condition = Some(EqualNullSafe(x, a)))
+        assertResult(nullableKeys.copy(right = keys))(rewrite(nullableKeys))
+        Seq(test, And(range.condition.get, LessThan(b, x))).foreach { c =>
           val unsupported = membership.copy(condition = Some(c))
           assertResult(unsupported)(rewrite(unsupported))
         }
@@ -3477,6 +3485,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .where("k IS NULL").select("x", "y")
         val expectedMixed = mixedKeys.collect().toList.sortBy(_.toString)
         assert(expectedMixed == List(Row(2, null), Row(null, 0)))
+        def nullSafeKeys = nullable.join(build, (nullable("x") <=> build("k")) &&
+          (nullable("y") <=> build("v")) && build("j").isNotNull, "left_outer")
+          .where("j IS NULL").select("x", "y")
+        val expectedNullSafe = nullSafeKeys.collect().toList
+        assert(expectedNullSafe == List(Row(2, null)))
         val missing = unmatched.select("id", "d")
         def expectedRows(kind: String): List[Row] =
           missing.join(dim, missing("d") === dim("day"), kind)
@@ -3595,6 +3608,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assertResult(expectedMixed)(mixedResult.collect().toList.sortBy(_.toString))
         // Spark expands null-safe equality into a value and a null indicator.
         checkUnmatchedJoin(mixedResult, keyCount = 3)
+        val nullSafeResult = nullSafeKeys
+        assertResult(expectedNullSafe)(nullSafeResult.collect().toList)
+        checkUnmatchedJoin(nullSafeResult, keyCount = 4)
         val anti = semi.copy(joinType = LeftAnti)
         val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
         assert(pushed == project.copy(child = Filter(IsNull(key),

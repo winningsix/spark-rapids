@@ -3595,7 +3595,9 @@ object RapidsPipelinedExchangeUtils {
           case _ => None
         }
 
-        if (required.isEmpty || !nullFilter.forall(test => rejectsMatches(test).contains(true))) {
+        // Grouping treats nulls as equal, just like <=>. Even when every key is
+        // null-safe, a separate non-null build column can still witness a match.
+        if (keys.isEmpty || !nullFilter.forall(test => rejectsMatches(test).contains(true))) {
           None
         } else if (j.right.stats.sizeInBytes <= limit) {
           Option.when(nullFilter.isDefined && residual.isEmpty)(j)
