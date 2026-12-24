@@ -3132,6 +3132,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       BitwiseAnd(_, _), BitwiseOr(_, _), BitwiseXor(_, _),
       Add(_, _, legacy), Subtract(_, _, legacy), Multiply(_, _, legacy))
     strictBinary.foreach { op =>
+      // Both operands are required by separate equalities. A null-safe
+      // equality on either operand would allow a null result on a match.
+      val combinedTest = IsNull(op(a, b))
+      val excluded = Project(Seq(x), Filter(combinedTest, join))
+      assertResult(Project(Seq(x), join.copy(joinType = LeftAnti)))(rewrite(excluded))
+      val optionalKey = Project(Seq(x), Filter(combinedTest, mixed))
+      assertResult(optionalKey)(rewrite(optionalKey))
+      val nestedTest = IsNull(Pmod(op(a, b), Literal(3L)))
+      assertResult(rewrite(excluded))(rewrite(Project(Seq(x), Filter(nestedTest, join))))
+
       val masked = op(Literal(15L), fallbackKey)
       val lookup = join.copy(condition = Some(EqualTo(op(x, Literal(7L)), masked)))
       Seq(IsNull(masked), IsNull(op(fallbackKey, Literal(3L))), bothNull).foreach { test =>

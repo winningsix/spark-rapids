@@ -3641,6 +3641,21 @@ object RapidsPipelinedExchangeUtils {
           })
 
         val required = equalities.collect { case eq: EqualTo => eq }.flatMap(_.children)
+
+        // A null test can combine inputs from separate join keys. For example,
+        // a + b cannot be null on a match if both a and b are required, even
+        // though a null sum does not identify which operand was missing.
+        def presentOnMatch(e: Expression): Boolean =
+          required.exists(forcedNull(_, _.semanticEquals(e))) || (e match {
+            case a: Attribute => j.right.constraints.contains(IsNotNull(a))
+            case lit: Literal => lit.value != null
+            case Coalesce(inputs) => inputs.exists(presentOnMatch)
+            case op if strictBinary(op) => op.children.forall(presentOnMatch)
+            case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
+              presentOnMatch(bucket.children.head)
+            case _ => false
+          })
+
         def impossible(missing: Seq[Expression]): Boolean = {
           // A null bucket with a positive divisor or a strict binary operation
           // with one non-null constant implies a null input. A null COALESCE
@@ -3654,7 +3669,7 @@ object RapidsPipelinedExchangeUtils {
             case _ => missing.exists(_.semanticEquals(e))
           }
           required.exists(forcedNull(_, knownNull)) ||
-            nulls.exists(a => j.right.constraints.contains(IsNotNull(a)))
+            missing.exists(presentOnMatch)
         }
 
         // Every supported test must pass on a null-extended row. Track expressions
