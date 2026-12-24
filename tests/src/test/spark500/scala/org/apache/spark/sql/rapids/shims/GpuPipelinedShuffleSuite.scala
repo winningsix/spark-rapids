@@ -3563,6 +3563,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             And(GreaterThan(maximum, y), probe))))
           assertResult(filtered)(rewrite(filtered))
 
+          // Null list entries can make a miss unknown. Preserve the original
+          // membership expressions on both sides of the join.
+          import org.apache.spark.sql.catalyst.expressions.InSet
+          val members = InSet(c, Set[Any](2L, 5L, null))
+          val allowed = In(y, Seq(Literal(3L), missing))
+          val selected = rewrite(paired(And(And(members, allowed), choices)))
+          val Join(_, groups: Aggregate, `kind`, Some(checkMembers), _) = selected
+          assert(selected.resolved && selected.output == probes.output)
+          assertResult(Seq(Min(If(members, b, missing)), Max(If(members, b, missing)))) {
+            groups.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          val Seq(_, lo, hi) = groups.output
+          assert(checkMembers == And(EqualTo(x, a), Or(And(LessThan(lo, x), allowed),
+            And(GreaterThan(hi, y), allowed))))
+          assertResult(selected)(rewrite(selected))
+          val correlated = paired(And(In(c, Seq(x, Literal(1L))), choices))
+          assertResult(correlated)(rewrite(correlated))
+
           val nested = paired(Or(And(first, choices), IsNull(y)))
           assert(rewrite(nested).children.last.isInstanceOf[Aggregate])
           val unsupported = paired(And(first, Or(LessThan(b, x), EqualTo(b, y))))

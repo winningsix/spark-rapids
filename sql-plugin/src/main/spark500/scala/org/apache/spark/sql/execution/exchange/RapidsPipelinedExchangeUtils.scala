@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, EvalMode, If, IntegralDivide, IsNull, Multiply, Not, Or, Pmod, PredicateHelper, Remainder, Subtract}
+    import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, EvalMode, If, In, InSet, IntegralDivide, IsNull, Multiply, Not, Or, Pmod, PredicateHelper, Remainder, Subtract}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3742,6 +3742,13 @@ object RapidsPipelinedExchangeUtils {
             // and must mask the same row without expanding the range tests.
             case Or(l, r) => isGuard(l, side) && isGuard(r, side)
             case And(l, r) => isGuard(l, side) && isGuard(r, side)
+            // Keep membership intact, including null list elements. Catalyst
+            // may already have converted a literal IN list to a hash set.
+            case In(a: Attribute, values) =>
+              side.contains(a) && isIntegralOrDateType(a.dataType) &&
+                values.forall(_.isInstanceOf[Literal])
+            case InSet(a: Attribute, _) =>
+              side.contains(a) && isIntegralOrDateType(a.dataType)
             case IsNull(a: Attribute) => side.contains(a)
             case IsNotNull(a: Attribute) => side.contains(a)
             case cmp: BinaryComparison =>
