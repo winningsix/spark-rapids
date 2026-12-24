@@ -3094,17 +3094,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     val fallbackKey = Coalesce(Seq(b, a))
     val key = Remainder(fallbackKey, Literal(5L))
     val bucketJoin = join.copy(condition = Some(EqualTo(y, key)))
-    Seq(IsNull(fallbackKey), bothNull).foreach { test =>
+    val alternatives = Coalesce(Seq(Pmod(a, Literal(3L)), IntegralDivide(b, Literal(2L))))
+    Seq(IsNull(fallbackKey), bothNull, IsNull(key), IsNull(alternatives)).foreach { test =>
       val original = Project(Seq(x), Filter(test, bucketJoin))
       assertResult(Project(Seq(x), bucketJoin.copy(joinType = LeftAnti)))(rewrite(original))
     }
-    Seq(IsNull(b), IsNull(a), eitherNull).foreach { test =>
+    Seq(IsNull(b), IsNull(a), eitherNull, IsNull(Pmod(b, Literal(3L))),
+        IsNull(Coalesce(Seq(key, Literal(0L)))), IsNull(Remainder(key, x)),
+        IsNull(IntegralDivide(key, Literal(-1L))), IsNull(Pmod(key, Literal(0L)))).foreach { test =>
       val original = Project(Seq(x), Filter(test, bucketJoin))
       assertResult(original)(rewrite(original))
     }
     Seq(EqualNullSafe(y, key), EqualTo(y, Coalesce(Seq(key, Literal(0L))))).foreach { cond =>
-      val original = Project(Seq(x), Filter(bothNull, join.copy(condition = Some(cond))))
-      assertResult(original)(rewrite(original))
+      Seq(bothNull, IsNull(key)).foreach { test =>
+        val original = Project(Seq(x), Filter(test, join.copy(condition = Some(cond))))
+        assertResult(original)(rewrite(original))
+      }
     }
 
     Seq(Coalesce(Seq(b, x)), Coalesce(Seq(b, Remainder(a, Literal(0L)))),

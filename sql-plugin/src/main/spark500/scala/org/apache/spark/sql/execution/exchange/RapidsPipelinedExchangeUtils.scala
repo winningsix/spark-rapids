@@ -3568,17 +3568,20 @@ object RapidsPipelinedExchangeUtils {
 
         // Group by every build input of the key, including fallback columns.
         // Several groups can map to the same key since only existence matters.
-        def supportedKey(e: Expression, side: AttributeSet): Boolean = e match {
+        def supportedKey(
+            e: Expression,
+            side: AttributeSet,
+            allowDefaults: Boolean = true): Boolean = e match {
           case a: Attribute => side.contains(a)
-          case _: Literal => true
-          case Coalesce(inputs) => inputs.forall(supportedKey(_, side))
+          case _: Literal => allowDefaults
+          case Coalesce(inputs) => inputs.forall(supportedKey(_, side, allowDefaults))
           // Remainder and pmod differ on negative inputs. Preserve each original
           // expression, including when the two sides use different operators.
           case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
             bucket.children match {
               case Seq(input, Literal(width: Long, LongType))
                   if input.dataType == LongType && width > 0 =>
-                supportedKey(input, side)
+                supportedKey(input, side, allowDefaults)
               case _ => false
             }
           case _ => false
@@ -3618,9 +3621,10 @@ object RapidsPipelinedExchangeUtils {
         def rejectsMatches(test: Expression): Option[Boolean] = {
           val terms = splitConjunctivePredicates(test)
           val nulls = terms.collect {
-            case IsNull(a: Attribute) if right.contains(a) => AttributeSet(Seq(a))
-            case IsNull(c: Coalesce) if c.children.forall(_.isInstanceOf[Attribute]) &&
-                c.references.subsetOf(right) => c.references
+            // With a positive constant divisor, a long bucket is null exactly
+            // when its input is null. Without literal defaults, this extends
+            // through COALESCE to every referenced build column.
+            case IsNull(e) if supportedKey(e, right, allowDefaults = false) => e.references
           }
           val alternatives = terms.collect { case Or(l, r) =>
             rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
