@@ -3079,6 +3079,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val unchanged = projected.copy(child = Filter(test, mixed))
       assertResult(unchanged)(rewrite(unchanged))
     }
+    val defaulted = join.copy(condition = Some(And(eq, EqualTo(
+      Coalesce(Seq(y, Literal(1L))), Coalesce(Seq(b, Literal(1L)))))))
+    assertResult(Project(Seq(x), defaulted.copy(joinType = LeftAnti)))(
+      rewrite(Project(Seq(x), Filter(IsNull(a), defaulted))))
+    val nullableDefault = Project(Seq(x), Filter(IsNull(b), defaulted))
+    assertResult(nullableDefault)(rewrite(nullableDefault))
     val composite = projected.copy(child = Filter(eitherNull, join))
     assertResult(projected.copy(child = Project(columns, join.copy(joinType = LeftAnti))))(
       rewrite(composite))
@@ -3485,6 +3491,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .where("k IS NULL").select("x", "y")
         val expectedMixed = mixedKeys.collect().toList.sortBy(_.toString)
         assert(expectedMixed == List(Row(2, null), Row(null, 0)))
+        def defaultedKeys = nullable.join(build, nullable("x") === build("k") &&
+          org.apache.spark.sql.functions.expr("coalesce(y, 2) = coalesce(v, 1)"), "left_outer")
+          .where("k IS NULL").select("x", "y")
+        val expectedDefaulted = defaultedKeys.collect().toList.sortBy(_.toString)
+        assert(expectedDefaulted == List(Row(1, null), Row(null, 0)))
         def nullSafeKeys = nullable.join(build, (nullable("x") <=> build("k")) &&
           (nullable("y") <=> build("v")) && build("j").isNotNull, "left_outer")
           .where("j IS NULL").select("x", "y")
@@ -3608,6 +3619,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assertResult(expectedMixed)(mixedResult.collect().toList.sortBy(_.toString))
         // Spark expands null-safe equality into a value and a null indicator.
         checkUnmatchedJoin(mixedResult, keyCount = 3)
+        val defaultedResult = defaultedKeys
+        assertResult(expectedDefaulted)(defaultedResult.collect().toList.sortBy(_.toString))
+        checkUnmatchedJoin(defaultedResult)
         val nullSafeResult = nullSafeKeys
         assertResult(expectedNullSafe)(nullSafeResult.collect().toList)
         checkUnmatchedJoin(nullSafeResult, keyCount = 4)

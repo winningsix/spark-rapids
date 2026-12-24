@@ -3566,20 +3566,33 @@ object RapidsPipelinedExchangeUtils {
         def across(a: Attribute, b: Attribute): Boolean =
           (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
 
+        // Group by the original columns and keep the default in the join condition.
+        // A null and a stored default may then give two matching groups, which is
+        // harmless for semi and anti joins since only existence matters.
+        def keyColumn(e: Expression): Option[Attribute] = e match {
+          case a: Attribute => Some(a)
+          case Coalesce(Seq(a: Attribute, _: Literal)) => Some(a)
+          case _ => None
+        }
+
+        def lookupKeys(l: Expression, r: Expression): Boolean =
+          keyColumn(l).exists(a => keyColumn(r).exists(b => across(a, b)))
+
         val (equalities, residual) = splitConjunctivePredicates(cond).partition {
-          case EqualTo(a: Attribute, b: Attribute) => across(a, b)
-          case EqualNullSafe(a: Attribute, b: Attribute) => across(a, b)
+          case EqualTo(l, r) => lookupKeys(l, r)
+          case EqualNullSafe(l, r) => lookupKeys(l, r)
           case _ => false
         }
         val keys = j.right.output.filter(a => equalities.exists(_.references.contains(a)))
         val limit = j.conf.autoBroadcastJoinThreshold
-        // Null-safe keys belong in the grouping and join condition, but a null
-        // can match another null. Only ordinary equality proves a key non-null.
+        // Only a direct operand of ordinary equality must be non-null on a match.
+        // A defaulted column, like a null-safe key, can match when null.
         val required = equalities.collect { case eq: EqualTo => eq }
         // Check constraints before the outer join makes the build output nullable.
         // A filtered payload can witness a match just like a required equality key.
         def nonNullOnMatch(a: Attribute): Boolean =
-          required.exists(_.references.contains(a)) || j.right.constraints.contains(IsNotNull(a))
+          required.exists(_.children.exists(_.semanticEquals(a))) ||
+            j.right.constraints.contains(IsNotNull(a))
 
         // Every supported leaf passes on a null-extended row. An AND needs one
         // rejection on matches, an OR needs both. Reject unsupported branches.
