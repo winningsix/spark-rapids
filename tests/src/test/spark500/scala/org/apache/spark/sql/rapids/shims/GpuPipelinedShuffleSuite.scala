@@ -3266,6 +3266,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       assertResult(probe)(rewrite(probe))
       val large = ranged(GreaterThan(b, x))
       assertResult(large)(rewrite(large))
+
+      // Neither side can broadcast. Keep the original build and both equality
+      // keys when the probe is larger, without materializing matched pairs.
+      val y = AttributeReference("y", LongType)()
+      val probes = LocalRelation(Seq(x, y), Seq.fill(200)(InternalRow(1L, 2L)))
+      val pair = join.copy(left = probes, condition = Some(And(EqualTo(x, a), EqualTo(b, y))))
+      val anti = pair.copy(joinType = LeftAnti)
+      Seq(a, b).foreach { key =>
+        val original = Project(Seq(y, x), Filter(IsNull(key), pair))
+        val rewritten = rewrite(original)
+        assertResult(Project(Seq(y, x), anti))(rewritten)
+        assert(rewritten.resolved && rewritten.output == original.output)
+        assertResult(rewritten)(rewrite(rewritten))
+      }
+      val nonKey = Project(Seq(x), Filter(IsNull(c), pair))
+      assertResult(nonKey)(rewrite(nonKey))
+      val residual = Project(Seq(x), Filter(IsNull(a), pair.copy(
+        condition = Some(And(EqualTo(x, a), GreaterThan(b, y))))))
+      assertResult(residual)(rewrite(residual))
+
       conf.setConfString("spark.sql.autoBroadcastJoinThreshold", "64")
       conf.setConfString("spark.sql.cbo.enabled", "false")
       assertResult(probe)(rewrite(probe))

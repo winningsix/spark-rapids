@@ -3674,7 +3674,14 @@ object RapidsPipelinedExchangeUtils {
           }
 
           residual match {
-            case Seq() => broadcast(Aggregate(keys, keys, j.right), cond)
+            case Seq() =>
+              broadcast(Aggregate(keys, keys, j.right), cond).orElse {
+                // Even when distinct keys cannot broadcast, a shuffled anti join avoids
+                // producing all matched pairs just to discard them in the null filter.
+                // It builds on the right, so avoid forcing the larger input to build.
+                Option.when(nullKey.isDefined &&
+                  j.right.stats.sizeInBytes <= j.left.stats.sizeInBytes)(j)
+              }
             case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) =>
               val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
               alternatives(Seq(LessThan(value, probe), GreaterThan(value, probe)))
