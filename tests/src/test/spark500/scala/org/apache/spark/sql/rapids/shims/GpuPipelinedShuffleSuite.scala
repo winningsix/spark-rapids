@@ -4833,7 +4833,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
-    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.Union
 
     val dir = Files.createTempDirectory(tmpRoot, "outer-chain")
@@ -4882,6 +4882,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(prune(early) == early)
         val optional = chain(probe, first, second, k)
         assert(prune(optional) == optional)
+
+        // Mirror both joins while keeping the same projection order. Only
+        // the preserved right key can restrict the optional inputs.
+        def mirror(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+          case j @ Join(left, right, LeftOuter, _, _) =>
+            j.copy(left = right, right = left, joinType = RightOuter)
+        }
+        val mirrored = mirror(original)
+        val reducedRightOuter = prune(mirrored)
+        assert(reducedRightOuter == mirror(early))
+        assert(reducedRightOuter.resolved && reducedRightOuter.output == mirrored.output)
+        assert(prune(reducedRightOuter) == reducedRightOuter)
+        assert(prune(mirror(optional)) == mirror(optional))
 
         // Group the first optional input before joining. HAVING must still see
         // both copies of (1, 2), and the second join must retain unmatched rows.
@@ -5034,6 +5047,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(result == through(restrict(probe, i), restrict(first, k)))
           assert(result.resolved && result.output == input.output)
           assert(prune(result) == result)
+          if (kind == LeftOuter) {
+            assert(prune(mirror(input)) == mirror(result))
+          }
           (input, result)
         }
         // The lookup key comes from the other branch of the inner join.
@@ -5073,6 +5089,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         def frame(p: LogicalPlan) = org.apache.spark.sql.classic.Dataset.ofRows(session, p)
         spark.conf.set("spark.cudf.sql.enabled", "false")
         val expected = frame(original).collect().toList
+        assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val expectedGroups = frame(grouped).collect().toList
         val expectedAliases = frame(renamedGroupsPlan).collect().toList
         val expectedTotals = frame(totals).collect().toList
@@ -5131,6 +5148,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(frame(prunedGroups).collect().toList.sortBy(_.toString) ==
           expectedGroups.sortBy(_.toString))
         assert(frame(reduced).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
+        assert(frame(reducedRightOuter).collect().toList.sortBy(_.toString) ==
+          expected.sortBy(_.toString))
         val df = frame(early)
         assert(df.collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         assert(collect(df.queryExecution.executedPlan) {

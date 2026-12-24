@@ -2655,16 +2655,16 @@ object RapidsPipelinedExchangeUtils {
     }
 
     // A later lookup restricts both inputs of an inner join on the same key.
-    // For outer, semi and anti joins it must constrain the preserved left side.
+    // For outer, semi and anti joins it must constrain the preserved side.
     // Keep every possible match for a surviving key, including for anti joins.
     def pruneJoin(
         join: Join,
         dim: LogicalPlan,
         key: Attribute): Option[Join] = join match {
-      case Join(left, right, Inner | LeftOuter | LeftSemi | LeftAnti,
+      case Join(left, right, kind @ (Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti),
           Some(JoinKeys(pairs)), JoinHint.NONE)
-          if join.duplicateResolved && (left.outputSet.contains(key) ||
-            (join.joinType == Inner && right.outputSet.contains(key))) &&
+          if join.duplicateResolved && ((kind != RightOuter && left.outputSet.contains(key)) ||
+            ((kind == Inner || kind == RightOuter) && right.outputSet.contains(key))) &&
             left.outputSet.intersect(dim.outputSet).isEmpty &&
             right.outputSet.intersect(dim.outputSet).isEmpty =>
         val fromLeft = left.outputSet.contains(key)
@@ -2688,7 +2688,7 @@ object RapidsPipelinedExchangeUtils {
             }
           // An intervening join on a different key cannot introduce new
           // probe values. For outer, semi and anti joins the guard above
-          // admits only the preserved left side. Leave the other input
+          // admits only the preserved side. Leave the other input
           // intact, including matches that exclude rows in an anti join.
           case None if joinProbe(probe) =>
             pruneChain(probe, dim, key).map { reduced =>
@@ -2701,7 +2701,7 @@ object RapidsPipelinedExchangeUtils {
 
     object ProjectedJoin {
       def unapply(input: LogicalPlan): Option[(Join, Option[Filter])] = input match {
-        case j @ Join(_, _, Inner | LeftSemi | LeftAnti, Some(_), JoinHint.NONE) =>
+        case j @ Join(_, _, Inner | LeftSemi | LeftAnti | RightOuter, Some(_), JoinHint.NONE) =>
           Some((j, None))
         case _ => OuterInput.unapply(input)
       }
