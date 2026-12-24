@@ -121,6 +121,71 @@ object PipelinedShuffleShims {
     }
   }
 
+  // Avoid collecting an already partitioned build for broadcast when the probe can
+  // stream from a scan or has a matching shuffle of its own. Bound each hash map
+  // with the same partition size checks as AQE's shuffled hash join selection.
+  private[sql] def keepPartitionedBuild(join: Join): Option[Join] = {
+    import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, SHUFFLE_HASH}
+    import org.apache.spark.sql.catalyst.plans.physical.ClusteredDistribution
+    import org.apache.spark.sql.execution.adaptive.{LogicalQueryStage, ShuffleQueryStageExec}
+
+    def keyed(input: LogicalQueryStage, eq: EqualTo): Option[ShuffleQueryStageExec] = {
+      val keys = eq.references.intersect(input.outputSet)
+      input.physicalPlan match {
+        case s: ShuffleQueryStageExec if keys.size == 1 &&
+            s.outputPartitioning.numPartitions > 1 &&
+            s.outputPartitioning.satisfies(ClusteredDistribution(keys.toSeq)) => Some(s)
+        case _ => None
+      }
+    }
+
+    def probeInput(plan: LogicalPlan, eq: EqualTo, partitions: Int): Boolean = plan match {
+      case s: LogicalQueryStage =>
+        keyed(s, eq).exists(_.outputPartitioning.numPartitions == partitions)
+      case Project(cols, child) if cols.forall {
+          case _: Attribute | Alias(_: Attribute, _) => true
+          case _ => false
+        } => probeInput(child, eq, partitions)
+      case Filter(cond, _: LogicalRelation) => cond.deterministic
+      case _: LogicalRelation => true
+      case _ => false
+    }
+
+    def eligible(build: LogicalPlan, probe: LogicalPlan, eq: EqualTo): Boolean = build match {
+      case stage: LogicalQueryStage if stage.isMaterialized &&
+          eq.references.intersect(probe.outputSet).size == 1 =>
+        keyed(stage, eq).exists { shuffle =>
+          val conf = join.conf
+          val limit = conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
+            .getOrElse(conf.autoBroadcastJoinThreshold)
+          val target = conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES)
+          val local = conf.getConf(SQLConf.ADAPTIVE_MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD)
+          val bytes = stage.stats.sizeInBytes
+          val partitions = shuffle.outputPartitioning.numPartitions
+          // Leave small broadcasts alone when even reading the full build in
+          // every probe partition would cost at most one advisory partition.
+          bytes <= limit && bytes * partitions > target && local >= target &&
+            probeInput(probe, eq, partitions) && bytes <= probe.stats.sizeInBytes &&
+            shuffle.mapStats.exists(_.bytesByPartitionId.forall(_ <= local))
+        }
+      case _ => false
+    }
+
+    join match {
+      case Join(left, right, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)),
+          JoinHint.NONE) if join.conf.adaptiveExecutionEnabled && !join.isStreaming =>
+        val shuffle = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
+        if (eligible(left, right, eq)) {
+          Some(join.copy(hint = JoinHint(shuffle, None)))
+        } else if (eligible(right, left, eq)) {
+          Some(join.copy(hint = JoinHint(None, shuffle)))
+        } else {
+          None
+        }
+      case _ => None
+    }
+  }
+
   // Compress an entire narrow lookup tuple, not just its join keys: different
   // payloads must still produce separate groups. Planning after DecimalAggregates
   // lets us restrict the transformation to Spark's wrapping Long accumulator.
@@ -160,7 +225,10 @@ object PipelinedShuffleShims {
           Some(_: And | _: EqualTo), JoinHint.NONE) if !j.isStreaming && j.deterministic &&
             j.conf.adaptiveExecutionEnabled && j.conf.exchangeReuseEnabled =>
         val pruned = RapidsPipelinedExchangeUtils.pruneJoinInputs(j, hintedOnly = true)
-        Option.when(pruned ne j)(pruned).orElse(deferWideLookup(j, conf))
+        Option.when(pruned ne j)(pruned).orElse(deferWideLookup(j, conf)).orElse {
+          keepPartitionedBuild(j).filter(_ => j.conf.pipelinedShuffleFullPlanAQEEnabled &&
+            StreamingStageGroup.enabled(j.conf) && isUcxPipelinedShuffleAvailable(conf))
+        }
       case _: Join => deferWideLookup(plan, conf)
       case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
         agg.child match {

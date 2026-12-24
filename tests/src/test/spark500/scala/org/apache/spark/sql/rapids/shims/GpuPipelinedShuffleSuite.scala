@@ -718,6 +718,71 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Partitioned builds keep a materialized shuffle only for matching keys") {
+    import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
+
+    val dir = Files.createTempDirectory(tmpRoot, "partitioned-build")
+    val conf = baseGpuConf("local[2]")
+      .set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+      .set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1k")
+      .set("spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold", "1m")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "1m")
+    try {
+      withCustomSession(conf) { spark =>
+        val path = dir.resolve("probe").toString
+        spark.range(1000000).write.parquet(path)
+        val probe = spark.read.parquet(path).queryExecution.optimizedPlan
+        val data = spark.range(10000).selectExpr("id", "id % 3 AS k")
+        val build = data.repartition(4, data("id"))
+        build.collect()
+        val stages = collect(build.queryExecution.executedPlan) {
+          case s: ShuffleQueryStageExec => s
+        }
+        assert(stages.size == 1 && stages.head.isMaterialized)
+        val stage = LogicalQueryStage(build.queryExecution.optimizedPlan, stages.head)
+        val eq = EqualTo(stage.output.head, probe.output.head)
+        val join = Join(stage, probe, Inner, Some(eq), JoinHint.NONE)
+        val hint = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
+        def rewrite(j: Join): Option[Join] = PipelinedShuffleShims.keepPartitionedBuild(j)
+        val expected = join.copy(hint = JoinHint(hint, None))
+        assertResult(Some(expected))(rewrite(join))
+        val swapped = join.copy(left = probe, right = stage)
+        assertResult(Some(swapped.copy(hint = JoinHint(None, hint))))(rewrite(swapped))
+        val renamed = Project(Seq(Alias(probe.output.head, "renamed")()), probe)
+        val aliased = join.copy(right = renamed,
+          condition = Some(EqualTo(stage.output.head, renamed.output.head)))
+        assert(rewrite(aliased).contains(aliased.copy(hint = expected.hint)))
+
+        def shuffledProbe(partitions: Int): Join = {
+          val input = spark.range(50000)
+          val df = input.repartition(partitions, input("id"))
+          df.collect()
+          val other = collect(df.queryExecution.executedPlan) {
+            case s: ShuffleQueryStageExec => s
+          }
+          assert(other.size == 1)
+          val right = LogicalQueryStage(df.queryExecution.optimizedPlan, other.head)
+          join.copy(right = right, condition = Some(EqualTo(stage.output.head, right.output.head)))
+        }
+        assert(rewrite(shuffledProbe(4)).exists(_.hint == expected.hint))
+        assert(rewrite(shuffledProbe(3)).isEmpty)
+        assert(rewrite(expected).isEmpty)
+        assert(rewrite(join.copy(joinType = LeftOuter)).isEmpty)
+        assert(rewrite(join.copy(condition =
+          Some(EqualTo(stage.output.last, probe.output.head)))).isEmpty)
+        spark.conf.set("spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold", "1k")
+        assert(rewrite(join).isEmpty)
+        spark.conf.set("spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold", "1m")
+        spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+        assert(rewrite(join).isEmpty)
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Completed broadcasts isolate round-robin ancestors but shuffle stages do not") {
     val conf = baseGpuConf("local[4]")
       .set("spark.sql.adaptive.enabled", "true")
