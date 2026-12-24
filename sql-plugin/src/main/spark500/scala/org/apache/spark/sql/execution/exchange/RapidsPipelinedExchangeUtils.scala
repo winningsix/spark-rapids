@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, If, IsNull, Not, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, If, IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3577,6 +3577,11 @@ object RapidsPipelinedExchangeUtils {
         // an OR needs both. Propagate None if either branch is unsupported.
         def rejectsMatches(test: Expression): Option[Boolean] = test match {
           case IsNull(a: Attribute) if right.contains(a) => Some(keys.exists(_.semanticEquals(a)))
+          // COALESCE is null exactly when all its inputs are null. A probe column
+          // or a non-null default could also reject an unmatched row.
+          case IsNull(c: Coalesce) if c.children.forall(_.isInstanceOf[Attribute]) &&
+              c.references.subsetOf(right) =>
+            Some(keys.exists(c.references.contains))
           case And(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x || _))
           case Or(l, r) => rejectsMatches(l).flatMap(x => rejectsMatches(r).map(x && _))
           case _ => None

@@ -3074,10 +3074,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       rewrite(composite))
     Seq(single, mirrored).foreach { outer =>
       assertResult(restored)(rewrite(projected.copy(child = Filter(bothNull, outer))))
+      val coalesced = IsNull(Coalesce(Seq(b, a)))
+      assertResult(restored)(rewrite(projected.copy(child = Filter(coalesced, outer))))
       val nested = And(IsNull(a), Or(IsNull(b), IsNull(a)))
       assertResult(restored)(rewrite(projected.copy(child = Filter(nested, outer))))
       Seq(And(IsNull(a), IsNull(y)), And(IsNull(a), IsNotNull(b)),
-        eitherNull, Or(bothNull, IsNull(b)), And(IsNull(a), Or(IsNull(b), IsNull(y)))
+        eitherNull, Or(bothNull, IsNull(b)), And(IsNull(a), Or(IsNull(b), IsNull(y))),
+        IsNull(Coalesce(Seq(a, y))), IsNull(Coalesce(Seq(a, Literal(0L)))),
+        Or(coalesced, IsNull(b)), And(IsNull(a), IsNull(Coalesce(Seq(b, y))))
       ).foreach { test =>
         val unchanged = projected.copy(child = Filter(test, outer))
         assertResult(unchanged)(rewrite(unchanged))
@@ -3527,6 +3531,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           .selectExpr("id", "v", "coalesce(v, d) AS result")
         assertResult(expectedPayload)(alternatives.collect().toList.sortBy(_.toString))
         checkUnmatchedJoin(alternatives)
+        val coalesced = probe.join(build, probe("id") === build("k") &&
+          probe("i") === build("j"), "left_outer")
+          .where("coalesce(v, k, j) IS NULL")
+          .selectExpr("id", "v", "coalesce(v, d) AS result")
+        assertResult(expectedPayload)(coalesced.collect().toList.sortBy(_.toString))
+        checkUnmatchedJoin(coalesced)
         val anti = semi.copy(joinType = LeftAnti)
         val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
         assert(pushed == project.copy(child = Filter(IsNull(key),
