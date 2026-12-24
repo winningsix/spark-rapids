@@ -2827,6 +2827,32 @@ object RapidsPipelinedExchangeUtils {
     }
 
     val rewrite: PartialFunction[LogicalPlan, LogicalPlan] = {
+      // Spark can move the lookup below the fact join late in optimization.
+      // Broadcasting a wide lookup after it has consumed another broadcast
+      // serializes both builds ahead of the fact scan. Keep the first broadcast
+      // but let the large probe shuffle concurrently with the lookup instead.
+      case join @ Join(left, build @ Project(cols, Join(
+          wide @ Project(fields, Filter(checks, scan: LogicalRelation)),
+          dim @ Project(Seq(_), Filter(_, _: LogicalRelation)), Inner,
+          Some(key @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)), Inner,
+          Some(pair @ EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+          if hintedOnly && join.conf.adaptiveExecutionEnabled &&
+            cols.forall(_.isInstanceOf[Attribute]) &&
+            cols.exists(_.dataType.isInstanceOf[StringType]) &&
+            fields.forall(_.isInstanceOf[Attribute]) && parquet(scan) &&
+            eligibleFilter(checks, allowRange = false) &&
+            pair.references.intersect(wide.outputSet).size == 1 &&
+            pair.references.intersect(left.outputSet).size == 1 &&
+            key.references.intersect(wide.outputSet).size == 1 &&
+            key.references.intersect(dim.outputSet).size == 1 &&
+            largeInput(left, reuseOnly = false) && selectiveLookup(dim) &&
+            dim.stats.sizeInBytes <= broadcastLimit && wide.stats.sizeInBytes > broadcastLimit &&
+            build.stats.sizeInBytes > dim.stats.sizeInBytes &&
+            build.deterministic =>
+        import org.apache.spark.sql.catalyst.plans.logical.NO_BROADCAST_HASH
+        val partitioned = HintInfo(strategy = Some(NO_BROADCAST_HASH))
+        join.copy(hint = JoinHint(None, Some(partitioned)))
+
       // A late membership test can arrive above a composite inner join.
       // Duplicates do not affect a semi join. Broadcast the projected keys
       // directly when they fit, avoiding a DISTINCT shuffle and its AQE stage.
