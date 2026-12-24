@@ -125,9 +125,11 @@ object PipelinedShuffleShims {
   // stream from a scan or has a matching shuffle of its own. Bound each hash map
   // with the same partition size checks as AQE's shuffled hash join selection.
   private[sql] def keepPartitionedBuild(join: Join): Option[Join] = {
+    import org.apache.spark.sql.catalyst.expressions.Not
     import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, SHUFFLE_HASH}
     import org.apache.spark.sql.catalyst.plans.physical.ClusteredDistribution
-    import org.apache.spark.sql.execution.adaptive.{LogicalQueryStage, ShuffleQueryStageExec}
+    import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage,
+      ShuffleQueryStageExec}
 
     def keyed(input: LogicalQueryStage, eq: EqualTo): Option[ShuffleQueryStageExec] = {
       val keys = eq.references.intersect(input.outputSet)
@@ -146,6 +148,21 @@ object PipelinedShuffleShims {
           case _: Attribute | Alias(_: Attribute, _) => true
           case _ => false
         } => probeInput(child, eq, partitions)
+      // Broadcast semi joins only filter the stream. Look through them so a
+      // completed build need not be broadcast while the probe scan is pending.
+      case Join(left, right: LogicalQueryStage, LeftSemi, Some(_: EqualTo), _)
+          if right.physicalPlan.isInstanceOf[BroadcastQueryStageExec] =>
+        probeInput(left, eq, partitions)
+      // A lookup can feed a second lookup through a different column. Stream
+      // that join's output into the next shuffle when the key comes from a
+      // partitioned input of the first join, even if its peer is still running.
+      case j @ Join(_, _, Inner, Some(first @ EqualTo(_: Attribute, _: Attribute)), _)
+          if first.references.intersect(eq.references).isEmpty =>
+        j.children.exists {
+          case s: LogicalQueryStage if eq.references.intersect(s.outputSet).size == 1 =>
+            keyed(s, first).exists(_.outputPartitioning.numPartitions == partitions)
+          case _ => false
+        }
       case Filter(cond, _: LogicalRelation) => cond.deterministic
       case _: LogicalRelation => true
       case _ => false
@@ -171,9 +188,18 @@ object PipelinedShuffleShims {
       case _ => false
     }
 
-    join match {
-      case Join(left, right, Inner, Some(eq @ EqualTo(_: Attribute, _: Attribute)),
-          JoinHint.NONE) if join.conf.adaptiveExecutionEnabled && !join.isStreaming =>
+    // A residual inequality does not contribute a partition key. Keep it on
+    // the join and use only the equality to check the shuffle distribution.
+    val key = join.condition.collect {
+      case eq: EqualTo => eq
+      case And(eq: EqualTo, Not(_: EqualTo)) => eq
+      case And(Not(_: EqualTo), eq: EqualTo) => eq
+    }
+    val left = join.left
+    val right = join.right
+    key match {
+      case Some(eq @ EqualTo(_: Attribute, _: Attribute)) if join.joinType == Inner &&
+          join.hint == JoinHint.NONE && join.conf.adaptiveExecutionEnabled && !join.isStreaming =>
         val shuffle = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
         if (eligible(left, right, eq)) {
           Some(join.copy(hint = JoinHint(shuffle, None)))

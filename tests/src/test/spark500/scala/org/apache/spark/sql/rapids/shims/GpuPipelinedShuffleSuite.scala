@@ -756,7 +756,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(rewrite(aliased).contains(aliased.copy(hint = expected.hint)))
 
         def shuffledProbe(partitions: Int): Join = {
-          val input = spark.range(50000)
+          val input = spark.range(50000).selectExpr("id", "id % 10000 AS nextKey")
           val df = input.repartition(partitions, input("id"))
           df.collect()
           val other = collect(df.queryExecution.executedPlan) {
@@ -766,8 +766,40 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val right = LogicalQueryStage(df.queryExecution.optimizedPlan, other.head)
           join.copy(right = right, condition = Some(EqualTo(stage.output.head, right.output.head)))
         }
-        assert(rewrite(shuffledProbe(4)).exists(_.hint == expected.hint))
-        assert(rewrite(shuffledProbe(3)).isEmpty)
+        val aligned = shuffledProbe(4)
+        val misaligned = shuffledProbe(3)
+        assert(rewrite(aligned).exists(_.hint == expected.hint))
+        assert(rewrite(misaligned).isEmpty)
+
+        def chain(lookup: LogicalPlan): Join = {
+          val first = Join(probe, lookup, Inner,
+            Some(EqualTo(probe.output.head, lookup.output.head)), JoinHint.NONE)
+          val keys = Project(Seq(probe.output.head, lookup.output.last), first)
+          join.copy(right = keys, condition = Some(EqualTo(stage.output.head, lookup.output.last)))
+        }
+        val chained = chain(aligned.right)
+        val key = chained.condition.get
+        val residual = Not(EqualTo(stage.output.last, probe.output.head))
+        Seq(key, And(key, residual), And(residual, key)).foreach { condition =>
+          val filtered = chained.copy(condition = Some(condition))
+          assertResult(Some(filtered.copy(hint = expected.hint)))(rewrite(filtered))
+        }
+        assert(rewrite(chain(misaligned.right)).isEmpty)
+        assert(rewrite(chained.copy(condition = Some(eq))).isEmpty)
+        assert(rewrite(chained.copy(condition = Some(And(key, residual.child)))).isEmpty)
+
+        val tiny = spark.range(10)
+        val filtered = spark.range(20).join(tiny.hint("broadcast"), Seq("id"), "left_semi")
+        filtered.collect()
+        val broadcasts = collect(filtered.queryExecution.executedPlan) {
+          case b: BroadcastQueryStageExec => b
+        }
+        assert(broadcasts.size == 1)
+        def semi(input: LogicalPlan): Join = Join(probe, input, LeftSemi,
+          Some(EqualTo(probe.output.head, input.output.head)), JoinHint.NONE)
+        val broadcast = LogicalQueryStage(tiny.queryExecution.optimizedPlan, broadcasts.head)
+        assert(rewrite(join.copy(right = semi(broadcast))).exists(_.hint == expected.hint))
+        assert(rewrite(join.copy(right = semi(aligned.right))).isEmpty)
         assert(rewrite(expected).isEmpty)
         assert(rewrite(join.copy(joinType = LeftOuter)).isEmpty)
         assert(rewrite(join.copy(condition =
