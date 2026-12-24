@@ -3350,6 +3350,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val local = ranged(LessThan(a, b))
       Seq(interval, local).foreach(p => assertResult(p)(rewrite(p)))
 
+      import org.apache.spark.sql.catalyst.expressions.{Add, EvalMode, NumericEvalContext, Subtract}
+      val legacy = NumericEvalContext(EvalMode.LEGACY)
       Seq(LeftSemi, LeftAnti).foreach { kind =>
         val membership = join.copy(joinType = kind)
         assertResult(membership.copy(right = keys))(rewrite(membership))
@@ -3380,6 +3382,24 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val probes = LocalRelation(Seq(x, y), Seq.fill(100)(InternalRow(1L, 2L)))
         def paired(test: org.apache.spark.sql.catalyst.expressions.Expression): Join =
           membership.copy(left = probes, condition = Some(And(EqualTo(x, a), test)))
+
+        val measure = Subtract(Literal(100L), b, legacy)
+        val threshold = Add(y, Literal(1L), legacy)
+        val computed = paired(And(LessThan(measure, threshold), GreaterThanOrEqual(x, measure)))
+        val reducedRange = rewrite(computed)
+        val Join(_, extrema: Aggregate, mode, Some(predicate), _) = reducedRange
+        assert(reducedRange.resolved && mode == kind && reducedRange.output == probes.output)
+        val Seq(_, Alias(minimum: AggregateExpression, _)) = extrema.aggregateExpressions
+        assert(minimum.aggregateFunction == Min(measure))
+        assert(predicate == And(EqualTo(x, a), And(LessThan(extrema.output.last, threshold),
+          GreaterThanOrEqual(x, extrema.output.last))))
+        assertResult(reducedRange)(rewrite(reducedRange))
+
+        val unsafe = Add(b, Literal(1L), NumericEvalContext(EvalMode.ANSI))
+        Seq(LessThan(unsafe, y), LessThan(Add(b, x, legacy), y),
+          And(LessThan(measure, y), LessThan(b, x))).foreach { test =>
+          assertResult(paired(test))(rewrite(paired(test)))
+        }
 
         Seq(And(LessThan(b, x), GreaterThanOrEqual(y, b)) -> Min(b),
           And(GreaterThan(b, y), LessThanOrEqual(x, b)) -> Max(b)).foreach {
@@ -3500,8 +3520,6 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       }
 
       import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Coalesce, IntegralDivide, Pmod, Remainder}
-      import org.apache.spark.sql.catalyst.expressions.{Add, EvalMode, NumericEvalContext, Subtract}
-      val legacy = NumericEvalContext(EvalMode.LEGACY)
       val bound = GreaterThan(c, x)
       def bucketJoin(key: org.apache.spark.sql.catalyst.expressions.Expression): Join =
         join.copy(condition = Some(And(And(EqualTo(x, a), EqualTo(x, key)), bound)))

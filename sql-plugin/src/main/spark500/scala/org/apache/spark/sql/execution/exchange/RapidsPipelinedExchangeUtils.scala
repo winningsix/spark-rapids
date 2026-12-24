@@ -3717,14 +3717,15 @@ object RapidsPipelinedExchangeUtils {
               j.copy(right = summary, condition = Some(test))
             }
 
-          def range(test: Expression): Option[(Attribute, Boolean)] = {
+          def range(test: Expression): Option[(Expression, Boolean)] = {
             // The flag selects MIN when the build value is the lower operand.
-            def bound(low: Expression, high: Expression): Option[(Attribute, Boolean)] =
-              (low, high) match {
-                case (a: Attribute, b: Attribute) if across(a, b) && a.dataType == b.dataType &&
-                    isIntegralOrDateType(a.dataType) =>
-                  Some(if (right.contains(a)) (a, true) else (b, false))
-                case _ => None
+            // Only move side-local, non-throwing expressions into the aggregate.
+            // Take the extremum of the result, since the expression need not
+            // preserve the input order (e.g. subtraction or remainder).
+            def bound(low: Expression, high: Expression): Option[(Expression, Boolean)] =
+              Option.when(low.dataType == high.dataType && isIntegralOrDateType(low.dataType) &&
+                  lookupKeys(low, high)) {
+                if (low.references.subsetOf(right)) (low, true) else (high, false)
               }
 
             test match {
@@ -3784,8 +3785,8 @@ object RapidsPipelinedExchangeUtils {
               }
               val fn = if (minimum) Min(input) else Max(input)
               val witness = Alias(fn.toAggregateExpression(), "witness")()
-              val comparison = terms.reduceLeft(And).transform {
-                case attr: Attribute if attr.semanticEquals(value) => witness.toAttribute
+              val comparison = terms.reduceLeft(And).transformDown {
+                case e if e == value => witness.toAttribute
               }
               witness -> comparison
             }
