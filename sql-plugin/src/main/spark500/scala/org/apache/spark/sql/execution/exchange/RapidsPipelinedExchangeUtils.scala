@@ -3603,11 +3603,11 @@ object RapidsPipelinedExchangeUtils {
 
           // A build-side guard within an OR branch cannot filter the whole build.
           // Only move simple comparisons that are safe to evaluate on every row.
-          def isGuard(term: Expression): Boolean = term match {
+          def isGuard(term: Expression, side: AttributeSet): Boolean = term match {
             case cmp: BinaryComparison =>
               def safe(a: Expression, b: Expression): Boolean = (a, b) match {
                 case (attr: Attribute, lit: Literal) =>
-                  right.contains(attr) && attr.dataType == lit.dataType &&
+                  side.contains(attr) && attr.dataType == lit.dataType &&
                     isIntegralOrDateType(attr.dataType)
                 case _ => false
               }
@@ -3619,7 +3619,23 @@ object RapidsPipelinedExchangeUtils {
           // extremum over just the rows passing this branch's guards. If none
           // qualify, the null bound cannot satisfy any range comparison.
           def witnessFor(test: Expression): Option[(Alias, Expression)] = {
-            val (guards, terms) = splitConjunctivePredicates(test).partition(isGuard)
+            val (guards, terms) = splitConjunctivePredicates(test).partition(isGuard(_, right))
+            // For a separable branch, record whether any single build row passed
+            // all its tests. Keep the probe tests inside this OR branch, since
+            // filtering the probe would drop unmatched rows from an anti join.
+            if (guards.nonEmpty && terms.forall(isGuard(_, left))) {
+              val flag = Max(If(guards.reduceLeft(And), Literal(1), Literal(0)))
+              val witness = Alias(flag.toAggregateExpression(), "witness")()
+              val matched = EqualTo(witness.toAttribute, Literal(1))
+              Some(witness -> terms.foldLeft[Expression](matched)(And.apply))
+            } else {
+              rangeWitness(guards, terms)
+            }
+          }
+
+          def rangeWitness(
+              guards: Seq[Expression],
+              terms: Seq[Expression]): Option[(Alias, Expression)] = {
             terms.headOption.flatMap(range).filter { bound =>
               terms.tail.forall(term => range(term).contains(bound))
             }.map { case (value, minimum) =>

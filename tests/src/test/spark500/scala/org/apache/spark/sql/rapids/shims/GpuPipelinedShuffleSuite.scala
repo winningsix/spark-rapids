@@ -3193,9 +3193,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(check.contains(And(EqualTo(x, a),
           Or(GreaterThan(grouped.output(1), x), LessThan(grouped.output(2), y)))))
         assertResult(optimized)(rewrite(optimized))
-        // A guard alone has no range witness. Never move a probe test into the build.
-        Seq(Or(first, LessThan(b, x)), And(GreaterThan(y, Literal(4L)), LessThan(b, x)))
-          .foreach(p => assertResult(paired(p))(rewrite(paired(p))))
+        // Every test in a build guard must hold on the same row. Probe tests
+        // must stay in their own alternative, including for anti joins.
+        val build = And(first, LessThan(b, Literal(8L)))
+        val guard = GreaterThan(y, Literal(4L))
+        val flags = rewrite(paired(Or(And(guard, build), second)))
+        val Join(_, summary: Aggregate, flagKind, flagTest, _) = flags
+        assert(flags.resolved && flags.output == probes.output && flagKind == kind)
+        assertResult(Seq(build, second).map(g => Max(If(g, Literal(1), Literal(0))))) {
+          summary.aggregateExpressions.collect {
+            case Alias(e: AggregateExpression, _) => e.aggregateFunction
+          }
+        }
+        assert(flagTest.contains(And(EqualTo(x, a),
+          Or(And(EqualTo(summary.output(1), Literal(1)), guard),
+            EqualTo(summary.output(2), Literal(1))))))
+        assertResult(flags)(rewrite(flags))
+        val mixedRange = rewrite(paired(Or(first, LessThan(b, x))))
+        assert(mixedRange.resolved && mixedRange.children.last.isInstanceOf[Aggregate])
+        Seq(Or(guard, first), And(guard, LessThan(b, x))).foreach { p =>
+          assertResult(paired(p))(rewrite(paired(p)))
+        }
 
         val mixed = membership.copy(condition = Some(And(EqualTo(x, a),
           Or(LessThan(b, x), EqualTo(x, b)))))
