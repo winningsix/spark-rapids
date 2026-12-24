@@ -4832,7 +4832,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
-    import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Or}
+    import org.apache.spark.sql.catalyst.expressions.{Add, CaseWhen, Expression, If, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.Union
@@ -4952,7 +4952,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val (unsafeBranch, _) =
           unionLookup(LessThanOrEqual(Add(extraPrice, Literal(1)), Literal(8)))
         assert(prune(unsafeBranch) == unsafeBranch)
-        val counted = Seq(withMeasure(zero, 0L), acrossBranches, withMeasure(unique, 1L))
+        val testFlag = EqualTo(flag, Literal(0))
+        def countWhen(value: Expression) =
+          withMeasure(Alias(Count(Seq(value)).toAggregateExpression(), "matches")(), 0L)
+        val nullInt = Literal.create(null, IntegerType)
+        val ifCount = countWhen(If(testFlag, price, nullInt))
+        val singleCase = countWhen(CaseWhen(Seq(testFlag -> Literal(1))))
+        val (unsafeValue, _) = countWhen(If(testFlag, Add(price, flag), nullInt))
+        assert(prune(unsafeValue) == unsafeValue)
+        val counted = Seq(withMeasure(zero, 0L), acrossBranches, ifCount, singleCase,
+          withMeasure(unique, 1L))
         counted.foreach { case (before, after) =>
           assert(prune(before) == after)
           assert(after.resolved && after.output == before.output)
@@ -5204,6 +5213,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val unionRows = List.fill(4)(Row(1, 2, 2, 2, 1)) ++
           List(Row(1, 3, null, null, 1), Row(1, null, null, null, 1))
         assert(expectedCounts(1) == unionRows.sortBy(_.toString))
+        assert(expectedCounts(2) == expectedCounts.head)
+        assert(expectedCounts(3) == expectedCounts.head)
         assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         assert(frame(detailed).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val expectedGroups = frame(grouped).collect().toList

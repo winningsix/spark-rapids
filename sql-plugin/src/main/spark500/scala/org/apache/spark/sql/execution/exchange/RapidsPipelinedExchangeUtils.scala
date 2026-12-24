@@ -1200,8 +1200,9 @@ object RapidsPipelinedExchangeUtils {
       a: Aggregate,
       allowFilters: Boolean = false,
       allowDistinctCount: Boolean = false,
-      allowKeyAliases: Boolean = false): Boolean = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, IsNull, Or}
+      allowKeyAliases: Boolean = false,
+      allowConditionalCount: Boolean = false): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, CaseWhen, If, IsNull, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
 
     // The shared scan can evaluate a measure's filter on rows previously
@@ -1215,6 +1216,15 @@ object RapidsPipelinedExchangeUtils {
         c.left.dataType == c.right.dataType
       case _ => false
     }
+
+    // Validate conditional counts only for reuse of the completed broadcast.
+    // Keep the condition inside COUNT so groups with no qualifying rows survive.
+    def safeCount(test: Expression, value: Expression): Boolean =
+      safeFilter(test) && test.references.subsetOf(a.child.outputSet) && (value match {
+        case attr: Attribute => a.child.outputSet.contains(attr)
+        case _: Literal => true
+        case _ => false
+      })
 
     a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
       a.aggregateExpressions.forall {
@@ -1234,6 +1244,10 @@ object RapidsPipelinedExchangeUtils {
             if filter.forall(p => allowFilters && safeFilter(p) &&
               p.references.subsetOf(a.child.outputSet)) =>
           f match {
+            case Count(Seq(If(test, value, Literal(null, _)))) if allowConditionalCount =>
+              safeCount(test, value)
+            case Count(Seq(CaseWhen(Seq((test, value)), None))) if allowConditionalCount =>
+              safeCount(test, value)
             case _: Min | _: Max | _: Count => f.children.forall {
               case _: Attribute | _: Literal => true
               case _ => false
@@ -2408,7 +2422,8 @@ object RapidsPipelinedExchangeUtils {
             groups.exists(_.semanticEquals(key)) &&
             // Share the completed lookup, including FILTER and DISTINCT.
             // A zero filtered count can itself qualify a group for membership.
-            canPruneGroups(agg, allowFilters = true, allowDistinctCount = true) &&
+            canPruneGroups(agg, allowFilters = true, allowDistinctCount = true,
+              allowConditionalCount = true) &&
             LookupFilter.selective(cond, reuse = true) && parquetInput(child)
         case _ => false
       }
