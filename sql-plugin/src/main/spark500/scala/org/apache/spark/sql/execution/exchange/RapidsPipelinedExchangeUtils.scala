@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, EqualNullSafe, If, IsNull, Not, Or, PredicateHelper}
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, Coalesce, EqualNullSafe, If, IntegralDivide, IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3566,12 +3566,17 @@ object RapidsPipelinedExchangeUtils {
         def across(a: Attribute, b: Attribute): Boolean =
           (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
 
-        // Group by the original columns and keep the default in the join condition.
-        // A null and a stored default may then give two matching groups, which is
-        // harmless for semi and anti joins since only existence matters.
+        // Keep the expression on the join and group by the original column.
+        // Multiple groups can map to the same default or bucket since only
+        // existence matters. Positive divisors rule out both zero and overflow.
         def keyColumn(e: Expression): Option[Attribute] = e match {
           case a: Attribute => Some(a)
           case Coalesce(Seq(a: Attribute, _: Literal)) => Some(a)
+          case div: IntegralDivide => (div.left, div.right) match {
+            case (a: Attribute, Literal(width: Long, LongType))
+                if a.dataType == LongType && width > 0 => Some(a)
+            case _ => None
+          }
           case _ => None
         }
 
@@ -3714,11 +3719,19 @@ object RapidsPipelinedExchangeUtils {
           residual match {
             case Seq() =>
               broadcast(Aggregate(keys, keys, j.right), cond).orElse {
-                // Even when distinct keys cannot broadcast, a shuffled anti join avoids
-                // producing all matched pairs just to discard them in the null filter.
-                // It builds on the right, so avoid forcing the larger input to build.
-                Option.when(nullFilter.isDefined &&
-                  j.right.stats.sizeInBytes <= j.left.stats.sizeInBytes)(j)
+                // A shuffled anti join builds on the right. The outer join may
+                // carry payload columns that become null literals above the anti
+                // join. Check the key-only build before rejecting it as too large.
+                Option.when(nullFilter.isDefined)(j).flatMap { anti =>
+                  val probeSize = anti.left.stats.sizeInBytes
+                  if (anti.right.stats.sizeInBytes <= probeSize) {
+                    Some(anti)
+                  } else {
+                    val build = Project(keys, anti.right)
+                    Option.when(keys.size < anti.right.output.size &&
+                      build.stats.sizeInBytes < probeSize)(anti.copy(right = build))
+                  }
+                }
               }
             case Seq(Not(EqualTo(a: Attribute, b: Attribute))) if across(a, b) =>
               val (probe, value) = if (right.contains(a)) (b, a) else (a, b)
