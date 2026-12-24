@@ -3738,6 +3738,10 @@ object RapidsPipelinedExchangeUtils {
           // A build-side guard within an OR branch cannot filter the whole build.
           // Only move simple tests that are safe to evaluate on every row.
           def isGuard(term: Expression, side: AttributeSet): Boolean = term match {
+            // Keep a side-local disjunction intact. Its branches can overlap
+            // and must mask the same row without expanding the range tests.
+            case Or(l, r) => isGuard(l, side) && isGuard(r, side)
+            case And(l, r) => isGuard(l, side) && isGuard(r, side)
             case IsNull(a: Attribute) => side.contains(a)
             case IsNotNull(a: Attribute) => side.contains(a)
             case cmp: BinaryComparison =>

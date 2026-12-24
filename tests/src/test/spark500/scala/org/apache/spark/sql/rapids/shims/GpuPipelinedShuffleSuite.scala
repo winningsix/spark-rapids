@@ -3546,6 +3546,23 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             Or(And(LessThan(low, x), guard), And(GreaterThan(high, y), guard))))
           assertResult(result)(rewrite(result))
 
+          // Overlapping choices on one side form a single mask. Keep the
+          // probe mask on the join even when the build mask admits no rows.
+          val eligible = Or(build, LessThan(c, Literal(7L)))
+          val probe = Or(guard, IsNull(y))
+          val filtered = rewrite(paired(And(And(eligible, probe), choices)))
+          val Join(_, masked: Aggregate, `kind`, Some(condition), _) = filtered
+          assert(filtered.resolved && filtered.output == probes.output)
+          assertResult(Seq(Min(If(eligible, b, missing)), Max(If(eligible, b, missing)))) {
+            masked.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          val Seq(_, minimum, maximum) = masked.output
+          assert(condition == And(EqualTo(x, a), Or(And(LessThan(minimum, x), probe),
+            And(GreaterThan(maximum, y), probe))))
+          assertResult(filtered)(rewrite(filtered))
+
           val nested = paired(Or(And(first, choices), IsNull(y)))
           assert(rewrite(nested).children.last.isInstanceOf[Aggregate])
           val unsupported = paired(And(first, Or(LessThan(b, x), EqualTo(b, y))))
