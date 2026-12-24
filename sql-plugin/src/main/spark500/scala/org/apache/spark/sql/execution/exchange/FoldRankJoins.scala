@@ -22,10 +22,10 @@ package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Sum}
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project, Window}
-import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project, Window, WindowGroupLimit}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, WINDOW}
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.{DecimalType, IntegerType, IntegralType}
 
 /** Read adjacent grouped values in the original window instead of joining ranked copies. */
@@ -136,8 +136,113 @@ private[sql] object FoldRankJoins extends PredicateHelper {
     }
   }
 
+  // A positive top-N per key always contains that key when the input is nonempty.
+  // Only discard ordering by simple sums whose evaluation cannot raise overflow.
+  private def rankedInput(query: ListQuery): Option[(Attribute, LogicalPlan)] = {
+    def simple(e: Expression): Boolean = e match {
+      case _: Attribute => true
+      case a: Alias => simple(a.child)
+      case MakeDecimal(child, _, _, true) => simple(child)
+      case AggregateExpression(s: Sum, _, false, None, _)
+          if s.evalContext.evalMode == EvalMode.LEGACY =>
+        s.child.isInstanceOf[Attribute] || (s.child match {
+          case UnscaledValue(_: Attribute) => true
+          case _ => false
+        })
+      case _ => false
+    }
+
+    query.plan match {
+      case Project(Seq(out: Attribute), Filter(LessThanOrEqual(r, Literal(n: Int, _)),
+          Window(Seq(rank @ Alias(WindowExpression(_: Rank, _), _)),
+            Seq(key: Attribute), order, child, _)))
+          if n >= 1 && r.semanticEquals(rank.toAttribute) &&
+            order.forall(_.child.isInstanceOf[Attribute]) =>
+        val input = child match {
+          case limit: WindowGroupLimit if limit.partitionSpec == Seq(key) &&
+              limit.limit > 0 => limit.child
+          case other => other
+        }
+        input match {
+          case a: Aggregate if a.groupingExpressions == Seq(key) &&
+              a.aggregateExpressions.forall(simple) && a.aggregateExpressions.exists {
+                case alias @ Alias(k: Attribute, _) =>
+                  alias.toAttribute.semanticEquals(out) && k.semanticEquals(key)
+                case k: Attribute => k.semanticEquals(out) && k.semanticEquals(key)
+                case _ => false
+              } => Some(key -> a.child)
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  // Check that every surviving outer tuple is also a witness for the inner key.
+  // Join order and projected columns may differ, but each relation must bind
+  // unambiguously and every inner predicate must hold on the same outer tuple.
+  private def witnessed(
+      outer: Join,
+      probe: Attribute,
+      inner: LogicalPlan,
+      key: Attribute): Boolean = {
+    def supported(p: LogicalPlan, allowSemi: Boolean): Boolean = !p.exists {
+      case Project(cols, _) => !cols.forall(_.isInstanceOf[Attribute])
+      case Join(_, _, Inner, _, _) | _: Filter => false
+      case Join(_, _, LeftSemi, _, _) if allowSemi => false
+      case r: LogicalRelation => !r.relation.isInstanceOf[HadoopFsRelation]
+      case _ => true
+    }
+    def predicates(p: LogicalPlan): Seq[Expression] = p.collect {
+      case Filter(cond, _) => splitConjunctivePredicates(cond)
+      case Join(_, _, _, Some(cond), _) => splitConjunctivePredicates(cond)
+    }.flatten
+
+    def safe(e: Expression): Boolean = e match {
+      case _: Attribute | _: Literal => true
+      case _: BinaryComparison | _: IsNotNull | _: IsNull => e.children.forall(safe)
+      case _ => false
+    }
+
+    supported(outer, allowSemi = false) && supported(inner, allowSemi = true) &&
+        inner.deterministic && {
+      val sources = outer.collectLeaves()
+      val leaves = inner.collectLeaves()
+      val mapping = AttributeMap(leaves.flatMap { leaf =>
+        sources.filter(_.sameResult(leaf)) match {
+          case Seq(source) => leaf.output.zip(source.output)
+          case _ => Nil
+        }
+      })
+      val terms = predicates(outer)
+      leaves.forall(_.output.forall(mapping.contains)) &&
+        mapping.get(key).exists(_.semanticEquals(probe)) && predicates(inner).forall { cond =>
+          safe(cond) && cond.references.forall(mapping.contains) && {
+            val bound = cond.transformUp { case a: Attribute => mapping(a) }
+            terms.exists(_.semanticEquals(bound))
+          }
+        }
+    }
+  }
+
+  private def removeMembership(join: Join): LogicalPlan = {
+    def simplify(cond: Expression): Expression = cond match {
+      case And(l, r) => And(simplify(l), simplify(r))
+      case InSubquery(Seq(probe: Attribute), q) if q.outerAttrs.isEmpty &&
+          q.joinCond.isEmpty && q.hint.isEmpty && rankedInput(q).exists {
+            case (key, input) => witnessed(join, probe, input, key)
+          } => IsNotNull(probe)
+      case other => other
+    }
+    join.transformUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case f: Filter if f.condition.containsPattern(PLAN_EXPRESSION) =>
+        f.copy(condition = simplify(f.condition))
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithPruning(
-      _.containsPattern(WINDOW)) {
+      p => p.containsPattern(WINDOW) || p.containsPattern(PLAN_EXPRESSION)) {
+    case j: Join if j.containsPattern(PLAN_EXPRESSION) && j.joinType == Inner =>
+      removeMembership(j)
     case p @ Project(_, j @ Join(_, Project(cols, w @ Window(
         Seq(Alias(WindowExpression(_: Rank, _), _)), _, _, a: Aggregate, _)),
         Inner, Some(cond), JoinHint.NONE)) if cols.forall(_.isInstanceOf[Attribute]) =>

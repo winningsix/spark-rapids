@@ -2865,6 +2865,47 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Rank membership requires the same key and matching input predicates") {
+    val dir = Files.createTempDirectory(tmpRoot, "rank-membership")
+    val conf = baseGpuConf("local[2]").set("spark.rapids.sql.enabled", "false")
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.sql.optimizer.runtime.bloomFilter.enabled", "false")
+    try {
+      withCustomSession(conf) { spark =>
+        def input(name: String, sql: String): Unit = {
+          val path = dir.resolve(name).toString
+          spark.sql(sql).write.parquet(path)
+          spark.read.parquet(path).createOrReplaceTempView(name)
+        }
+        input("facts", "SELECT * FROM VALUES (1, 5), (1, -1), (2, 4), (3, 8) f(k, v)")
+        input("dim", "SELECT * FROM VALUES (1, 7), (1, 7), (2, 9), (3, NULL) d(id, x)")
+        val sql =
+          """SELECT x, sum(v) FROM facts JOIN dim ON k = id
+            |WHERE x IN (SELECT label FROM (
+            |  SELECT x AS label, rank() OVER (PARTITION BY x ORDER BY sum(v)) AS r
+            |  FROM dim JOIN facts ON id = k GROUP BY x) WHERE r <= 3)
+            |GROUP BY x ORDER BY x""".stripMargin
+        val cases = Seq(sql, sql.replace("GROUP BY x)", "WHERE v > 4 GROUP BY x)"),
+          sql.replace("PARTITION BY x ", "").replace("r <= 3", "r <= 1"),
+          sql.replace("r <= 3", "r >= 2"))
+        val expected = cases.map(q => spark.sql(q).collect().toList)
+        assertResult(List(Row(7, 8L), Row(9, 4L)))(expected.head)
+        assertResult(List(Row(7, 8L)))(expected(1))
+        assert(expected.last.isEmpty)
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        cases.zip(expected).foreach { case (q, rows) =>
+          val df = spark.sql(q)
+          val plan = df.queryExecution.optimizedPlan
+          val scans = plan.collect { case r: LogicalRelation => r }
+          assertResult(if (q == sql) 2 else 4, plan)(scans.size)
+          assertResult(rows)(df.collect().toList)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Lookup totals preserve duplicates, missing keys and empty matches") {
     import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 
