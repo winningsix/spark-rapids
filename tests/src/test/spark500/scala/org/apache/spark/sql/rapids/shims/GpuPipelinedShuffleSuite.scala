@@ -3513,6 +3513,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(condition == And(EqualTo(x, a),
             Or(LessThan(summary.output(1), y), LessThanOrEqual(summary.output(2), y))))
           assertResult(split)(rewrite(split))
+          val optionalB = Or(IsNull(b), LessThan(b, y))
+          val optionalC = Or(GreaterThan(y, c), IsNull(c))
+          val optional = rewrite(paired(And(optionalB, optionalC)))
+          val Join(_, limits: Aggregate, `kind`, Some(matches), _) = optional
+          val unbounded = And(IsNull(b), IsNull(c))
+          assertResult(Seq(Min(Greatest(Seq(b, c))),
+              Max(If(unbounded, Literal(1), Literal(0))))) {
+            limits.aggregateExpressions.collect {
+              case Alias(e: AggregateExpression, _) => e.aggregateFunction
+            }
+          }
+          assert(matches == And(EqualTo(x, a), Or(LessThan(limits.output(1), y),
+            EqualTo(limits.output(2), Literal(1)))))
+          assert(optional.resolved && optional.output == probes.output)
+          assertResult(optional)(rewrite(optional))
+          Seq(Or(IsNull(c), LessThan(c, x)), Or(IsNull(c), GreaterThan(c, y)),
+            Or(IsNull(b), LessThan(c, y)), Or(IsNull(c), LessThanOrEqual(c, y))).foreach {
+            other =>
+              val incompatible = paired(And(optionalB, other))
+              assertResult(incompatible)(rewrite(incompatible))
+          }
           val unrelated = paired(And(LessThan(b, y), LessThanOrEqual(c, x)))
           assertResult(unrelated)(rewrite(unrelated))
         }

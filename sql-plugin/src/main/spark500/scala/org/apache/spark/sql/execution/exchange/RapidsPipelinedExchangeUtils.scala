@@ -3820,26 +3820,51 @@ object RapidsPipelinedExchangeUtils {
               witness -> comparison
             }
 
-            val bounds = terms.flatMap(range)
+            // Optional limits (b IS NULL OR b < x) constrain only rows with
+            // a value. Combine them on each row before grouping, without
+            // expanding all combinations of missing limits into OR branches.
+            def optional(test: Expression): Option[Expression] = test match {
+              case Or(IsNull(v: Attribute), cmp) if range(cmp).exists(_._1 == v) => Some(cmp)
+              case Or(cmp, IsNull(v: Attribute)) if range(cmp).exists(_._1 == v) => Some(cmp)
+              case _ => None
+            }
+
+            val comparisons = terms.flatMap(optional)
+            val tests = if (comparisons.size == terms.size) comparisons else terms
+            val bounds = tests.flatMap(range)
             bounds.headOption.toSeq.flatMap { case (value, minimum) =>
               val values = bounds.map(_._1).distinct
-              val probe = terms.head.children.find(_.references.subsetOf(left))
-              if (bounds.size != terms.size || !bounds.forall(_._2 == minimum)) {
+              val probe = tests.head.children.find(_.references.subsetOf(left))
+              if (bounds.size != tests.size || !bounds.forall(_._2 == minimum)) {
                 Seq.empty
+              } else if (comparisons.nonEmpty) {
+                def strict(e: Expression): Boolean =
+                  e.isInstanceOf[LessThan] || e.isInstanceOf[GreaterThan]
+                if (values.size < 2 || !probe.exists(p => tests.forall(_.children.contains(p))) ||
+                    !tests.forall(e => strict(e) == strict(tests.head))) {
+                  Seq.empty
+                } else {
+                  // LEAST and GREATEST ignore missing limits. A row with no
+                  // limits matches even a null probe, unlike an empty group.
+                  val limit = if (minimum) Greatest(values) else Least(values)
+                  val unrestricted = (guards ++ values.map(IsNull.apply)).reduceLeft(And)
+                  Seq(summarize(limit, minimum, guards, tests.head, value)) ++
+                    witnessesFor(unrestricted)
+                }
               } else if (values.size == 1) {
-                Seq(summarize(value, minimum, guards, terms.reduceLeft(And), value))
-              } else if (probe.exists(p => terms.forall(_.children.contains(p)))) {
+                Seq(summarize(value, minimum, guards, tests.reduceLeft(And), value))
+              } else if (probe.exists(p => tests.forall(_.children.contains(p)))) {
                 // GREATEST and LEAST skip nulls, but all comparisons must hold on one row.
                 val complete = guards ++ values.filter(_.nullable).map(IsNotNull.apply)
                 def limit(inputs: Seq[Expression]): Expression = inputs.distinct match {
                   case Seq(single) => single
                   case many => if (minimum) Greatest(many) else Least(many)
                 }
-                val (strict, inclusive) = terms.zip(bounds.map(_._1)).partition {
+                val (strict, inclusive) = tests.zip(bounds.map(_._1)).partition {
                   case (test, _) => test.isInstanceOf[LessThan] || test.isInstanceOf[GreaterThan]
                 }
                 if (strict.isEmpty || inclusive.isEmpty) {
-                  Seq(summarize(limit(values), minimum, complete, terms.head, value))
+                  Seq(summarize(limit(values), minimum, complete, tests.head, value))
                 } else {
                   // For b < x AND c <= x, use b < x on rows where b >= c and
                   // c <= x elsewhere. Group the two sets separately and OR the
