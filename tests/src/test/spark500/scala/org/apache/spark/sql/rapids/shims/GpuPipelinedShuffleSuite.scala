@@ -4832,7 +4832,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("A selective lookup prunes a chain of outer joins on a preserved key") {
-    import org.apache.spark.sql.catalyst.expressions.{Add, Or}
+    import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Or}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.Union
@@ -4933,15 +4933,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val rows = Count(Seq(Literal(1))).toAggregateExpression()
         val zero = Alias(rows.copy(filter = Some(EqualTo(flag, Literal(0)))), "zeros")()
         val unique = Alias(Count(Seq(flag)).toAggregateExpression(isDistinct = true), "n")()
-        def withMeasure(measure: Alias, value: Long) = {
-          val agg = Aggregate(Seq(id), Seq(id, measure), dim)
+        def withMeasure(measure: Alias, value: Long, source: LogicalPlan = dim) = {
+          val agg = Aggregate(Seq(id), Seq(id, measure), source)
           val surviving = Filter(EqualTo(measure.toAttribute, Literal(value)), agg)
           def replace(plan: LogicalPlan) = plan.transformUp {
             case p: Project if p == keys => Project(Seq(id), surviving)
           }
           (replace(original), replace(early))
         }
-        val counted = Seq(withMeasure(zero, 0L), withMeasure(unique, 1L))
+        // Only the combined input has three rows for id = 1. Neither branch
+        // alone can decide which keys survive HAVING.
+        val extra = dim.newInstance()
+        val extraPrice = extra.output.last
+        val copies = Alias(rows, "copies")()
+        def unionLookup(condition: Expression) =
+          withMeasure(copies, 3L, Union(Seq(dim, Filter(condition, extra))))
+        val acrossBranches = unionLookup(LessThanOrEqual(extraPrice, Literal(7)))
+        val (unsafeBranch, _) =
+          unionLookup(LessThanOrEqual(Add(extraPrice, Literal(1)), Literal(8)))
+        assert(prune(unsafeBranch) == unsafeBranch)
+        val counted = Seq(withMeasure(zero, 0L), acrossBranches, withMeasure(unique, 1L))
         counted.foreach { case (before, after) =>
           assert(prune(before) == after)
           assert(after.resolved && after.output == before.output)
@@ -5188,6 +5199,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(expectedBounded.size == 10)
         val expectedConditional = frame(conditionalJoin).collect().toList.sortBy(_.toString)
         val expected = frame(original).collect().toList
+        // Grouping emits id = 1 once. The two outer joins still produce
+        // four matches for j = 2 and preserve both unmatched rows.
+        val unionRows = List.fill(4)(Row(1, 2, 2, 2, 1)) ++
+          List(Row(1, 3, null, null, 1), Row(1, null, null, null, 1))
+        assert(expectedCounts(1) == unionRows.sortBy(_.toString))
         assert(frame(mirrored).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         assert(frame(detailed).collect().toList.sortBy(_.toString) == expected.sortBy(_.toString))
         val expectedGroups = frame(grouped).collect().toList

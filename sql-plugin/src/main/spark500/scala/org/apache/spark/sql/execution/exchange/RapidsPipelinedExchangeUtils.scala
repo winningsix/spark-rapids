@@ -2390,6 +2390,10 @@ object RapidsPipelinedExchangeUtils {
           parquetInput(child)
         case Filter(cond, child) if eligibleFilter(cond, allowRange = true) =>
           parquetInput(child)
+        // Groups can span UNION ALL branches. Check every input for safety,
+        // but test membership only against the combined result of HAVING.
+        case u: Union if !u.byName && u.children.size > 1 =>
+          u.children.forall(parquetInput)
         case scan: LogicalRelation => parquet(scan)
         case _ => false
       }
