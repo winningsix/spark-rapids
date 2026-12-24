@@ -3130,6 +3130,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val combined = join.copy(condition = Some(EqualTo(y, op(a, b))))
       val missing = Project(Seq(x), Filter(IsNull(b), combined))
       assertResult(Project(Seq(x), combined.copy(joinType = LeftAnti)))(rewrite(missing))
+      // Neither input alone is known to be null, but the complete key is
+      // required for an ordinary equality match.
+      val maskedPair = BitwiseAnd(op(a, b), Literal(15L))
+      val pair = join.copy(condition = Some(EqualTo(maskedPair, y)))
+      val missingPair = Project(Seq(x), Filter(IsNull(maskedPair), pair))
+      assertResult(Project(Seq(x), pair.copy(joinType = LeftAnti)))(rewrite(missingPair))
+      val ambiguous = Project(Seq(x), Filter(And(IsNull(maskedPair), IsNull(x)), pair))
+      assertResult(ambiguous)(rewrite(ambiguous))
+      val safe = pair.copy(condition = Some(EqualNullSafe(maskedPair, y)))
+      val nullable = Project(Seq(x), Filter(IsNull(maskedPair), safe))
+      assertResult(nullable)(rewrite(nullable))
+      val fallback = Coalesce(Seq(maskedPair, Literal(0L)))
+      val defaultKey = pair.copy(condition = Some(EqualTo(fallback, y)))
+      val padded = Project(Seq(x), Filter(IsNull(fallback), defaultKey))
+      assertResult(padded)(rewrite(padded))
       Seq(op(a, b), op(a, x), op(a, Literal.create(null, LongType))).foreach { expr =>
         val original = Project(Seq(x), Filter(IsNull(expr), single))
         assertResult(original)(rewrite(original))

@@ -3635,7 +3635,14 @@ object RapidsPipelinedExchangeUtils {
         // forced null together so separate conjuncts can rule out a fallback key.
         // For OR, each branch must reject matches independently.
         def rejectsMatches(test: Expression): Option[Boolean] = {
-          val terms = splitConjunctivePredicates(test)
+          // A computed key can be null without identifying any one null input.
+          // Test the whole expression against ordinary equality, and separately
+          // ensure that null padding makes it null (a default may prevent this).
+          val (missingKeys, terms) = splitConjunctivePredicates(test).partition {
+            case IsNull(e) if !e.isInstanceOf[Attribute] && supportedKey(e, right) =>
+              required.exists(_.semanticEquals(e)) && forcedNull(e, right)
+            case _ => false
+          }
           val nulls = terms.collect {
             // With a positive constant divisor, a long bucket is null exactly
             // when its input is null. Without literal defaults, this extends
@@ -3647,7 +3654,8 @@ object RapidsPipelinedExchangeUtils {
           }
           Option.when(nulls.size + alternatives.size == terms.size &&
               alternatives.forall(_.isDefined)) {
-            alternatives.exists(_.contains(true)) || impossible(AttributeSet(nulls.flatten))
+            missingKeys.nonEmpty || alternatives.exists(_.contains(true)) ||
+              impossible(AttributeSet(nulls.flatten))
           }
         }
 
