@@ -3553,7 +3553,7 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, If, IsNull, Not, Or, PredicateHelper}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
-    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
     // With ordinary equality, a matched row cannot have a null build key.
     // We need just one witness per key. For example,
@@ -3696,18 +3696,21 @@ object RapidsPipelinedExchangeUtils {
 
     plan.transformUp {
       case p @ Project(_, Filter(IsNull(key: Attribute),
-          j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)))
-          if right.outputSet.contains(key) && j.duplicateResolved &&
-            cond.references.contains(key) =>
-        Lookup(j.copy(joinType = LeftAnti), cond, Some(key)).map { anti =>
+          j @ Join(left, right, kind @ (LeftOuter | RightOuter), Some(cond), JoinHint.NONE)))
+          if j.duplicateResolved && cond.references.contains(key) =>
+        // The preserved input must probe the anti join. The condition and projection
+        // reference attributes by ID, so neither depends on the original input order.
+        val (probe, build) = if (kind == LeftOuter) (left, right) else (right, left)
+        val exclusion = j.copy(left = probe, right = build, joinType = LeftAnti)
+        Lookup(exclusion, cond, Some(key)).map { anti =>
           // The key test rejects every match, so all projected build columns are
           // null. Restore them below the original projection to preserve expressions
           // such as coalesce(build.value, probe.value) and their output identities.
-          val missing = right.output.filter(p.references.contains).map { a =>
+          val missing = build.output.filter(p.references.contains).map { a =>
             Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId,
               qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
           }
-          val child = if (missing.isEmpty) anti else Project(left.output ++ missing, anti)
+          val child = if (missing.isEmpty) anti else Project(probe.output ++ missing, anti)
           p.copy(child = child)
         }.getOrElse(p)
 

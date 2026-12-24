@@ -3019,9 +3019,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Unmatched rows use an anti join only for a required right equality key") {
+  test("Unmatched rows use an anti join only for a required build equality key") {
     import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Coalesce, Or}
-    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.{LeftAnti, RightOuter}
     import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
     import org.apache.spark.sql.internal.SQLConf
 
@@ -3059,6 +3059,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     assertResult(projected.projectList)(outputs)
     assert(restored.resolved && restored.output == projected.output)
     assertResult(restored)(rewrite(restored))
+
+    val mirrored = single.copy(left = single.right, right = single.left, joinType = RightOuter)
+    assertResult(restored)(rewrite(projected.copy(child = Filter(IsNull(a), mirrored))))
+    Seq(x, b).foreach { attr =>
+      val unchanged = projected.copy(child = Filter(IsNull(attr), mirrored))
+      assertResult(unchanged)(rewrite(unchanged))
+    }
 
     Seq(probe.copy(child = Filter(IsNull(b), single)),
       probe.copy(child = Filter(IsNull(x), single)),
@@ -3486,6 +3493,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val withNulls = withPayload
         assertResult(expectedPayload)(withNulls.collect().toList.sortBy(_.toString))
         checkUnmatchedJoin(withNulls)
+        val mirrored = build.join(probe, build("k") === probe("id") &&
+          build("j") === probe("i"), "right_outer").where("j IS NULL")
+          .selectExpr("id", "v", "coalesce(v, d) AS result")
+        assertResult(expectedPayload)(mirrored.collect().toList.sortBy(_.toString))
+        checkUnmatchedJoin(mirrored)
         val anti = semi.copy(joinType = LeftAnti)
         val pushed = RapidsPipelinedExchangeUtils.filterProbeBeforeOuterJoin(anti)
         assert(pushed == project.copy(child = Filter(IsNull(key),
