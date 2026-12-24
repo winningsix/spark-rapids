@@ -771,6 +771,37 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(rewrite(aligned).exists(_.hint == expected.hint))
         assert(rewrite(misaligned).isEmpty)
 
+        def composite(size: Long, partitions: Int): LogicalQueryStage = {
+          val input = spark.range(size).selectExpr("id", "id % 10000 AS k")
+          val df = input.repartition(partitions, input("id"), input("k"))
+          df.collect()
+          val Seq(exchange) = collect(df.queryExecution.executedPlan) {
+            case s: ShuffleQueryStageExec => s
+          }
+          LogicalQueryStage(df.queryExecution.optimizedPlan, exchange)
+        }
+        val pair = composite(10000, 4)
+        def onPair(other: LogicalPlan): Join = {
+          val first = EqualTo(pair.output.head, other.output.head)
+          val second = EqualTo(other.output.last, pair.output.last)
+          join.copy(left = pair, right = other, condition = Some(And(first, second)))
+        }
+        val both = onPair(composite(50000, 4))
+        assertResult(Some(both.copy(hint = expected.hint)))(rewrite(both))
+        val And(firstKey, secondKey) = both.condition.get
+        assert(rewrite(both.copy(condition = Some(And(secondKey, firstKey)))).isEmpty)
+        assert(rewrite(both.copy(condition = Some(firstKey))).isEmpty)
+        assert(rewrite(onPair(composite(50000, 3))).isEmpty)
+        assert(rewrite(onPair(aligned.right)).isEmpty)
+        val scan = Project(Seq(probe.output.head, Alias(probe.output.head, "k")()), probe)
+        assert(rewrite(onPair(scan)).isEmpty)
+
+        // Leave small builds to adaptive broadcast selection.
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1m")
+        assert(rewrite(join).isEmpty)
+        assert(rewrite(both).isEmpty)
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1k")
+
         def chain(lookup: LogicalPlan): Join = {
           val first = Join(probe, lookup, Inner,
             Some(EqualTo(probe.output.head, lookup.output.head)), JoinHint.NONE)

@@ -126,24 +126,32 @@ object PipelinedShuffleShims {
   // with the same partition size checks as AQE's shuffled hash join selection.
   private[sql] def keepPartitionedBuild(join: Join): Option[Join] = {
     import org.apache.spark.sql.catalyst.expressions.Not
+    import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
     import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, SHUFFLE_HASH}
     import org.apache.spark.sql.catalyst.plans.physical.ClusteredDistribution
     import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, LogicalQueryStage,
       ShuffleQueryStageExec}
 
-    def keyed(input: LogicalQueryStage, eq: EqualTo): Option[ShuffleQueryStageExec] = {
-      val keys = eq.references.intersect(input.outputSet)
+    def keyed(
+        input: LogicalQueryStage,
+        keys: Seq[Expression]): Option[ShuffleQueryStageExec] = {
       input.physicalPlan match {
-        case s: ShuffleQueryStageExec if keys.size == 1 &&
+        case s: ShuffleQueryStageExec if keys.nonEmpty &&
             s.outputPartitioning.numPartitions > 1 &&
-            s.outputPartitioning.satisfies(ClusteredDistribution(keys.toSeq)) => Some(s)
+            s.outputPartitioning.satisfies(
+              ClusteredDistribution(keys, requireAllClusterKeys = true)) => Some(s)
         case _ => None
       }
     }
 
+    def singleKey(input: LogicalQueryStage, eq: EqualTo): Option[ShuffleQueryStageExec] = {
+      val keys = eq.references.intersect(input.outputSet)
+      if (keys.size == 1) keyed(input, keys.toSeq) else None
+    }
+
     def probeInput(plan: LogicalPlan, eq: EqualTo, partitions: Int): Boolean = plan match {
       case s: LogicalQueryStage =>
-        keyed(s, eq).exists(_.outputPartitioning.numPartitions == partitions)
+        singleKey(s, eq).exists(_.outputPartitioning.numPartitions == partitions)
       case Project(cols, child) if cols.forall {
           case _: Attribute | Alias(_: Attribute, _) => true
           case _ => false
@@ -160,7 +168,7 @@ object PipelinedShuffleShims {
           if first.references.intersect(eq.references).isEmpty =>
         j.children.exists {
           case s: LogicalQueryStage if eq.references.intersect(s.outputSet).size == 1 =>
-            keyed(s, first).exists(_.outputPartitioning.numPartitions == partitions)
+            singleKey(s, first).exists(_.outputPartitioning.numPartitions == partitions)
           case _ => false
         }
       case Filter(cond, _: LogicalRelation) => cond.deterministic
@@ -168,10 +176,13 @@ object PipelinedShuffleShims {
       case _ => false
     }
 
-    def eligible(build: LogicalPlan, probe: LogicalPlan, eq: EqualTo): Boolean = build match {
-      case stage: LogicalQueryStage if stage.isMaterialized &&
-          eq.references.intersect(probe.outputSet).size == 1 =>
-        keyed(stage, eq).exists { shuffle =>
+    def eligible(
+        build: LogicalPlan,
+        probe: LogicalPlan,
+        buildKeys: Seq[Expression],
+        probeKeys: Seq[Expression]): Boolean = build match {
+      case stage: LogicalQueryStage if stage.isMaterialized =>
+        keyed(stage, buildKeys).exists { shuffle =>
           val conf = join.conf
           val limit = conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
             .getOrElse(conf.autoBroadcastJoinThreshold)
@@ -179,31 +190,37 @@ object PipelinedShuffleShims {
           val local = conf.getConf(SQLConf.ADAPTIVE_MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD)
           val bytes = stage.stats.sizeInBytes
           val partitions = shuffle.outputPartitioning.numPartitions
-          // Leave small broadcasts alone when even reading the full build in
-          // every probe partition would cost at most one advisory partition.
+          // Repartitioning a large scan on a composite key can cost much
+          // more than broadcasting the build. Only reuse aligned shuffles.
+          def canReuse: Boolean = probeKeys match {
+            case Seq(key) => probeInput(probe, EqualTo(buildKeys.head, key), partitions)
+            case _ => probe match {
+              case s: LogicalQueryStage =>
+                keyed(s, probeKeys).exists(_.outputPartitioning.numPartitions == partitions)
+              case _ => false
+            }
+          }
           bytes <= limit && bytes * partitions > target && local >= target &&
-            probeInput(probe, eq, partitions) && bytes <= probe.stats.sizeInBytes &&
+            canReuse && bytes <= probe.stats.sizeInBytes &&
             shuffle.mapStats.exists(_.bytesByPartitionId.forall(_ <= local))
         }
       case _ => false
     }
 
-    // A residual inequality does not contribute a partition key. Keep it on
-    // the join and use only the equality to check the shuffle distribution.
-    val key = join.condition.collect {
-      case eq: EqualTo => eq
-      case And(eq: EqualTo, Not(_: EqualTo)) => eq
-      case And(Not(_: EqualTo), eq: EqualTo) => eq
-    }
-    val left = join.left
-    val right = join.right
-    key match {
-      case Some(eq @ EqualTo(_: Attribute, _: Attribute)) if join.joinType == Inner &&
-          join.hint == JoinHint.NONE && join.conf.adaptiveExecutionEnabled && !join.isStreaming =>
+    // Use Spark's paired keys in partition order, leaving any inequality
+    // on the original join. Computed and null-safe keys need other distributions.
+    join match {
+      case ExtractEquiJoinKeys(Inner, lk, rk, residual, _, left, right, JoinHint.NONE)
+          if join.conf.adaptiveExecutionEnabled && !join.isStreaming &&
+            residual.forall {
+              case Not(_: EqualTo) => true
+              case _ => false
+            } &&
+            lk.forall(_.isInstanceOf[Attribute]) && rk.forall(_.isInstanceOf[Attribute]) =>
         val shuffle = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
-        if (eligible(left, right, eq)) {
+        if (eligible(left, right, lk, rk)) {
           Some(join.copy(hint = JoinHint(shuffle, None)))
-        } else if (eligible(right, left, eq)) {
+        } else if (eligible(right, left, rk, lk)) {
           Some(join.copy(hint = JoinHint(None, shuffle)))
         } else {
           None
