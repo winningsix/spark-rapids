@@ -3118,9 +3118,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       val original = Project(Seq(x), Filter(IsNull(a), unsafe))
       assertResult(original)(rewrite(original))
     }
-    val bitwise = Seq[(Expression, Expression) => Expression](
-      BitwiseAnd(_, _), BitwiseOr(_, _), BitwiseXor(_, _))
-    bitwise.foreach { op =>
+    import org.apache.spark.sql.catalyst.expressions.{Add, EvalMode, Multiply, NumericEvalContext, Subtract}
+    Seq(EvalMode.ANSI, EvalMode.TRY).foreach { mode =>
+      val sum = Add(a, Literal(1L), NumericEvalContext(mode))
+      val unsafe = join.copy(condition = Some(EqualTo(sum, x)))
+      Seq(Filter(IsNull(a), unsafe), Filter(IsNull(sum), single)).foreach { filter =>
+        val original = Project(Seq(x), filter)
+        assertResult(original)(rewrite(original))
+      }
+    }
+    val legacy = NumericEvalContext(EvalMode.LEGACY)
+    val strictBinary = Seq[(Expression, Expression) => Expression](
+      BitwiseAnd(_, _), BitwiseOr(_, _), BitwiseXor(_, _),
+      Add(_, _, legacy), Subtract(_, _, legacy), Multiply(_, _, legacy))
+    strictBinary.foreach { op =>
       val masked = op(Literal(15L), fallbackKey)
       val lookup = join.copy(condition = Some(EqualTo(op(x, Literal(7L)), masked)))
       Seq(IsNull(masked), IsNull(op(fallbackKey, Literal(3L))), bothNull).foreach { test =>

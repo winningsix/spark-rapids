@@ -3551,7 +3551,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, If, IntegralDivide, IsNull, Not, Or, Pmod, PredicateHelper, Remainder}
+    import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, EvalMode, If, IntegralDivide, IsNull, Multiply, Not, Or, Pmod, PredicateHelper, Remainder, Subtract}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
     import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, RightOuter}
 
@@ -3566,6 +3566,21 @@ object RapidsPipelinedExchangeUtils {
         def across(a: Attribute, b: Attribute): Boolean =
           (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a))
 
+        // These operators return null exactly when an operand is null. Only
+        // legacy integer arithmetic wraps on overflow. ANSI can throw and TRY
+        // can produce a null even when both operands are present.
+        def wrapping(op: BinaryArithmetic): Boolean =
+          (op.dataType == LongType || op.dataType == IntegerType) &&
+            op.evalContext.evalMode == EvalMode.LEGACY
+
+        def strictBinary(e: Expression): Boolean = e match {
+          case _: BitwiseAnd | _: BitwiseOr | _: BitwiseXor => true
+          case op: Add => wrapping(op)
+          case op: Subtract => wrapping(op)
+          case op: Multiply => wrapping(op)
+          case _ => false
+        }
+
         // Group by every build input of the key, including fallback columns.
         // Several groups can map to the same key since only existence matters.
         def supportedKey(
@@ -3575,16 +3590,16 @@ object RapidsPipelinedExchangeUtils {
           case a: Attribute => side.contains(a)
           case _: Literal => allowDefaults
           case Coalesce(inputs) => inputs.forall(supportedKey(_, side, allowDefaults))
-          // A null operand forces a null bitwise key. In the reverse direction,
-          // IS NULL identifies which operand was null only for a constant mask.
-          case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
+          // A null result identifies a specific null operand only when
+          // the other operand is a non-null constant.
+          case op if strictBinary(op) =>
             if (allowDefaults) {
-              bits.children.forall(supportedKey(_, side))
+              op.children.forall(supportedKey(_, side))
             } else {
-              bits.children match {
-                case Seq(input, mask: Literal) if mask.value != null =>
+              op.children match {
+                case Seq(input, constant: Literal) if constant.value != null =>
                   supportedKey(input, side, allowDefaults = false)
-                case Seq(mask: Literal, input) if mask.value != null =>
+                case Seq(constant: Literal, input) if constant.value != null =>
                   supportedKey(input, side, allowDefaults = false)
                 case _ => false
               }
@@ -3619,8 +3634,7 @@ object RapidsPipelinedExchangeUtils {
         def forcedNull(e: Expression, knownNull: Expression => Boolean): Boolean =
           knownNull(e) || (e match {
             case Coalesce(inputs) => inputs.forall(forcedNull(_, knownNull))
-            case bits @ (_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor) =>
-              bits.children.exists(forcedNull(_, knownNull))
+            case op if strictBinary(op) => op.children.exists(forcedNull(_, knownNull))
             case bucket @ (_: IntegralDivide | _: Remainder | _: Pmod) =>
               forcedNull(bucket.children.head, knownNull)
             case _ => false
@@ -3628,8 +3642,9 @@ object RapidsPipelinedExchangeUtils {
 
         val required = equalities.collect { case eq: EqualTo => eq }.flatMap(_.children)
         def impossible(missing: Seq[Expression]): Boolean = {
-          // A null bucket with a positive divisor or a constant mask implies
-          // a null input. A null COALESCE implies every alternative is null.
+          // A null bucket with a positive divisor or a strict binary operation
+          // with one non-null constant implies a null input. A null COALESCE
+          // implies every alternative is null.
           val nulls = AttributeSet(missing.filter(supportedKey(_, right, allowDefaults = false))
             .flatMap(_.references))
           // A computed operand can be null without identifying which input
