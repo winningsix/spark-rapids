@@ -1296,6 +1296,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(split.replace("b.k < 4", "a.k > 2 OR b.k < 4"), scans = 2)
       check(split.replace("b.k < 4", "a.k > b.k"), scans = 2)
       check(split.replace("k < 50", "k < 0"))
+      val filteredMax = pairMeasures.replace("count(b.k)", "max(b.k)")
+        .replace("b.k < 4", "a.k > 2 AND b.k < 4")
+      check(filteredMax)
+      check(filteredMax.replace("max(b.k)", "min(a.k)"))
+      check(filteredMax.replace("max(b.k)", "bit_or(a.k)"))
+      check(filteredMax.replace("a.k > 2", "a.k > b.k"), scans = 2)
+      check(filteredMax.replace("max(b.k)", "max(coalesce(a.k, b.k))"), scans = 2)
       // Only the matching non-null pairs count, even in the null-key group.
       val nullablePairs = "SELECT count(a.v, b.v) FROM fact a JOIN fact b ON a.v <=> b.v"
       check(nullablePairs)
@@ -1319,9 +1326,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val repeatedSum = rawPairs.replace("count(a.v)", "sum(a.v)")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        val filteredSum = filteredMax.replace("max(b.k)", "sum(b.k)")
+        check(filteredSum, scans = 2)
         check(repeatedSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(pairMeasures.replace("count(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
+        check(filteredSum)
+        check(filteredSum.replace("a.v =", "a.v <=>").replace("sum(b.k)", "sum(a.v)"))
+        check(filteredSum.replace("a.k > 2", "a.k > 200") + " GROUP BY a.v ORDER BY n, lo")
+        check(filteredSum.replace("k < 50", "k < 0"))
         check(repeatedSum)
         check(repeatedSum.replace("sum(a.v)", "sum(9223372036854775807L)"))
         check(repeatedSum.replace("k < 50", "k < 0"))
@@ -1336,7 +1349,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(rawInner.replace("k < 50", "k < 0"))
       check(rawInner.replace("bit_or(a.k)", "bit_xor(a.k)"), scans = 2)
       check(rawInner.replace("bit_or(a.k)", "count(a.k)"))
-      check(rawInner.replace("a.k < 4", "b.v < 4"), scans = 2)
+      check(rawInner.replace("a.k < 4", "b.v < 4"))
       check(inner.replace("count(a.v)", "count(b.v)"), scans = 2)
       check(qualified.replace("HAVING max(k) FILTER (WHERE k > 3) > 7",
         "HAVING 100 DIV count(*) > 1"), scans = 2)

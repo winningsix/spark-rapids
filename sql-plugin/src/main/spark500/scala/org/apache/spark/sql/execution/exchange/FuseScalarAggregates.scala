@@ -2194,24 +2194,32 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // A pair contributes to COUNT when all arguments are non-null and every
-  // FILTER conjunct is true. If each test belongs to one input, the number
-  // of qualifying pairs is the product of two independent counts per key.
-  private def splitCount(
+  // Return the partial measure and the qualifying multiplicity on the other side.
+  // COUNT can split its arguments too. Other measures need the entire value on
+  // one input, but can still split independent FILTER conjuncts across inputs.
+  private def splitMeasure(
       col: NamedExpression,
       join: Join): Option[(NamedExpression, NamedExpression)] = col match {
-    case Alias(AggregateExpression(Count(args), Complete, false, filter, _), _) =>
-      val predicates = filter.toSeq.flatMap(splitConjunctivePredicates)
+    case Alias(AggregateExpression(f, Complete, false, filter, _), _) =>
       def left(e: Expression): Boolean = e.references.subsetOf(join.left.outputSet)
-      val (leftArgs, rightArgs) = args.partition(left)
-      val (leftFilters, rightFilters) = predicates.partition(left)
-      def partial(values: Seq[Expression], filters: Seq[Expression]): NamedExpression = {
-        val count = Count(if (values.isEmpty) Seq(Literal(1)) else values)
-        Alias(count.toAggregateExpression(
+      def right(e: Expression): Boolean = e.references.subsetOf(join.right.outputSet)
+      val (leftFilters, rightFilters) =
+        filter.toSeq.flatMap(splitConjunctivePredicates).partition(left)
+      def partial(fn: AggregateFunction, filters: Seq[Expression]): NamedExpression =
+        Alias(fn.toAggregateExpression(
           isDistinct = false, filter = filters.reduceLeftOption(And)), "_qualified")()
-      }
-      Option.when((rightArgs ++ rightFilters).forall(_.references.subsetOf(join.right.outputSet))) {
-        partial(leftArgs, leftFilters) -> partial(rightArgs, rightFilters)
+      def count(args: Seq[Expression]): Count =
+        Count(if (args.isEmpty) Seq(Literal(1)) else args)
+
+      if (!rightFilters.forall(right)) None else f match {
+        case Count(args) =>
+          val (leftArgs, rightArgs) = args.partition(left)
+          Option.when(rightArgs.forall(right)) {
+            partial(count(leftArgs), leftFilters) -> partial(count(rightArgs), rightFilters)
+          }
+        case _ if left(f) => Some(partial(f, leftFilters) -> partial(count(Nil), rightFilters))
+        case _ if right(f) => Some(partial(f, rightFilters) -> partial(count(Nil), leftFilters))
+        case _ => None
       }
     case _ => None
   }
@@ -2229,33 +2237,42 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
-    lazy val split = mixed.flatMap(c => splitCount(c, join).map(c.exprId -> _)).toMap
+    lazy val split = mixed.flatMap(c => splitMeasure(c, join).map(c.exprId -> _)).toMap
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
         !functions.exists(_.isInstanceOf[BitXorAgg]) &&
         functions.forall(_.children.forall(safeValue)) && split.size == mixed.size) {
       val parts = cols.map(c => split.get(c.exprId).map(_._1).getOrElse(c.newInstance()))
-      val (leftParts, rightParts) = parts.partition(onLeft)
+      val (leftParts, rightParts) = (parts ++ split.values.map(_._2)).partition(onLeft)
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
       val leftCount = matches
       val rightCount = matches
+      val needsLeftCount = cols.exists(c => !onLeft(c) && !split.contains(c.exprId))
       val left = Aggregate(leftKeys, leftKeys ++ leftParts ++
-        Option.when(rightParts.nonEmpty)(leftCount), join.left)
-      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++ split.values.map(_._2) ++
+        Option.when(needsLeftCount)(leftCount), join.left)
+      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++
         Option.when(cols.exists(onLeft))(rightCount), join.right)
       mergeJoined(join.copy(left = left, right = right)).map { matched =>
         val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
+          val qualified = split.get(col.exprId).map(_._2.toAttribute)
           val value = f match {
             case _: Count | _: Sum =>
-              val weight = split.get(col.exprId).map(_._2).getOrElse {
-                if (onLeft(col)) rightCount else leftCount
+              val weight = qualified.getOrElse {
+                if (onLeft(col)) rightCount.toAttribute else leftCount.toAttribute
               }
-              Multiply(part.toAttribute, weight.toAttribute, NumericEvalContext(EvalMode.LEGACY))
+              Multiply(part.toAttribute, weight, NumericEvalContext(EvalMode.LEGACY))
             case _ => part.toAttribute
           }
-          col.exprId -> Alias(reducePartial(value, Some(f)), col.name)(
+          // A group with no qualifying pairs contributes zero to COUNT, but
+          // no value to SUM, extrema or bitwise reductions. Keep the group.
+          val contribution = qualified match {
+            case Some(n) if !f.isInstanceOf[Count] =>
+              If(EqualTo(n, Literal(0L)), Literal.create(null, value.dataType), value)
+            case _ => value
+          }
+          col.exprId -> Alias(reducePartial(contribution, Some(f)), col.name)(
             col.exprId, col.qualifier, Some(col.metadata))
         }.toMap
         val output = a.aggregateExpressions.map(c => totals.getOrElse(c.exprId, c))
