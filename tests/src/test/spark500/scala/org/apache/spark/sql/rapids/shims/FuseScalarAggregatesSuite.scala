@@ -1242,6 +1242,24 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(lookup.replace("v < 4", "k < 4"), scans = 2)
         check(lookup.replace("b.v <=> a.v", "b.v <=> a.k"), scans = 2)
       }
+      // DISTINCT prevents a self-lookup from multiplying probe rows. For outer
+      // joins a failed or unknown filter nulls the entire build tuple.
+      Seq("JOIN", "LEFT JOIN").foreach { kind =>
+        val lookup = s"""SELECT a.k, a.v, b.v FROM fact a $kind
+          |(SELECT DISTINCT v FROM fact WHERE v < 4) b ON b.v = a.v
+          |ORDER BY a.k""".stripMargin
+        check(lookup)
+        check(lookup.replace("b.v = a.v", "a.v <=> b.v"))
+        val tuple = s"""SELECT a.k, b.k, b.v FROM fact a $kind
+          |(SELECT DISTINCT v, k FROM fact WHERE v < 4 OR v IS NULL) b
+          |ON b.k = a.k AND a.v <=> b.v ORDER BY a.k""".stripMargin
+        check(tuple)
+        check(tuple.replace("<=>", "="))
+        check(tuple.replace("v < 4 OR v IS NULL", "v < 4"))
+        check(lookup.replace("DISTINCT ", ""), scans = 2)
+        check(lookup.replace("DISTINCT v", "DISTINCT v, k"), scans = 2)
+        check(lookup.replace("v < 4", "k < 4"), scans = 2)
+      }
       // Repeated build keys count once for membership. Null keys match only
       // with null-safe equality, even when the build has a qualifying null.
       val groupMembershipSql = """SELECT a.v, count(*) n, max(a.k) m FROM fact a

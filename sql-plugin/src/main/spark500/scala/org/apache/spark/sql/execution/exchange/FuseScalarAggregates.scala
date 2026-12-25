@@ -2164,20 +2164,24 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // A probe row is its own witness in a self-lookup on the same columns.
   // A build filter can rule it out only when every other row with that key
   // would also fail the filter. Keep the join for predicates on non-key fields.
-  private def selfMembership(join: Join): Option[LogicalPlan] = join.joinType match {
-    case LeftSemi | LeftAnti =>
-      val terms = splitConjunctivePredicates(join.condition.get)
-      val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
-      val keys = AttributeSet(pairs.map(_._1))
-      // The broadcast optimizer may already have deduplicated the build keys.
-      // Removing a plain DISTINCT cannot change whether a matching row exists.
+  private def selfLookup(join: Join): Option[LogicalPlan] = join.joinType match {
+    case LeftSemi | LeftAnti | Inner | LeftOuter =>
+      val membershipOnly = join.joinType == LeftSemi || join.joinType == LeftAnti
+      // Membership ignores duplicates. A join returning build columns also needs
+      // proof of at most one match, so every DISTINCT column must be a join key.
       val source = join.right match {
         case Aggregate(group, out, child, None) if group.nonEmpty && group == out &&
-            out.forall(_.isInstanceOf[Attribute]) => child
-        case other => other
+            out.forall(_.isInstanceOf[Attribute]) => Some(child)
+        case other if membershipOnly => Some(other)
+        case _ => None
       }
       for {
-        build <- input(source)
+        child <- source
+        terms = splitConjunctivePredicates(join.condition.get)
+        pairs = terms.flatMap(lookupKey(_, join.left, join.right))
+        keys = AttributeSet(pairs.map(_._1))
+        if membershipOnly || join.right.outputSet.subsetOf(keys)
+        build <- input(child)
         if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size &&
           build.predicate.references.subsetOf(keys)
         probe <- input(join.left)
@@ -2192,13 +2196,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case (_: EqualTo, (_, p)) => IsNotNull(p)
         }
         val matches = required.foldLeft(filter)(And)
-        // An unknown filter result rejects a match and thus keeps the anti row.
-        val keep = if (join.joinType == LeftSemi) {
-          matches
-        } else {
-          Not(EqualNullSafe(matches, Literal.TrueLiteral))
+        join.joinType match {
+          case LeftSemi => Filter(matches, join.left)
+          case LeftAnti =>
+            // An unknown filter result rejects a match and thus keeps the anti row.
+            Filter(Not(EqualNullSafe(matches, Literal.TrueLiteral)), join.left)
+          case _ =>
+            val outer = join.joinType == LeftOuter
+            val columns = join.right.output.map { col =>
+              val key = aligned(col)
+              val value = if (outer) If(matches, key, Literal.create(null, key.dataType)) else key
+              Alias(value, col.name)(col.exprId, col.qualifier, Some(col.metadata))
+            }
+            val rows = if (outer) join.left else Filter(matches, join.left)
+            Project(join.left.output ++ columns, rows)
         }
-        Filter(keep, join.left)
       }
     case _ => None
   }
@@ -2809,7 +2821,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
-      selfMembership(j).orElse(mergeJoined(j)).orElse(mergeTrailingSummaries(j)).getOrElse(j)
+      selfLookup(j).orElse(mergeJoined(j)).orElse(mergeTrailingSummaries(j)).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       mergeTotals(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
