@@ -2198,13 +2198,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // AND and OR distribute over each other and themselves. For XOR only
-  // AND distributes: a bit survives when both sides have odd parity.
+  // AND and OR distribute over each other and themselves. XOR over AND
+  // distributes directly. XOR over OR or XOR also needs the operand counts.
   // Null operands contribute no pairs, including a missing outer group.
   private def pairedArithmetic(f: AggregateFunction): Option[BinaryArithmetic] = f match {
     case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => f.children.head match {
       case op: BitwiseAnd if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
-      case op: BitwiseOr if !f.isInstanceOf[BitXorAgg] &&
+      case op: BitwiseOr if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
+      case op: BitwiseXor if f.isInstanceOf[BitXorAgg] &&
           op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
       case _ => None
     }
@@ -2300,7 +2301,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             filters.map { case (xs, ys) =>
               def factor(e: Expression): AggregateFunction =
                 f.withNewChildren(Seq(e)).asInstanceOf[AggregateFunction]
-              val counts = Option.when(op.isInstanceOf[Add] || op.isInstanceOf[Subtract]) {
+              val needsParity = f.isInstanceOf[BitXorAgg] && !op.isInstanceOf[BitwiseAnd]
+              val counts = Option.when(needsParity || op.isInstanceOf[Add] ||
+                  op.isInstanceOf[Subtract]) {
                 partial(count(Seq(x)), xs) -> partial(count(Seq(y)), ys)
               }
               SplitMeasure(partial(factor(x), xs), partial(factor(y), ys), counts)
@@ -2492,6 +2495,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case _ => value
           }
           val value = f match {
+            case _: BitXorAgg if pairedArithmetic(f).isDefined &&
+                measure.exists(_.extra.isDefined) =>
+              // Each x participates once per non-null y and vice versa.
+              // For OR, use x | y = (x ^ y) ^ (x & y). The AND term
+              // depends on the parity of set bits, not on the row counts.
+              val (nx, ny) = measure.get.extra.get
+              val xor = BitwiseXor(repeat(partial, joined(ny)), repeat(weight, joined(nx)))
+              f.children.head match {
+                case _: BitwiseOr => BitwiseXor(xor, BitwiseAnd(partial, weight))
+                case _ => xor
+              }
             case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg if pairedArithmetic(f).isDefined =>
               f.children.head.withNewChildren(Seq(partial, weight))
             case _: Count if measure.exists(_.extra.isDefined) =>
