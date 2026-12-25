@@ -85,7 +85,8 @@ object SparkShimImpl extends Spark420PlusShims {
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
     val pruned = RapidsPipelinedExchangeUtils.pruneBoundedDistinctSets(plan)
-    RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(pruned)
+    val grouped = RapidsPipelinedExchangeUtils.groupIndependentSets(pruned)
+    RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(grouped)
   }
 
   override def skipAssertIsOnTheGpu(plan: SparkPlan): Boolean = plan match {

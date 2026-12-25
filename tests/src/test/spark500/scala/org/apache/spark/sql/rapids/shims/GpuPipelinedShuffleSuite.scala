@@ -6661,6 +6661,51 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Independent set inputs group duplicate and null tuples before joining") {
+    val dir = Files.createTempDirectory(tmpRoot, "independent-sets")
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
+    try {
+      withCustomSession(conf) { spark =>
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5)",
+          "(1,2),(null,3),(null,3),(3,5)", "(1,2),(2,4)").zipWithIndex.foreach {
+          case (rows, i) =>
+            val path = dir.resolve(s"input$i").toString
+            spark.sql(s"SELECT * FROM VALUES $rows AS t(a,b)").write.parquet(path)
+            spark.read.parquet(path).createOrReplaceTempView(s"input$i")
+        }
+        val first = "SELECT a,b FROM input0"
+        val second = "SELECT a,b FROM input1"
+        val third = "SELECT a,b FROM input2"
+        val queries = Seq(s"($first INTERSECT $second) EXCEPT $third",
+          s"($first EXCEPT $third) INTERSECT $second", s"$first EXCEPT $second",
+          s"$first INTERSECT (SELECT b,a FROM input2)")
+        val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
+        assert(expected.head == List(Row(null, 3), Row(3, 5)))
+        spark.conf.set("spark.rapids.sql.enabled", "true")
+        queries.zip(expected).foreach { case (q, rows) =>
+          val df = spark.sql(q)
+          val plan = df.queryExecution.analyzed
+          assert(plan.toString.contains("_inputs"), plan)
+          assert(RapidsPipelinedExchangeUtils.groupIndependentSets(plan) == plan)
+          assert(df.collect().toList.sortBy(_.getInt(1)) == rows)
+          assert(collect(df.queryExecution.executedPlan) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec
+                if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[
+                  org.apache.spark.sql.rapids.aggregate.GpuBitOrAgg]) => a
+          }.nonEmpty)
+        }
+        Seq(s"$first EXCEPT ALL $second", s"$first INTERSECT ALL $second",
+          s"$first EXCEPT $first").foreach { q =>
+          val plan = spark.sql(q).queryExecution.analyzed
+          assert(!plan.toString.contains("_inputs"), plan)
+        }
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
   test("Grouped intersection keeps common nulls and ignores duplicate input rows") {
     val dir = Files.createTempDirectory(tmpRoot, "grouped-intersection")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")

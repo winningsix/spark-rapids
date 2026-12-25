@@ -888,6 +888,67 @@ object RapidsPipelinedExchangeUtils {
     walk(plan, Set.empty)
   }
 
+  private def groupSetInputs(
+      branches: Seq[LogicalPlan], required: Int): LogicalPlan = {
+    val keys = branches.head.output
+    val union = Union(branches.zipWithIndex.map { case (b, n) =>
+      Project(b.output :+ Alias(Literal(1 << n), "_input_bit")(), b)
+    })
+    val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_inputs")()
+    val grouped = Aggregate(keys, keys :+ mask, union)
+    Project(keys, Filter(EqualTo(mask.toAttribute, Literal(required)), grouped))
+  }
+
+  // Before Catalyst lowers distinct set operations to joins, each input still
+  // exposes its full tuple in set order. One reduction can both discard duplicate
+  // rows and test membership, including tuples containing nulls.
+  def groupIndependentSets(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.plans.logical.{Except, SubqueryAlias, View}
+
+    def source(p: LogicalPlan): Option[LogicalRelation] = p match {
+      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => source(child)
+      case Filter(_, child) => source(child)
+      case alias: SubqueryAlias => source(alias.child)
+      case view: View => source(view.child)
+      case r: LogicalRelation if r.relation.isInstanceOf[HadoopFsRelation] &&
+          r.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
+        Some(r)
+      case _ => None
+    }
+
+    // Flatten only the left spine. An EXCEPT on the right has different semantics.
+    def inputs(p: LogicalPlan, depth: Int): Seq[(LogicalPlan, Boolean)] = p match {
+      case Intersect(l, r, false) if depth < Integer.SIZE - 2 =>
+        inputs(l, depth + 1) :+ (r -> true)
+      case Except(l, r, false) if depth < Integer.SIZE - 2 =>
+        inputs(l, depth + 1) :+ (r -> false)
+      case other => Seq(other -> true)
+    }
+
+    if (plan.isStreaming || !plan.resolved || !new RapidsConf(SQLConf.get).isSqlEnabled) {
+      plan
+    } else {
+      plan.transformDown {
+        case op @ (_: Intersect | _: Except) =>
+          val parts = inputs(op, 0)
+          val branches = parts.map(_._1)
+          val keys = op.output
+          if (parts.size > 1 && keys.nonEmpty && op.deterministic &&
+              keys.forall(a => isIntegralOrDateType(a.dataType)) &&
+              branches.forall(b => b.output.zip(keys).forall { case (a, k) =>
+                a.dataType == k.dataType && a.nullable == k.nullable
+              }) &&
+              branches.flatMap(_.output.map(_.exprId)).distinct.size == parts.size * keys.size &&
+              branches.flatMap(source).map(_.canonicalized).distinct.size == parts.size) {
+            val required = parts.indices.filter(i => parts(i)._2).foldLeft(0) {
+              case (bits, i) => bits | (1 << i)
+            }
+            groupSetInputs(branches, required)
+          } else op
+      }
+    }
+  }
+
   private[sql] def groupSharedIntersections(plan: LogicalPlan): LogicalPlan = {
     def inputs(p: LogicalPlan): Seq[LogicalPlan] = p match {
       case Intersect(l, r, false) => inputs(l) ++ inputs(r)
@@ -909,13 +970,7 @@ object RapidsPipelinedExchangeUtils {
               })) {
           i
         } else {
-          val union = Union(branches.zipWithIndex.map { case (b, n) =>
-            Project(b.output :+ Alias(Literal(1 << n), "_input_bit")(), b)
-          })
-          val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_inputs")()
-          val grouped = Aggregate(keys, keys :+ mask, union)
-          val complete = EqualTo(mask.toAttribute, Literal(((1L << branches.size) - 1).toInt))
-          Project(keys, Filter(complete, grouped))
+          groupSetInputs(branches, ((1L << branches.size) - 1).toInt)
         }
     }
   }
