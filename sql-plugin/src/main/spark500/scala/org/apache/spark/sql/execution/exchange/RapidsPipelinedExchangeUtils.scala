@@ -888,15 +888,36 @@ object RapidsPipelinedExchangeUtils {
     walk(plan, Set.empty)
   }
 
+  // Shared scans may evaluate predicates on rows previously discarded by a join
+  // or another filter. Exclude computed operands, including ANSI arithmetic.
+  private def safeScanFilter(e: Expression): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, IsNull, Or}
+
+    e match {
+      case And(l, r) => safeScanFilter(l) && safeScanFilter(r)
+      case Or(l, r) => safeScanFilter(l) && safeScanFilter(r)
+      case IsNull(_: Attribute) | IsNotNull(_: Attribute) => true
+      case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
+        c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) &&
+        c.left.dataType == c.right.dataType
+      case _ => false
+    }
+  }
+
+  private def reduceSetInputs(
+      tagged: LogicalPlan)(matches: Attribute => Expression): LogicalPlan = {
+    val keys = tagged.output.dropRight(1)
+    val mask = Alias(BitOrAgg(tagged.output.last).toAggregateExpression(), "_inputs")()
+    val grouped = Aggregate(keys, keys :+ mask, tagged)
+    Project(keys, Filter(matches(mask.toAttribute), grouped))
+  }
+
   private def groupSetInputs(
       branches: Seq[LogicalPlan])(matches: Attribute => Expression): LogicalPlan = {
-    val keys = branches.head.output
     val union = Union(branches.zipWithIndex.map { case (b, n) =>
       Project(b.output :+ Alias(Literal(1 << n), "_input_bit")(), b)
     })
-    val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_inputs")()
-    val grouped = Aggregate(keys, keys :+ mask, union)
-    Project(keys, Filter(matches(mask.toAttribute), grouped))
+    reduceSetInputs(union)(matches)
   }
 
   // Before Catalyst lowers distinct set operations to joins, each input still
@@ -930,6 +951,37 @@ object RapidsPipelinedExchangeUtils {
         case other => Seq(other)
       }
       scans.flatMap(source).map(_.canonicalized).distinct.size == scans.size
+    }
+
+    // A row can satisfy several filters, and different rows for one key can
+    // contribute different bits. Combine both kinds of overlap with bitwise OR.
+    def sharedScan(branches: Seq[LogicalPlan]): Option[LogicalPlan] = {
+      import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If, Or}
+
+      val scans = branches.collect {
+        case p @ Project(cols, Filter(cond, child)) if cols.forall(_.isInstanceOf[Attribute]) &&
+            safeScanFilter(cond) && cond.references.subsetOf(child.outputSet) &&
+            child.outputSet.size == child.output.size && source(child).isDefined =>
+          (p.output, cond, child)
+      }
+      if (scans.size != branches.size) {
+        None
+      } else {
+        val (keys, _, base) = scans.head
+        val filters = scans.flatMap { case (cols, cond, child) =>
+          val mapping = AttributeMap(child.output.zip(base.output))
+          Option.when(child.sameResult(base) && cols.zip(keys).forall { case (a, k) =>
+            mapping.get(a).exists(_.semanticEquals(k))
+          })(cond.transformUp { case a: Attribute => mapping(a) })
+        }
+        Option.when(filters.size == scans.size) {
+          val bits = filters.zipWithIndex.map { case (cond, i) =>
+            If(cond, Literal(1 << i), Literal(0)): Expression
+          }
+          val mask = Alias(bits.reduceLeft(BitwiseOr(_, _)), "_input_bit")()
+          Project(keys :+ mask, Filter(filters.reduceLeft(Or(_, _)), base))
+        }
+      }
     }
 
     // Reserve a bit for each right child before descending into the left.
@@ -982,9 +1034,14 @@ object RapidsPipelinedExchangeUtils {
               branches.forall(b => b.output.zip(keys).forall { case (a, k) =>
                 a.dataType == k.dataType && a.nullable == k.nullable
               }) &&
-              branches.flatMap(_.output.map(_.exprId)).distinct.size == branches.size * keys.size &&
-              independent(operands)) {
-            groupSetInputs(operands)(membership(op, branches, _))
+              branches.flatMap(_.output.map(_.exprId)).distinct.size == branches.size * keys.size) {
+            if (independent(operands)) {
+              groupSetInputs(operands)(membership(op, branches, _))
+            } else {
+              sharedScan(operands).map { tagged =>
+                reduceSetInputs(tagged)(membership(op, branches, _))
+              }.getOrElse(op)
+            }
           } else op
       }
     }
@@ -1299,25 +1356,13 @@ object RapidsPipelinedExchangeUtils {
       allowDistinctCount: Boolean = false,
       allowKeyAliases: Boolean = false,
       allowConditionalCount: Boolean = false): Boolean = {
-    import org.apache.spark.sql.catalyst.expressions.{BinaryComparison, CaseWhen, If, IsNull, Or}
+    import org.apache.spark.sql.catalyst.expressions.{CaseWhen, If}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Max, Min}
-
-    // The shared scan can evaluate a measure's filter on rows previously
-    // discarded by a join. Exclude computed operands, including ANSI arithmetic.
-    def safeFilter(e: Expression): Boolean = e match {
-      case And(l, r) => safeFilter(l) && safeFilter(r)
-      case Or(l, r) => safeFilter(l) && safeFilter(r)
-      case IsNull(_: Attribute) | IsNotNull(_: Attribute) => true
-      case c: BinaryComparison => c.left.isInstanceOf[Attribute] &&
-        c.right.isInstanceOf[Literal] && isIntegralOrDateType(c.left.dataType) &&
-        c.left.dataType == c.right.dataType
-      case _ => false
-    }
 
     // Validate conditional counts only for reuse of the completed broadcast.
     // Keep the condition inside COUNT so groups with no qualifying rows survive.
     def safeCount(test: Expression, value: Expression): Boolean =
-      safeFilter(test) && test.references.subsetOf(a.child.outputSet) && (value match {
+      safeScanFilter(test) && test.references.subsetOf(a.child.outputSet) && (value match {
         case attr: Attribute => a.child.outputSet.contains(attr)
         case _: Literal => true
         case _ => false
@@ -1338,7 +1383,7 @@ object RapidsPipelinedExchangeUtils {
             case _ => false
           }
         case Alias(AggregateExpression(f, Complete, false, filter, _), _)
-            if filter.forall(p => allowFilters && safeFilter(p) &&
+            if filter.forall(p => allowFilters && safeScanFilter(p) &&
               p.references.subsetOf(a.child.outputSet)) =>
           f match {
             case Count(Seq(If(test, value, Literal(null, _)))) if allowConditionalCount =>

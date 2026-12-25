@@ -6669,7 +6669,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     try {
       withCustomSession(conf) { spark =>
         spark.conf.set("spark.rapids.sql.enabled", "false")
-        Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5),(4,6)",
+        Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5),(4,6),(4,0)",
           "(1,2),(null,3),(null,3),(3,5),(5,7),(6,8)",
           "(1,2),(2,4),(6,8),(7,9)").zipWithIndex.foreach {
           case (rows, i) =>
@@ -6680,6 +6680,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val first = "SELECT a,b FROM input0"
         val second = "SELECT a,b FROM input1"
         val third = "SELECT a,b FROM input2"
+        val low = "SELECT a FROM input0 WHERE b <= 4"
+        val high = "SELECT a FROM input0 WHERE b >= 3"
+        val known = "SELECT a FROM input0 WHERE a IS NOT NULL"
+        val shared = Seq(s"$low INTERSECT $high", s"$high EXCEPT $low",
+          s"$low EXCEPT ($high EXCEPT $known)", s"$low INTERSECT $known")
         val queries = Seq(s"($first INTERSECT $second) EXCEPT $third",
           s"($first EXCEPT $third) INTERSECT $second", s"$first EXCEPT $second",
           s"$first INTERSECT ($second INTERSECT $third)",
@@ -6693,6 +6698,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"$first INTERSECT (SELECT b,a FROM input2)")
         val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
         assert(expected.head == List(Row(null, 3), Row(3, 5)))
+        val sharedExpected = shared.map(q => spark.sql(q).collect().toList.sortBy(_.toString))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         queries.zip(expected).foreach { case (q, rows) =>
           val df = spark.sql(q)
@@ -6707,8 +6713,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                   org.apache.spark.sql.rapids.aggregate.GpuBitOrAgg]) => a
           }.nonEmpty)
         }
+        shared.zip(sharedExpected).foreach { case (q, rows) =>
+          val df = spark.sql(q)
+          val plan = df.queryExecution.analyzed
+          assert(plan.toString.contains("_inputs"), plan)
+          assert(plan.collectLeaves().size == 1, plan)
+          assert(df.collect().toList.sortBy(_.toString) == rows)
+          assert(collect(df.queryExecution.executedPlan) {
+            case a: com.nvidia.spark.rapids.GpuHashAggregateExec => a
+          }.nonEmpty)
+        }
         Seq(s"$first EXCEPT ALL $second", s"$first INTERSECT ALL $second",
           s"$first EXCEPT ALL ($second UNION $third)",
+          s"$low INTERSECT ALL $high",
+          s"$low EXCEPT SELECT b FROM input0 WHERE b >= 3",
+          s"$low INTERSECT SELECT a FROM input0 WHERE b + 1 >= 3",
           s"$first INTERSECT ($second UNION $first)",
           s"$first EXCEPT $first").foreach { q =>
           val plan = spark.sql(q).queryExecution.analyzed
@@ -6730,7 +6749,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           spark.read.parquet(path).where(s"src = $n").select("a", "b")
         def common(): DataFrame = input(0).intersect(input(1)).intersect(input(2))
         spark.conf.set("spark.rapids.sql.enabled", "false")
-        val expected = try {
+        // DataFrame operations analyze incrementally. Capture the three inputs
+        // before the shared scan rule can combine the first two.
+        val (original, expected) = try {
           spark.sql(
             """SELECT * FROM VALUES
               |(0,1,2), (1,1,2), (2,1,2), (2,1,2),
@@ -6738,12 +6759,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               |(0,4,5), (0,4,5), (0,4,5), (1,4,5),
               |(0,NULL,6), (2,NULL,6), (1,7,8), (2,7,8) AS t(src,a,b)""".stripMargin)
             .repartition(2).write.parquet(path)
-          common().collect().toList.sortBy(_.getInt(1))
+          val cpu = common()
+          (cpu.queryExecution.analyzed, cpu.collect().toList.sortBy(_.getInt(1)))
         } finally {
           spark.conf.set("spark.rapids.sql.enabled", "true")
         }
         assert(expected == List(Row(1, 2), Row(null, 3)))
-        val original = common().queryExecution.analyzed
+        assert(common().collect().toList.sortBy(_.getInt(1)) == expected)
         val grouped = RapidsPipelinedExchangeUtils.groupSharedIntersections(original)
         assert(grouped != original && grouped.output == original.output)
         val session = spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
@@ -6753,6 +6775,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(collect(plan) { case a: com.nvidia.spark.rapids.GpuHashAggregateExec
           if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[
             org.apache.spark.sql.rapids.aggregate.GpuBitOrAgg]) => a }.nonEmpty, plan)
+        // Keep the negative cases in their original set-operation form as well.
+        spark.conf.set("spark.rapids.sql.enabled", "false")
         val two = input(0).intersect(input(1))
         val mixed = input(2).selectExpr("coalesce(a, 0) AS a", "b")
         def strings(n: Int): DataFrame = input(n).selectExpr("cast(a as string) AS a")
