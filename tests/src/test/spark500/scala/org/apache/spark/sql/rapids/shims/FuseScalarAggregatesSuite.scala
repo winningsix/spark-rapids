@@ -1267,6 +1267,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "GROUP BY v HAVING count(*) > 1) d ON d.v <=> a.v")
       check(groupMembershipSql.replace("k < 5)", "k < 12 GROUP BY v HAVING count(*) > 1)"))
       check(qualified.replace("GROUP BY v", "GROUP BY v, k"), scans = 2)
+      val inner = qualified.replace("LEFT ANTI", "INNER")
+      check(inner)
+      check(inner.replace("a.v =", "a.v <=>"))
+      check(membershipTotal.replace("LEFT ANTI", "INNER").replace("k < 5)", "k < 5 GROUP BY v)"))
+      // A finer grouping or an ungrouped build can multiply probe rows.
+      check(inner.replace("GROUP BY v", "GROUP BY v, k"), scans = 2)
+      check(membershipTotal.replace("LEFT ANTI", "INNER"), scans = 2)
+      check(inner.replace("count(a.v)", "count(b.v)"), scans = 2)
       check(qualified.replace("HAVING max(k) FILTER (WHERE k > 3) > 7",
         "HAVING 100 DIV count(*) > 1"), scans = 2)
       val bits = membershipTotal.replace("min(a.k)", "bit_xor(a.v)")

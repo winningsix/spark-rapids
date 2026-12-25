@@ -2202,7 +2202,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
       case other => other
     }
-    child match {
+    // An inner join that consumes only probe columns acts as membership
+    // when each probe matches at most one build group. Keep the original
+    // grouping so mergeJoined must prove complete key coverage before the
+    // rewrite can succeed. Grouping a raw build here would lose duplicates.
+    val membershipJoin = child match {
+      case j @ Join(left, _: Aggregate | Filter(_, _: Aggregate) |
+          Project(_, Filter(_, _: Aggregate)), Inner, Some(_), JoinHint.NONE)
+          if a.references.subsetOf(left.outputSet) =>
+        j.copy(joinType = LeftSemi)
+      case other => other
+    }
+    membershipJoin match {
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
         val groups = a.groupingExpressions
