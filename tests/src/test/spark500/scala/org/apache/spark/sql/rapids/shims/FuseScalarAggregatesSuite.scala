@@ -1337,6 +1337,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("k IN (2, 3, 5)", "v BETWEEN 2 AND 4 OR v IS NULL")
       check(nullableKey)
       check(nullableKey.replace("a.v =", "a.v <=>"))
+      // The two secondary domains fit together only up to 16 tuples per side.
+      val triples = """SELECT a.v, b.v, count(*) n, count(b.k) c, max(a.k) m
+        |FROM (SELECT k, v, price FROM fact WHERE k BETWEEN 1 AND 4 AND v IN (1,2,3,4)) a
+        |FULL JOIN (SELECT k, v, price FROM fact WHERE k IN (2,3,5) AND v BETWEEN 1 AND 5) b
+        |ON a.v = b.v AND b.price = a.price AND b.k = a.k
+        |GROUP BY a.v, b.v ORDER BY a.v, b.v""".stripMargin
+      check(triples)
+      check(triples.replace("FULL", "RIGHT"))
+      check(triples.replace("FULL", "LEFT").replace("a.v =", "a.v <=>")
+        .replace("v IN (1,2,3,4)", "(v IN (1,2,3) OR v IS NULL)"))
+      check(triples.replace("1 AND 5", "1 AND 6"), scans = 2)
+      check(triples.replace("1 AND 4", "1 AND 5"), scans = 2)
+      check(triples.replace("v BETWEEN 1 AND 5", "price IN (1.00, 2.00)"), scans = 2)
       val filteredRows = outerPairs.replace("count(b.k)", "count(*)")
       check(filteredRows)
       check(filteredRows.replace("b.k < 4", "b.k IS NULL"))

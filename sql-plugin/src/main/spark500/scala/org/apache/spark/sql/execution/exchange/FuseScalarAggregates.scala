@@ -2384,29 +2384,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => None
     }
 
-    def constrained(plan: LogicalPlan, keys: Seq[Attribute]): AttributeSet = {
+    val overBudget = BigInt(maxValuesPerSide + 1)
+    def widths(plan: LogicalPlan, keys: Seq[Attribute]): Seq[BigInt] = {
       val masks = input(plan).toSeq.map(_.predicate)
       val terms = masks.flatMap(splitConjunctivePredicates)
-      AttributeSet(keys.filter { key =>
+      val choices = terms.map(splitDisjunctivePredicates).filter(_.size <= maxValuesPerSide)
+      keys.map { key =>
         // A conjunction can bound the key with separate lower and upper tests.
-        // For OR, every alternative must bound this same key. Counting overlaps
-        // twice is conservative and avoids expanding ranges into individual values.
-        masks.exists(m => width(key, m).exists(_ <= maxValuesPerSide)) ||
-          terms.exists { term =>
-            val alternatives = splitDisjunctivePredicates(term)
-            alternatives.size <= maxValuesPerSide &&
-              alternatives.map(e => width(key, e).getOrElse(BigInt(maxValuesPerSide + 1)))
-                .sum <= maxValuesPerSide
-          }
-      })
+        // For OR, count overlaps twice and require every arm to bound this key.
+        val bounds = masks.flatMap(width(key, _)) ++ choices.map { arms =>
+          arms.map(e => width(key, e).getOrElse(overBudget)).sum
+        }
+        bounds.foldLeft(overBudget)(_ min _)
+      }
     }
 
     pairs.size match {
       case 1 => true
-      case 2 =>
-        val left = constrained(join.left, pairs.map(_._2))
-        val right = constrained(join.right, pairs.map(_._1))
-        pairs.exists { case (r, l) => left.contains(l) && right.contains(r) }
+      case 2 | 3 =>
+        val left = widths(join.left, pairs.map(_._2))
+        val right = widths(join.right, pairs.map(_._1))
+        // Exclude the same primary key on both sides. The Cartesian product
+        // bounds the remaining tuples even when their columns are correlated.
+        pairs.indices.exists { primary =>
+          val secondary = pairs.indices.filterNot(_ == primary)
+          secondary.map(left).product <= maxValuesPerSide &&
+            secondary.map(right).product <= maxValuesPerSide
+        }
       case _ => false
     }
   }
