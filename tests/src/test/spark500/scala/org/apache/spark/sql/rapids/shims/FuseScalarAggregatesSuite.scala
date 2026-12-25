@@ -1263,6 +1263,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(lookup.replace("DISTINCT v", "DISTINCT v, k"), scans = 2)
         check(lookup.replace("v < 4", "k < 4"), scans = 2)
       }
+      // The intervening join can multiply the rows, but every preserved key
+      // still comes from the original scan. A null-extended key need not.
+      val joinedProbe = """SELECT a.k, d.k, b.v FROM fact a LEFT JOIN fact d ON a.k = d.v
+        |LEFT JOIN (SELECT DISTINCT v FROM fact WHERE v < 4 OR v IS NULL) b
+        |ON a.v <=> b.v AND d.k < 5 ORDER BY a.k, d.k, b.v""".stripMargin
+      check(joinedProbe, scans = 2)
+      check(joinedProbe.replace("a.v <=>", "d.v <=>"), scans = 3)
+      check(joinedProbe.replace("LEFT JOIN fact", "JOIN fact")
+        .replace("a.v <=>", "d.v <=>"), scans = 2)
+      // Null extension must not turn an absent key into a self-match.
+      check("""SELECT a.k FROM fact a LEFT JOIN fact d ON a.k = d.v
+        |LEFT ANTI JOIN fact b ON d.k <=> b.k ORDER BY a.k""".stripMargin, scans = 3)
+      // Keys from two rows do not prove membership of their combination.
+      check(joinedProbe.replace("DISTINCT v", "DISTINCT v, k")
+        .replace("AND d.k < 5", "AND d.k = b.k"), scans = 3)
       // A shared non-key filter can be below column pruning. A weaker probe
       // filter cannot prove membership, even if the join keys are identical.
       Seq("LEFT SEMI", "LEFT ANTI", "INNER", "LEFT").foreach { kind =>

@@ -2161,6 +2161,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A join may duplicate or discard a probe row without changing its keys.
+  // Trace the complete tuple to one input. Never follow a null-extended side:
+  // a synthetic null could match a real null in a null-safe lookup.
+  private def lookupProbe(plan: LogicalPlan, keys: AttributeSet): Option[Input] = plan match {
+    case l: LogicalRelation => input(l)
+    case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+      lookupProbe(child, keys)
+    case Filter(cond, child) if safe(cond) =>
+      lookupProbe(child, keys).map(i => i.copy(predicate = And(i.predicate, cond)))
+    case Join(left, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _)
+        if keys.subsetOf(left.outputSet) =>
+      lookupProbe(left, keys)
+    case Join(_, right, Inner | RightOuter, _, _) if keys.subsetOf(right.outputSet) =>
+      lookupProbe(right, keys)
+    case _ => None
+  }
+
   // A probe row witnesses its own membership if it passes the build filters.
   // Key predicates agree across all possible witnesses. Other predicates must
   // already hold on the probe, even if projection has hidden their columns.
@@ -2188,8 +2205,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if membershipOnly || join.right.outputSet.subsetOf(keys)
         build <- input(child)
         if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size
-        probe <- input(join.left)
-        if probe.base.isInstanceOf[LogicalRelation] && probe.base.sameResult(build.base)
+        probe <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)))
+        if probe.base.sameResult(build.base)
         aligned = AttributeMap(build.base.output.zip(probe.base.output))
         if pairs.forall { case (b, p) =>
           p.dataType.isInstanceOf[IntegralType] && aligned.get(b).exists(_.semanticEquals(p))
