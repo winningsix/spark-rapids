@@ -2258,7 +2258,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     lazy val split = mixed.flatMap(c => splitMeasure(c, join).map(c.exprId -> _)).toMap
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
-        !functions.exists(_.isInstanceOf[BitXorAgg]) &&
         split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
           f.children.forall(safeValue) ||
             (split.contains(col.exprId) && productFactors(f).isDefined)
@@ -2278,12 +2277,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
           val qualified = split.get(col.exprId).map(_._2.toAttribute)
+          def weight = qualified.getOrElse {
+            if (onLeft(col)) rightCount.toAttribute else leftCount.toAttribute
+          }
           val value = f match {
             case _: Count | _: Sum =>
-              val weight = qualified.getOrElse {
-                if (onLeft(col)) rightCount.toAttribute else leftCount.toAttribute
-              }
               Multiply(part.toAttribute, weight, NumericEvalContext(EvalMode.LEGACY))
+            case _: BitXorAgg =>
+              // Even repetitions cancel. XOR the partial with itself to retain
+              // its width and keep an all-null partial null. Zero qualifying
+              // matches are handled separately below.
+              val bits = part.toAttribute
+              val odd = EqualTo(BitwiseAnd(weight, Literal(1L)), Literal(1L))
+              If(odd, bits, BitwiseXor(bits, bits))
             case _ => part.toAttribute
           }
           // A group with no qualifying pairs contributes zero to COUNT, but

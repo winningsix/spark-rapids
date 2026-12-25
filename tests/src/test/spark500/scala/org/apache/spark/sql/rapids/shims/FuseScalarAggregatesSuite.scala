@@ -1358,7 +1358,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(rawInner)
       check(rawInner.replace("a.v =", "a.v <=>").replace("bit_or(a.k)", "count(DISTINCT a.v)"))
       check(rawInner.replace("k < 50", "k < 0"))
-      check(rawInner.replace("bit_or(a.k)", "bit_xor(a.k)"), scans = 2)
+      check(rawInner.replace("bit_or(a.k)", "bit_xor(a.k)"))
+      val xor = filteredMax.replace("max(b.k)", "bit_xor(b.k)").replace("a.v =", "a.v <=>") +
+        " GROUP BY a.v ORDER BY a.v"
+      check(xor)
+      check(xor.replace("bit_xor(b.k)", "bit_xor(a.k)"))
+      check(xor.replace("bit_xor(b.k)", "bit_xor(b.v)"))
+      check(xor.replace("a.k > 2", "a.k > 200"))
+      check(xor.replace("k < 50", "k < 0"))
+      check(xor.replace("bit_xor(b.k)", "bit_xor(DISTINCT b.k)"), scans = 2)
       check(rawInner.replace("bit_or(a.k)", "count(a.k)"))
       check(rawInner.replace("a.k < 4", "b.v < 4"))
       check(inner.replace("count(a.v)", "count(b.v)"), scans = 2)
