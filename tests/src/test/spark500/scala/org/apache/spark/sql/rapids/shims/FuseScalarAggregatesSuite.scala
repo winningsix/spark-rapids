@@ -1303,7 +1303,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(outerPairs.replace("count(b.k)", "count(*)").replace("b.k < 4", "b.k IS NULL"),
         scans = 2)
       check(outerPairs.replace("min(b.k)", "min(coalesce(b.k, 0))"), scans = 2)
-      check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"), scans = 2)
+      check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"))
       // Ordinary equality produces two unmatched groups for null keys.
       // Exercise both directions of null extension and an empty input.
       val fullPairs = outerPairs.replace("LEFT", "FULL")
@@ -1318,6 +1318,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(fullPairs.replace("min(a.k)", "min(coalesce(a.k, 0))"), scans = 2)
       check(fullPairs.replace("count(*) n", "count(*) FILTER (WHERE a.k IS NULL) n"),
         scans = 2)
+      // Both operands must be present. A null-extended row can pass the
+      // filter, but contributes zero to the pair count and no product.
+      val fullCount = fullPairs.replace("count(b.k)", "count(a.k, b.k)")
+        .replace("b.k < 4", "a.k > 96 AND (b.k < 4 OR b.k IS NULL)")
+      check(fullCount)
+      check(fullCount + " GROUP BY b.v ORDER BY b.v")
+      check(fullCount.replace("a.v =", "a.v <=>").replace("a.k, b.k", "b.v, a.v"))
+      check(fullCount.replace("k > 95", "k > 100"))
+      check(fullCount.replace("a.k, b.k", "a.k, coalesce(b.k, 0)"), scans = 2)
       val split = pairMeasures.replace("count(b.k)", "count(a.k, b.k)")
       check(split)
       check(split.replace("b.k < 4", "a.k > 2 AND b.k < 4"))
@@ -1365,10 +1374,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         val filteredSum = filteredMax.replace("max(b.k)", "sum(b.k)")
         val products = filteredSum.replace("sum(b.k)", "sum(a.k * b.k)")
+        val fullProduct = fullCount.replace("count(a.k, b.k)", "sum(b.k * a.k)")
+        check(fullProduct, scans = 2)
         check(products, scans = 2)
         check(filteredSum, scans = 2)
         check(repeatedSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(fullProduct)
+        check(fullProduct.replace("FULL", "LEFT"))
+        check(fullProduct.replace("k < 5", "k < 0"))
+        check(fullProduct.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
+        check(fullProduct.replace("b.k * a.k", "coalesce(b.k, 1) * a.k"), scans = 2)
         check(pairMeasures.replace("count(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
         check(outerPairs.replace("min(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
         check(fullPairs.replace("min(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))

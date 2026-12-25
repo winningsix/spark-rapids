@@ -2282,9 +2282,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         cols.nonEmpty && functions.size == cols.size &&
         // With composite keys the shared outer summary can approach the input
         // cardinality and cost more than the join. Keep it to single keys.
-        (!outer || (pairs.size == 1 && mixed.isEmpty && cols.zip(functions).forall {
+        (!outer || (pairs.size == 1 && cols.zip(functions).forall {
           case (col, f) if onLeft(col) =>
             !full || countsRows(col) || ignoresMissing(f, join.left)
+          // A split measure multiplies two partials. Null extension must
+          // suppress the pair even when a FILTER accepts the missing row.
+          case (col, f) if split.contains(col.exprId) => f match {
+            case _: Count => ignoresMissing(f, join.left) && ignoresMissing(f, join.right)
+            case _ => productFactors(f).exists {
+              case (_: Attribute, _: Attribute) => true
+              case _ => false
+            }
+          }
           case (_, f) => ignoresMissing(f, join.right)
         })) &&
         split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
@@ -2305,7 +2314,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
-          val qualified = split.get(col.exprId).map(_._2.toAttribute)
+          val qualified = split.get(col.exprId).map { case (_, other) =>
+            if (outer) other.toAttribute.withNullability(true) else other.toAttribute
+          }
           def orOne(attr: Attribute): Expression =
             Coalesce(Seq(attr.withNullability(true), Literal(1L)))
           def weight: Expression = qualified.getOrElse {
