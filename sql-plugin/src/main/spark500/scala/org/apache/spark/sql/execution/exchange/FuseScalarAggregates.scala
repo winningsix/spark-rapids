@@ -2281,7 +2281,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // Each row occurs once per matching row on the opposite side.
-  private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
+  private def weightedTotal(a: Aggregate, input: Join): Option[Aggregate] = {
+    // Keep the preserved input on the left for multiplicity and null extension.
+    // The aggregate binds by expression ID and supplies its own output order.
+    val join = input.joinType match {
+      case RightOuter => input.copy(left = input.right, right = input.left, joinType = LeftOuter)
+      case _ => input
+    }
     val terms = splitConjunctivePredicates(join.condition.get)
     val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
     // Each matched pair of groups has a single value for every join key on
@@ -2459,7 +2465,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case other => other
     }
     membershipJoin match {
-      case j @ Join(_, _, Inner | LeftOuter | FullOuter, Some(_), JoinHint.NONE) =>
+      case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter, Some(_), JoinHint.NONE) =>
         weightedTotal(a, j)
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
@@ -2536,7 +2542,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         .orElse(membershipTotal(a)).getOrElse(a)
     // Column pruning can hide join keys that are not used by the final rollup.
     case a @ Aggregate(_, _, Project(cols,
-        join @ Join(_, _, Inner | LeftOuter | FullOuter, Some(_), JoinHint.NONE)), _)
+        join @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter, Some(_), JoinHint.NONE)), _)
         if a.groupingExpressions.nonEmpty && a.hint.isEmpty && a.resolved && !a.isStreaming &&
           cols.forall(_.isInstanceOf[Attribute]) =>
       weightedTotal(a, join).getOrElse(a)
