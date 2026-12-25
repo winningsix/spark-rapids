@@ -1425,6 +1425,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val difference = fullProduct.replace("b.k * a.k", "b.k - a.k")
         val conditionalProduct = fullProduct.replace("b.k * a.k",
           "CASE WHEN a.k > 97 AND b.k < 3 THEN b.k * a.k END")
+        val indicators = fullPairs.replace("count(*) n",
+          """sum(CASE WHEN a.k > 97 AND b.k < 4 THEN 1 ELSE 0 END) n,
+            |sum(IF(a.k IS NULL AND b.k < 3, 1L, 0L)) absent""".stripMargin)
+        check(indicators, scans = 2)
         check(conditionalProduct, scans = 2)
         check(difference, scans = 2)
         check(fullProduct, scans = 2)
@@ -1433,6 +1437,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(filteredValues.replace("max(a.k)", "sum(a.k)"), scans = 2)
         check(repeatedSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(indicators)
+        check(indicators.replace("FULL", "RIGHT"))
+        check(indicators.replace("FULL", "LEFT").replace("k < 5", "k < 0"))
+        check(indicators.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
+        // Nonempty groups can have no true predicates. Empty totals must stay null.
+        check(indicators.replace("a.k > 97", "a.k > 200"))
+        check(indicators.replace("k > 95", "k > 100").replace("k < 5", "k < 0"))
+        check(indicators.replace("END) n", "END) FILTER (WHERE b.k < 0) n"), scans = 2)
+        check(indicators.replace("THEN 1", "THEN 2"), scans = 2)
+        check(indicators.replace("a.k > 97", "a.k > b.k"), scans = 2)
         check(conditionalProduct)
         check(conditionalProduct.replace("FULL", "RIGHT"))
         check(difference.replace("FULL", "RIGHT"))

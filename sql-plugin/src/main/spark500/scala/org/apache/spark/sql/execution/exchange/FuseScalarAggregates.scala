@@ -2280,6 +2280,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => col
   }
 
+  // SUM of a 1/0 indicator counts qualifying pairs, including zero when
+  // every predicate is false or unknown. An aggregate FILTER could remove
+  // every pair, so only replace indicators without an additional filter.
+  private def indicatorCount(col: NamedExpression): Option[NamedExpression] = col match {
+    case alias @ Alias(agg @ AggregateExpression(s: Sum, Complete, false, None, _), _)
+        if ordinaryMeasure(col).isDefined =>
+      def countIf(cond: Expression, yes: Expression, no: Expression): Option[NamedExpression] =
+        (yes, no) match {
+          case (Literal(1, _), Literal(0, _)) | (Literal(1L, _), Literal(0L, _))
+              if safe(cond) =>
+            val count = Count(Seq(Literal(1)))
+            val filtered = agg.copy(aggregateFunction = count, filter = Some(cond))
+            Some(Alias(filtered, alias.name)(alias.exprId, alias.qualifier, Some(alias.metadata)))
+          case _ => None
+        }
+      s.child match {
+        case If(cond, yes, no) => countIf(cond, yes, no)
+        case CaseWhen(Seq((cond, yes)), Some(no)) => countIf(cond, yes, no)
+        case _ => None
+      }
+    case _ => None
+  }
+
   // Each row occurs once per matching row on the opposite side.
   private def weightedTotal(a: Aggregate, input: Join): Option[Aggregate] = {
     // Keep the preserved input on the left for multiplicity and null extension.
@@ -2298,11 +2321,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // The matched groups retain both sides' key attributes. Removing duplicate
     // pairs preserves their distinct tuples, even for a subset of the keys.
     // Let the final COUNT handle nulls and duplicates across matched groups.
-    val cols = a.aggregateExpressions.filterNot {
+    val measures = a.aggregateExpressions.filterNot {
       case Alias(AggregateExpression(Count(args), Complete, true, None, _), _) =>
         args.forall(keys.contains)
       case col => groups.contains(source(col))
-    }.map(conditionalMeasure)
+    }
+    val cols = measures.map(c => indicatorCount(c).getOrElse(conditionalMeasure(c)))
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
@@ -2374,7 +2398,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val right = Aggregate(rightKeys, rightKeys ++ rightParts ++
         Option.when(cols.exists(onLeft))(rightCount), join.right)
       mergeJoined(join.copy(left = left, right = right)).map { matched =>
-        val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
+        val totals = measures.indices.map { i =>
+          val col = cols(i)
+          val part = parts(i)
+          val f = functions(i)
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
           def joined(other: NamedExpression): Attribute =
@@ -2424,7 +2451,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               If(EqualTo(n, Literal(0L)), Literal.create(null, value.dataType), value)
             case _ => value
           }
-          col.exprId -> Alias(reducePartial(contribution, Some(f)), col.name)(
+          // Retain SUM for indicators. COUNT's final coalesce would turn
+          // a global sum over an empty join into zero instead of null.
+          col.exprId -> Alias(reducePartial(contribution, ordinaryMeasure(measures(i))), col.name)(
             col.exprId, col.qualifier, Some(col.metadata))
         }.toMap
         val output = a.aggregateExpressions.map(c => totals.getOrElse(c.exprId, c))
