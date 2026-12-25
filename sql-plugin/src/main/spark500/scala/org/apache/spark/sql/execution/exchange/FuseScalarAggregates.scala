@@ -2176,11 +2176,31 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => None
     }
 
+    def extreme(expr: Expression): Option[(Attribute, Option[Expression])] = expr match {
+      case AggregateExpression(Min(value), Complete, false, filter, _) =>
+        source(value, filter)
+      case AggregateExpression(Max(value), Complete, false, filter, _) =>
+        source(value, filter)
+      case _ => None
+    }
+
+    // These selectors return one of their arguments. Any argument could
+    // supply the key, so require the same column throughout and assume no
+    // branch-specific filter. For null-safe equality, extreme rejects
+    // filtered arguments that could produce a null absent from the input.
+    def selected(values: Seq[Expression]): Option[(Attribute, Option[Expression])] = {
+      val candidates = values.flatMap(extreme)
+      candidates.headOption.collect {
+        case (key, _) if candidates.size == values.size &&
+            candidates.forall(_._1.semanticEquals(key)) => key -> None
+      }
+    }
+
     result match {
-      case Alias(AggregateExpression(Min(value), Complete, false, filter, _), _) =>
-        source(value, filter)
-      case Alias(AggregateExpression(Max(value), Complete, false, filter, _), _) =>
-        source(value, filter)
+      case Alias(Coalesce(values), _) => selected(values)
+      case Alias(Least(values), _) => selected(values)
+      case Alias(Greatest(values), _) => selected(values)
+      case Alias(expr, _) => extreme(expr)
       case _ => None
     }
   }

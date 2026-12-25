@@ -1284,6 +1284,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(groupedUnion.replace("a.v =", "a.v <=>"), scans = 2)
       check(groupedUnion.replace("SELECT k FROM fact UNION",
         "SELECT k FROM fact WHERE k > 0 UNION"), scans = 4)
+      // A preferred key and its fallback may come from different rows.
+      val preferredKey = groupedUnion.replace("max(v)",
+        "coalesce(max(v) FILTER (WHERE k > 2), min(v))")
+      check(preferredKey, scans = 2)
+      check(preferredKey.replace("min(v)", "min(k)"), scans = 4)
+      check(preferredKey.replace("min(v)", "99L"), scans = 4)
+      check(preferredKey.replace("min(v)", "min(v) FILTER (WHERE k < 0)")
+        .replace("a.v =", "a.v <=>"), scans = 4)
+      // The fallback row need not satisfy the preferred key's filter.
+      check(preferredKey.replace("SELECT v FROM fact) u",
+        "SELECT v FROM fact WHERE k > 2) u"), scans = 4)
+      check(preferredKey.replace("coalesce", "greatest"), scans = 2)
+      check(groupedUnion.replace("max(v)", "least(max(v), min(v))")
+        .replace("a.v =", "a.v <=>"), scans = 2)
       val maskedUnion = groupedUnion.replace("max(v)", "min(v) FILTER (WHERE k > 2)")
         .replace("SELECT v FROM fact) u", "SELECT v FROM fact WHERE k > 1) u")
       check(maskedUnion, scans = 2)
