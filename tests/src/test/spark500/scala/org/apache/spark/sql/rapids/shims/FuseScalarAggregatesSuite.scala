@@ -1263,6 +1263,27 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(lookup.replace("DISTINCT v", "DISTINCT v, k"), scans = 2)
         check(lookup.replace("v < 4", "k < 4"), scans = 2)
       }
+      // A later UNION branch can supply every matching key. Extra branches
+      // cannot multiply rows after DISTINCT, but may fill holes in a filter.
+      val unionLookup = """SELECT a.k, a.v, b.k FROM fact a LEFT JOIN
+        |(SELECT DISTINCT k FROM (SELECT k FROM fact UNION ALL SELECT v FROM fact) u) b
+        |ON a.v = b.k AND a.k < 50 ORDER BY a.k, a.v, b.k""".stripMargin
+      check(unionLookup)
+      check(unionLookup.replace("LEFT JOIN", "JOIN"))
+      check(unionLookup.replace("a.v =", "a.v <=>"))
+      check(unionLookup.replace("SELECT v FROM fact", "SELECT v FROM fact WHERE v < 3"),
+        scans = 3)
+      check(unionLookup.replace("a.v =", "a.v <=>")
+        .replace("SELECT v FROM fact", "SELECT v FROM fact WHERE v IS NOT NULL"), scans = 3)
+      check(unionLookup.replace("DISTINCT ", ""), scans = 3)
+      Seq("SEMI", "ANTI").foreach { kind =>
+        val lookup = s"""SELECT a.k, a.v FROM fact a LEFT $kind JOIN
+          |(SELECT v, k FROM fact UNION ALL SELECT k, v FROM fact) b
+          |ON a.v <=> b.k AND a.k = b.v ORDER BY a.k, a.v""".stripMargin
+        check(lookup)
+        // Matching each key in a different branch does not prove tuple membership.
+        check(lookup.replace("a.v <=>", "a.k <=>"), scans = 3)
+      }
       // The intervening join can multiply the rows, but every preserved key
       // still comes from the original scan. A null-extended key need not.
       val joinedProbe = """SELECT a.k, d.k, b.v FROM fact a LEFT JOIN fact d ON a.k = d.v

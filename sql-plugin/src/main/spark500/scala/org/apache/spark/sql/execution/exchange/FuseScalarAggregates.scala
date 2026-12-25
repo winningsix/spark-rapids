@@ -2229,6 +2229,57 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // A single UNION branch can establish membership for the entire build. Other
+  // branches may add matches, so the covering branch must admit every possible
+  // match, not just keys passing a branch-local range or other restriction.
+  private def matchingLookup(
+      plan: LogicalPlan,
+      probe: Input,
+      origins: AttributeMap[Attribute],
+      pairs: Seq[(Attribute, Attribute)],
+      required: AttributeSet): Option[Input] = {
+    def matches(build: Input, branch: AttributeMap[Attribute]): Boolean =
+      probe.base.sameResult(build.base) && {
+        val aligned = AttributeMap(build.base.output.zip(probe.base.output))
+        pairs.forall { case (b, p) =>
+          aligned.get(branch.getOrElse(b, b)).exists(_.semanticEquals(origins.getOrElse(p, p)))
+        }
+      }
+
+    def covers(child: LogicalPlan, build: Input): Boolean = {
+      val branch = AttributeMap(plan.output.zip(child.output))
+      matches(build, branch) && {
+        // Catalyst pushes null rejection through UNION for ordinary equality.
+        val nonNull = AttributeSet(pairs.collect {
+          case (b, p) if required.contains(p) => branch(b)
+        })
+        splitConjunctivePredicates(build.predicate).forall {
+          case Literal(true, _) => true
+          case IsNotNull(a: Attribute) => nonNull.contains(a)
+          case _ => false
+        }
+      }
+    }
+
+    plan match {
+      case u: Union if !u.byName && u.outputSet.size == u.output.size =>
+        // Require safe Parquet inputs even for the branches we discard.
+        val inputs = u.children.flatMap(child => input(child).map(child -> _))
+        if (inputs.size == u.children.size &&
+            inputs.forall(_._2.base.isInstanceOf[LogicalRelation])) {
+          inputs.collectFirst {
+            case (child, build) if covers(child, build) =>
+              build.copy(predicate = Literal.TrueLiteral)
+          }
+        } else {
+          None
+        }
+      case _ => input(plan).filter { build =>
+        build.base.isInstanceOf[LogicalRelation] && matches(build, AttributeMap.empty[Attribute])
+      }
+    }
+  }
+
   // A probe row witnesses its own membership if it passes the build filters.
   // Key predicates agree across all possible witnesses. Other predicates must
   // already hold on the probe, even if projection has hidden their columns.
@@ -2254,17 +2305,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         pairs = terms.flatMap(lookupKey(_, join.left, join.right))
         keys = AttributeSet(pairs.map(_._1))
         if membershipOnly || join.right.outputSet.subsetOf(keys)
-        build <- input(child)
-        if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size
+        if pairs.size == terms.size && pairs.forall(_._2.dataType.isInstanceOf[IntegralType])
         required = terms.zip(pairs).collect { case (_: EqualTo, (_, p)) => p }
         witness <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)), AttributeSet(required))
         (probe, origins) = witness
-        if probe.base.sameResult(build.base)
+        build <- matchingLookup(child, probe, origins, pairs, AttributeSet(required))
         aligned = AttributeMap(build.base.output.zip(probe.base.output))
-        if pairs.forall { case (b, p) =>
-          p.dataType.isInstanceOf[IntegralType] &&
-            aligned.get(b).exists(_.semanticEquals(origins.getOrElse(p, p)))
-        }
         // Validate against the source column, but evaluate the replacement
         // using the aggregate output that is visible above the probe.
         projected = AttributeMap(pairs)
