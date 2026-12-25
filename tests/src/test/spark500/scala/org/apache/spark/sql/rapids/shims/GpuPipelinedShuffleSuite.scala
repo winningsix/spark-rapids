@@ -6661,6 +6661,41 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Union probes discard duplicates only for idempotent membership aggregates") {
+    import org.apache.spark.sql.execution.UnionExec
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.codegen.wholeStage", "false")
+    withCustomSession(conf) { spark =>
+      spark.conf.set("spark.rapids.sql.enabled", "false")
+      def query(aggregate: String, hint: String): SparkPlan = spark.sql(
+        s"""SELECT /*+ $hint(d) */ name, $aggregate FROM (
+           | SELECT * FROM VALUES (1, 3), (1, 3), (2, null), (3, 4) AS a(k, flag)
+           | UNION ALL
+           | SELECT * FROM VALUES (1, 5), (1, 5), (2, null), (null, 7) AS b(k, flag)
+           |) u JOIN VALUES (1, 'a'), (1, 'a'), (1, 'b'), (2, null) AS d(id, name)
+           |ON u.k = d.id GROUP BY name""".stripMargin).queryExecution.executedPlan
+
+      Seq("MERGE", "SHUFFLE_HASH").foreach { hint =>
+        val original = query("bit_or(flag), bit_and(flag)", hint)
+        val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
+        assert(grouped.exists {
+          case a: HashAggregateExec => a.child.isInstanceOf[UnionExec]
+          case _ => false
+        }, grouped.treeString)
+        assert(grouped.output == original.output)
+        assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
+        assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
+        Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)").foreach { expr =>
+          val plan = query(expr, hint)
+          assert(RapidsPipelinedExchangeUtils.compactUnionProbes(plan).fastEquals(plan))
+        }
+      }
+    }
+  }
+
   test("Independent set inputs group duplicate and null tuples before joining") {
     import org.apache.spark.sql.catalyst.plans.logical.{Except, Intersect}
 

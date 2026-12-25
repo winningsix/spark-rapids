@@ -5677,6 +5677,51 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // Set membership is insensitive to duplicate join matches. Discard repeated
+  // narrow probe tuples locally before the exchange, while AQE can still see
+  // the union and its consumer together. Keep the global reduction for keys
+  // that occur in more than one partition or match multiple dimension rows.
+  private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Partial}
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
+
+    def compact(input: SparkPlan): SparkPlan = input match {
+      case sort: SortExec if !sort.global => sort.mapChildren(compact)
+      case s @ ShuffleExchangeExec(h: HashPartitioning, u: UnionExec,
+          ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(_.isInstanceOf[Attribute]) &&
+          u.output.nonEmpty && u.output.size == u.outputSet.size &&
+          u.output.forall(a => isIntegralOrDateType(a.dataType)) =>
+        val local = HashAggregateExec(None, false, None, u.output, Nil, Nil, 0, u.output, u)
+        s.withNewChildren(Seq(local))
+      case other => other
+    }
+
+    def rewrite(child: SparkPlan): SparkPlan = child match {
+      case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
+        p.mapChildren(rewrite)
+      case j: SortMergeJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+          !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
+        j.mapChildren(compact)
+      case j: ShuffledHashJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+          !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
+        j.mapChildren(compact)
+      case other => other
+    }
+
+    plan.transformUp {
+      case a: HashAggregateExec if !a.isStreaming && a.aggregateExpressions.nonEmpty &&
+          a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          a.aggregateExpressions.forall { e =>
+            e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
+              (e.aggregateFunction.isInstanceOf[BitOrAgg] ||
+                e.aggregateFunction.isInstanceOf[BitAndAgg]) &&
+              e.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
+          } =>
+        a.mapChildren(rewrite)
+    }
+  }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
@@ -5700,7 +5745,8 @@ object RapidsPipelinedExchangeUtils {
     val conf = cleaned.conf
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
-      val local = alignAntiJoinGroups(compactMembershipBuilds(DisjointParquetAggregation(cleaned)))
+      val groups = alignAntiJoinGroups(compactMembershipBuilds(DisjointParquetAggregation(cleaned)))
+      val local = compactUnionProbes(groups)
       val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(local)
       val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
       val execIdOpt = org.apache.spark.SparkContext.getActive.flatMap(sc =>
