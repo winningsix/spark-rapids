@@ -2198,9 +2198,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // Distribute only wrapping BIGINT arithmetic. An INT operation could
-  // overflow before SUM widens its result, and ANSI operations can throw.
+  // AND and OR distribute over each other and themselves. For XOR only
+  // AND distributes: a bit survives when both sides have odd parity.
+  // Null operands contribute no pairs, including a missing outer group.
   private def pairedArithmetic(f: AggregateFunction): Option[BinaryArithmetic] = f match {
+    case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => f.children.head match {
+      case op: BitwiseAnd if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
+      case op: BitwiseOr if !f.isInstanceOf[BitXorAgg] &&
+          op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
+      case _ => None
+    }
+    // Distribute only wrapping BIGINT arithmetic. An INT operation could
+    // overflow before SUM widens its result, and ANSI operations can throw.
     case s: Sum if s.evalContext.evalMode == EvalMode.LEGACY => s.child match {
       case op: BinaryArithmetic if op.dataType == LongType &&
           (op.isInstanceOf[Multiply] || op.isInstanceOf[Add] || op.isInstanceOf[Subtract]) &&
@@ -2279,8 +2288,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             SplitMeasure(partial(count(leftArgs), leftFilters),
               partial(count(rightArgs), rightFilters))
           }
-        case s: Sum if s.child.isInstanceOf[BinaryArithmetic] =>
-          pairedArithmetic(s).flatMap { op =>
+        case _: Sum | _: BitAndAgg | _: BitOrAgg | _: BitXorAgg
+            if f.children.head.isInstanceOf[BinaryArithmetic] =>
+          pairedArithmetic(f).flatMap { op =>
             // Preserve operand order for subtraction, even for b.y - a.x.
             val x = op.left
             val y = op.right
@@ -2288,10 +2298,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               else if (right(x) && left(y)) Some(rightFilters -> leftFilters)
               else None
             filters.map { case (xs, ys) =>
-              val counts = Option.unless(op.isInstanceOf[Multiply]) {
+              def factor(e: Expression): AggregateFunction =
+                f.withNewChildren(Seq(e)).asInstanceOf[AggregateFunction]
+              val counts = Option.when(op.isInstanceOf[Add] || op.isInstanceOf[Subtract]) {
                 partial(count(Seq(x)), xs) -> partial(count(Seq(y)), ys)
               }
-              SplitMeasure(partial(s.copy(child = x), xs), partial(s.copy(child = y), ys), counts)
+              SplitMeasure(partial(factor(x), xs), partial(factor(y), ys), counts)
             }
           }
         case _ if left(f) =>
@@ -2480,6 +2492,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case _ => value
           }
           val value = f match {
+            case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg if pairedArithmetic(f).isDefined =>
+              f.children.head.withNewChildren(Seq(partial, weight))
             case _: Count if measure.exists(_.extra.isDefined) =>
               // P OR Q accepts every eligible partner for a true P. Only
               // count true Q partners for the remaining (false or null) P.
