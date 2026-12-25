@@ -6661,7 +6661,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Union probes discard duplicates only for idempotent membership aggregates") {
+  test("Union probes discard duplicates only for duplicate-insensitive aggregates") {
     import org.apache.spark.sql.execution.UnionExec
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 
@@ -6679,16 +6679,20 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
            |ON u.k = d.id GROUP BY name""".stripMargin).queryExecution.executedPlan
 
       Seq("MERGE", "SHUFFLE_HASH").foreach { hint =>
-        val original = query("bit_or(flag), bit_and(flag)", hint)
-        val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
-        assert(grouped.exists {
-          case a: HashAggregateExec => a.child.isInstanceOf[UnionExec]
-          case _ => false
-        }, grouped.treeString)
-        assert(grouped.output == original.output)
-        assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
-        assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
-        Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)").foreach { expr =>
+        Seq("bit_or(flag), bit_and(flag)", "min(flag), max(flag)", "min(flag), bit_or(flag)",
+            "name AS grouped_name").foreach { expr =>
+          val original = query(expr, hint)
+          val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
+          assert(grouped.exists {
+            case a: HashAggregateExec => a.child.isInstanceOf[UnionExec]
+            case _ => false
+          }, grouped.treeString)
+          assert(grouped.output == original.output)
+          assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
+          assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
+        }
+        Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)", "min(flag), count(*)",
+            "max(flag) FILTER (WHERE flag > 3)").foreach { expr =>
           val plan = query(expr, hint)
           assert(RapidsPipelinedExchangeUtils.compactUnionProbes(plan).fastEquals(plan))
         }

@@ -5677,12 +5677,12 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  // Set membership is insensitive to duplicate join matches. Discard repeated
+  // Grouping, extrema and bitwise OR/AND ignore duplicate matches. Discard repeated
   // narrow probe tuples locally before the exchange, while AQE can still see
   // the union and its consumer together. Keep the global reduction for keys
   // that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Partial}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 
@@ -5709,15 +5709,22 @@ object RapidsPipelinedExchangeUtils {
       case other => other
     }
 
+    def ignoresDuplicates(e: AggregateExpression): Boolean = {
+      e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
+        e.aggregateFunction.children.forall(_.isInstanceOf[Attribute]) &&
+        (e.aggregateFunction match {
+          case _: BitOrAgg | _: BitAndAgg => true
+          // Avoid ties with different representations, such as signed zeros.
+          case f @ (_: Min | _: Max) => isIntegralOrDateType(f.dataType)
+          case _ => false
+        })
+    }
+
     plan.transformUp {
-      case a: HashAggregateExec if !a.isStreaming && a.aggregateExpressions.nonEmpty &&
+      case a: HashAggregateExec if !a.isStreaming &&
+          (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-          a.aggregateExpressions.forall { e =>
-            e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
-              (e.aggregateFunction.isInstanceOf[BitOrAgg] ||
-                e.aggregateFunction.isInstanceOf[BitAndAgg]) &&
-              e.aggregateFunction.children.forall(_.isInstanceOf[Attribute])
-          } =>
+          a.aggregateExpressions.forall(ignoresDuplicates) =>
         a.mapChildren(rewrite)
     }
   }
