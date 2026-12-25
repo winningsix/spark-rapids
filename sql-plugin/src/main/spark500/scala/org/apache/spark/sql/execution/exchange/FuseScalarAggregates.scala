@@ -2200,27 +2200,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
         val groups = a.groupingExpressions
-        def groupingColumn(col: NamedExpression): Boolean = groups.contains(source(col))
-        val cols = a.aggregateExpressions.filterNot(groupingColumn)
-        // Within a subtotal, grouping columns are fixed. The distinct tuple
-        // must identify every remaining key field, and partialCount must
-        // still check nulls on any grouping columns included in the tuple.
+        val remaining = keys.filterNot(groups.contains).toSet
+        // A subset can repeat across surviving keys. Keep DISTINCT in the
+        // final aggregate when its inputs are available unchanged there.
+        // The full key still needs only a count of qualifying groups.
+        def keepFinal(col: NamedExpression): Boolean = col match {
+          case Alias(AggregateExpression(Count(args), Complete, true, None, _), _) =>
+            args.forall(keys.contains) && !remaining.forall(args.contains)
+          case _ => groups.contains(source(col))
+        }
+        val cols = a.aggregateExpressions.filterNot(keepFinal)
         val partials = cols.flatMap {
           case Alias(AggregateExpression(Count(args), Complete, true, filter, _), name) =>
             partialCount(args, filter, groups).collect {
-              case (fields, count) if fields.toSet == keys.filterNot(groups.contains).toSet =>
+              case (fields, count) if fields.toSet == remaining =>
                 Alias(count, name)()
             }
           case col => ordinaryMeasure(col).map(_ => col.newInstance())
         }
         if (groups.size < keys.size && groups.forall(keys.contains) &&
-            partials.nonEmpty && partials.size == cols.size) {
+            a.aggregateExpressions.exists(col => !groups.contains(source(col))) &&
+            partials.size == cols.size) {
           val grouped = a.copy(groupingExpressions = keys,
             aggregateExpressions = keys ++ partials, child = j)
           groupedMembership(grouped, maxMeasures).flatMap(mergeJoined).map { matched =>
             val byOutput = AttributeMap(cols.map(_.toAttribute).zip(partials))
             val totals = a.aggregateExpressions.map { col =>
-              if (groupingColumn(col)) col else {
+              if (keepFinal(col)) col else {
                 val part = byOutput(col.toAttribute)
                 Alias(reducePartial(part.toAttribute, ordinaryMeasure(col)), col.name)(
                   col.exprId, col.qualifier, Some(col.metadata))

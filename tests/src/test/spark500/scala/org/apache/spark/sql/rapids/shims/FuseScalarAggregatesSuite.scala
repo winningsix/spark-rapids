@@ -1276,13 +1276,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(subtotal.replace("k < 5", "k < 100"))
       check(subtotal.replace("count(DISTINCT a.k)", "count(a.k)"))
       check(subtotal.replace("a.v AS bucket, ", "").replace("ORDER BY bucket", "ORDER BY lo"))
-      // The grouping column alone cannot distinguish the surviving pairs.
-      check(subtotal.replace("DISTINCT a.k", "DISTINCT a.v"), scans = 2)
+      // A counted grouping column contributes zero for null and one otherwise.
+      check(subtotal.replace("DISTINCT a.k", "DISTINCT a.v"))
       check(subtotal.replace("a.v AS bucket", "a.price AS bucket")
         .replace("GROUP BY a.v", "GROUP BY a.price"), scans = 2)
-      // A subset may repeat across surviving keys, and a superset may have
-      // multiple distinct values within the same group.
-      check(composite, scans = 2)
+      // Multiple surviving (v, k) pairs can contribute the same v.
+      check(composite)
+      check(composite.replace("ANTI", "SEMI").replace("k < 5", "k < 50"))
+      check(composite.replace("k < 5", "k < 100"))
+      check("""SELECT count(DISTINCT a.v) FROM fact a LEFT ANTI JOIN
+        |(SELECT k, v FROM fact WHERE k < 5) b ON a.k = b.k AND a.v <=> b.v""".stripMargin)
+      // A non-key field can take multiple values within the same group.
       check(keyTotal.replace("DISTINCT a.v", "DISTINCT a.v, a.k"), scans = 2)
       check(membershipTotal.replace("min(a.k)", "avg(a.k)"), scans = 2)
       // Exclusion removes k = 0 before DIV. Evaluating it earlier could throw.
