@@ -2367,6 +2367,32 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // An unconstrained second key can make the shared summary as large as the
+  // input. Allow a bounded fan-out per primary key when both branches require
+  // a short positive IN list on the same secondary key. Keep the original
+  // predicates as independent masks, since the lists need not overlap.
+  private def compactOuterKeys(
+      join: Join,
+      pairs: Seq[(Attribute, Attribute)]): Boolean = {
+    val maxValuesPerSide = 16
+    def constrained(plan: LogicalPlan): AttributeSet = {
+      val terms = input(plan).toSeq.flatMap(i => splitConjunctivePredicates(i.predicate))
+      AttributeSet(terms.collect {
+        case In(a: Attribute, values) if values.size <= maxValuesPerSide => a
+        case InSet(a: Attribute, values) if values.size <= maxValuesPerSide => a
+      })
+    }
+
+    pairs.size match {
+      case 1 => true
+      case 2 =>
+        val left = constrained(join.left)
+        val right = constrained(join.right)
+        pairs.exists { case (r, l) => left.contains(l) && right.contains(r) }
+      case _ => false
+    }
+  }
+
   // Each row occurs once per matching row on the opposite side.
   private def weightedTotal(a: Aggregate, input: Join): Option[Aggregate] = {
     // Keep the preserved input on the left for multiplicity and null extension.
@@ -2433,9 +2459,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
-        // With composite keys the shared outer summary can approach the input
-        // cardinality and cost more than the join. Keep it to single keys.
-        (!outer || (pairs.size == 1 && cols.zip(functions).forall {
+        (!outer || (compactOuterKeys(join, pairs) && cols.zip(functions).forall {
           case (col, f) if onLeft(col) =>
             !full || missingCount(col).isDefined || ignoresMissing(f, join.left)
           // Each factor of a split COUNT must either ignore the missing

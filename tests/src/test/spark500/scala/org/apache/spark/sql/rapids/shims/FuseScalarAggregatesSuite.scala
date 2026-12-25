@@ -1300,6 +1300,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(outerPairs + " GROUP BY a.v ORDER BY a.v")
       check(outerPairs + " GROUP BY b.v ORDER BY b.v")
       check(outerPairs + " AND a.k = b.k", scans = 2)
+      val boundedPairs = """SELECT a.v, b.v, count(*) n, count(b.k) c, max(a.k) m
+        |FROM (SELECT k, v FROM fact WHERE k IN (1, 2, 3, 4)) a
+        |LEFT JOIN (SELECT k, v FROM fact WHERE k IN (2, 3, 5)) b
+        |ON a.v = b.v AND b.k = a.k GROUP BY a.v, b.v ORDER BY a.v, b.v""".stripMargin
+      check(boundedPairs)
+      check(boundedPairs.replace("LEFT", "RIGHT"))
+      check(boundedPairs.replace("LEFT", "FULL").replace("a.v =", "a.v <=>"))
+      // A left join can infer the preserved key's IN list on the right.
+      // A full join keeps the two domains independent.
+      val bothSides = boundedPairs.replace("LEFT", "FULL")
+      check(bothSides.replace("2, 3, 5", (1 to 12).mkString(", ")))
+      check(bothSides.replace("2, 3, 5", (1 to 17).mkString(", ")), scans = 2)
+      check(bothSides.replace("k IN (2", "v IN (2"), scans = 2)
+      check(bothSides.replace("k IN (2", "k NOT IN (2"), scans = 2)
+      check(bothSides.replace("k IN (2", "k > 50 OR k IN (2"), scans = 2)
       val filteredRows = outerPairs.replace("count(b.k)", "count(*)")
       check(filteredRows)
       check(filteredRows.replace("b.k < 4", "b.k IS NULL"))
