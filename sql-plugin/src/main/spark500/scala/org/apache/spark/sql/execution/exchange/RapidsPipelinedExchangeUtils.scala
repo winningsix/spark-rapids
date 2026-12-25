@@ -5403,6 +5403,77 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  // A composite anti join and a subsequent group can share a partition key.
+  // Hash both join inputs on that key, keeping the complete join and grouping
+  // expressions. Validate all sibling distributions together before committing.
+  private[sql] def alignAntiJoinGroups(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
+
+    def narrow(node: SparkPlan, keys: Seq[Expression], index: Int,
+        width: Int): Option[SparkPlan] = node match {
+      case sort: SortExec if !sort.global =>
+        narrow(sort.child, keys, index, width).map(s => sort.withNewChildren(Seq(s)))
+      case s @ ShuffleExchangeExec(h: HashPartitioning, _, ENSURE_REQUIREMENTS, None, _)
+          if h.expressions == keys && h.numPartitions == width =>
+        val next = s.copy(outputPartitioning = h.copy(expressions = Seq(keys(index))))
+        next.copyTagsFrom(s)
+        next.copyPipelinedTransportStateFrom(s)
+        Some(next)
+      case _ => None
+    }
+
+    def align(p: HashAggregateExec, width: Int): Option[SparkPlan] = {
+      val child = p.child match {
+        case ProjectExec(cols, input) if cols.forall(_.isInstanceOf[Attribute]) => input
+        case input => input
+      }
+      child match {
+        case j: SortMergeJoinExec if j.joinType == LeftAnti && j.condition.isEmpty &&
+            !j.isSkewJoin && j.leftKeys.size == 2 && j.leftKeys.forall {
+              case a: Attribute => a.dataType == LongType || a.dataType == IntegerType
+              case _ => false
+            } =>
+          val common = j.leftKeys.indices.filter(i =>
+            p.groupingExpressions.exists(_.semanticEquals(j.leftKeys(i))))
+          for {
+            index <- common.headOption if common.size == 1
+            left <- narrow(j.left, j.leftKeys, index, width)
+            right <- narrow(j.right, j.rightKeys, index, width)
+          } yield {
+            val join = j.withNewChildren(Seq(left, right))
+            val input = if (child eq p.child) join else p.child.withNewChildren(Seq(join))
+            p.withNewChildren(Seq(input))
+          }
+        case _ => None
+      }
+    }
+
+    def visit(node: SparkPlan): SparkPlan = node match {
+      case f: HashAggregateExec if !f.isStreaming &&
+          f.aggregateExpressions.forall(_.mode == Final) => f.child match {
+        case ShuffleExchangeExec(h: HashPartitioning, p: HashAggregateExec,
+            ENSURE_REQUIREMENTS, None, _) if !p.isStreaming && h.numPartitions > 1 &&
+            h.expressions == p.groupingExpressions && h.expressions == f.groupingExpressions &&
+            p.groupingExpressions.size > 1 && p.aggregateExpressions.forall(_.mode == Partial) =>
+          align(p, h.numPartitions).map(a => f.withNewChildren(Seq(a))).getOrElse(f)
+        case _ => f
+      }
+      case _: FilterExec | _: ProjectExec | _: ShuffledHashJoinExec | _: SortMergeJoinExec |
+          _: SortExec if node.expressions.forall(_.deterministic) => node.mapChildren(visit)
+      case _ => node
+    }
+
+    plan match {
+      case top: TakeOrderedAndProjectExec if top.subqueriesAll.isEmpty =>
+        val next = top.mapChildren(visit)
+        if ((next ne top) && ValidateRequirements.validate(next)) next else top
+      case _ => plan
+    }
+  }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
@@ -5426,7 +5497,7 @@ object RapidsPipelinedExchangeUtils {
     val conf = cleaned.conf
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
-      val local = compactMembershipBuilds(DisjointParquetAggregation(cleaned))
+      val local = alignAntiJoinGroups(compactMembershipBuilds(DisjointParquetAggregation(cleaned)))
       val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(local)
       val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
       val execIdOpt = org.apache.spark.SparkContext.getActive.flatMap(sc =>

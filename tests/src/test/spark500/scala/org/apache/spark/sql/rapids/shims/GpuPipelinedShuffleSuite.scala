@@ -6709,6 +6709,35 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Grouped anti joins share only compatible shuffle keys") {
+    import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.enabled", "false").set("spark.sql.codegen.wholeStage", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1").set("spark.sql.shuffle.partitions", "3")
+    withCustomSession(conf) { spark =>
+      spark.sql("SELECT * FROM VALUES (1, 2, 8, 0), (1, 2, 8, 0), (1, 3, 8, 0), " +
+        "(1, 4, 8, 1), (2, NULL, 8, 0), (NULL, 3, 9, 0) t(k,v,x,y)")
+        .createOrReplaceTempView("probes")
+      spark.sql("SELECT * FROM VALUES (1, 2), (1, 2), (2, NULL) t(k,v)")
+        .createOrReplaceTempView("exclusions")
+      for (key <- Seq("k", "v", "y")) {
+        val original = spark.sql(s"SELECT a.$key, a.x, count(*) n FROM probes a " +
+          "LEFT ANTI JOIN exclusions b ON a.v = b.v AND a.k = b.k " +
+          s"GROUP BY a.$key, a.x ORDER BY n DESC, a.$key, a.x LIMIT 2")
+          .queryExecution.executedPlan
+        val result = RapidsPipelinedExchangeUtils.alignAntiJoinGroups(original)
+        def exchanges(plan: SparkPlan): Int =
+          plan.collect { case s: ShuffleExchangeExec => s }.size
+        assert(exchanges(original) == 3, original.treeString)
+        assert(exchanges(result) == (if (key == "y") 3 else 2), result.treeString)
+        assert(result.output == original.output)
+        assert(RapidsPipelinedExchangeUtils.alignAntiJoinGroups(result) == result)
+        assert(result.executeCollect().toSeq == original.executeCollect().toSeq)
+      }
+    }
+  }
+
   test("Compact integral build keys only for pure membership joins") {
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
       .compactMembershipBuilds
