@@ -1335,6 +1335,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(mixedRows.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
       check(fullPairs.replace("b.k < 4", "a.k IS NULL AND b.k < 3"))
       check(fullPairs.replace("count(b.k)", "count(a.k)"))
+      // A missing opposite group can qualify once. An existing group with
+      // zero qualifying rows contributes null even to SUM and XOR.
+      val filteredValues = fullPairs.replace("count(b.k)", "max(a.k)")
+        .replace("b.k < 4", "a.k > 96 AND (b.k IS NULL OR b.k < 3)")
+        .replace("bit_xor(a.k)", "bit_xor(b.k) FILTER (WHERE a.k IS NULL OR a.k > 98)")
+        .replace("min(b.k)", "min(b.k) FILTER (WHERE a.k > 98)")
+      check(filteredValues)
+      check(filteredValues.replace("FULL", "LEFT"))
+      check(filteredValues.replace("k > 95", "k > 100"))
+      check(filteredValues.replace("k < 5", "k < 0"))
+      check(filteredValues.replace("a.v =", "a.v <=>") + " GROUP BY b.v ORDER BY b.v")
+      check(filteredValues.replace("max(a.k)", "max(coalesce(a.k, 0))"), scans = 2)
       // Both operands must be present. A null-extended row can pass the
       // filter, but contributes zero to the pair count and no product.
       val fullCount = fullPairs.replace("count(b.k)", "count(a.k, b.k)")
@@ -1397,6 +1409,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(fullProduct, scans = 2)
         check(products, scans = 2)
         check(filteredSum, scans = 2)
+        check(filteredValues.replace("max(a.k)", "sum(a.k)"), scans = 2)
         check(repeatedSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(difference)
@@ -1425,6 +1438,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(products.replace("a.k * b.k", "int(a.k) * int(b.k)"), scans = 2)
         check(products.replace("a.k * b.k", "a.k * a.v"), scans = 2)
         check(filteredSum)
+        check(filteredValues.replace("max(a.k)", "sum(a.k)"))
         check(filteredSum.replace("a.v =", "a.v <=>").replace("sum(b.k)", "sum(a.v)"))
         check(filteredSum.replace("a.k > 2", "a.k > 200") + " GROUP BY a.v ORDER BY n, lo")
         check(filteredSum.replace("k < 50", "k < 0"))

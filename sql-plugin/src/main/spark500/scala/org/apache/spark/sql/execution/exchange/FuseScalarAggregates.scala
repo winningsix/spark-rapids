@@ -2313,6 +2313,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               val factors = split(col.exprId)
               (!full || ignoresMissing(f, join.left) || missingCount(factors.part).isDefined) &&
                 (ignoresMissing(f, join.right) || missingCount(factors.weight).isDefined)
+            // A direct measure is null when its side is missing. The other
+            // side supplies a filtered repetition count, including when its
+            // single null-extended row satisfies the filter.
+            case _ if f.children.size == 1 && f.children.head.isInstanceOf[Attribute] =>
+              missingCount(split(col.exprId).weight).isDefined
             case _ => pairedArithmetic(f).exists {
               case BinaryArithmetic(_: Attribute, _: Attribute) => true
               case _ => false
