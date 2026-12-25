@@ -2170,6 +2170,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       lookupProbe(child, keys)
     case Filter(cond, child) if safe(cond) =>
       lookupProbe(child, keys).map(i => i.copy(predicate = And(i.predicate, cond)))
+    // Every group has a witness for its unmodified grouping keys. A measure
+    // (even MIN) need not come from the same row as another lookup key.
+    case Aggregate(group, _, child, _) if group.nonEmpty &&
+        keys.subsetOf(AttributeSet(group.collect { case a: Attribute => a })) =>
+      lookupProbe(child, keys)
     case Join(left, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _)
         if keys.subsetOf(left.outputSet) =>
       lookupProbe(left, keys)

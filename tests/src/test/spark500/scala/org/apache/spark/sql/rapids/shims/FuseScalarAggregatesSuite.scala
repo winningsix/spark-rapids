@@ -1278,6 +1278,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Keys from two rows do not prove membership of their combination.
       check(joinedProbe.replace("DISTINCT v", "DISTINCT v, k")
         .replace("AND d.k < 5", "AND d.k = b.k"), scans = 3)
+      // A subset of the grouping keys still identifies an input witness.
+      val groupedSelfProbe = """SELECT a.k, a.v, a.n, b.v FROM
+        |(SELECT k, v, count(*) n FROM fact GROUP BY k, v) a
+        |LEFT JOIN (SELECT DISTINCT v FROM fact WHERE v < 4 OR v IS NULL) b
+        |ON a.v <=> b.v AND a.n > 0 ORDER BY a.k, a.v, a.n""".stripMargin
+      check(groupedSelfProbe)
+      check(groupedSelfProbe.replace("<=>", "="))
+      check(groupedSelfProbe.replace("DISTINCT v", "DISTINCT v, k")
+        .replace("AND a.n > 0", "AND a.k = b.k"))
+      // Grouping sets can introduce a null that was absent in the input.
+      check(groupedSelfProbe.replace("GROUP BY k, v", "GROUP BY ROLLUP(k, v)"), scans = 2)
+      check(groupedSelfProbe.replace("a.v <=>", "a.n <=>"), scans = 2)
       // A shared non-key filter can be below column pruning. A weaker probe
       // filter cannot prove membership, even if the join keys are identical.
       Seq("LEFT SEMI", "LEFT ANTI", "INNER", "LEFT").foreach { kind =>
