@@ -1010,7 +1010,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def membership(op: LogicalPlan, branches: Seq[LogicalPlan], mask: Attribute): Expression = {
-      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Not}
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Not, Or}
 
       // A difference excludes the entire right expression. For example, a tuple in
       // all three inputs survives A EXCEPT (B EXCEPT C), unlike (A EXCEPT B) EXCEPT C.
@@ -1025,9 +1025,13 @@ object RapidsPipelinedExchangeUtils {
           EqualTo(BitwiseAnd(mask, bit), bit)
       }
 
-      // When every exclusion is a leaf there is exactly one accepted mask.
-      val excluded = op.collect { case Except(_, r, false) => r }
-      if (excluded.forall(r => branches.exists(_ eq r))) {
+      // Only a top-level union was flattened. A union inside a difference
+      // or intersection remains a single operand with its own membership bit.
+      lazy val excluded = op.collect { case Except(_, r, false) => r }
+      if (op.isInstanceOf[Distinct]) {
+        unionInputs(op).map(test).reduceLeft(Or(_, _))
+      } else if (excluded.forall(r => branches.exists(_ eq r))) {
+        // When every exclusion is a leaf there is exactly one accepted mask.
         val required = excluded.foldLeft((1L << branches.size) - 1) { (all, r) =>
           all ^ bits(r.output.head.exprId)
         }
@@ -1049,7 +1053,17 @@ object RapidsPipelinedExchangeUtils {
           val branches = unionInputs(d).take(maxUnionBranches + 1).toList
           if (branches.size > 1 && branches.size <= maxUnionBranches &&
               u.output == branches.head.output) {
-            sharedScan(branches, includeMask = false).map(Distinct(_)).getOrElse(d)
+            // An intersection or difference tests membership across rows of the
+            // same key. Reduce all leaf bits once, then OR the branch results.
+            val leaves = branches.flatMap(inputs(_, Integer.SIZE - 1))
+            if (leaves.size == branches.size) {
+              sharedScan(branches, includeMask = false).map(Distinct(_)).getOrElse(d)
+            } else if (leaves.size < Integer.SIZE &&
+                leaves.map(_.output.head.exprId).distinct.size == leaves.size) {
+              sharedScan(leaves, includeMask = true).map { tagged =>
+                reduceSetInputs(tagged)(membership(d, leaves, _))
+              }.getOrElse(d)
+            } else d
           } else d
         case op @ (_: Intersect | _: Except) =>
           val branches = inputs(op, Integer.SIZE - 1)

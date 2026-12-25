@@ -6671,7 +6671,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.conf.set("spark.rapids.sql.enabled", "false")
         Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5),(4,6),(4,0)",
           "(1,2),(null,3),(null,3),(3,5),(5,7),(6,8)",
-          "(1,2),(2,4),(6,8),(7,9)").zipWithIndex.foreach {
+          "(1,2),(2,4),(6,8),(7,9)", "(6,8),(8,10)").zipWithIndex.foreach {
           case (rows, i) =>
             val path = dir.resolve(s"input$i").toString
             spark.sql(s"SELECT * FROM VALUES $rows AS t(a,b)").write.parquet(path)
@@ -6684,7 +6684,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val high = "SELECT a FROM input0 WHERE b >= 3"
         val known = "SELECT a FROM input0 WHERE a IS NOT NULL"
         val shared = Seq(s"$low INTERSECT $high", s"$high EXCEPT $low",
-          s"$low EXCEPT ($high EXCEPT $known)", s"$low INTERSECT $known")
+          s"$low EXCEPT ($high EXCEPT $known)", s"$low INTERSECT $known",
+          s"($low EXCEPT $high) UNION ($high EXCEPT $low)",
+          s"($low INTERSECT $high) UNION $known",
+          s"$low UNION ($high EXCEPT $known) UNION ($high INTERSECT $known)",
+          s"($low EXCEPT ($high EXCEPT $known)) UNION ($known INTERSECT $low)")
         val queries = Seq(s"($first INTERSECT $second) EXCEPT $third",
           s"($first EXCEPT $third) INTERSECT $second", s"$first EXCEPT $second",
           s"$first INTERSECT ($second INTERSECT $third)",
@@ -6694,6 +6698,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"$first INTERSECT ($second UNION $third)",
           s"$first EXCEPT ($second UNION ALL $third)",
           s"($first UNION $second) EXCEPT $third",
+          s"($first UNION $second) EXCEPT ($third EXCEPT SELECT a,b FROM input3)",
           s"($first UNION ALL $second) INTERSECT $third",
           s"$first INTERSECT (SELECT b,a FROM input2)")
         val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
@@ -6730,6 +6735,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(!plan.toString.contains("_input_bit"), plan)
           assert(df.collect().toList.sortBy(_.toString) == rows)
         }
+        val all = spark.sql(s"($low EXCEPT $high) UNION ALL ($high INTERSECT $known)")
+        assert(all.queryExecution.analyzed.collectLeaves().size == 2)
         shared.zip(sharedExpected).foreach { case (q, rows) =>
           val df = spark.sql(q)
           val plan = df.queryExecution.analyzed
