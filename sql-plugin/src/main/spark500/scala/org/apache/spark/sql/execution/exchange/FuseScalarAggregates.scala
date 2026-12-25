@@ -2306,10 +2306,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         (!outer || (pairs.size == 1 && cols.zip(functions).forall {
           case (col, f) if onLeft(col) =>
             !full || missingCount(col).isDefined || ignoresMissing(f, join.left)
-          // A split measure multiplies two partials. Null extension must
-          // suppress the pair even when a FILTER accepts the missing row.
+          // Each factor of a split COUNT must either ignore the missing
+          // row or have a known count for its own null-extended predicate.
           case (col, f) if split.contains(col.exprId) => f match {
-            case _: Count => ignoresMissing(f, join.left) && ignoresMissing(f, join.right)
+            case _: Count =>
+              val factors = split(col.exprId)
+              (!full || ignoresMissing(f, join.left) || missingCount(factors.part).isDefined) &&
+                (ignoresMissing(f, join.right) || missingCount(factors.weight).isDefined)
             case _ => pairedArithmetic(f).exists {
               case BinaryArithmetic(_: Attribute, _: Attribute) => true
               case _ => false
@@ -2341,7 +2344,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           def joined(other: NamedExpression): Attribute =
             if (outer) other.toAttribute.withNullability(true) else other.toAttribute
           val measure = split.get(col.exprId)
-          val qualified = measure.map(m => joined(m.weight))
+          // Substitute before multiplying. A present group with zero qualifying
+          // rows must stay zero even when the filter would accept a missing row.
+          def extended(factor: NamedExpression): Expression = {
+            val attr = joined(factor)
+            missingCount(factor).map(n => Coalesce(Seq(attr, n))).getOrElse(attr)
+          }
+          val qualified = measure.map(m => if (outer) extended(m.weight) else joined(m.weight))
           def orOne(attr: Attribute): Expression =
             Coalesce(Seq(attr.withNullability(true), Literal(1L)))
           def weight: Expression = qualified.getOrElse {
@@ -2350,8 +2359,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             else opposite.toAttribute
           }
           val partial = if (full || (outer && !onLeft(part))) {
-            val attr = part.toAttribute.withNullability(true)
-            missingCount(col).map(n => Coalesce(Seq(attr, n))).getOrElse(attr)
+            extended(part)
           } else part.toAttribute
           val value = f match {
             case s: Sum if measure.exists(_.counts.isDefined) =>
