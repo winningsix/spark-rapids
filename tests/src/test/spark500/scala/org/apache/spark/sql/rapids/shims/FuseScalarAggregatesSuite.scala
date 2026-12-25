@@ -1267,6 +1267,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val composite = keyTotal.replace("SELECT v", "SELECT v, k")
         .replace("a.v = b.v", "a.v <=> b.v AND b.k = a.k")
       check(composite.replace("DISTINCT a.v", "DISTINCT a.k, a.v"))
+      val subtotal = composite.replace("n, count", "n, a.v AS bucket, count")
+        .replace("DISTINCT a.v", "DISTINCT a.k") + " GROUP BY a.v ORDER BY bucket"
+      check(subtotal)
+      check(subtotal.replace("ANTI", "SEMI"))
+      check(subtotal.replace("DISTINCT a.k", "DISTINCT a.v, a.k"))
+      check(subtotal.replace("DISTINCT a.k", "DISTINCT if(a.k < 10, a.k, null)"))
+      check(subtotal.replace("k < 5", "k < 100"))
+      check(subtotal.replace("count(DISTINCT a.k)", "count(a.k)"))
+      check(subtotal.replace("a.v AS bucket, ", "").replace("ORDER BY bucket", "ORDER BY lo"))
+      // The grouping column alone cannot distinguish the surviving pairs.
+      check(subtotal.replace("DISTINCT a.k", "DISTINCT a.v"), scans = 2)
+      check(subtotal.replace("a.v AS bucket", "a.price AS bucket")
+        .replace("GROUP BY a.v", "GROUP BY a.price"), scans = 2)
       // A subset may repeat across surviving keys, and a superset may have
       // multiple distinct values within the same group.
       check(composite, scans = 2)

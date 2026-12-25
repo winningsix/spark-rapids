@@ -2188,9 +2188,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // For a grand total, first compute partial measures per membership key. Only
-  // surviving groups contribute to the total. In particular, an empty set of
-  // groups must still produce one row with zero counts and null extrema.
+  // Compute partial measures per membership key, then roll surviving keys up
+  // to the requested grouping. Retain the original grouping even when hidden
+  // from SELECT so only a grand total yields a row on empty input.
   private def membershipTotal(a: Aggregate): Option[Aggregate] = {
     val child = a.child match {
       case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
@@ -2199,24 +2199,32 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     child match {
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
-        val cols = a.aggregateExpressions
-        // A surviving key contributes once to COUNT DISTINCT if at least one
-        // row has a complete, qualifying tuple. Require the entire key set so
-        // separate groups cannot contribute the same tuple more than once.
+        val groups = a.groupingExpressions
+        def groupingColumn(col: NamedExpression): Boolean = groups.contains(source(col))
+        val cols = a.aggregateExpressions.filterNot(groupingColumn)
+        // Within a subtotal, grouping columns are fixed. The distinct tuple
+        // must identify every remaining key field, and partialCount must
+        // still check nulls on any grouping columns included in the tuple.
         val partials = cols.flatMap {
           case Alias(AggregateExpression(Count(args), Complete, true, filter, _), name) =>
-            partialCount(args, filter, Nil).collect {
-              case (fields, count) if fields.toSet == keys.toSet => Alias(count, name)()
+            partialCount(args, filter, groups).collect {
+              case (fields, count) if fields.toSet == keys.filterNot(groups.contains).toSet =>
+                Alias(count, name)()
             }
           case col => ordinaryMeasure(col).map(_ => col.newInstance())
         }
-        if (keys.nonEmpty && partials.nonEmpty && partials.size == cols.size) {
+        if (groups.size < keys.size && groups.forall(keys.contains) &&
+            partials.nonEmpty && partials.size == cols.size) {
           val grouped = a.copy(groupingExpressions = keys,
             aggregateExpressions = keys ++ partials, child = j)
           groupedMembership(grouped, maxMeasures).flatMap(mergeJoined).map { matched =>
-            val totals = cols.zip(partials).map { case (col, part) =>
-              Alias(reducePartial(part.toAttribute, ordinaryMeasure(col)), col.name)(
-                col.exprId, col.qualifier, Some(col.metadata))
+            val byOutput = AttributeMap(cols.map(_.toAttribute).zip(partials))
+            val totals = a.aggregateExpressions.map { col =>
+              if (groupingColumn(col)) col else {
+                val part = byOutput(col.toAttribute)
+                Alias(reducePartial(part.toAttribute, ordinaryMeasure(col)), col.name)(
+                  col.exprId, col.qualifier, Some(col.metadata))
+              }
             }
             a.copy(aggregateExpressions = totals, child = matched)
           }
@@ -2235,14 +2243,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         } && a.resolved && !a.isStreaming =>
       // Prefer sharing the membership scan before rewriting conditional
       // distinct measures into a separate grouping.
-      val shared = if (a.groupingExpressions.isEmpty) membershipTotal(a) else None
-      shared.orElse(filteredTotals(a)).getOrElse(a)
+      membershipTotal(a).orElse(filteredTotals(a)).getOrElse(a)
     case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
         a.aggregateExpressions.size < maxMeasures && a.resolved && !a.isStreaming =>
       membershipTotal(a).getOrElse(a)
     case a: Aggregate if a.child.isInstanceOf[Join] && a.groupingExpressions.nonEmpty &&
         a.hint.isEmpty && a.resolved && !a.isStreaming =>
-      groupedMembership(a, maxMeasures).flatMap(mergeJoined).getOrElse(a)
+      groupedMembership(a, maxMeasures).flatMap(mergeJoined)
+        .orElse(membershipTotal(a)).getOrElse(a)
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,
