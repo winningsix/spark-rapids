@@ -2251,7 +2251,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val (rightKeys, leftKeys) = pairs.unzip
     val keys = (leftKeys ++ rightKeys).toSet[Expression]
     val groups = a.groupingExpressions
-    val cols = a.aggregateExpressions.filterNot(c => groups.contains(source(c)))
+    // The matched groups retain both sides' key attributes. Removing duplicate
+    // pairs preserves their distinct tuples, even for a subset of the keys.
+    // Let the final COUNT handle nulls and duplicates across matched groups.
+    val cols = a.aggregateExpressions.filterNot {
+      case Alias(AggregateExpression(Count(args), Complete, true, None, _), _) =>
+        args.forall(keys.contains)
+      case col => groups.contains(source(col))
+    }
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))

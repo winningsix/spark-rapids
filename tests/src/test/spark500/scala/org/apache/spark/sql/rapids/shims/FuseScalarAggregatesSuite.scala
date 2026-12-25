@@ -1320,6 +1320,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         scans = 2)
       val bySubset = byPairKey.replace("a.v = b.v", "a.v <=> b.v AND a.k = b.k")
       check(bySubset)
+      val distinctKeys = pairMeasures.replace("count(b.k) FILTER (WHERE b.k < 4)",
+        "count(DISTINCT b.v)").replace("a.v =", "a.v <=>")
+      check(distinctKeys)
+      check(distinctKeys.replace("k < 50", "k < 0"))
+      check(distinctKeys.replace("a.v <=> b.v", "a.v <=> b.v AND a.k = b.k"))
+      check(distinctKeys.replace("DISTINCT b.v", "DISTINCT a.v, b.v"))
+      check(distinctKeys.replace("DISTINCT b.v", "DISTINCT b.k"), scans = 2)
+      check(distinctKeys.replace("DISTINCT b.v)", "DISTINCT b.v) FILTER (WHERE b.k < 4)"),
+        scans = 2)
       check(bySubset.replace("b.v bucket", "a.v bucket").replace("GROUP BY b.v", "GROUP BY a.v"))
       check("SELECT count(b.k), max(b.v) FROM fact a JOIN fact b ON a.v <=> b.v")
       check(rawPairs.replace("count(a.v)", "count(100 DIV (a.k + 1))"), scans = 2)
