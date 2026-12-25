@@ -2263,8 +2263,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
     lazy val split = mixed.flatMap(c => splitMeasure(c, join).map(c.exprId -> _)).toMap
+    val outer = join.joinType == LeftOuter
+    // On a missing match the right partial is null. This represents the synthetic
+    // row only for null-ignoring measures with a null operand, including COUNT(b.x).
+    // A mixed filter or an expression such as COALESCE(b.x, 1) can still contribute.
+    def ignoresMissing(f: AggregateFunction): Boolean =
+      f.children.exists {
+        case attr: Attribute => join.right.outputSet.contains(attr)
+        case _ => false
+      }
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
+        // With composite keys the shared outer summary can approach the input
+        // cardinality and cost more than the join. Keep it to single keys.
+        (!outer || (pairs.size == 1 && mixed.isEmpty && cols.zip(functions).forall {
+          case (col, f) => onLeft(col) || ignoresMissing(f)
+        })) &&
         split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
           f.children.forall(safeValue) ||
             (split.contains(col.exprId) && productFactors(f).isDefined)
@@ -2284,20 +2298,26 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
           val qualified = split.get(col.exprId).map(_._2.toAttribute)
-          def weight = qualified.getOrElse {
-            if (onLeft(col)) rightCount.toAttribute else leftCount.toAttribute
+          def weight: Expression = qualified.getOrElse {
+            if (!onLeft(col)) leftCount.toAttribute
+            else if (outer) {
+              // Each preserved row occurs once when the opposite group is absent.
+              Coalesce(Seq(rightCount.toAttribute.withNullability(true), Literal(1L)))
+            } else rightCount.toAttribute
           }
+          val partial = if (outer && !onLeft(col)) {
+            part.toAttribute.withNullability(true)
+          } else part.toAttribute
           val value = f match {
             case _: Count | _: Sum =>
-              Multiply(part.toAttribute, weight, NumericEvalContext(EvalMode.LEGACY))
+              Multiply(partial, weight, NumericEvalContext(EvalMode.LEGACY))
             case _: BitXorAgg =>
               // Even repetitions cancel. XOR the partial with itself to retain
               // its width and keep an all-null partial null. Zero qualifying
               // matches are handled separately below.
-              val bits = part.toAttribute
               val odd = EqualTo(BitwiseAnd(weight, Literal(1L)), Literal(1L))
-              If(odd, bits, BitwiseXor(bits, bits))
-            case _ => part.toAttribute
+              If(odd, partial, BitwiseXor(partial, partial))
+            case _ => partial
           }
           // A group with no qualifying pairs contributes zero to COUNT, but
           // no value to SUM, extrema or bitwise reductions. A sum weight
@@ -2348,7 +2368,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case other => other
     }
     membershipJoin match {
-      case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) =>
+      case j @ Join(_, _, Inner | LeftOuter, Some(_), JoinHint.NONE) =>
         weightedTotal(a, j)
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
@@ -2424,7 +2444,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       groupedMembership(a, maxMeasures).flatMap(mergeJoined)
         .orElse(membershipTotal(a)).getOrElse(a)
     // Column pruning can hide join keys that are not used by the final rollup.
-    case a @ Aggregate(_, _, Project(cols, join @ Join(_, _, Inner, Some(_), JoinHint.NONE)), _)
+    case a @ Aggregate(_, _, Project(cols,
+        join @ Join(_, _, Inner | LeftOuter, Some(_), JoinHint.NONE)), _)
         if a.groupingExpressions.nonEmpty && a.hint.isEmpty && a.resolved && !a.isStreaming &&
           cols.forall(_.isInstanceOf[Attribute]) =>
       weightedTotal(a, join).getOrElse(a)

@@ -1290,6 +1290,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairMeasures.replace("a.v =", "a.v <=>"))
       check(pairMeasures.replace("k < 50", "k < 0"))
       check(pairMeasures.replace("b.k < 4", "a.k < 4"))
+      // Missing keys preserve one copy of each left row. Right counts are
+      // zero and other right measures are null, even for an empty build.
+      val outerPairs = pairMeasures.replace("INNER", "LEFT").replace("k < 50", "k < 5")
+        .replace("count(*) n", "count(*) n, bit_xor(a.k) x, min(b.k) m")
+      check(outerPairs)
+      check(outerPairs.replace("k < 5", "k < 0"))
+      check(outerPairs.replace("a.v =", "a.v <=>"))
+      check(outerPairs + " GROUP BY a.v ORDER BY a.v")
+      check(outerPairs + " GROUP BY b.v ORDER BY b.v")
+      check(outerPairs + " AND a.k = b.k", scans = 2)
+      check(outerPairs.replace("count(b.k)", "count(*)").replace("b.k < 4", "b.k IS NULL"),
+        scans = 2)
+      check(outerPairs.replace("min(b.k)", "min(coalesce(b.k, 0))"), scans = 2)
+      check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"), scans = 2)
       val split = pairMeasures.replace("count(b.k)", "count(a.k, b.k)")
       check(split)
       check(split.replace("b.k < 4", "a.k > 2 AND b.k < 4"))
@@ -1342,6 +1356,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(repeatedSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(pairMeasures.replace("count(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
+        check(outerPairs.replace("min(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
         check(products)
         check(products.replace("a.k * b.k", "b.k * a.k"))
         check(products.replace("a.v =", "a.v <=>").replace("a.k * b.k", "a.v * b.v"))
