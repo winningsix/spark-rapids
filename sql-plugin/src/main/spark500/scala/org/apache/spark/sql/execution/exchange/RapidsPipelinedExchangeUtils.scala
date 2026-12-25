@@ -889,14 +889,14 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private def groupSetInputs(
-      branches: Seq[LogicalPlan], required: Int): LogicalPlan = {
+      branches: Seq[LogicalPlan])(matches: Attribute => Expression): LogicalPlan = {
     val keys = branches.head.output
     val union = Union(branches.zipWithIndex.map { case (b, n) =>
       Project(b.output :+ Alias(Literal(1 << n), "_input_bit")(), b)
     })
     val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_inputs")()
     val grouped = Aggregate(keys, keys :+ mask, union)
-    Project(keys, Filter(EqualTo(mask.toAttribute, Literal(required)), grouped))
+    Project(keys, Filter(matches(mask.toAttribute), grouped))
   }
 
   // Before Catalyst lowers distinct set operations to joins, each input still
@@ -916,13 +916,41 @@ object RapidsPipelinedExchangeUtils {
       case _ => None
     }
 
-    // Flatten only the left spine. An EXCEPT on the right has different semantics.
-    def inputs(p: LogicalPlan, depth: Int): Seq[(LogicalPlan, Boolean)] = p match {
-      case Intersect(l, r, false) if depth < Integer.SIZE - 2 =>
-        inputs(l, depth + 1) :+ (r -> true)
-      case Except(l, r, false) if depth < Integer.SIZE - 2 =>
-        inputs(l, depth + 1) :+ (r -> false)
-      case other => Seq(other -> true)
+    // Reserve a bit for each right child before descending into the left.
+    // An oversized or unsupported subtree stays opaque and fails the scan check.
+    def inputs(p: LogicalPlan, budget: Int): Seq[LogicalPlan] = p match {
+      case op @ (Intersect(_, _, false) | Except(_, _, false)) if budget > 1 =>
+        val left = inputs(op.children.head, budget - 1)
+        left ++ inputs(op.children.last, budget - left.size)
+      case other => Seq(other)
+    }
+
+    def membership(op: LogicalPlan, branches: Seq[LogicalPlan], mask: Attribute): Expression = {
+      import org.apache.spark.sql.catalyst.expressions.{BitwiseAnd, Not}
+
+      // A difference excludes the entire right expression. For example, a tuple in
+      // all three inputs survives A EXCEPT (B EXCEPT C), unlike (A EXCEPT B) EXCEPT C.
+      val bits = branches.zipWithIndex.map { case (b, i) =>
+        b.output.head.exprId -> (1 << i)
+      }.toMap
+      def test(p: LogicalPlan): Expression = p match {
+        case Intersect(l, r, false) => And(test(l), test(r))
+        case Except(l, r, false) => And(test(l), Not(test(r)))
+        case leaf =>
+          val bit = Literal(bits(leaf.output.head.exprId))
+          EqualTo(BitwiseAnd(mask, bit), bit)
+      }
+
+      // When every exclusion is a leaf there is exactly one accepted mask.
+      val excluded = op.collect { case Except(_, r, false) => r }
+      if (excluded.forall(r => branches.exists(_ eq r))) {
+        val required = excluded.foldLeft((1L << branches.size) - 1) { (all, r) =>
+          all ^ bits(r.output.head.exprId)
+        }
+        EqualTo(mask, Literal(required.toInt))
+      } else {
+        test(op)
+      }
     }
 
     if (plan.isStreaming || !plan.resolved || !new RapidsConf(SQLConf.get).isSqlEnabled) {
@@ -930,20 +958,16 @@ object RapidsPipelinedExchangeUtils {
     } else {
       plan.transformDown {
         case op @ (_: Intersect | _: Except) =>
-          val parts = inputs(op, 0)
-          val branches = parts.map(_._1)
+          val branches = inputs(op, Integer.SIZE - 1)
           val keys = op.output
-          if (parts.size > 1 && keys.nonEmpty && op.deterministic &&
+          if (branches.size > 1 && keys.nonEmpty && op.deterministic &&
               keys.forall(a => isIntegralOrDateType(a.dataType)) &&
               branches.forall(b => b.output.zip(keys).forall { case (a, k) =>
                 a.dataType == k.dataType && a.nullable == k.nullable
               }) &&
-              branches.flatMap(_.output.map(_.exprId)).distinct.size == parts.size * keys.size &&
-              branches.flatMap(source).map(_.canonicalized).distinct.size == parts.size) {
-            val required = parts.indices.filter(i => parts(i)._2).foldLeft(0) {
-              case (bits, i) => bits | (1 << i)
-            }
-            groupSetInputs(branches, required)
+              branches.flatMap(_.output.map(_.exprId)).distinct.size == branches.size * keys.size &&
+              branches.flatMap(source).map(_.canonicalized).distinct.size == branches.size) {
+            groupSetInputs(branches)(membership(op, branches, _))
           } else op
       }
     }
@@ -970,7 +994,8 @@ object RapidsPipelinedExchangeUtils {
               })) {
           i
         } else {
-          groupSetInputs(branches, ((1L << branches.size) - 1).toInt)
+          val required = ((1L << branches.size) - 1).toInt
+          groupSetInputs(branches)(mask => EqualTo(mask, Literal(required)))
         }
     }
   }

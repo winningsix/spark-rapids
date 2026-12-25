@@ -6662,13 +6662,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   }
 
   test("Independent set inputs group duplicate and null tuples before joining") {
+    import org.apache.spark.sql.catalyst.plans.logical.{Except, Intersect}
+
     val dir = Files.createTempDirectory(tmpRoot, "independent-sets")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "true")
     try {
       withCustomSession(conf) { spark =>
         spark.conf.set("spark.rapids.sql.enabled", "false")
-        Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5)",
-          "(1,2),(null,3),(null,3),(3,5)", "(1,2),(2,4)").zipWithIndex.foreach {
+        Seq("(1,2),(1,2),(null,3),(null,3),(2,4),(3,5),(4,6)",
+          "(1,2),(null,3),(null,3),(3,5),(5,7),(6,8)",
+          "(1,2),(2,4),(6,8),(7,9)").zipWithIndex.foreach {
           case (rows, i) =>
             val path = dir.resolve(s"input$i").toString
             spark.sql(s"SELECT * FROM VALUES $rows AS t(a,b)").write.parquet(path)
@@ -6679,6 +6682,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val third = "SELECT a,b FROM input2"
         val queries = Seq(s"($first INTERSECT $second) EXCEPT $third",
           s"($first EXCEPT $third) INTERSECT $second", s"$first EXCEPT $second",
+          s"$first INTERSECT ($second INTERSECT $third)",
+          s"$first INTERSECT ($second EXCEPT $third)",
+          s"$first EXCEPT ($second INTERSECT $third)",
+          s"$first EXCEPT ($second EXCEPT $third)",
           s"$first INTERSECT (SELECT b,a FROM input2)")
         val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
         assert(expected.head == List(Row(null, 3), Row(3, 5)))
@@ -6687,6 +6694,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val df = spark.sql(q)
           val plan = df.queryExecution.analyzed
           assert(plan.toString.contains("_inputs"), plan)
+          assert(plan.collect { case op @ (_: Intersect | _: Except) => op }.isEmpty, plan)
           assert(RapidsPipelinedExchangeUtils.groupIndependentSets(plan) == plan)
           assert(df.collect().toList.sortBy(_.getInt(1)) == rows)
           assert(collect(df.queryExecution.executedPlan) {
