@@ -5682,15 +5682,23 @@ object RapidsPipelinedExchangeUtils {
   // the union and its consumer together. Keep the global reduction for keys
   // that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.LeftAnti
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 
+    // Spark implements null-safe equality with a defaulted key and a null flag.
+    // Group the original tuple so null stays distinct from the default value.
+    def membershipKey(e: Expression): Boolean = e match {
+      case _: Attribute | Coalesce(Seq(_: Attribute, _: Literal)) | IsNull(_: Attribute) => true
+      case _ => false
+    }
+
     def compact(input: SparkPlan): SparkPlan = input match {
       case sort: SortExec if !sort.global => sort.mapChildren(compact)
       case s @ ShuffleExchangeExec(h: HashPartitioning, u: UnionExec,
-          ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(_.isInstanceOf[Attribute]) &&
+          ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(membershipKey) &&
           u.output.nonEmpty && u.output.size == u.outputSet.size &&
           u.output.forall(a => isIntegralOrDateType(a.dataType)) =>
         val local = HashAggregateExec(None, false, None, u.output, Nil, Nil, 0, u.output, u)
@@ -5725,10 +5733,10 @@ object RapidsPipelinedExchangeUtils {
       // Semi and anti joins only observe existence on the right. Preserve every
       // left row even when the consumer counts duplicates.
       case j: SortMergeJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
-          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(_.isInstanceOf[Attribute]) =>
+          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
         j.copy(right = compact(j.right))
       case j: ShuffledHashJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
-          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(_.isInstanceOf[Attribute]) =>
+          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
         j.copy(right = compact(j.right))
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&

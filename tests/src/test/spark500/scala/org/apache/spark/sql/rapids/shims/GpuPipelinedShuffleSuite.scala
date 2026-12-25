@@ -6709,15 +6709,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       .set("spark.sql.codegen.wholeStage", "false")
     withCustomSession(conf) { spark =>
       spark.conf.set("spark.rapids.sql.enabled", "false")
-      for (hint <- Seq("MERGE", "SHUFFLE_HASH"); kind <- Seq("SEMI", "ANTI")) {
+      for {
+        hint <- Seq("MERGE", "SHUFFLE_HASH")
+        kind <- Seq("SEMI", "ANTI")
+        equality <- Seq("=", "<=>")
+      } {
         val original = spark.sql(
           s"""SELECT /*+ $hint(b) */ p.k FROM (
-             | SELECT * FROM VALUES (1), (1), (2), (2), (null) AS a(k)
+             | SELECT * FROM VALUES (0), (1), (1), (2), (2), (null) AS a(k)
              | UNION ALL SELECT * FROM VALUES (1), (3), (null) AS c(k)
              |) p LEFT $kind JOIN (
              | SELECT * FROM VALUES (1), (1), (null) AS d(k)
              | UNION ALL SELECT * FROM VALUES (1), (3), (3) AS e(k)
-             |) b ON p.k = b.k""".stripMargin).queryExecution.executedPlan
+             |) b ON p.k $equality b.k""".stripMargin).queryExecution.executedPlan
         val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
         val local = grouped.collect {
           case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] => a
