@@ -1299,6 +1299,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // A non-key field can take multiple values within the same group.
       check(keyTotal.replace("DISTINCT a.v", "DISTINCT a.v, a.k"), scans = 2)
       check(membershipTotal.replace("min(a.k)", "avg(a.k)"), scans = 2)
+      // Conditional measures keep their own null and fallback behavior even
+      // when a different row in the group witnesses membership.
+      val conditionalMeasures = membershipTotal.replace("min(a.k)", "min(coalesce(a.v, a.k))")
+        .replace("count(a.v)", "count(if(a.k < 10, a.v, null))")
+        .replace("max(a.k)", "max(case when a.v > 2 then a.k else a.v end)")
+      check(conditionalMeasures)
+      check(conditionalMeasures.replace("ANTI", "SEMI"))
+      check(conditionalMeasures.replace("a.v =", "a.v <=>").replace("k < 5", "k < 100"))
+      check(conditionalMeasures.replace("a.v =", "a.v <=>")
+        .replace("coalesce(a.v, a.k)", "if(a.v > 2, a.k, 100 DIV a.k)"),
+        scans = 2)
       // Exclusion removes k = 0 before DIV. Evaluating it earlier could throw.
       check(membershipTotal.replace("a.v =", "a.v <=>")
         .replace("min(a.k)", "min(100 DIV a.k)"), scans = 2)
@@ -1307,8 +1318,11 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val totalSum = membershipTotal.replace("min(a.k)", "sum(a.k)")
         spark.conf.set("spark.sql.ansi.enabled", "true")
         check(totalSum, scans = 2)
+        val conditionalSum = totalSum.replace("sum(a.k)", "sum(if(a.v > 2, a.k, null))")
+        check(conditionalSum, scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(totalSum)
+        check(conditionalSum)
       } finally {
         spark.conf.set("spark.sql.ansi.enabled", ansi)
       }

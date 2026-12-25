@@ -2161,10 +2161,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Exclude throwing operands and overflow-sensitive reductions.
       val total = a.aggregateExpressions.forall {
         case _: Attribute => true
-        case col => ordinaryMeasure(col).exists(_.children.forall {
-          case _: Attribute | _: Literal => true
-          case _ => false
-        })
+        case col => ordinaryMeasure(col).exists(_.children.forall(safeValue))
       }
       if (total && pairs.size == terms.size && pairs.size == keys.size &&
           pairs.map(_._2).toSet == keys.toSet) {
