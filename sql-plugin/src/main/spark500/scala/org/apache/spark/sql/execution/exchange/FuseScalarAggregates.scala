@@ -2205,8 +2205,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _: BitAndAgg | _: BitOrAgg | _: BitXorAgg => f.children.head match {
       case op: BitwiseAnd if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
       case op: BitwiseOr if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
-      case op: BitwiseXor if f.isInstanceOf[BitXorAgg] &&
-          op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
+      case op: BitwiseXor if op.children.forall(_.isInstanceOf[Attribute]) => Some(op)
       case _ => None
     }
     // Distribute only wrapping BIGINT arithmetic. An INT operation could
@@ -2226,16 +2225,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       weight: NamedExpression,
       extra: Option[(NamedExpression, NamedExpression)] = None)
 
-  private def splitMeasure(col: NamedExpression, join: Join): Option[SplitMeasure] = col match {
+  private def splitMeasure(
+      col: NamedExpression,
+      join: Join,
+      partial: (AggregateFunction, Seq[Expression]) => NamedExpression)
+      : Option[SplitMeasure] = col match {
     case Alias(AggregateExpression(f, Complete, false, filter, _), _) =>
       def left(e: Expression): Boolean = e.references.subsetOf(join.left.outputSet)
       def right(e: Expression): Boolean = e.references.subsetOf(join.right.outputSet)
       val (leftFilters, rest) =
         filter.toSeq.flatMap(splitConjunctivePredicates).partition(left)
       val (rightFilters, mixed) = rest.partition(right)
-      def partial(fn: AggregateFunction, filters: Seq[Expression]): NamedExpression =
-        Alias(fn.toAggregateExpression(
-          isDistinct = false, filter = filters.reduceLeftOption(And)), "_qualified")()
       def count(args: Seq[Expression]): Count =
         Count(if (args.isEmpty) Seq(Literal(1)) else args)
 
@@ -2302,11 +2302,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               def factor(e: Expression): AggregateFunction =
                 f.withNewChildren(Seq(e)).asInstanceOf[AggregateFunction]
               val needsParity = f.isInstanceOf[BitXorAgg] && !op.isInstanceOf[BitwiseAnd]
-              val counts = Option.when(needsParity || op.isInstanceOf[Add] ||
-                  op.isInstanceOf[Subtract]) {
-                partial(count(Seq(x)), xs) -> partial(count(Seq(y)), ys)
+              val extra = (f, op) match {
+                case (_: BitOrAgg, _: BitwiseXor) =>
+                  Some(partial(BitAndAgg(x), xs) -> partial(BitAndAgg(y), ys))
+                case (_: BitAndAgg, _: BitwiseXor) =>
+                  Some(partial(BitOrAgg(x), xs) -> partial(BitOrAgg(y), ys))
+                case _ if needsParity || op.isInstanceOf[Add] || op.isInstanceOf[Subtract] =>
+                  Some(partial(count(Seq(x)), xs) -> partial(count(Seq(y)), ys))
+                case _ => None
               }
-              SplitMeasure(partial(factor(x), xs), partial(factor(y), ys), counts)
+              SplitMeasure(partial(factor(x), xs), partial(factor(y), ys), extra)
             }
           }
         case _ if left(f) =>
@@ -2389,7 +2394,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
-    lazy val split = mixed.flatMap(c => splitMeasure(c, join).map(c.exprId -> _)).toMap
+    lazy val split = {
+      // Different pairwise measures can require the same partial. Share it before
+      // applying the width limit. A reference-free count can belong to either side.
+      val shared = scala.collection.mutable.Map.empty[
+        (AggregateFunction, Seq[Expression]), NamedExpression]
+      def partial(fn: AggregateFunction, filters: Seq[Expression]): NamedExpression = {
+        def create = Alias(fn.toAggregateExpression(
+          isDistinct = false, filter = filters.reduceLeftOption(And)), "_qualified")()
+        if (fn.references.nonEmpty && fn.deterministic && filters.forall(_.deterministic)) {
+          shared.getOrElseUpdate((fn, filters), create)
+        } else create
+      }
+      mixed.flatMap(c => splitMeasure(c, join, partial).map(c.exprId -> _)).toMap
+    }
     val full = join.joinType == FullOuter
     val outer = full || join.joinType == LeftOuter
     // A missing group contributes one null-extended row. Apply a single-side
@@ -2454,9 +2472,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val leftCount = matches
       val rightCount = matches
       val needsLeftCount = cols.exists(c => !onLeft(c) && !split.contains(c.exprId))
-      val left = Aggregate(leftKeys, leftKeys ++ leftParts ++ leftExtra ++
+      val left = Aggregate(leftKeys, leftKeys ++
+        (leftParts ++ leftExtra).distinctBy(_.exprId) ++
         Option.when(needsLeftCount)(leftCount), join.left)
-      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++ rightExtra ++
+      val right = Aggregate(rightKeys, rightKeys ++
+        (rightParts ++ rightExtra).distinctBy(_.exprId) ++
         Option.when(cols.exists(onLeft))(rightCount), join.right)
       mergeJoined(join.copy(left = left, right = right)).map { matched =>
         val totals = measures.indices.map { i =>
@@ -2495,6 +2515,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case _ => value
           }
           val value = f match {
+            case _: BitOrAgg | _: BitAndAgg if pairedArithmetic(f).exists(
+                _.isInstanceOf[BitwiseXor]) =>
+              // Some pair differs when one side has a one and the other has a zero.
+              // Every pair differs when one side is all ones and the other all zeros.
+              // The opposite reduction detects zeros after complementing its result.
+              val (x, y) = measure.get.extra.get
+              BitwiseOr(BitwiseAnd(partial, BitwiseNot(joined(y))),
+                BitwiseAnd(weight, BitwiseNot(joined(x))))
             case _: BitXorAgg if pairedArithmetic(f).isDefined &&
                 measure.exists(_.extra.isDefined) =>
               // Each x participates once per non-null y and vice versa.

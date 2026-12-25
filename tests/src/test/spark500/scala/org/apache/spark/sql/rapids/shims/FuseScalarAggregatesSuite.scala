@@ -1329,7 +1329,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(parity.replace("FULL", "RIGHT").replace("k > 95", "k > 100"))
       check(parity + " GROUP BY a.v, b.v ORDER BY a.v, b.v")
       check(parity.replace("b.k ^ a.k", "b.k | a.k").replace("a.k > 97", "a.k > 100"))
-      check(parity.replace("bit_xor(b.k ^", "bit_or(b.k ^"), scans = 2)
+      val differences = parity.replace("bit_xor(b.k ^", "bit_or(b.k ^")
+        .replace("bit_and(a.k | b.k)", "bit_and(a.k ^ b.k)")
+      check(differences)
+      // Both reductions of XOR share the same AND and OR partials. Keep
+      // repeated operands within the buffer budget even for a wide rollup.
+      val masks = Seq("bit_and", "bit_or").flatMap { fn =>
+        (1 to 5).map(n => s"$fn(a.k ^ b.k) FILTER (WHERE a.k > $n)")
+      }
+      check(differences.replace("count(*) n", masks.mkString(", ")))
+      check(differences.replace("FULL", "INNER").replace("a.v =", "a.v <=>"))
+      check(differences.replace("FULL", "LEFT").replace("k < 5", "k < 0"))
+      check(differences.replace("FULL", "RIGHT").replace("k > 95", "k > 100"))
+      check(differences + " GROUP BY a.v, b.v ORDER BY a.v, b.v")
+      check(differences.replace("a.k > 97", "a.k > 100"))
+      check(differences.replace("b.k ^ a.k", "b.k ^ b.v"), scans = 2)
       check(pairedBits.replace("a.k > 97", "a.k > b.k"), scans = 2)
       check(pairedBits.replace("b.k & a.k", "b.k & b.v"), scans = 2)
       check(fullPairs)
