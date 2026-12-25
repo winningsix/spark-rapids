@@ -2229,6 +2229,38 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // Compare predicates on the original scan columns, including those hidden
+  // by a projection or consumed by a filtered aggregate on the probe side.
+  private def guaranteedByProbe(
+      filters: Seq[Expression],
+      aligned: AttributeMap[Attribute],
+      probe: Input): Boolean = {
+    filters.isEmpty || {
+      val guarantees = ExpressionSet(splitConjunctivePredicates(probe.predicate))
+      filters.forall { e =>
+        val required = e.transformUp { case a: Attribute => aligned(a) }
+        // A narrower probe range also guarantees this build conjunct.
+        // Only compare direct bounds. Extracting a bound from an OR or
+        // ignoring another build condition could invent a witness.
+        guarantees.contains(required) || (required match {
+          // Spark can add this check below a scan but omit it inside FILTER.
+          case IsNotNull(key: Attribute) => guarantees.exists {
+            case cmp: BinaryComparison if cmp.nullIntolerant =>
+              cmp.children.exists(_.semanticEquals(key))
+            case _ => false
+          }
+          case BinaryComparison(key: Attribute, _: Literal) if compactNumericKey(key) =>
+            interval(key, required).exists { buildRange =>
+              interval(key, probe.predicate).exists { probeRange =>
+                probeRange.lower >= buildRange.lower && probeRange.end <= buildRange.end
+              }
+            }
+          case _ => false
+        })
+      }
+    }
+  }
+
   // A single UNION branch can establish membership for the entire build. Other
   // branches may add matches, so the covering branch must admit every possible
   // match, not just keys passing a branch-local range or other restriction.
@@ -2253,11 +2285,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val nonNull = AttributeSet(pairs.collect {
           case (b, p) if required.contains(p) => branch(b)
         })
-        splitConjunctivePredicates(build.predicate).forall {
+        val filters = splitConjunctivePredicates(build.predicate).filterNot {
           case Literal(true, _) => true
           case IsNotNull(a: Attribute) => nonNull.contains(a)
           case _ => false
         }
+        // Even key filters must hold on the witness here. Applying a failed
+        // filter after the join would miss a match from a different branch.
+        guaranteedByProbe(filters, AttributeMap(build.base.output.zip(probe.base.output)), probe)
       }
     }
 
@@ -2317,30 +2352,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if pairs.forall { case (b, p) => projected(b).semanticEquals(p) }
         (keyFilters, otherFilters) = splitConjunctivePredicates(build.predicate)
           .partition(_.references.subsetOf(keys))
-        if otherFilters.isEmpty || {
-          val guarantees = ExpressionSet(splitConjunctivePredicates(probe.predicate))
-          otherFilters.forall { e =>
-            val required = e.transformUp { case a: Attribute => aligned(a) }
-            // A narrower probe range also guarantees this build conjunct.
-            // Only compare direct bounds. Extracting a bound from an OR or
-            // ignoring another build condition could invent a witness.
-            guarantees.contains(required) || (required match {
-              // Spark can add this check below a scan but omit it inside FILTER.
-              case IsNotNull(key: Attribute) => guarantees.exists {
-                case cmp: BinaryComparison if cmp.nullIntolerant =>
-                  cmp.children.exists(_.semanticEquals(key))
-                case _ => false
-              }
-              case BinaryComparison(key: Attribute, _: Literal) if compactNumericKey(key) =>
-                interval(key, required).exists { buildRange =>
-                  interval(key, probe.predicate).exists { probeRange =>
-                    probeRange.lower >= buildRange.lower && probeRange.end <= buildRange.end
-                  }
-                }
-              case _ => false
-            })
-          }
-        }
+        if guaranteedByProbe(otherFilters, aligned, probe)
       } yield {
         val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
           .transformUp { case a: Attribute => projected(a) }

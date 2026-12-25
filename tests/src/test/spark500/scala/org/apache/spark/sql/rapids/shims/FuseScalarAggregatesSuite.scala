@@ -1299,6 +1299,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Keys from two rows do not prove membership of their combination.
       check(joinedProbe.replace("DISTINCT v", "DISTINCT v, k")
         .replace("AND d.k < 5", "AND d.k = b.k"), scans = 3)
+      // A hidden column can prove coverage, even when it is only filtered
+      // inside the aggregate. Narrower build bounds leave possible gaps.
+      val boundedUnion = """SELECT a.k, a.mx, b.k FROM
+        |(SELECT k, max(v) FILTER (WHERE price > 1.00) mx
+        | FROM fact WHERE k >= 2 GROUP BY k) a LEFT JOIN
+        |(SELECT DISTINCT k FROM (SELECT k FROM fact UNION ALL
+        | SELECT v FROM fact WHERE k > 0 AND price >= 1.00) u) b
+        |ON a.mx = b.k ORDER BY a.k, a.mx""".stripMargin
+      check(boundedUnion)
+      check(boundedUnion.replace("k > 0", "k > 2"), scans = 3)
+      check(boundedUnion.replace("a.mx =", "a.mx <=>"), scans = 3)
+      check(boundedUnion.replace("k > 0", "v > 0"), scans = 3)
       // One unfiltered extremum and any direct grouping keys share a witness.
       val extreme = """SELECT a.k, a.mx, b.v FROM
         |(SELECT k, max(v) mx FROM fact GROUP BY k) a
