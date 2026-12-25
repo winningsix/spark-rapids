@@ -1257,6 +1257,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Null-safe exclusion of every key leaves no partial rows to reduce.
       check(membershipTotal.replace("k < 5", "k < 100").replace("a.v =", "a.v <=>"))
       check(membershipTotal + " LEFT SEMI JOIN (SELECT v FROM fact WHERE k > 5) d ON d.v <=> a.v")
+      val keyTotal = membershipTotal.replace("count(a.v)", "count(DISTINCT a.v)")
+      check(keyTotal)
+      check(keyTotal.replace("ANTI", "SEMI").replace("a.v =", "a.v <=>"))
+      check(keyTotal.replace("k < 5", "k < 100").replace("a.v =", "a.v <=>"))
+      check(keyTotal.replace("DISTINCT a.v", "DISTINCT if(a.k < 10, a.v, null)"))
+      check(keyTotal.replace("DISTINCT a.v)", "DISTINCT a.v) FILTER (WHERE a.k < 10)"))
+      check(keyTotal + " LEFT ANTI JOIN (SELECT v FROM fact WHERE k = 9) d ON d.v = a.v")
+      val composite = keyTotal.replace("SELECT v", "SELECT v, k")
+        .replace("a.v = b.v", "a.v <=> b.v AND b.k = a.k")
+      check(composite.replace("DISTINCT a.v", "DISTINCT a.k, a.v"))
+      // A subset may repeat across surviving keys, and a superset may have
+      // multiple distinct values within the same group.
+      check(composite, scans = 2)
+      check(keyTotal.replace("DISTINCT a.v", "DISTINCT a.v, a.k"), scans = 2)
       check(membershipTotal.replace("min(a.k)", "avg(a.k)"), scans = 2)
       // Exclusion removes k = 0 before DIV. Evaluating it earlier could throw.
       check(membershipTotal.replace("a.v =", "a.v <=>")

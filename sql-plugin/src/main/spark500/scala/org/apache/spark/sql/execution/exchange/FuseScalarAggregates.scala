@@ -2200,14 +2200,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
         val cols = a.aggregateExpressions
-        val functions = cols.flatMap(ordinaryMeasure)
-        if (keys.nonEmpty && functions.nonEmpty && functions.size == cols.size) {
-          val partials = cols.map(_.newInstance())
+        // A surviving key contributes once to COUNT DISTINCT if at least one
+        // row has a complete, qualifying tuple. Require the entire key set so
+        // separate groups cannot contribute the same tuple more than once.
+        val partials = cols.flatMap {
+          case Alias(AggregateExpression(Count(args), Complete, true, filter, _), name) =>
+            partialCount(args, filter, Nil).collect {
+              case (fields, count) if fields.toSet == keys.toSet => Alias(count, name)()
+            }
+          case col => ordinaryMeasure(col).map(_ => col.newInstance())
+        }
+        if (keys.nonEmpty && partials.nonEmpty && partials.size == cols.size) {
           val grouped = a.copy(groupingExpressions = keys,
             aggregateExpressions = keys ++ partials, child = j)
           groupedMembership(grouped, maxMeasures).flatMap(mergeJoined).map { matched =>
-            val totals = cols.zip(partials).zip(functions).map { case ((col, part), fn) =>
-              Alias(reducePartial(part.toAttribute, Some(fn)), col.name)(
+            val totals = cols.zip(partials).map { case (col, part) =>
+              Alias(reducePartial(part.toAttribute, ordinaryMeasure(col)), col.name)(
                 col.exprId, col.qualifier, Some(col.metadata))
             }
             a.copy(aggregateExpressions = totals, child = matched)
@@ -2225,7 +2233,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             filter.isDefined || c.children.exists(e => distinctField(e).exists(_._2.isDefined))
           case _ => false
         } && a.resolved && !a.isStreaming =>
-      filteredTotals(a).getOrElse(a)
+      // Prefer sharing the membership scan before rewriting conditional
+      // distinct measures into a separate grouping.
+      val shared = if (a.groupingExpressions.isEmpty) membershipTotal(a) else None
+      shared.orElse(filteredTotals(a)).getOrElse(a)
     case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
         a.aggregateExpressions.size < maxMeasures && a.resolved && !a.isStreaming =>
       membershipTotal(a).getOrElse(a)
