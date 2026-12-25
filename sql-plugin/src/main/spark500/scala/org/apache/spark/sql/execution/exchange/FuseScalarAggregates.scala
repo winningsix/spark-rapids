@@ -2193,8 +2193,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           .partition(_.references.subsetOf(keys))
         if otherFilters.isEmpty || {
           val guarantees = ExpressionSet(splitConjunctivePredicates(probe.predicate))
-          otherFilters.forall(e => guarantees.contains(
-            e.transformUp { case a: Attribute => aligned(a) }))
+          otherFilters.forall { e =>
+            val required = e.transformUp { case a: Attribute => aligned(a) }
+            // A narrower probe range also guarantees this build conjunct.
+            // Only compare direct bounds. Extracting a bound from an OR or
+            // ignoring another build condition could invent a witness.
+            guarantees.contains(required) || (required match {
+              case BinaryComparison(key: Attribute, _: Literal) if compactNumericKey(key) =>
+                interval(key, required).exists { buildRange =>
+                  interval(key, probe.predicate).exists { probeRange =>
+                    probeRange.lower >= buildRange.lower && probeRange.end <= buildRange.end
+                  }
+                }
+              case _ => false
+            })
+          }
         }
       } yield {
         val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)

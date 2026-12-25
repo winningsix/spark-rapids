@@ -1270,6 +1270,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(lookup)
         check(lookup.replace(" AND v < 4", ""))
         check(lookup.replace("a.k < 8", "a.k < 10"), scans = 2)
+        check(lookup.replace("a.k < 8", "a.k <= 7"))
+        check(lookup.replace("a.k < 8", "a.k <= 8"), scans = 2)
+        check(lookup.replace("a.k < 8", "a.k < 6 OR a.k > 9"), scans = 2)
+        val band = lookup.replace("k < 8 AND", "k > 1 AND k < 9 AND")
+        check(band.replace("a.k < 8", "a.k BETWEEN 2 AND 7"))
+        check(band.replace("a.k < 8", "a.k BETWEEN 1 AND 7"), scans = 2)
+        check(lookup.replace("k < 8 AND", "price < 8.00 AND")
+          .replace("a.k < 8", "a.price <= 7.99"))
       }
       // Repeated build keys count once for membership. Null keys match only
       // with null-safe equality, even when the build has a qualifying null.
