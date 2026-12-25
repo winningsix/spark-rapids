@@ -2161,9 +2161,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // A probe row is its own witness in a self-lookup on the same columns.
-  // A build filter can rule it out only when every other row with that key
-  // would also fail the filter. Keep the join for predicates on non-key fields.
+  // A probe row witnesses its own membership if it passes the build filters.
+  // Key predicates agree across all possible witnesses. Other predicates must
+  // already hold on the probe, even if projection has hidden their columns.
   private def selfLookup(join: Join): Option[LogicalPlan] = join.joinType match {
     case LeftSemi | LeftAnti | Inner | LeftOuter =>
       val membershipOnly = join.joinType == LeftSemi || join.joinType == LeftAnti
@@ -2182,16 +2182,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         keys = AttributeSet(pairs.map(_._1))
         if membershipOnly || join.right.outputSet.subsetOf(keys)
         build <- input(child)
-        if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size &&
-          build.predicate.references.subsetOf(keys)
+        if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size
         probe <- input(join.left)
         if probe.base.isInstanceOf[LogicalRelation] && probe.base.sameResult(build.base)
         aligned = AttributeMap(build.base.output.zip(probe.base.output))
         if pairs.forall { case (b, p) =>
           p.dataType.isInstanceOf[IntegralType] && aligned.get(b).exists(_.semanticEquals(p))
         }
+        (keyFilters, otherFilters) = splitConjunctivePredicates(build.predicate)
+          .partition(_.references.subsetOf(keys))
+        if otherFilters.isEmpty || {
+          val guarantees = ExpressionSet(splitConjunctivePredicates(probe.predicate))
+          otherFilters.forall(e => guarantees.contains(
+            e.transformUp { case a: Attribute => aligned(a) }))
+        }
       } yield {
-        val filter = build.predicate.transformUp { case a: Attribute => aligned(a) }
+        val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
+          .transformUp { case a: Attribute => aligned(a) }
         val required = terms.zip(pairs).collect {
           case (_: EqualTo, (_, p)) => IsNotNull(p)
         }

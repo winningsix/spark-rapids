@@ -1260,6 +1260,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(lookup.replace("DISTINCT v", "DISTINCT v, k"), scans = 2)
         check(lookup.replace("v < 4", "k < 4"), scans = 2)
       }
+      // A shared non-key filter can be below column pruning. A weaker probe
+      // filter cannot prove membership, even if the join keys are identical.
+      Seq("LEFT SEMI", "LEFT ANTI", "INNER", "LEFT").foreach { kind =>
+        val cols = if (kind == "LEFT SEMI" || kind == "LEFT ANTI") "a.v" else "a.v, b.v"
+        val lookup = s"""SELECT $cols FROM fact a $kind JOIN
+          |(SELECT DISTINCT v FROM fact WHERE k < 8 AND v < 4) b
+          |ON b.v <=> a.v WHERE a.k < 8 ORDER BY a.v""".stripMargin
+        check(lookup)
+        check(lookup.replace(" AND v < 4", ""))
+        check(lookup.replace("a.k < 8", "a.k < 10"), scans = 2)
+      }
       // Repeated build keys count once for membership. Null keys match only
       // with null-safe equality, even when the build has a qualifying null.
       val groupMembershipSql = """SELECT a.v, count(*) n, max(a.k) m FROM fact a
