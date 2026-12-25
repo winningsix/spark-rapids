@@ -6698,6 +6698,15 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"$first INTERSECT (SELECT b,a FROM input2)")
         val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
         assert(expected.head == List(Row(null, 3), Row(3, 5)))
+        val unions = Seq(s"$low UNION $high", s"$low UNION $low",
+          s"$low UNION $high UNION $known", s"$low UNION ($known UNION $high)",
+          s"$low UNION $known", s"$high UNION SELECT a FROM input0 WHERE b < 0")
+        val separate = Seq(s"$low UNION ALL $high", s"$low UNION SELECT b FROM input0 WHERE b > 3",
+          s"$low UNION SELECT a FROM input1 WHERE b >= 3",
+          s"$low UNION SELECT a FROM input0 WHERE b + 1 >= 3")
+        val unionExpected = (unions ++ separate).map { q =>
+          q -> spark.sql(q).collect().toList.sortBy(_.toString)
+        }
         val sharedExpected = shared.map(q => spark.sql(q).collect().toList.sortBy(_.toString))
         spark.conf.set("spark.rapids.sql.enabled", "true")
         queries.zip(expected).foreach { case (q, rows) =>
@@ -6712,6 +6721,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
                 if a.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[
                   org.apache.spark.sql.rapids.aggregate.GpuBitOrAgg]) => a
           }.nonEmpty)
+        }
+        unionExpected.foreach { case (q, rows) =>
+          val df = spark.sql(q)
+          val plan = df.queryExecution.analyzed
+          val scans = if (unions.contains(q)) 1 else 2
+          assert(plan.collectLeaves().size == scans, plan)
+          assert(!plan.toString.contains("_input_bit"), plan)
+          assert(df.collect().toList.sortBy(_.toString) == rows)
         }
         shared.zip(sharedExpected).foreach { case (q, rows) =>
           val df = spark.sql(q)

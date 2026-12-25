@@ -953,9 +953,9 @@ object RapidsPipelinedExchangeUtils {
       scans.flatMap(source).map(_.canonicalized).distinct.size == scans.size
     }
 
-    // A row can satisfy several filters, and different rows for one key can
-    // contribute different bits. Combine both kinds of overlap with bitwise OR.
-    def sharedScan(branches: Seq[LogicalPlan]): Option[LogicalPlan] = {
+    def sharedScan(
+        branches: Seq[LogicalPlan],
+        includeMask: Boolean): Option[LogicalPlan] = {
       import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BitwiseOr, If, Or}
 
       val scans = branches.collect {
@@ -975,13 +975,29 @@ object RapidsPipelinedExchangeUtils {
           })(cond.transformUp { case a: Attribute => mapping(a) })
         }
         Option.when(filters.size == scans.size) {
-          val bits = filters.zipWithIndex.map { case (cond, i) =>
-            If(cond, Literal(1 << i), Literal(0)): Expression
+          val filtered = Filter(filters.reduceLeft(Or(_, _)), base)
+          if (includeMask) {
+            // A row can satisfy several filters, and different rows for one key
+            // can contribute different bits. Combine both with bitwise OR.
+            val bits = filters.zipWithIndex.map { case (cond, i) =>
+              If(cond, Literal(1 << i), Literal(0)): Expression
+            }
+            val mask = Alias(bits.reduceLeft(BitwiseOr(_, _)), "_input_bit")()
+            Project(keys :+ mask, filtered)
+          } else {
+            Project(keys, filtered)
           }
-          val mask = Alias(bits.reduceLeft(BitwiseOr(_, _)), "_input_bit")()
-          Project(keys :+ mask, Filter(filters.reduceLeft(Or(_, _)), base))
         }
       }
+    }
+
+    // SQL can nest Distinct(Union(...)) before Catalyst flattens the tree.
+    // Bound the size of the combined OR even for a long chain of binary unions.
+    val maxUnionBranches = 32
+    def unionInputs(p: LogicalPlan): Iterator[LogicalPlan] = p match {
+      case Distinct(u: Union) if !u.byName && !u.allowMissingCol =>
+        u.children.iterator.flatMap(unionInputs)
+      case other => Iterator.single(other)
     }
 
     // Reserve a bit for each right child before descending into the left.
@@ -1025,6 +1041,16 @@ object RapidsPipelinedExchangeUtils {
       plan
     } else {
       plan.transformDown {
+        // UNION DISTINCT only needs to know whether any predicate was true.
+        // Keep Distinct for duplicate keys from separate rows. UNION ALL must
+        // retain one copy per matching branch, even for overlapping predicates.
+        case d @ Distinct(u: Union) if u.deterministic && u.output.nonEmpty &&
+            u.output.forall(a => isIntegralOrDateType(a.dataType)) =>
+          val branches = unionInputs(d).take(maxUnionBranches + 1).toList
+          if (branches.size > 1 && branches.size <= maxUnionBranches &&
+              u.output == branches.head.output) {
+            sharedScan(branches, includeMask = false).map(Distinct(_)).getOrElse(d)
+          } else d
         case op @ (_: Intersect | _: Except) =>
           val branches = inputs(op, Integer.SIZE - 1)
           val operands = branches.map(operand)
@@ -1038,7 +1064,7 @@ object RapidsPipelinedExchangeUtils {
             if (independent(operands)) {
               groupSetInputs(operands)(membership(op, branches, _))
             } else {
-              sharedScan(operands).map { tagged =>
+              sharedScan(operands, includeMask = true).map { tagged =>
                 reduceSetInputs(tagged)(membership(op, branches, _))
               }.getOrElse(op)
             }
