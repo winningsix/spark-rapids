@@ -2228,7 +2228,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       def count(args: Seq[Expression]): Count =
         Count(if (args.isEmpty) Seq(Literal(1)) else args)
 
-      if (!rightFilters.forall(right)) None else f match {
+      if (!rightFilters.forall(right)) {
+        // A disjunction across inputs cannot be pushed to either side alone.
+        // Count eligible rows both with and without each side's predicate.
+        (f, filter) match {
+          case (Count(args), Some(cond: Or)) if safe(cond) =>
+            val (xs, ys) = args.partition(left)
+            val (ps, qs) = splitDisjunctivePredicates(cond).partition(left)
+            Option.when(ps.nonEmpty && qs.nonEmpty && ys.forall(right) && qs.forall(right)) {
+              SplitMeasure(partial(count(xs), Seq(ps.reduceLeft(Or))),
+                partial(count(ys), Seq(qs.reduceLeft(Or))),
+                Some(partial(count(xs), Nil) -> partial(count(ys), Nil)))
+            }
+          case _ => None
+        }
+      } else f match {
         case Count(args) =>
           val (leftArgs, rightArgs) = args.partition(left)
           Option.when(rightArgs.forall(right)) {
@@ -2385,17 +2399,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             (split.contains(col.exprId) && pairedArithmetic(f).isDefined)
         }) {
       val parts = cols.map(c => split.get(c.exprId).map(_.part).getOrElse(c.newInstance()))
-      val extra = split.values.flatMap { m =>
-        m.weight +: m.counts.toSeq.flatMap { case (x, y) => Seq(x, y) }
-      }
-      val (leftParts, rightParts) = (parts ++ extra).partition(onLeft)
+      val (leftParts, rightParts) = (parts ++ split.values.map(_.weight)).partition(onLeft)
+      // Unfiltered COUNT(*) has no references. Keep each auxiliary count
+      // with the measure whose eligible rows it counts.
+      val (leftCounts, rightCounts) = split.values.toSeq.flatMap { m =>
+        m.counts.map { case (x, y) => if (onLeft(m.part)) (x, y) else (y, x) }
+      }.unzip
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
       val leftCount = matches
       val rightCount = matches
       val needsLeftCount = cols.exists(c => !onLeft(c) && !split.contains(c.exprId))
-      val left = Aggregate(leftKeys, leftKeys ++ leftParts ++
+      val left = Aggregate(leftKeys, leftKeys ++ leftParts ++ leftCounts ++
         Option.when(needsLeftCount)(leftCount), join.left)
-      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++
+      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++ rightCounts ++
         Option.when(cols.exists(onLeft))(rightCount), join.right)
       mergeJoined(join.copy(left = left, right = right)).map { matched =>
         val totals = measures.indices.map { i =>
@@ -2425,6 +2441,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             extended(part)
           } else part.toAttribute
           val value = f match {
+            case _: Count if measure.exists(_.counts.isDefined) =>
+              // P OR Q accepts every eligible partner for a true P. Only
+              // count true Q partners for the remaining (false or null) P.
+              val (nx, ny) = measure.get.counts.get
+              val legacy = NumericEvalContext(EvalMode.LEGACY)
+              def eligible(n: NamedExpression): Expression =
+                if (outer) extended(n) else joined(n)
+              val remaining = Subtract(eligible(nx), partial, legacy)
+              Add(Multiply(partial, eligible(ny), legacy), Multiply(remaining, weight, legacy),
+                legacy)
             case s: Sum if measure.exists(_.counts.isDefined) =>
               // SUM(x +/- y) = SUM(x) * COUNT(y) +/- SUM(y) * COUNT(x).
               // A null sum on either side leaves the entire contribution

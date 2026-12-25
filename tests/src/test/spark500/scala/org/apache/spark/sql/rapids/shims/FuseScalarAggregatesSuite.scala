@@ -1304,7 +1304,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(filteredRows)
       check(filteredRows.replace("b.k < 4", "b.k IS NULL"))
       check(filteredRows.replace("b.k < 4", "a.k > 2 AND b.k IS NULL"))
-      check(filteredRows.replace("b.k < 4", "a.k > 2 OR b.k IS NULL"), scans = 2)
+      check(filteredRows.replace("b.k < 4", "a.k > 2 OR b.k IS NULL"))
       check(outerPairs.replace("min(b.k)", "min(coalesce(b.k, 0))"), scans = 2)
       check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"))
       // Ordinary equality produces two unmatched groups for null keys.
@@ -1377,7 +1377,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val split = pairMeasures.replace("count(b.k)", "count(a.k, b.k)")
       check(split)
       check(split.replace("b.k < 4", "a.k > 2 AND b.k < 4"))
-      check(split.replace("b.k < 4", "a.k > 2 OR b.k < 4"), scans = 2)
+      check(split.replace("b.k < 4", "a.k > 2 OR b.k < 4"))
+      // Overlapping alternatives count a pair once. Null extension may
+      // satisfy IS NULL even though a missing COUNT argument rejects it.
+      val either = fullPairs.replace("count(*) n",
+        "count(*) FILTER (WHERE b.k < 3 OR a.k IS NULL OR a.k > 97) n")
+        .replace("b.k < 4", "a.k > 96 OR b.k IS NULL")
+      check(either)
+      check(either.replace("FULL", "RIGHT"))
+      check(either.replace("FULL", "LEFT").replace("k < 5", "k < 0"))
+      check(either.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
+      check(either.replace("k > 95", "k > 100").replace("k < 5", "k < 0"))
+      check(either.replace("a.k > 97", "a.k > b.k"), scans = 2)
       check(split.replace("b.k < 4", "a.k > b.k"), scans = 2)
       check(split.replace("k < 50", "k < 0"))
       val filteredMax = pairMeasures.replace("count(b.k)", "max(b.k)")
@@ -1439,6 +1450,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(indicators)
         check(indicators.replace("FULL", "RIGHT"))
+        check(indicators.replace(" AND ", " OR "))
         check(indicators.replace("FULL", "LEFT").replace("k < 5", "k < 0"))
         check(indicators.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
         // Nonempty groups can have no true predicates. Empty totals must stay null.
