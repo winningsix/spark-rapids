@@ -1238,6 +1238,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check(sql.replace("a.v = b.v", "b.v <=> a.v"))
         check(sql.replace("SELECT v", "SELECT DISTINCT v"))
       }
+      // Different rows can witness each test. A null probe can also pass
+      // ordinary exclusion and null-safe inclusion in the same chain.
+      val membershipChain = groupMembershipSql.replace("GROUP BY",
+        "LEFT SEMI JOIN (SELECT v FROM fact WHERE k > 5) c ON c.v <=> a.v GROUP BY")
+      check(membershipChain)
+      check(membershipChain.replace("SEMI", "ANTI"))
+      check(membershipChain.replace("ANTI", "SEMI"))
+      check(membershipChain.replace("GROUP BY",
+        "LEFT ANTI JOIN (SELECT v FROM fact WHERE k = 8) d ON d.v = a.v GROUP BY"))
+      check(membershipChain.replace("a.v = b.v", "a.k = b.v"), scans = 3)
+      check(membershipChain.replace("c.v <=> a.v", "c.v = a.k"), scans = 3)
       check(groupMembershipSql.replace("k < 5", "k < 0"))
       check(groupMembershipSql.replace("a.v = b.v", "a.k = b.v"), scans = 2)
       check(groupMembershipSql.replace("max(a.k)", "max(a.k + 1)"), scans = 2)

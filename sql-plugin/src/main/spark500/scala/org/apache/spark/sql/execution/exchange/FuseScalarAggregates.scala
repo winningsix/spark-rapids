@@ -2152,7 +2152,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // group. Represent its build as a key-only summary so mergeJoined can test
   // presence with a filtered count in the probe aggregation. Never introduce
   // an extra aggregation if the inputs cannot share a scan.
-  private def groupedMembership(a: Aggregate): Option[LogicalPlan] = a.child match {
+  private def groupedMembership(a: Aggregate, budget: Int): Option[Join] = a.child match {
     case join @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
       val terms = splitConjunctivePredicates(cond)
       val pairs = terms.flatMap(lookupKey(_, left, right))
@@ -2173,7 +2173,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case grouped: Aggregate => grouped
           case _ => Aggregate(buildKeys, buildKeys, right)
         }
-        mergeJoined(join.copy(left = a.copy(child = left), right = build))
+        // Each membership test sees the same probe columns. Lift the aggregation
+        // through the entire chain before merging so each build gets its own
+        // presence count and null policy. Reserve one buffer per build.
+        val probe = a.copy(child = left)
+        left match {
+          case Join(_, _, LeftSemi | LeftAnti, _, _) if budget > 1 =>
+            groupedMembership(probe, budget - 1).map { grouped =>
+              join.copy(left = grouped, right = build)
+            }
+          case _ => Some(join.copy(left = probe, right = build))
+        }
       } else None
     case _ => None
   }
@@ -2189,7 +2199,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       filteredTotals(a).getOrElse(a)
     case a: Aggregate if a.child.isInstanceOf[Join] && a.groupingExpressions.nonEmpty &&
         a.hint.isEmpty && a.resolved && !a.isStreaming =>
-      groupedMembership(a).getOrElse(a)
+      groupedMembership(a, maxMeasures).flatMap(mergeJoined).getOrElse(a)
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,
