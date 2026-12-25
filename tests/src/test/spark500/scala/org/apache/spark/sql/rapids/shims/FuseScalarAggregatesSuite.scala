@@ -1276,6 +1276,24 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(unionLookup.replace("a.v =", "a.v <=>")
         .replace("SELECT v FROM fact", "SELECT v FROM fact WHERE v IS NOT NULL"), scans = 3)
       check(unionLookup.replace("DISTINCT ", ""), scans = 3)
+      // A group can span both branches. Its extremum can come from either.
+      val groupedUnion = unionLookup.replace("fact a LEFT",
+        "(SELECT k, max(v) v FROM (SELECT k, v FROM fact UNION ALL " +
+          "SELECT v, k FROM fact) u GROUP BY k) a LEFT")
+      check(groupedUnion, scans = 2)
+      check(groupedUnion.replace("a.v =", "a.v <=>"), scans = 2)
+      check(groupedUnion.replace("SELECT k FROM fact UNION",
+        "SELECT k FROM fact WHERE k > 0 UNION"), scans = 4)
+      val maskedUnion = groupedUnion.replace("max(v)", "min(v) FILTER (WHERE k > 2)")
+        .replace("SELECT v FROM fact) u", "SELECT v FROM fact WHERE k > 1) u")
+      check(maskedUnion, scans = 2)
+      check(maskedUnion.replace("a.v =", "a.v <=>"), scans = 4)
+      check(maskedUnion.replace("k > 1", "k > 3"), scans = 4)
+      // The second branch supplies the grouping column from v, not k.
+      val swappedMask = maskedUnion.replace("SELECT k FROM fact UNION",
+        "SELECT k FROM fact WHERE v > 1 UNION")
+      check(swappedMask, scans = 2)
+      check(swappedMask.replace("v > 1", "k > 1"), scans = 4)
       // Different probe branches can require different build branches. Neither
       // the first branch alone nor a match for only one key proves coverage.
       val bothUnions = unionLookup.replace("fact a LEFT",

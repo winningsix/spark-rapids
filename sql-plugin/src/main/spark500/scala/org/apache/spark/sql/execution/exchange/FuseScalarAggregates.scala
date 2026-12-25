@@ -2185,6 +2185,25 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Every nonempty group has a row supplying the grouping keys and one
+  // unfiltered extremum, even if all values are null. Two extrema may come
+  // from different rows. A filtered extremum also needs its selection mask.
+  private def groupWitness(
+      agg: Aggregate,
+      keys: AttributeSet,
+      required: AttributeSet): Option[(AttributeMap[Attribute], Option[Expression])] = {
+    val grouping = AttributeSet(agg.groupingExpressions.collect { case a: Attribute => a })
+    (keys -- grouping).toSeq match {
+      case Seq() => Some(AttributeMap.empty[Attribute] -> None)
+      case Seq(key) =>
+        for {
+          result <- agg.aggregateExpressions.find(_.exprId == key.exprId)
+          (a, filter) <- extremeSource(result, required.contains(key))
+        } yield AttributeMap(Seq(key -> a)) -> filter
+      case _ => None
+    }
+  }
+
   // A join may duplicate or discard a probe row without changing its keys.
   // Trace the complete tuple to one input. Never follow a null-extended side:
   // a synthetic null could match a real null in a null-safe lookup.
@@ -2199,27 +2218,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       lookupProbe(child, keys, required).map { case (i, origins) =>
         i.copy(predicate = And(i.predicate, cond)) -> origins
       }
-    // Every group has a row with its MIN or MAX, including a null when all
-    // inputs are null. That row also supplies all direct grouping keys. Two
-    // extrema can require different rows, and a filtered extremum can produce
-    // null even without a null input.
-    case Aggregate(group, out, child, _) if group.nonEmpty =>
-      val grouping = AttributeSet(group.collect { case a: Attribute => a })
-      (keys -- grouping).toSeq match {
-        case Seq() => lookupProbe(child, keys, required)
-        case Seq(key) =>
-          for {
-            result <- out.find(_.exprId == key.exprId)
-            (a, filter) <- extremeSource(result, required.contains(key))
-            witness <- lookupProbe(child, (keys - key) + a, required)
-          } yield {
-            val (probe, origins) = witness
-            val input = filter.map { cond =>
-              probe.copy(predicate = And(probe.predicate, cond))
-            }.getOrElse(probe)
-            input -> (origins + (key -> origins.getOrElse(a, a)))
-          }
-        case _ => None
+    case agg: Aggregate if agg.groupingExpressions.nonEmpty =>
+      for {
+        (sources, filter) <- groupWitness(agg, keys, required)
+        inputs = AttributeSet(keys.toSeq.map(k => sources.getOrElse(k, k)))
+        witness <- lookupProbe(agg.child, inputs, required)
+      } yield {
+        val (probe, origins) = witness
+        val input = filter.map { cond =>
+          probe.copy(predicate = And(probe.predicate, cond))
+        }.getOrElse(probe)
+        input -> sources.foldLeft(origins) { case (all, (key, a)) =>
+          all + (key -> origins.getOrElse(a, a))
+        }
       }
     case Join(left, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _)
         if keys.subsetOf(left.outputSet) =>
@@ -2337,15 +2348,33 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if guaranteedByProbe(otherFilters, aligned, probe)
     } yield keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
 
+    // The contributing row may be in any branch, even when aggregation
+    // spans the entire UNION. Check each branch using its own scan columns.
+    def unionPredicate(
+        u: Union,
+        sources: AttributeMap[Attribute],
+        mask: Option[Expression]): Option[Expression] = {
+      def branch(child: LogicalPlan): Option[Expression] = {
+        val columns = AttributeMap(u.output.zip(child.output))
+        def origin(key: Attribute): Attribute = columns(sources.getOrElse(key, key))
+        val probe = mask.map { cond =>
+          Filter(cond.transformUp { case a: Attribute => columns(a) }, child)
+        }.getOrElse(child)
+        predicate(probe, pairs.map { case (b, p) => b -> origin(p) },
+          AttributeSet(required.toSeq.map(origin)))
+      }
+      branch(u.children.head).filter { first =>
+        u.children.tail.forall(child => branch(child).exists(_.semanticEquals(first)))
+      }
+    }
+
     left match {
       case u: Union if !u.byName && u.outputSet.size == u.output.size =>
-        def branch(child: LogicalPlan): Option[Expression] = {
-          val columns = AttributeMap(u.output.zip(child.output))
-          predicate(child, pairs.map { case (b, p) => b -> columns(p) },
-            AttributeSet(required.toSeq.map(columns(_))))
-        }
-        branch(u.children.head).filter { first =>
-          u.children.tail.forall(child => branch(child).exists(_.semanticEquals(first)))
+        unionPredicate(u, AttributeMap.empty[Attribute], None)
+      case agg @ Aggregate(group, _, u: Union, _) if group.nonEmpty &&
+          !u.byName && u.outputSet.size == u.output.size =>
+        groupWitness(agg, AttributeSet(pairs.map(_._2)), required).flatMap {
+          case (sources, mask) => unionPredicate(u, sources, mask)
         }
       case _ => predicate(left, pairs, required)
     }
