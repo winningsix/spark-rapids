@@ -1899,12 +1899,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // so branches with different conditions can group by the same raw key.
   private def distinctField(e: Expression): Option[(Attribute, Option[Expression])] = e match {
     case a: Attribute => Some(a -> None)
-    case If(cond, a: Attribute, Literal(null, _)) if safe(cond) => Some(a -> Some(cond))
-    case CaseWhen(Seq((cond, a: Attribute)), other)
+    case _ => conditionalValue(e).collect { case (a: Attribute, cond) => a -> Some(cond) }
+  }
+
+  private def conditionalValue(e: Expression): Option[(Expression, Expression)] = e match {
+    case If(cond, value, Literal(null, _)) if safe(cond) => Some(value -> cond)
+    case CaseWhen(Seq((cond, value)), other)
         if safe(cond) && other.forall {
           case Literal(null, _) => true
           case _ => false
-        } => Some(a -> Some(cond))
+        } => Some(value -> cond)
     case _ => None
   }
 
@@ -2261,12 +2265,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def conditionalMeasure(col: NamedExpression): NamedExpression = col match {
     case alias @ Alias(agg @ AggregateExpression(f, Complete, false, filter, _), _)
         if f.children.size == 1 && ordinaryMeasure(col).isDefined =>
-      distinctField(f.children.head) match {
-        case Some((attr, Some(cond))) =>
-          val value = f.withNewChildren(Seq(attr)).asInstanceOf[AggregateFunction]
+      conditionalValue(f.children.head) match {
+        case Some((arm, cond)) =>
+          val value = f.withNewChildren(Seq(arm)).asInstanceOf[AggregateFunction]
+          // Moving the arm outside CASE may evaluate it on rejected rows.
+          // Only distribute arithmetic proven safe for the paired reduction.
           val predicate = filter.map(And(_, cond)).getOrElse(cond)
-          Alias(agg.copy(aggregateFunction = value, filter = Some(predicate)), alias.name)(
-            alias.exprId, alias.qualifier, Some(alias.metadata))
+          if (arm.isInstanceOf[Attribute] || pairedArithmetic(value).isDefined) {
+            Alias(agg.copy(aggregateFunction = value, filter = Some(predicate)), alias.name)(
+              alias.exprId, alias.qualifier, Some(alias.metadata))
+          } else col
         case _ => col
       }
     case _ => col
