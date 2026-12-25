@@ -2164,17 +2164,36 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // A join may duplicate or discard a probe row without changing its keys.
   // Trace the complete tuple to one input. Never follow a null-extended side:
   // a synthetic null could match a real null in a null-safe lookup.
-  private def lookupProbe(plan: LogicalPlan, keys: AttributeSet): Option[Input] = plan match {
-    case l: LogicalRelation => input(l)
+  private def lookupProbe(
+      plan: LogicalPlan,
+      keys: AttributeSet): Option[(Input, AttributeMap[Attribute])] = plan match {
+    case l: LogicalRelation => input(l).map(_ -> AttributeMap.empty[Attribute])
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
       lookupProbe(child, keys)
     case Filter(cond, child) if safe(cond) =>
-      lookupProbe(child, keys).map(i => i.copy(predicate = And(i.predicate, cond)))
-    // Every group has a witness for its unmodified grouping keys. A measure
-    // (even MIN) need not come from the same row as another lookup key.
-    case Aggregate(group, _, child, _) if group.nonEmpty &&
-        keys.subsetOf(AttributeSet(group.collect { case a: Attribute => a })) =>
-      lookupProbe(child, keys)
+      lookupProbe(child, keys).map { case (i, origins) =>
+        i.copy(predicate = And(i.predicate, cond)) -> origins
+      }
+    // Every group has a row with its MIN or MAX, including a null when all
+    // inputs are null. That row also supplies all direct grouping keys. Two
+    // extrema can require different rows, and a filtered extremum can produce
+    // null even without a null input.
+    case Aggregate(group, out, child, _) if group.nonEmpty =>
+      val grouping = AttributeSet(group.collect { case a: Attribute => a })
+      (keys -- grouping).toSeq match {
+        case Seq() => lookupProbe(child, keys)
+        case Seq(key) =>
+          val origin = out.find(_.exprId == key.exprId).collect {
+            case Alias(AggregateExpression(Min(a: Attribute), Complete, false, None, _), _) => a
+            case Alias(AggregateExpression(Max(a: Attribute), Complete, false, None, _), _) => a
+          }
+          origin.flatMap { a =>
+            lookupProbe(child, (keys - key) + a).map { case (probe, origins) =>
+              probe -> (origins + (key -> origins.getOrElse(a, a)))
+            }
+          }
+        case _ => None
+      }
     case Join(left, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _)
         if keys.subsetOf(left.outputSet) =>
       lookupProbe(left, keys)
@@ -2210,12 +2229,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if membershipOnly || join.right.outputSet.subsetOf(keys)
         build <- input(child)
         if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size
-        probe <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)))
+        witness <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)))
+        (probe, origins) = witness
         if probe.base.sameResult(build.base)
         aligned = AttributeMap(build.base.output.zip(probe.base.output))
         if pairs.forall { case (b, p) =>
-          p.dataType.isInstanceOf[IntegralType] && aligned.get(b).exists(_.semanticEquals(p))
+          p.dataType.isInstanceOf[IntegralType] &&
+            aligned.get(b).exists(_.semanticEquals(origins.getOrElse(p, p)))
         }
+        // Validate against the source column, but evaluate the replacement
+        // using the aggregate output that is visible above the probe.
+        projected = AttributeMap(pairs)
+        if pairs.forall { case (b, p) => projected(b).semanticEquals(p) }
         (keyFilters, otherFilters) = splitConjunctivePredicates(build.predicate)
           .partition(_.references.subsetOf(keys))
         if otherFilters.isEmpty || {
@@ -2238,7 +2263,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       } yield {
         val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
-          .transformUp { case a: Attribute => aligned(a) }
+          .transformUp { case a: Attribute => projected(a) }
         val required = terms.zip(pairs).collect {
           case (_: EqualTo, (_, p)) => IsNotNull(p)
         }
@@ -2251,7 +2276,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case _ =>
             val outer = join.joinType == LeftOuter
             val columns = join.right.output.map { col =>
-              val key = aligned(col)
+              val key = projected(col)
               val value = if (outer) If(matches, key, Literal.create(null, key.dataType)) else key
               Alias(value, col.name)(col.exprId, col.qualifier, Some(col.metadata))
             }

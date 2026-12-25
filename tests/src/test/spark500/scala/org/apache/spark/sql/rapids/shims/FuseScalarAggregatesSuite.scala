@@ -1278,6 +1278,24 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Keys from two rows do not prove membership of their combination.
       check(joinedProbe.replace("DISTINCT v", "DISTINCT v, k")
         .replace("AND d.k < 5", "AND d.k = b.k"), scans = 3)
+      // One unfiltered extremum and any direct grouping keys share a witness.
+      val extreme = """SELECT a.k, a.mx, b.v FROM
+        |(SELECT k, max(v) mx FROM fact GROUP BY k) a
+        |LEFT JOIN (SELECT DISTINCT v FROM fact WHERE v < 4 OR v IS NULL) b
+        |ON a.mx <=> b.v ORDER BY a.k, a.mx""".stripMargin
+      check(extreme)
+      check(extreme.replace("LEFT JOIN", "JOIN").replace("<=>", "="))
+      check("""SELECT a.k FROM (SELECT k, max(v) mx FROM fact GROUP BY k) a
+        |LEFT ANTI JOIN fact b ON a.mx <=> b.v ORDER BY a.k""".stripMargin)
+      check(extreme.replace("max(v)", "min(v)").replace("<=>", "="))
+      check(extreme.replace("DISTINCT v", "DISTINCT k, v")
+        .replace("ON a.mx", "ON a.k <=> b.k AND a.mx"))
+      check(extreme.replace("max(v)", "max(v) FILTER (WHERE v < 0)"), scans = 2)
+      check(extreme.replace("max(v)", "max(v + 1)"), scans = 2)
+      // Two extrema need not occur together in the same input row.
+      check(extreme.replace("SELECT k, max(v)", "SELECT min(k) k, max(v)")
+        .replace("GROUP BY k", "GROUP BY price").replace("DISTINCT v", "DISTINCT k, v")
+        .replace("ON a.mx", "ON a.k <=> b.k AND a.mx"), scans = 2)
       // A subset of the grouping keys still identifies an input witness.
       val groupedSelfProbe = """SELECT a.k, a.v, a.n, b.v FROM
         |(SELECT k, v, count(*) n FROM fact GROUP BY k, v) a
