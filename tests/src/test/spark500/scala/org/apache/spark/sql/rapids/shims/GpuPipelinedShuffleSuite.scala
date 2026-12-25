@@ -6711,17 +6711,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       spark.conf.set("spark.rapids.sql.enabled", "false")
       for {
         hint <- Seq("MERGE", "SHUFFLE_HASH")
-        kind <- Seq("SEMI", "ANTI")
+        kind <- Seq("SEMI", "ANTI", "EXISTS")
         equality <- Seq("=", "<=>")
       } {
-        val original = spark.sql(
-          s"""SELECT /*+ $hint(b) */ p.k FROM (
-             | SELECT * FROM VALUES (0), (1), (1), (2), (2), (null) AS a(k)
-             | UNION ALL SELECT * FROM VALUES (1), (3), (null) AS c(k)
-             |) p LEFT $kind JOIN (
-             | SELECT * FROM VALUES (1), (1), (null) AS d(k)
-             | UNION ALL SELECT * FROM VALUES (1), (3), (3) AS e(k)
-             |) b ON p.k $equality b.k""".stripMargin).queryExecution.executedPlan
+        val probe = """(SELECT * FROM VALUES (0), (1), (1), (2), (2), (null) AS a(k)
+                      | UNION ALL SELECT * FROM VALUES (1), (3), (null) AS c(k)) p""".stripMargin
+        val build = """(SELECT * FROM VALUES (1), (1), (null) AS d(k)
+                      | UNION ALL SELECT * FROM VALUES (1), (3), (3) AS e(k)) b""".stripMargin
+        val query = kind match {
+          case "EXISTS" =>
+            s"SELECT p.k, EXISTS(SELECT /*+ $hint(b) */ 1 FROM $build " +
+              s"WHERE p.k $equality b.k) " +
+              "FROM VALUES (0), (1), (1), (2), (null), (3), (null) AS p(k)"
+          case _ =>
+            s"SELECT /*+ $hint(b) */ p.k FROM $probe LEFT $kind JOIN $build ON p.k $equality b.k"
+        }
+        val original = spark.sql(query).queryExecution.executedPlan
         val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
         val local = grouped.collect {
           case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] => a
@@ -6729,10 +6734,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         assert(local.size == 1, grouped.treeString)
         assert(grouped.output == original.output)
         assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
-        def keys(plan: SparkPlan): Seq[String] =
-          plan.executeCollect().map(r => if (r.isNullAt(0)) "null" else r.getInt(0).toString)
-            .sorted.toSeq
-        assert(keys(grouped) == keys(original))
+        def rows(plan: SparkPlan): Seq[String] =
+          plan.executeCollect().map { r =>
+            val key = if (r.isNullAt(0)) "null" else r.getInt(0).toString
+            if (kind == "EXISTS") s"$key=${r.getBoolean(1)}" else key
+          }.sorted.toSeq
+        assert(rows(grouped) == rows(original))
       }
     }
   }

@@ -5684,7 +5684,7 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
-    import org.apache.spark.sql.catalyst.plans.LeftAnti
+    import org.apache.spark.sql.catalyst.plans.LeftExistence
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 
@@ -5730,12 +5730,12 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
-      // Semi and anti joins only observe existence on the right. Preserve every
-      // left row even when the consumer counts duplicates.
-      case j: SortMergeJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+      // Semi, anti and projected EXISTS joins observe only right-side membership.
+      // Preserve every left row, including those that receive a false marker.
+      case j: SortMergeJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
           j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
         j.copy(right = compact(j.right))
-      case j: ShuffledHashJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+      case j: ShuffledHashJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
           j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
         j.copy(right = compact(j.right))
       case a: HashAggregateExec if !a.isStreaming &&
