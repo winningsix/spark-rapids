@@ -1271,9 +1271,29 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(inner)
       check(inner.replace("a.v =", "a.v <=>"))
       check(membershipTotal.replace("LEFT ANTI", "INNER").replace("k < 5)", "k < 5 GROUP BY v)"))
-      // A finer grouping or an ungrouped build can multiply probe rows.
+      // A finer grouping can multiply probe rows.
       check(inner.replace("GROUP BY v", "GROUP BY v, k"), scans = 2)
-      check(membershipTotal.replace("LEFT ANTI", "INNER"), scans = 2)
+      // A raw inner join contributes one copy per matching build row.
+      check(membershipTotal.replace("LEFT ANTI", "INNER"))
+      val rawPairs = membershipTotal.replace("LEFT ANTI", "INNER").replace("k < 5", "k < 50")
+      check(rawPairs)
+      check(rawPairs.replace("a.v =", "a.v <=>"))
+      check(rawPairs.replace("count(a.v)", "count(a.k) FILTER (WHERE a.k > 75)"))
+      check(rawPairs.replace("k < 50", "k < 0"))
+      check(rawPairs.replace("a.v = b.v", "a.k = b.v"), scans = 2)
+      check(rawPairs.replace("count(a.v)", "count(b.v)"), scans = 2)
+      check(rawPairs.replace("count(a.v)", "count(100 DIV (a.k + 1))"), scans = 2)
+      val repeatedSum = rawPairs.replace("count(a.v)", "sum(a.v)")
+      try {
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(repeatedSum, scans = 2)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(repeatedSum)
+        check(repeatedSum.replace("sum(a.v)", "sum(9223372036854775807L)"))
+        check(repeatedSum.replace("k < 50", "k < 0"))
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+      }
       // A raw build can repeat probe rows without changing these totals.
       val rawInner = membershipTotal.replace("LEFT ANTI", "INNER").replace("k < 5", "k < 50")
         .replace("count(*)", "bit_and(a.k)").replace("count(a.v)", "bit_or(a.k)")
@@ -1281,7 +1301,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(rawInner.replace("a.v =", "a.v <=>").replace("bit_or(a.k)", "count(DISTINCT a.v)"))
       check(rawInner.replace("k < 50", "k < 0"))
       check(rawInner.replace("bit_or(a.k)", "bit_xor(a.k)"), scans = 2)
-      check(rawInner.replace("bit_or(a.k)", "count(a.k)"), scans = 2)
+      check(rawInner.replace("bit_or(a.k)", "count(a.k)"))
       check(rawInner.replace("a.k < 4", "b.v < 4"), scans = 2)
       check(inner.replace("count(a.v)", "count(b.v)"), scans = 2)
       check(qualified.replace("HAVING max(k) FILTER (WHERE k > 3) > 7",

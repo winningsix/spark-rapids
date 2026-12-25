@@ -1458,7 +1458,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // Branch filters have already run on each tuple. Ordinary measures include
   // the null tuple, while a distinct value contributes once per positive count.
-  private def reducePartial(n: Attribute, ordinary: Option[AggregateFunction]): Expression =
+  private def reducePartial(n: Expression, ordinary: Option[AggregateFunction]): Expression =
     ordinary match {
       case Some(_: Min) => Min(n).toAggregateExpression()
       case Some(_: Max) => Max(n).toAggregateExpression()
@@ -2194,6 +2194,38 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // For each common key, every probe row occurs once per matching build row.
+  // Compute that multiplicity in the shared scan instead of producing the pairs.
+  private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
+    val terms = splitConjunctivePredicates(join.condition.get)
+    val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
+    val cols = a.aggregateExpressions
+    val functions = cols.flatMap(ordinaryMeasure)
+    if (pairs.size == terms.size && functions.size == cols.size &&
+        !functions.exists(_.isInstanceOf[BitXorAgg]) &&
+        functions.forall(_.children.forall(safeValue))) {
+      val (buildKeys, probeKeys) = pairs.unzip
+      val parts = cols.map(_.newInstance())
+      val matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
+      val probe = Aggregate(probeKeys, probeKeys ++ parts, join.left)
+      val build = Aggregate(buildKeys, buildKeys :+ matches, join.right)
+      mergeJoined(join.copy(left = probe, right = build)).map { matched =>
+        val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
+          // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
+          // must wrap too, even when the session enables ANSI arithmetic.
+          val value = f match {
+            case _: Count | _: Sum =>
+              Multiply(part.toAttribute, matches.toAttribute, NumericEvalContext(EvalMode.LEGACY))
+            case _ => part.toAttribute
+          }
+          Alias(reducePartial(value, Some(f)), col.name)(
+            col.exprId, col.qualifier, Some(col.metadata))
+        }
+        a.copy(aggregateExpressions = totals, child = matched)
+      }
+    } else None
+  }
+
   // Compute partial measures per membership key, then roll surviving keys up
   // to the requested grouping. Retain the original grouping even when hidden
   // from SELECT so only a grand total yields a row on empty input.
@@ -2226,6 +2258,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case other => other
     }
     membershipJoin match {
+      case j @ Join(left, _, Inner, Some(_), JoinHint.NONE)
+          if a.groupingExpressions.isEmpty && a.references.subsetOf(left.outputSet) =>
+        weightedTotal(a, j)
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
         val groups = a.groupingExpressions
