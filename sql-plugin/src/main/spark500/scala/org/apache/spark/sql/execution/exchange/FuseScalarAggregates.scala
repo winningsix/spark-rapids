@@ -2194,8 +2194,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // Each row occurs once per matching row on the opposite side. A partial can
-  // only be computed independently if its operands and FILTER use one side.
+  // A pair contributes to COUNT when all arguments are non-null and every
+  // FILTER conjunct is true. If each test belongs to one input, the number
+  // of qualifying pairs is the product of two independent counts per key.
+  private def splitCount(
+      col: NamedExpression,
+      join: Join): Option[(NamedExpression, NamedExpression)] = col match {
+    case Alias(AggregateExpression(Count(args), Complete, false, filter, _), _) =>
+      val predicates = filter.toSeq.flatMap(splitConjunctivePredicates)
+      def left(e: Expression): Boolean = e.references.subsetOf(join.left.outputSet)
+      val (leftArgs, rightArgs) = args.partition(left)
+      val (leftFilters, rightFilters) = predicates.partition(left)
+      def partial(values: Seq[Expression], filters: Seq[Expression]): NamedExpression = {
+        val count = Count(if (values.isEmpty) Seq(Literal(1)) else values)
+        Alias(count.toAggregateExpression(
+          isDistinct = false, filter = filters.reduceLeftOption(And)), "_qualified")()
+      }
+      Option.when((rightArgs ++ rightFilters).forall(_.references.subsetOf(join.right.outputSet))) {
+        partial(leftArgs, leftFilters) -> partial(rightArgs, rightFilters)
+      }
+    case _ => None
+  }
+
+  // Each row occurs once per matching row on the opposite side.
   private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
     val terms = splitConjunctivePredicates(join.condition.get)
     val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
@@ -2207,27 +2228,30 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val cols = a.aggregateExpressions.filterNot(c => groups.contains(source(c)))
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
+    val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
+    lazy val split = mixed.flatMap(c => splitCount(c, join).map(c.exprId -> _)).toMap
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
-        cols.forall(c => onLeft(c) || c.references.subsetOf(join.right.outputSet)) &&
         !functions.exists(_.isInstanceOf[BitXorAgg]) &&
-        functions.forall(_.children.forall(safeValue))) {
-      val parts = cols.map(_.newInstance())
+        functions.forall(_.children.forall(safeValue)) && split.size == mixed.size) {
+      val parts = cols.map(c => split.get(c.exprId).map(_._1).getOrElse(c.newInstance()))
       val (leftParts, rightParts) = parts.partition(onLeft)
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
       val leftCount = matches
       val rightCount = matches
       val left = Aggregate(leftKeys, leftKeys ++ leftParts ++
         Option.when(rightParts.nonEmpty)(leftCount), join.left)
-      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++
-        Option.when(leftParts.nonEmpty)(rightCount), join.right)
+      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++ split.values.map(_._2) ++
+        Option.when(cols.exists(onLeft))(rightCount), join.right)
       mergeJoined(join.copy(left = left, right = right)).map { matched =>
         val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
           val value = f match {
             case _: Count | _: Sum =>
-              val weight = if (onLeft(col)) rightCount else leftCount
+              val weight = split.get(col.exprId).map(_._2).getOrElse {
+                if (onLeft(col)) rightCount else leftCount
+              }
               Multiply(part.toAttribute, weight.toAttribute, NumericEvalContext(EvalMode.LEGACY))
             case _ => part.toAttribute
           }

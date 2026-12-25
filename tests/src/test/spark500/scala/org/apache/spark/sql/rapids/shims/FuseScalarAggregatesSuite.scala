@@ -1289,8 +1289,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairMeasures)
       check(pairMeasures.replace("a.v =", "a.v <=>"))
       check(pairMeasures.replace("k < 50", "k < 0"))
-      check(pairMeasures.replace("b.k < 4", "a.k < 4"), scans = 2)
-      check(pairMeasures.replace("count(b.k)", "count(a.k, b.k)"), scans = 2)
+      check(pairMeasures.replace("b.k < 4", "a.k < 4"))
+      val split = pairMeasures.replace("count(b.k)", "count(a.k, b.k)")
+      check(split)
+      check(split.replace("b.k < 4", "a.k > 2 AND b.k < 4"))
+      check(split.replace("b.k < 4", "a.k > 2 OR b.k < 4"), scans = 2)
+      check(split.replace("b.k < 4", "a.k > b.k"), scans = 2)
+      check(split.replace("k < 50", "k < 0"))
+      // Only the matching non-null pairs count, even in the null-key group.
+      val nullablePairs = "SELECT count(a.v, b.v) FROM fact a JOIN fact b ON a.v <=> b.v"
+      check(nullablePairs)
+      check(nullablePairs + " GROUP BY a.v ORDER BY 1")
+      check(nullablePairs.replace("a.v, b.v", "coalesce(a.v, b.v)"), scans = 2)
       // Keep grouped keys in their original positions and retain hidden keys
       // for the final reduction. An empty join must produce no groups.
       val byPairKey = pairMeasures.replace("count(*) n", "count(*) n, b.v bucket") +
