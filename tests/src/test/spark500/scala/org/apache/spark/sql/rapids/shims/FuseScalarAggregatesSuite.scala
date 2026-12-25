@@ -58,6 +58,41 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      // Duplicate build keys and repeated nulls must contribute only one bit.
+      val labels = dir.resolve("labels").toString
+      spark.range(200).selectExpr("id % 100 id", "cast(id % 2 as string) label")
+        .write.parquet(labels)
+      spark.read.parquet(labels).createOrReplaceTempView("labels")
+      def distinctBranch(name: String, filter: String): String = {
+        val path = dir.resolve(name).toString
+        spark.table("fact").filter(filter).write.parquet(path)
+        spark.read.parquet(path).createOrReplaceTempView(name)
+        s"(SELECT DISTINCT label, v FROM $name JOIN labels ON k = id)"
+      }
+      val firstSet = distinctBranch("probe1", "price < 50")
+      val secondSet = distinctBranch("probe2", "price >= 40 AND (v IS NULL OR v < 3)")
+      val thirdSet = distinctBranch("probe3", "price >= 70 AND v >= 4")
+      val emptySet = distinctBranch("probe4", "price > 100")
+      // A broadcast semi join can be pushed below DISTINCT on small fixtures.
+      val threshold = "spark.sql.autoBroadcastJoinThreshold"
+      val originalThreshold = spark.conf.get(threshold)
+      spark.conf.set(threshold, -1)
+      Seq("INTERSECT", "EXCEPT").foreach { op =>
+        val query = s"($firstSet $op $secondSet) EXCEPT $thirdSet ORDER BY label, v"
+        check(query, 4)
+        val plan = spark.sql(query).queryExecution.optimizedPlan
+        assert(plan.toString.contains("_set_mask") && plan.collect {
+          case j: Join => j
+        }.size == 1, plan)
+        check(query.replace(thirdSet, emptySet), 4)
+        check(query.replace("labels ON k", "(SELECT * FROM labels WHERE id < 30) d ON k")
+          .replaceFirst("id < 30", "id < 20"), 6)
+      }
+
+      check(s"""SELECT x.label, x.v FROM $firstSet x LEFT ANTI JOIN $secondSet y
+        |ON x.label = y.label AND x.v = y.v ORDER BY x.label, x.v""".stripMargin, 4)
+      spark.conf.set(threshold, originalThreshold)
+
       def rangeQuery(bounds: (Int, Int)*): String = bounds.zipWithIndex.map {
         case ((lo, hi), i) =>
           s"""(SELECT count(DISTINCT v) d$i, count(v) c$i, avg(price) p$i FROM fact

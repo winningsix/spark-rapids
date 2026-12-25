@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, IntegerType, IntegralType, LongType, StringType}
+import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, IntegerType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -3036,6 +3036,64 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // INTERSECT and EXCEPT over distinct inputs become null-safe semi/anti joins.
+  // Grouping has the same null semantics. A bit per input lets one shuffle
+  // both eliminate duplicates and check membership across a left-deep chain.
+  private def distinctMembership(root: Join): Option[LogicalPlan] = {
+    // Compare both the projection and the join predicate by input position.
+    // Only the probe may vary. A shared build can have duplicate keys.
+    case class Branch(join: Join, shape: LogicalPlan, required: Boolean)
+
+    def branch(plan: LogicalPlan, required: Boolean): Option[Branch] = plan match {
+      case Aggregate(keys, out, Project(cols, j @ Join(left, right, Inner,
+          Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)), None)
+          if keys.nonEmpty && keys == out && out == cols && cols.forall {
+            case k: Attribute => k.dataType.isInstanceOf[IntegralType] ||
+              k.dataType == DateType || k.dataType == StringType
+            case _ => false
+          } && right.deterministic =>
+        Some(Branch(j, Project(cols, j.copy(left = LocalRelation(left.output))), required))
+      case _ => None
+    }
+
+    def inputs(node: LogicalPlan, depth: Int): Option[Seq[Branch]] = node match {
+      case Join(l, r, kind @ (LeftSemi | LeftAnti), Some(cond), JoinHint.NONE)
+          if depth < Integer.SIZE - 1 && l.output.size == r.output.size =>
+        val terms = splitConjunctivePredicates(cond)
+        val matches = terms.size == l.output.size && terms.zip(l.output.zip(r.output)).forall {
+          case (EqualNullSafe(x: Attribute, y: Attribute), (a, b)) =>
+            a.dataType == b.dataType && a.nullable == b.nullable &&
+              ((x == a && y == b) || (x == b && y == a))
+          case _ => false
+        }
+        if (matches) {
+          for {
+            right <- branch(r, kind == LeftSemi)
+            left <- inputs(l, depth + 1)
+          } yield left :+ right
+        } else None
+      case _ => branch(node, required = true).map(Seq(_))
+    }
+
+    inputs(root, 0).filter { branches =>
+      branches.tail.forall(_.shape.sameResult(branches.head.shape))
+    }.map { branches =>
+      val tagged = branches.zipWithIndex.map { case (b, i) =>
+        val probe = b.join.left
+        Project(probe.output :+ Alias(Literal(1 << i), "_set_bit")(), probe)
+      }
+      val union = Union(tagged)
+      val joined = branches.head.join.copy(left = union)
+      val mask = Alias(BitOrAgg(union.output.last).toAggregateExpression(), "_set_mask")()
+      val grouped = Aggregate(root.output, root.output :+ mask, joined)
+      // Require the first input and every semi input, excluding all anti inputs.
+      val required = branches.indices.filter(i => branches(i).required).foldLeft(0) {
+        case (bits, i) => bits | (1 << i)
+      }
+      Project(root.output, Filter(EqualTo(mask.toAttribute, Literal(required)), grouped))
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
@@ -3066,7 +3124,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
-      selfLookup(j).orElse(mergeJoined(j)).orElse(mergeTrailingSummaries(j)).getOrElse(j)
+      selfLookup(j).orElse(distinctMembership(j)).orElse(mergeJoined(j))
+        .orElse(mergeTrailingSummaries(j)).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       mergeTotals(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
