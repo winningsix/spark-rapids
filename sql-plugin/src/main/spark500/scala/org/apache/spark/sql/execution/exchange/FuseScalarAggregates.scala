@@ -2315,6 +2315,42 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Keep the predicate in build coordinates until all probe branches agree.
+  // UNION aligns columns by position, and each branch may have a different
+  // witness. Dropping the lookup requires coverage of every branch.
+  private def lookupPredicate(
+      left: LogicalPlan,
+      right: LogicalPlan,
+      pairs: Seq[(Attribute, Attribute)],
+      required: AttributeSet): Option[Expression] = {
+    val keys = AttributeSet(pairs.map(_._1))
+    def predicate(
+        plan: LogicalPlan,
+        mapped: Seq[(Attribute, Attribute)],
+        nonNull: AttributeSet): Option[Expression] = for {
+      witness <- lookupProbe(plan, AttributeSet(mapped.map(_._2)), nonNull)
+      (probe, origins) = witness
+      build <- matchingLookup(right, probe, origins, mapped, nonNull)
+      aligned = AttributeMap(build.base.output.zip(probe.base.output))
+      (keyFilters, otherFilters) = splitConjunctivePredicates(build.predicate)
+        .partition(_.references.subsetOf(keys))
+      if guaranteedByProbe(otherFilters, aligned, probe)
+    } yield keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
+
+    left match {
+      case u: Union if !u.byName && u.outputSet.size == u.output.size =>
+        def branch(child: LogicalPlan): Option[Expression] = {
+          val columns = AttributeMap(u.output.zip(child.output))
+          predicate(child, pairs.map { case (b, p) => b -> columns(p) },
+            AttributeSet(required.toSeq.map(columns(_))))
+        }
+        branch(u.children.head).filter { first =>
+          u.children.tail.forall(child => branch(child).exists(_.semanticEquals(first)))
+        }
+      case _ => predicate(left, pairs, required)
+    }
+  }
+
   // A probe row witnesses its own membership if it passes the build filters.
   // Key predicates agree across all possible witnesses. Other predicates must
   // already hold on the probe, even if projection has hidden their columns.
@@ -2342,20 +2378,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if membershipOnly || join.right.outputSet.subsetOf(keys)
         if pairs.size == terms.size && pairs.forall(_._2.dataType.isInstanceOf[IntegralType])
         required = terms.zip(pairs).collect { case (_: EqualTo, (_, p)) => p }
-        witness <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)), AttributeSet(required))
-        (probe, origins) = witness
-        build <- matchingLookup(child, probe, origins, pairs, AttributeSet(required))
-        aligned = AttributeMap(build.base.output.zip(probe.base.output))
+        predicate <- lookupPredicate(join.left, child, pairs, AttributeSet(required))
         // Validate against the source column, but evaluate the replacement
         // using the aggregate output that is visible above the probe.
         projected = AttributeMap(pairs)
         if pairs.forall { case (b, p) => projected(b).semanticEquals(p) }
-        (keyFilters, otherFilters) = splitConjunctivePredicates(build.predicate)
-          .partition(_.references.subsetOf(keys))
-        if guaranteedByProbe(otherFilters, aligned, probe)
       } yield {
-        val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
-          .transformUp { case a: Attribute => projected(a) }
+        val filter = predicate.transformUp { case a: Attribute => projected(a) }
         val matches = (required.map(IsNotNull(_)) ++ conditions.guard).foldLeft(filter)(And)
         join.joinType match {
           case LeftSemi => Filter(matches, join.left)

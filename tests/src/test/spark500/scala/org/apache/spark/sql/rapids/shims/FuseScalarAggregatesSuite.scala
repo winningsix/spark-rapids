@@ -1276,6 +1276,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(unionLookup.replace("a.v =", "a.v <=>")
         .replace("SELECT v FROM fact", "SELECT v FROM fact WHERE v IS NOT NULL"), scans = 3)
       check(unionLookup.replace("DISTINCT ", ""), scans = 3)
+      // Different probe branches can require different build branches. Neither
+      // the first branch alone nor a match for only one key proves coverage.
+      val bothUnions = unionLookup.replace("fact a LEFT",
+        "(SELECT k, v FROM fact UNION ALL SELECT v, k FROM fact) a LEFT")
+      check(bothUnions, scans = 2)
+      check(bothUnions.replace("a.v =", "a.v <=>"), scans = 2)
+      check(bothUnions.replace("SELECT k FROM fact UNION", "SELECT k FROM fact WHERE k > 0 UNION"),
+        scans = 4)
+      check(bothUnions.replace("SELECT v, k FROM", "SELECT v, k + 1 FROM"), scans = 4)
       Seq("SEMI", "ANTI").foreach { kind =>
         val lookup = s"""SELECT a.k, a.v FROM fact a LEFT $kind JOIN
           |(SELECT v, k FROM fact UNION ALL SELECT k, v FROM fact) b
