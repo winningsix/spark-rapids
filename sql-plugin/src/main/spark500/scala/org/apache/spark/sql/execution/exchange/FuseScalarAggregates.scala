@@ -572,6 +572,39 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  private case class Interval(lower: BigInt, end: BigInt, test: Expression, mask: Expression)
+
+  // Normalize strict bounds only for planning. BigInt avoids
+  // wrapping at Long.MinValue and Long.MaxValue. For compact decimals the
+  // literal and key must have the same scale, so one step is one unscaled
+  // unit. Keep the original typed comparison for execution on the GPU.
+  private def interval(key: Attribute, mask: Expression): Option[Interval] = {
+    val bounds = splitConjunctivePredicates(mask).collect {
+      case c: BinaryComparison if c.left.semanticEquals(key) &&
+          c.right.dataType == key.dataType => c
+    }.flatMap { c =>
+      c.right match {
+        case Literal(n: Number, _) => Some(c -> BigInt(n.longValue()))
+        case Literal(d: Decimal, _) => Some(c -> BigInt(d.toUnscaledLong))
+        case _ => None
+      }
+    }
+    val lower = bounds.collectFirst {
+      case (_: GreaterThan, n) => n + 1
+      case (_: GreaterThanOrEqual, n) => n
+    }
+    val upper = bounds.collectFirst {
+      case (c: LessThan, n) => (n - 1, c)
+      case (c: LessThanOrEqual, n) => (n, c)
+    }
+    // A missing upper bound becomes the ELSE arm when bucketing disjoint ranges.
+    Option.when(lower.isDefined || upper.isDefined) {
+      Interval(lower.getOrElse(BigInt(Long.MinValue)),
+        upper.map(_._1).getOrElse(BigInt(Long.MaxValue)),
+        upper.map(_._2).getOrElse(Literal.TrueLiteral), mask)
+    }
+  }
+
   // A filtered DISTINCT alongside ordinary measures normally expands every row
   // into two groups and maintains one set of buffers per predicate. For disjoint
   // ranges or lists, aggregate by group ID and pivot just the resulting totals.
@@ -580,38 +613,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       columns: Seq[NamedExpression],
       filtered: LogicalPlan,
       grouping: Seq[Attribute] = Nil): Option[Aggregate] = {
-    case class Interval(lower: BigInt, end: BigInt, test: Expression, mask: Expression)
     val masks = filters.distinct
-    // Normalize strict bounds only for the disjointness proof. BigInt avoids
-    // wrapping at Long.MinValue and Long.MaxValue. For compact decimals the
-    // literal and key must have the same scale, so one step is one unscaled
-    // unit. Keep the original typed comparison for execution on the GPU.
-    def interval(key: Attribute, mask: Expression): Option[Interval] = {
-      val bounds = splitConjunctivePredicates(mask).collect {
-        case c: BinaryComparison if c.left.semanticEquals(key) &&
-            c.right.dataType == key.dataType => c
-      }.flatMap { c =>
-        c.right match {
-          case Literal(n: Number, _) => Some(c -> BigInt(n.longValue()))
-          case Literal(d: Decimal, _) => Some(c -> BigInt(d.toUnscaledLong))
-          case _ => None
-        }
-      }
-      val lower = bounds.collectFirst {
-        case (_: GreaterThan, n) => n + 1
-        case (_: GreaterThanOrEqual, n) => n
-      }
-      val upper = bounds.collectFirst {
-        case (c: LessThan, n) => (n - 1, c)
-        case (c: LessThanOrEqual, n) => (n, c)
-      }
-      // Only the last interval can lack an upper bound. Its ID is the ELSE arm.
-      Option.when(lower.isDefined || upper.isDefined) {
-        Interval(lower.getOrElse(BigInt(Long.MinValue)),
-          upper.map(_._1).getOrElse(BigInt(Long.MaxValue)),
-          upper.map(_._2).getOrElse(Literal.TrueLiteral), mask)
-      }
-    }
     val keys = masks.flatMap(splitConjunctivePredicates).collect {
       case c: BinaryComparison if c.right.isInstanceOf[Literal] => c.left
     }.collect {
@@ -2367,27 +2369,31 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // An unconstrained second key can make the shared summary as large as the
-  // input. Allow a bounded fan-out per primary key when both branches require
-  // a short positive IN list on the same secondary key. Keep the original
-  // predicates as independent masks, since the lists need not overlap.
+  // Limit fan-out per primary key on both sides. The secondary key can have
+  // different domains in the two branches, so retain both original predicates.
   private def compactOuterKeys(
       join: Join,
       pairs: Seq[(Attribute, Attribute)]): Boolean = {
     val maxValuesPerSide = 16
-    def constrained(plan: LogicalPlan): AttributeSet = {
-      val terms = input(plan).toSeq.flatMap(i => splitConjunctivePredicates(i.predicate))
+    def constrained(plan: LogicalPlan, keys: Seq[Attribute]): AttributeSet = {
+      val masks = input(plan).toSeq.map(_.predicate)
+      val terms = masks.flatMap(splitConjunctivePredicates)
+      val ranged = keys.filter { key =>
+        compactNumericKey(key) && masks.exists(mask => interval(key, mask).exists { r =>
+          r.lower <= r.end && r.end - r.lower < maxValuesPerSide
+        })
+      }
       AttributeSet(terms.collect {
         case In(a: Attribute, values) if values.size <= maxValuesPerSide => a
         case InSet(a: Attribute, values) if values.size <= maxValuesPerSide => a
-      })
+      }) ++ AttributeSet(ranged)
     }
 
     pairs.size match {
       case 1 => true
       case 2 =>
-        val left = constrained(join.left)
-        val right = constrained(join.right)
+        val left = constrained(join.left, pairs.map(_._2))
+        val right = constrained(join.right, pairs.map(_._1))
         pairs.exists { case (r, l) => left.contains(l) && right.contains(r) }
       case _ => false
     }
