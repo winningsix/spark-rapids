@@ -1292,6 +1292,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("ON a.mx", "ON a.k <=> b.k AND a.mx"))
       check(extreme.replace("max(v)", "max(v) FILTER (WHERE v < 0)"), scans = 2)
       check(extreme.replace("max(v)", "max(v + 1)"), scans = 2)
+      // A non-null extremum proves its row satisfied the aggregate filter.
+      // An empty selection cannot match through ordinary equality.
+      val filteredExtreme = extreme.replace("max(v)", "max(v) FILTER (WHERE k > 10)")
+        .replace("<=>", "=").replace("v < 4 OR v IS NULL", "k > 10 AND v < 4")
+      check(filteredExtreme)
+      check(filteredExtreme.replace("k > 10 AND", "k >= 10 AND"))
+      check(filteredExtreme.replace("k > 10 AND", "k > 20 AND"), scans = 2)
+      check(filteredExtreme.replace("a.mx =", "a.mx <=>"), scans = 2)
+      val maskedExtreme = filteredExtreme.replace("max(v) FILTER (WHERE k > 10)",
+        "min(if(k > 10, v, null))")
+      check(maskedExtreme)
+      check(maskedExtreme.replace("v, null", "v, 1"), scans = 2)
+      check(maskedExtreme.replace("a.mx =", "a.mx <=>"), scans = 2)
+      check("""SELECT a.k FROM (SELECT k, min(v) FILTER (WHERE k > 10) mx
+        |FROM fact GROUP BY k) a LEFT ANTI JOIN fact b ON a.mx = b.v
+        |AND a.k <=> b.k ORDER BY a.k""".stripMargin)
       // Two extrema need not occur together in the same input row.
       check(extreme.replace("SELECT k, max(v)", "SELECT min(k) k, max(v)")
         .replace("GROUP BY k", "GROUP BY price").replace("DISTINCT v", "DISTINCT k, v")

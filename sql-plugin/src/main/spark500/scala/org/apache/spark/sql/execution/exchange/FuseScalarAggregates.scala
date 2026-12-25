@@ -2161,17 +2161,42 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // With ordinary equality, a matching extremum must be non-null. Its contributing
+  // row therefore passed both the aggregate filter and any null-producing mask.
+  // Under null-safe equality an empty selection could instead invent a null key.
+  private def extremeSource(
+      result: NamedExpression,
+      nonNull: Boolean): Option[(Attribute, Option[Expression])] = {
+    def source(value: Expression, filter: Option[Expression]) = value match {
+      case a: Attribute if filter.isEmpty || (nonNull && filter.forall(safe)) =>
+        Some(a -> filter)
+      case If(test, a: Attribute, Literal(null, _))
+          if nonNull && filter.isEmpty && safe(test) =>
+        Some(a -> Some(test))
+      case _ => None
+    }
+
+    result match {
+      case Alias(AggregateExpression(Min(value), Complete, false, filter, _), _) =>
+        source(value, filter)
+      case Alias(AggregateExpression(Max(value), Complete, false, filter, _), _) =>
+        source(value, filter)
+      case _ => None
+    }
+  }
+
   // A join may duplicate or discard a probe row without changing its keys.
   // Trace the complete tuple to one input. Never follow a null-extended side:
   // a synthetic null could match a real null in a null-safe lookup.
   private def lookupProbe(
       plan: LogicalPlan,
-      keys: AttributeSet): Option[(Input, AttributeMap[Attribute])] = plan match {
+      keys: AttributeSet,
+      required: AttributeSet): Option[(Input, AttributeMap[Attribute])] = plan match {
     case l: LogicalRelation => input(l).map(_ -> AttributeMap.empty[Attribute])
     case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
-      lookupProbe(child, keys)
+      lookupProbe(child, keys, required)
     case Filter(cond, child) if safe(cond) =>
-      lookupProbe(child, keys).map { case (i, origins) =>
+      lookupProbe(child, keys, required).map { case (i, origins) =>
         i.copy(predicate = And(i.predicate, cond)) -> origins
       }
     // Every group has a row with its MIN or MAX, including a null when all
@@ -2181,24 +2206,26 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Aggregate(group, out, child, _) if group.nonEmpty =>
       val grouping = AttributeSet(group.collect { case a: Attribute => a })
       (keys -- grouping).toSeq match {
-        case Seq() => lookupProbe(child, keys)
+        case Seq() => lookupProbe(child, keys, required)
         case Seq(key) =>
-          val origin = out.find(_.exprId == key.exprId).collect {
-            case Alias(AggregateExpression(Min(a: Attribute), Complete, false, None, _), _) => a
-            case Alias(AggregateExpression(Max(a: Attribute), Complete, false, None, _), _) => a
-          }
-          origin.flatMap { a =>
-            lookupProbe(child, (keys - key) + a).map { case (probe, origins) =>
-              probe -> (origins + (key -> origins.getOrElse(a, a)))
-            }
+          for {
+            result <- out.find(_.exprId == key.exprId)
+            (a, filter) <- extremeSource(result, required.contains(key))
+            witness <- lookupProbe(child, (keys - key) + a, required)
+          } yield {
+            val (probe, origins) = witness
+            val input = filter.map { cond =>
+              probe.copy(predicate = And(probe.predicate, cond))
+            }.getOrElse(probe)
+            input -> (origins + (key -> origins.getOrElse(a, a)))
           }
         case _ => None
       }
     case Join(left, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _)
         if keys.subsetOf(left.outputSet) =>
-      lookupProbe(left, keys)
+      lookupProbe(left, keys, required)
     case Join(_, right, Inner | RightOuter, _, _) if keys.subsetOf(right.outputSet) =>
-      lookupProbe(right, keys)
+      lookupProbe(right, keys, required)
     case _ => None
   }
 
@@ -2229,7 +2256,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         if membershipOnly || join.right.outputSet.subsetOf(keys)
         build <- input(child)
         if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size
-        witness <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)))
+        required = terms.zip(pairs).collect { case (_: EqualTo, (_, p)) => p }
+        witness <- lookupProbe(join.left, AttributeSet(pairs.map(_._2)), AttributeSet(required))
         (probe, origins) = witness
         if probe.base.sameResult(build.base)
         aligned = AttributeMap(build.base.output.zip(probe.base.output))
@@ -2251,6 +2279,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             // Only compare direct bounds. Extracting a bound from an OR or
             // ignoring another build condition could invent a witness.
             guarantees.contains(required) || (required match {
+              // Spark can add this check below a scan but omit it inside FILTER.
+              case IsNotNull(key: Attribute) => guarantees.exists {
+                case cmp: BinaryComparison if cmp.nullIntolerant =>
+                  cmp.children.exists(_.semanticEquals(key))
+                case _ => false
+              }
               case BinaryComparison(key: Attribute, _: Literal) if compactNumericKey(key) =>
                 interval(key, required).exists { buildRange =>
                   interval(key, probe.predicate).exists { probeRange =>
@@ -2264,10 +2298,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } yield {
         val filter = keyFilters.reduceOption(And).getOrElse(Literal.TrueLiteral)
           .transformUp { case a: Attribute => projected(a) }
-        val required = terms.zip(pairs).collect {
-          case (_: EqualTo, (_, p)) => IsNotNull(p)
-        }
-        val matches = (required ++ conditions.guard).foldLeft(filter)(And)
+        val matches = (required.map(IsNotNull(_)) ++ conditions.guard).foldLeft(filter)(And)
         join.joinType match {
           case LeftSemi => Filter(matches, join.left)
           case LeftAnti =>
