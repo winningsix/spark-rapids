@@ -903,7 +903,7 @@ object RapidsPipelinedExchangeUtils {
   // exposes its full tuple in set order. One reduction can both discard duplicate
   // rows and test membership, including tuples containing nulls.
   def groupIndependentSets(plan: LogicalPlan): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.plans.logical.{Except, SubqueryAlias, View}
+    import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Except, SubqueryAlias, View}
 
     def source(p: LogicalPlan): Option[LogicalRelation] = p match {
       case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => source(child)
@@ -914,6 +914,22 @@ object RapidsPipelinedExchangeUtils {
           r.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
         Some(r)
       case _ => None
+    }
+
+    // A union used as a distinct set operand contributes one membership bit,
+    // regardless of which child produced a tuple or how often it occurred.
+    // The final bitwise reduction makes a separate union distinct redundant.
+    def operand(p: LogicalPlan): LogicalPlan = p match {
+      case Distinct(u: Union) => u
+      case other => other
+    }
+
+    def independent(branches: Seq[LogicalPlan]): Boolean = {
+      val scans = branches.flatMap {
+        case u: Union if !u.byName && !u.allowMissingCol => u.children
+        case other => Seq(other)
+      }
+      scans.flatMap(source).map(_.canonicalized).distinct.size == scans.size
     }
 
     // Reserve a bit for each right child before descending into the left.
@@ -959,6 +975,7 @@ object RapidsPipelinedExchangeUtils {
       plan.transformDown {
         case op @ (_: Intersect | _: Except) =>
           val branches = inputs(op, Integer.SIZE - 1)
+          val operands = branches.map(operand)
           val keys = op.output
           if (branches.size > 1 && keys.nonEmpty && op.deterministic &&
               keys.forall(a => isIntegralOrDateType(a.dataType)) &&
@@ -966,8 +983,8 @@ object RapidsPipelinedExchangeUtils {
                 a.dataType == k.dataType && a.nullable == k.nullable
               }) &&
               branches.flatMap(_.output.map(_.exprId)).distinct.size == branches.size * keys.size &&
-              branches.flatMap(source).map(_.canonicalized).distinct.size == branches.size) {
-            groupSetInputs(branches)(membership(op, branches, _))
+              independent(operands)) {
+            groupSetInputs(operands)(membership(op, branches, _))
           } else op
       }
     }

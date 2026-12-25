@@ -6686,6 +6686,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           s"$first INTERSECT ($second EXCEPT $third)",
           s"$first EXCEPT ($second INTERSECT $third)",
           s"$first EXCEPT ($second EXCEPT $third)",
+          s"$first INTERSECT ($second UNION $third)",
+          s"$first EXCEPT ($second UNION ALL $third)",
+          s"($first UNION $second) EXCEPT $third",
+          s"($first UNION ALL $second) INTERSECT $third",
           s"$first INTERSECT (SELECT b,a FROM input2)")
         val expected = queries.map(q => spark.sql(q).collect().toList.sortBy(_.getInt(1)))
         assert(expected.head == List(Row(null, 3), Row(3, 5)))
@@ -6704,6 +6708,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }.nonEmpty)
         }
         Seq(s"$first EXCEPT ALL $second", s"$first INTERSECT ALL $second",
+          s"$first EXCEPT ALL ($second UNION $third)",
+          s"$first INTERSECT ($second UNION $first)",
           s"$first EXCEPT $first").foreach { q =>
           val plan = spark.sql(q).queryExecution.analyzed
           assert(!plan.toString.contains("_inputs"), plan)
