@@ -1241,6 +1241,9 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           .replace("ORDER BY", "AND a.k = b.k ORDER BY"))
         check(lookup.replace("v < 4", "k < 4"), scans = 2)
         check(lookup.replace("b.v <=> a.v", "b.v <=> a.k"), scans = 2)
+        // A different duplicate may satisfy the bound even when this row does not.
+        check(lookup.replace("SELECT v", "SELECT v, k")
+          .replace("ORDER BY", "AND a.k > b.k ORDER BY"), scans = 2)
       }
       // DISTINCT prevents a self-lookup from multiplying probe rows. For outer
       // joins a failed or unknown filter nulls the entire build tuple.
@@ -1269,6 +1272,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           |ON b.v <=> a.v WHERE a.k < 8 ORDER BY a.v""".stripMargin
         check(lookup)
         check(lookup.replace(" AND v < 4", ""))
+        // The guard can be unknown, including when null-safe equality matches.
+        val guarded = lookup.replace("WHERE a.k", "AND (a.k < b.v OR a.k = 3) WHERE a.k")
+        check(guarded)
+        check(guarded.replace("<=>", "="))
         check(lookup.replace("a.k < 8", "a.k < 10"), scans = 2)
         check(lookup.replace("a.k < 8", "a.k <= 7"))
         check(lookup.replace("a.k < 8", "a.k <= 8"), scans = 2)

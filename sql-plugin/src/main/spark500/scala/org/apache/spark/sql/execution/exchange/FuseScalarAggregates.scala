@@ -2177,7 +2177,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
       for {
         child <- source
-        terms = splitConjunctivePredicates(join.condition.get)
+        conditions = lookupConditions(join)
+        // A bound on a non-key build column can be satisfied by a different
+        // row with the same key. Only probe-local guards have a fixed result.
+        if conditions.bound.isEmpty
+        equality <- conditions.keys
+        terms = splitConjunctivePredicates(equality)
         pairs = terms.flatMap(lookupKey(_, join.left, join.right))
         keys = AttributeSet(pairs.map(_._1))
         if membershipOnly || join.right.outputSet.subsetOf(keys)
@@ -2215,7 +2220,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val required = terms.zip(pairs).collect {
           case (_: EqualTo, (_, p)) => IsNotNull(p)
         }
-        val matches = required.foldLeft(filter)(And)
+        val matches = (required ++ conditions.guard).foldLeft(filter)(And)
         join.joinType match {
           case LeftSemi => Filter(matches, join.left)
           case LeftAnti =>
