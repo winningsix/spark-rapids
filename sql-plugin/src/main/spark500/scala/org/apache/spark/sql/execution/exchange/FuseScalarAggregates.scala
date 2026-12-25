@@ -2194,23 +2194,25 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // For each matching key, SUM(x * y) = SUM(x) * SUM(y) when each factor
-  // comes from a different input. Both operations must wrap at the same
-  // width. An INT product can overflow before SUM widens it to BIGINT.
-  private def productFactors(f: AggregateFunction): Option[(Expression, Expression)] = f match {
+  // Distribute only wrapping BIGINT arithmetic. An INT operation could
+  // overflow before SUM widens its result, and ANSI operations can throw.
+  private def pairedArithmetic(f: AggregateFunction): Option[BinaryArithmetic] = f match {
     case s: Sum if s.evalContext.evalMode == EvalMode.LEGACY => s.child match {
-      case m: Multiply if m.dataType == LongType && m.evalContext.evalMode == EvalMode.LEGACY &&
-          safeValue(m.left) && safeValue(m.right) => Some(m.left -> m.right)
+      case op: BinaryArithmetic if op.dataType == LongType &&
+          (op.isInstanceOf[Multiply] || op.isInstanceOf[Add] || op.isInstanceOf[Subtract]) &&
+          op.evalContext.evalMode == EvalMode.LEGACY &&
+          safeValue(op.left) && safeValue(op.right) => Some(op)
       case _ => None
     }
     case _ => None
   }
 
-  // Return the partial measure and its weight on the opposite input.
-  // The weight is a qualifying count, or a second sum for a product.
-  private def splitMeasure(
-      col: NamedExpression,
-      join: Join): Option[(NamedExpression, NamedExpression)] = col match {
+  private case class SplitMeasure(
+      part: NamedExpression,
+      weight: NamedExpression,
+      counts: Option[(NamedExpression, NamedExpression)] = None)
+
+  private def splitMeasure(col: NamedExpression, join: Join): Option[SplitMeasure] = col match {
     case Alias(AggregateExpression(f, Complete, false, filter, _), _) =>
       def left(e: Expression): Boolean = e.references.subsetOf(join.left.outputSet)
       def right(e: Expression): Boolean = e.references.subsetOf(join.right.outputSet)
@@ -2226,17 +2228,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case Count(args) =>
           val (leftArgs, rightArgs) = args.partition(left)
           Option.when(rightArgs.forall(right)) {
-            partial(count(leftArgs), leftFilters) -> partial(count(rightArgs), rightFilters)
+            SplitMeasure(partial(count(leftArgs), leftFilters),
+              partial(count(rightArgs), rightFilters))
           }
-        case s: Sum if s.child.isInstanceOf[Multiply] =>
-          productFactors(s).flatMap { case (x, y) =>
-            def factors(l: Expression, r: Expression) = Option.when(left(l) && right(r)) {
-              partial(s.copy(child = l), leftFilters) -> partial(s.copy(child = r), rightFilters)
+        case s: Sum if s.child.isInstanceOf[BinaryArithmetic] =>
+          pairedArithmetic(s).flatMap { op =>
+            // Preserve operand order for subtraction, even for b.y - a.x.
+            val x = op.left
+            val y = op.right
+            val filters = if (left(x) && right(y)) Some(leftFilters -> rightFilters)
+              else if (right(x) && left(y)) Some(rightFilters -> leftFilters)
+              else None
+            filters.map { case (xs, ys) =>
+              val counts = Option.unless(op.isInstanceOf[Multiply]) {
+                partial(count(Seq(x)), xs) -> partial(count(Seq(y)), ys)
+              }
+              SplitMeasure(partial(s.copy(child = x), xs), partial(s.copy(child = y), ys), counts)
             }
-            factors(x, y).orElse(factors(y, x))
           }
-        case _ if left(f) => Some(partial(f, leftFilters) -> partial(count(Nil), rightFilters))
-        case _ if right(f) => Some(partial(f, rightFilters) -> partial(count(Nil), leftFilters))
+        case _ if left(f) =>
+          Some(SplitMeasure(partial(f, leftFilters), partial(count(Nil), rightFilters)))
+        case _ if right(f) =>
+          Some(SplitMeasure(partial(f, rightFilters), partial(count(Nil), leftFilters)))
         case _ => None
       }
     case _ => None
@@ -2289,8 +2302,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // suppress the pair even when a FILTER accepts the missing row.
           case (col, f) if split.contains(col.exprId) => f match {
             case _: Count => ignoresMissing(f, join.left) && ignoresMissing(f, join.right)
-            case _ => productFactors(f).exists {
-              case (_: Attribute, _: Attribute) => true
+            case _ => pairedArithmetic(f).exists {
+              case BinaryArithmetic(_: Attribute, _: Attribute) => true
               case _ => false
             }
           }
@@ -2298,10 +2311,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         })) &&
         split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
           f.children.forall(safeValue) ||
-            (split.contains(col.exprId) && productFactors(f).isDefined)
+            (split.contains(col.exprId) && pairedArithmetic(f).isDefined)
         }) {
-      val parts = cols.map(c => split.get(c.exprId).map(_._1).getOrElse(c.newInstance()))
-      val (leftParts, rightParts) = (parts ++ split.values.map(_._2)).partition(onLeft)
+      val parts = cols.map(c => split.get(c.exprId).map(_.part).getOrElse(c.newInstance()))
+      val extra = split.values.flatMap { m =>
+        m.weight +: m.counts.toSeq.flatMap { case (x, y) => Seq(x, y) }
+      }
+      val (leftParts, rightParts) = (parts ++ extra).partition(onLeft)
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
       val leftCount = matches
       val rightCount = matches
@@ -2314,9 +2330,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
-          val qualified = split.get(col.exprId).map { case (_, other) =>
+          def joined(other: NamedExpression): Attribute =
             if (outer) other.toAttribute.withNullability(true) else other.toAttribute
-          }
+          val measure = split.get(col.exprId)
+          val qualified = measure.map(m => joined(m.weight))
           def orOne(attr: Attribute): Expression =
             Coalesce(Seq(attr.withNullability(true), Literal(1L)))
           def weight: Expression = qualified.getOrElse {
@@ -2328,10 +2345,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // left partial is one and the right count supplies the multiplicity.
           val partial = if (full && countsRows(col)) {
             orOne(part.toAttribute)
-          } else if (full || (outer && !onLeft(col))) {
+          } else if (full || (outer && !onLeft(part))) {
             part.toAttribute.withNullability(true)
           } else part.toAttribute
           val value = f match {
+            case s: Sum if measure.exists(_.counts.isDefined) =>
+              // SUM(x +/- y) = SUM(x) * COUNT(y) +/- SUM(y) * COUNT(x).
+              // A null sum on either side leaves the entire contribution
+              // null, including groups with no qualifying pairs.
+              val (nx, ny) = measure.get.counts.get
+              val x = Multiply(partial, joined(ny), s.evalContext)
+              val y = Multiply(weight, joined(nx), s.evalContext)
+              s.child.withNewChildren(Seq(x, y))
             case _: Count | _: Sum =>
               Multiply(partial, weight, NumericEvalContext(EvalMode.LEGACY))
             case _: BitXorAgg =>
@@ -2346,7 +2371,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           // no value to SUM, extrema or bitwise reductions. A sum weight
           // already propagates null and its zero is an actual contribution.
           val contribution = qualified match {
-            case Some(n) if !f.isInstanceOf[Count] && productFactors(f).isEmpty =>
+            case Some(n) if !f.isInstanceOf[Count] && pairedArithmetic(f).isEmpty =>
               If(EqualTo(n, Literal(0L)), Literal.create(null, value.dataType), value)
             case _ => value
           }
