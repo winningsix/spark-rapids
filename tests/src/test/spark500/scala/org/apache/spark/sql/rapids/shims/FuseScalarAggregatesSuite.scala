@@ -1284,6 +1284,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(composite)
       check(composite.replace("ANTI", "SEMI").replace("k < 5", "k < 50"))
       check(composite.replace("k < 5", "k < 100"))
+      val conditionalKey = composite.replace("DISTINCT a.v", "DISTINCT if(a.k < 20, a.v, null)")
+      check(conditionalKey)
+      check(conditionalKey.replace("ANTI", "SEMI"))
+      check(conditionalKey.replace("a.k < 20", "a.k < 0"))
+      check(conditionalKey.replace("k < 5", "k < 100"))
+      check(conditionalKey.replace("if(a.k < 20, a.v, null)",
+        "CASE WHEN a.price < 10 THEN a.v END"))
+      check(composite.replace("DISTINCT a.v)", "DISTINCT a.v) FILTER (WHERE a.k < 20)"))
+      check(subtotal.replace("DISTINCT a.k", "DISTINCT if(a.k < 20, a.v, null)"))
+      check(composite.replace("DISTINCT a.v", "DISTINCT if(a.k < 20, a.price, null)"), scans = 2)
       check("""SELECT count(DISTINCT a.v) FROM fact a LEFT ANTI JOIN
         |(SELECT k, v FROM fact WHERE k < 5) b ON a.k = b.k AND a.v <=> b.v""".stripMargin)
       // A non-key field can take multiple values within the same group.

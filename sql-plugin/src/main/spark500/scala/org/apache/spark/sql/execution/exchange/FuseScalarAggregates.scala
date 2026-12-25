@@ -2213,7 +2213,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val partials = cols.flatMap {
           case Alias(AggregateExpression(Count(args), Complete, true, filter, _), name) =>
             partialCount(args, filter, groups).collect {
-              case (fields, count) if fields.toSet == remaining =>
+              case (fields, count) if fields.forall(remaining.contains) =>
                 Alias(count, name)()
             }
           case col => ordinaryMeasure(col).map(_ => col.newInstance())
@@ -2227,9 +2227,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             val byOutput = AttributeMap(cols.map(_.toAttribute).zip(partials))
             val totals = a.aggregateExpressions.map { col =>
               if (keepFinal(col)) col else {
-                val part = byOutput(col.toAttribute)
-                Alias(reducePartial(part.toAttribute, ordinaryMeasure(col)), col.name)(
-                  col.exprId, col.qualifier, Some(col.metadata))
+                val part = byOutput(col.toAttribute).toAttribute
+                val total = col match {
+                  case Alias(AggregateExpression(Count(args), Complete, true, _, _), _) =>
+                    // The condition can depend on non-key columns. A positive partial
+                    // count means at least one row qualified for this complete key.
+                    // Deduplicate the selected tuple across surviving keys only.
+                    val fields = args.flatMap(distinctField).map(_._1)
+                    if (remaining.forall(fields.contains)) {
+                      reducePartial(part, None)
+                    } else {
+                      Count(fields).toAggregateExpression(isDistinct = true,
+                        filter = Some(GreaterThan(part, Literal(0L))))
+                    }
+                  case _ => reducePartial(part, ordinaryMeasure(col))
+                }
+                Alias(total, col.name)(col.exprId, col.qualifier, Some(col.metadata))
               }
             }
             a.copy(aggregateExpressions = totals, child = matched)
