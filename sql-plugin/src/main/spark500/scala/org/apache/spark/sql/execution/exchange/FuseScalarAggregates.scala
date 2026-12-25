@@ -2246,7 +2246,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
                     SplitMeasure(partial(count(xs), p), partial(count(ys), q),
                       Some(partial(count(xs), leftFilters) -> partial(count(ys), rightFilters)))
                   }
-                case _: Min | _: Max | _: BitAndAgg | _: BitOrAgg
+                case _: Min | _: Max | _: BitAndAgg | _: BitOrAgg | _: BitXorAgg | _: Sum
                     if f.children.head.isInstanceOf[Attribute] && (left(f) || right(f)) =>
                   val (values, partners, selected, matches) =
                     if (left(f)) (leftFilters, rightFilters, p, q)
@@ -2456,6 +2456,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val partial = if (full || (outer && !onLeft(part))) {
             extended(part)
           } else part.toAttribute
+          def repeat(value: Expression, times: Expression): Expression = f match {
+            case _: Count | _: Sum =>
+              Multiply(value, times, NumericEvalContext(EvalMode.LEGACY))
+            case _: BitXorAgg =>
+              // Even repetitions cancel, but an all-null partial stays null.
+              val odd = EqualTo(BitwiseAnd(times, Literal(1L)), Literal(1L))
+              If(odd, value, BitwiseXor(value, value))
+            case _ => value
+          }
           val value = f match {
             case _: Count if measure.exists(_.extra.isDefined) =>
               // P OR Q accepts every eligible partner for a true P. Only
@@ -2467,7 +2476,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               val remaining = Subtract(eligible(nx), partial, legacy)
               Add(Multiply(partial, eligible(ny), legacy), Multiply(remaining, weight, legacy),
                 legacy)
-            case s: Sum if measure.exists(_.extra.isDefined) =>
+            case s: Sum if measure.exists(_.extra.isDefined) &&
+                pairedArithmetic(s).isDefined =>
               // SUM(x +/- y) = SUM(x) * COUNT(y) +/- SUM(y) * COUNT(x).
               // A null sum on either side leaves the entire contribution
               // null, including groups with no qualifying pairs.
@@ -2475,29 +2485,30 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               val x = Multiply(partial, joined(ny), s.evalContext)
               val y = Multiply(weight, joined(nx), s.evalContext)
               s.child.withNewChildren(Seq(x, y))
-            case _: Count | _: Sum =>
-              Multiply(partial, weight, NumericEvalContext(EvalMode.LEGACY))
-            case _: BitXorAgg =>
-              // Even repetitions cancel. XOR the partial with itself to retain
-              // its width and keep an all-null partial null. Zero qualifying
-              // matches are handled separately below.
-              val odd = EqualTo(BitwiseAnd(weight, Literal(1L)), Literal(1L))
-              If(odd, partial, BitwiseXor(partial, partial))
-            case _ => partial
+            case _ => repeat(partial, weight)
           }
           // A group with no qualifying pairs contributes zero to COUNT, but
           // no value to SUM, extrema or bitwise reductions. A sum weight
           // already propagates null and its zero is an actual contribution.
           val contribution = qualified match {
-            // For duplicate-insensitive reductions, one true partner makes
-            // every eligible value qualify. Otherwise only locally selected
-            // values qualify, and only if an eligible partner exists.
+            // Partners passing their alternative take every eligible value.
+            // The remaining partners take only locally selected values.
             case Some(n) if measure.exists(_.extra.isDefined) &&
-                !f.isInstanceOf[Count] && !f.isInstanceOf[Sum] =>
+                !f.isInstanceOf[Count] && pairedArithmetic(f).isEmpty =>
               val (selected, partners) = measure.get.extra.get
               val eligible = if (outer) extended(partners) else joined(partners)
+              val local = joined(selected)
+              lazy val rest = repeat(local,
+                Subtract(eligible, n, NumericEvalContext(EvalMode.LEGACY)))
+              // With a true partner, the first partial already covers every
+              // non-null value. An empty local subset adds nothing to it.
+              val combined = f match {
+                case s: Sum => Coalesce(Seq(Add(value, rest, s.evalContext), value))
+                case _: BitXorAgg => Coalesce(Seq(BitwiseXor(value, rest), value))
+                case _ => value
+              }
               If(EqualTo(eligible, Literal(0L)), Literal.create(null, value.dataType),
-                If(GreaterThan(n, Literal(0L)), value, joined(selected)))
+                If(GreaterThan(n, Literal(0L)), combined, repeat(local, eligible)))
             case Some(n) if !f.isInstanceOf[Count] && pairedArithmetic(f).isEmpty =>
               If(EqualTo(n, Literal(0L)), Literal.create(null, value.dataType), value)
             case _ => value
