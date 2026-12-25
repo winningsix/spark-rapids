@@ -1249,6 +1249,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "LEFT ANTI JOIN (SELECT v FROM fact WHERE k = 8) d ON d.v = a.v GROUP BY"))
       check(membershipChain.replace("a.v = b.v", "a.k = b.v"), scans = 3)
       check(membershipChain.replace("c.v <=> a.v", "c.v = a.k"), scans = 3)
+      val membershipTotal = """SELECT count(*) n, count(a.v) c, min(a.k) lo,
+        |max(a.k) FILTER (WHERE a.k < 4) hi FROM fact a
+        |LEFT ANTI JOIN (SELECT v FROM fact WHERE k < 5) b ON a.v = b.v""".stripMargin
+      check(membershipTotal)
+      check(membershipTotal.replace("ANTI", "SEMI"))
+      // Null-safe exclusion of every key leaves no partial rows to reduce.
+      check(membershipTotal.replace("k < 5", "k < 100").replace("a.v =", "a.v <=>"))
+      check(membershipTotal + " LEFT SEMI JOIN (SELECT v FROM fact WHERE k > 5) d ON d.v <=> a.v")
+      check(membershipTotal.replace("min(a.k)", "avg(a.k)"), scans = 2)
+      // Exclusion removes k = 0 before DIV. Evaluating it earlier could throw.
+      check(membershipTotal.replace("a.v =", "a.v <=>")
+        .replace("min(a.k)", "min(100 DIV a.k)"), scans = 2)
+      check(membershipTotal.replace("a.v = b.v", "a.k = b.v"), scans = 2)
+      try {
+        val totalSum = membershipTotal.replace("min(a.k)", "sum(a.k)")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(totalSum, scans = 2)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(totalSum)
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+      }
       check(groupMembershipSql.replace("k < 5", "k < 0"))
       check(groupMembershipSql.replace("a.v = b.v", "a.k = b.v"), scans = 2)
       check(groupMembershipSql.replace("max(a.k)", "max(a.k + 1)"), scans = 2)
