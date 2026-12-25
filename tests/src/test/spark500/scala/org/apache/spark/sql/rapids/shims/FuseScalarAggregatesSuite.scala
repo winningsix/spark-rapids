@@ -1300,8 +1300,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(outerPairs + " GROUP BY a.v ORDER BY a.v")
       check(outerPairs + " GROUP BY b.v ORDER BY b.v")
       check(outerPairs + " AND a.k = b.k", scans = 2)
-      check(outerPairs.replace("count(b.k)", "count(*)").replace("b.k < 4", "b.k IS NULL"),
-        scans = 2)
+      val filteredRows = outerPairs.replace("count(b.k)", "count(*)")
+      check(filteredRows)
+      check(filteredRows.replace("b.k < 4", "b.k IS NULL"))
+      check(filteredRows.replace("b.k < 4", "a.k > 2 AND b.k IS NULL"), scans = 2)
       check(outerPairs.replace("min(b.k)", "min(coalesce(b.k, 0))"), scans = 2)
       check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"))
       // Ordinary equality produces two unmatched groups for null keys.
@@ -1316,8 +1318,12 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(fullPairs.replace("k < 5", "k < 0"))
       check(fullPairs.replace("k > 95", "k > 100").replace("k < 5", "k < 0"))
       check(fullPairs.replace("min(a.k)", "min(coalesce(a.k, 0))"), scans = 2)
-      check(fullPairs.replace("count(*) n", "count(*) FILTER (WHERE a.k IS NULL) n"),
-        scans = 2)
+      val missingRows = fullPairs.replace("count(*) n", "count(*) FILTER (WHERE a.k IS NULL) n")
+        .replace("count(b.k)", "count(*)").replace("b.k < 4", "b.k IS NULL OR b.k < 4")
+      check(missingRows)
+      check(missingRows.replace("k > 95", "k > 100"))
+      check(missingRows.replace("k < 5", "k < 0"))
+      check(missingRows.replace("a.v =", "a.v <=>") + " GROUP BY b.v ORDER BY b.v")
       // Both operands must be present. A null-extended row can pass the
       // filter, but contributes zero to the pair count and no product.
       val fullCount = fullPairs.replace("count(b.k)", "count(a.k, b.k)")

@@ -2278,13 +2278,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     lazy val split = mixed.flatMap(c => splitMeasure(c, join).map(c.exprId -> _)).toMap
     val full = join.joinType == FullOuter
     val outer = full || join.joinType == LeftOuter
-    // A missing side contributes one synthetic row to COUNT(*). For other
-    // measures require a direct null operand so the synthetic row is ignored.
-    // A filter alone or an expression like COALESCE(b.x, 1) is insufficient.
-    def countsRows(col: NamedExpression): Boolean = col match {
-      case Alias(AggregateExpression(Count(Seq(l: Literal)), Complete, false, None, _), _) =>
-        l.value != null
-      case _ => false
+    // A missing group contributes one null-extended row. Apply a single-side
+    // COUNT(*) filter to that row, treating both false and unknown as zero.
+    // The opposite group's multiplicity is applied after this substitution.
+    def missingCount(col: NamedExpression): Option[Expression] = col match {
+      case Alias(AggregateExpression(Count(Seq(l: Literal)), Complete, false, filter, _), _)
+          if l.value != null && filter.forall(safe) =>
+        Some(filter match {
+          case None => Literal(1L)
+          case Some(predicate) =>
+            val onNull = predicate.transformUp {
+              case attr: Attribute => Literal.create(null, attr.dataType)
+            }
+            If(onNull, Literal(1L), Literal(0L))
+        })
+      case _ => None
     }
     def ignoresMissing(f: AggregateFunction, side: LogicalPlan): Boolean =
       f.children.exists {
@@ -2297,7 +2305,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // cardinality and cost more than the join. Keep it to single keys.
         (!outer || (pairs.size == 1 && cols.zip(functions).forall {
           case (col, f) if onLeft(col) =>
-            !full || countsRows(col) || ignoresMissing(f, join.left)
+            !full || missingCount(col).isDefined || ignoresMissing(f, join.left)
           // A split measure multiplies two partials. Null extension must
           // suppress the pair even when a FILTER accepts the missing row.
           case (col, f) if split.contains(col.exprId) => f match {
@@ -2307,7 +2315,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               case _ => false
             }
           }
-          case (_, f) => ignoresMissing(f, join.right)
+          case (col, f) => missingCount(col).isDefined || ignoresMissing(f, join.right)
         })) &&
         split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
           f.children.forall(safeValue) ||
@@ -2341,12 +2349,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             if (full || (outer && onLeft(col))) orOne(opposite.toAttribute)
             else opposite.toAttribute
           }
-          // COUNT(*) is assigned to the left. For a right-only group its
-          // left partial is one and the right count supplies the multiplicity.
-          val partial = if (full && countsRows(col)) {
-            orOne(part.toAttribute)
-          } else if (full || (outer && !onLeft(part))) {
-            part.toAttribute.withNullability(true)
+          val partial = if (full || (outer && !onLeft(part))) {
+            val attr = part.toAttribute.withNullability(true)
+            missingCount(col).map(n => Coalesce(Seq(attr, n))).getOrElse(attr)
           } else part.toAttribute
           val value = f match {
             case s: Sum if measure.exists(_.counts.isDefined) =>
