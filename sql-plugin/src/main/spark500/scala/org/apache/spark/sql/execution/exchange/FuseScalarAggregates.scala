@@ -2156,9 +2156,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // A semi or anti join on the complete grouping key keeps or rejects a whole
-  // group. Represent its build as a key-only summary so mergeJoined can test
-  // presence with a filtered count in the probe aggregation. Never introduce
-  // an extra aggregation if the inputs cannot share a scan.
+  // group. Summarize raw builds by key, but preserve existing summaries so
+  // mergeJoined can check both group presence and HAVING in the shared scan.
   private def groupedMembership(a: Aggregate, budget: Int): Option[Join] = a.child match {
     case join @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
       val terms = splitConjunctivePredicates(cond)
@@ -2175,6 +2174,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val buildKeys = pairs.map(_._1)
         val build = right match {
           case grouped: Aggregate => grouped
+          // Catalyst projects away measures used only by HAVING. Keep them
+          // below the projection until mergeJoined binds the group predicate.
+          case Filter(_, _: Aggregate) | Project(_, Filter(_, _: Aggregate)) => right
           case _ => Aggregate(buildKeys, buildKeys, right)
         }
         // Each membership test sees the same probe columns. Lift the aggregation
