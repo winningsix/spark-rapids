@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -2238,6 +2238,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       lookupProbe(child, keys, required).map { case (i, origins) =>
         i.copy(predicate = And(i.predicate, cond)) -> origins
       }
+    // Ranking can discard rows but preserves every surviving input tuple.
+    // A window result itself may come from a different row in the partition.
+    case w: Window if keys.subsetOf(w.child.outputSet) =>
+      lookupProbe(w.child, keys, required)
+    case limit: WindowGroupLimit =>
+      lookupProbe(limit.child, keys, required)
     case agg: Aggregate if agg.groupingExpressions.nonEmpty =>
       for {
         (sources, filter) <- groupWitness(agg, keys, required)

@@ -1325,6 +1325,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         // Matching each key in a different branch does not prove tuple membership.
         check(lookup.replace("a.v <=>", "a.k <=>"), scans = 3)
       }
+      // Keep the top rows and their rank, including ties and null keys.
+      val rankedProbe = """SELECT a.k, a.v, a.pos, b.v FROM
+        |(SELECT k, v, rank() OVER (PARTITION BY k ORDER BY v) pos FROM fact) a
+        |LEFT JOIN (SELECT DISTINCT v FROM fact) b ON a.v <=> b.v AND a.pos > 1
+        |WHERE a.pos <= 3 ORDER BY a.k, a.v, a.pos""".stripMargin
+      check(rankedProbe)
+      check(rankedProbe.replace("rank()", "row_number()").replace("<=>", "="))
+      check(rankedProbe.replace("DISTINCT v FROM fact", "DISTINCT v FROM fact WHERE k > 1"),
+        scans = 2)
+      // A window value and the current row need not form an input pair.
+      check(rankedProbe.replace("rank() OVER (PARTITION BY k ORDER BY v)",
+        "lag(k) OVER (ORDER BY k, v)")
+        .replace("DISTINCT v", "DISTINCT v, k").replace("a.pos > 1", "a.pos = b.k"), scans = 2)
       // The intervening join can multiply the rows, but every preserved key
       // still comes from the original scan. A null-extended key need not.
       val joinedProbe = """SELECT a.k, d.k, b.v FROM fact a LEFT JOIN fact d ON a.k = d.v
