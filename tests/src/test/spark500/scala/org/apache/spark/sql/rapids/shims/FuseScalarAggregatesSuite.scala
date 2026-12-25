@@ -1304,6 +1304,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         scans = 2)
       check(outerPairs.replace("min(b.k)", "min(coalesce(b.k, 0))"), scans = 2)
       check(outerPairs.replace("count(b.k)", "count(a.k, b.k)"), scans = 2)
+      // Ordinary equality produces two unmatched groups for null keys.
+      // Exercise both directions of null extension and an empty input.
+      val fullPairs = outerPairs.replace("LEFT", "FULL")
+        .replace("fact a", "(SELECT v, k FROM fact WHERE k > 95) a")
+      check(fullPairs)
+      check(fullPairs.replace("a.v =", "a.v <=>"))
+      check(fullPairs + " GROUP BY a.v ORDER BY a.v")
+      check(fullPairs + " GROUP BY b.v ORDER BY b.v")
+      check(fullPairs.replace("k > 95", "k > 100"))
+      check(fullPairs.replace("k < 5", "k < 0"))
+      check(fullPairs.replace("k > 95", "k > 100").replace("k < 5", "k < 0"))
+      check(fullPairs.replace("min(a.k)", "min(coalesce(a.k, 0))"), scans = 2)
+      check(fullPairs.replace("count(*) n", "count(*) FILTER (WHERE a.k IS NULL) n"),
+        scans = 2)
       val split = pairMeasures.replace("count(b.k)", "count(a.k, b.k)")
       check(split)
       check(split.replace("b.k < 4", "a.k > 2 AND b.k < 4"))
@@ -1357,6 +1371,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(pairMeasures.replace("count(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
         check(outerPairs.replace("min(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
+        check(fullPairs.replace("min(b.k)", "sum(b.k)").replace("min(a.k)", "sum(a.k)"))
         check(products)
         check(products.replace("a.k * b.k", "b.k * a.k"))
         check(products.replace("a.v =", "a.v <=>").replace("a.k * b.k", "a.v * b.v"))
