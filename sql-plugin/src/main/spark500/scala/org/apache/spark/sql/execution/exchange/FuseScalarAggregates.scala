@@ -2375,18 +2375,30 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       join: Join,
       pairs: Seq[(Attribute, Attribute)]): Boolean = {
     val maxValuesPerSide = 16
+    def width(key: Attribute, mask: Expression): Option[BigInt] = mask match {
+      case In(a: Attribute, values) if a.semanticEquals(key) => Some(BigInt(values.size))
+      case InSet(a: Attribute, values) if a.semanticEquals(key) => Some(BigInt(values.size))
+      case IsNull(a: Attribute) if a.semanticEquals(key) => Some(BigInt(1))
+      case _ if compactNumericKey(key) =>
+        interval(key, mask).filter(r => r.lower <= r.end).map(r => r.end - r.lower + 1)
+      case _ => None
+    }
+
     def constrained(plan: LogicalPlan, keys: Seq[Attribute]): AttributeSet = {
       val masks = input(plan).toSeq.map(_.predicate)
       val terms = masks.flatMap(splitConjunctivePredicates)
-      val ranged = keys.filter { key =>
-        compactNumericKey(key) && masks.exists(mask => interval(key, mask).exists { r =>
-          r.lower <= r.end && r.end - r.lower < maxValuesPerSide
-        })
-      }
-      AttributeSet(terms.collect {
-        case In(a: Attribute, values) if values.size <= maxValuesPerSide => a
-        case InSet(a: Attribute, values) if values.size <= maxValuesPerSide => a
-      }) ++ AttributeSet(ranged)
+      AttributeSet(keys.filter { key =>
+        // A conjunction can bound the key with separate lower and upper tests.
+        // For OR, every alternative must bound this same key. Counting overlaps
+        // twice is conservative and avoids expanding ranges into individual values.
+        masks.exists(m => width(key, m).exists(_ <= maxValuesPerSide)) ||
+          terms.exists { term =>
+            val alternatives = splitDisjunctivePredicates(term)
+            alternatives.size <= maxValuesPerSide &&
+              alternatives.map(e => width(key, e).getOrElse(BigInt(maxValuesPerSide + 1)))
+                .sum <= maxValuesPerSide
+          }
+      })
     }
 
     pairs.size match {
