@@ -6700,6 +6700,39 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
+  test("Union membership builds preserve duplicate probes and nulls") {
+    import org.apache.spark.sql.execution.UnionExec
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+
+    val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.codegen.wholeStage", "false")
+    withCustomSession(conf) { spark =>
+      spark.conf.set("spark.rapids.sql.enabled", "false")
+      for (hint <- Seq("MERGE", "SHUFFLE_HASH"); kind <- Seq("SEMI", "ANTI")) {
+        val original = spark.sql(
+          s"""SELECT /*+ $hint(b) */ p.k FROM (
+             | SELECT * FROM VALUES (1), (1), (2), (2), (null) AS a(k)
+             | UNION ALL SELECT * FROM VALUES (1), (3), (null) AS c(k)
+             |) p LEFT $kind JOIN (
+             | SELECT * FROM VALUES (1), (1), (null) AS d(k)
+             | UNION ALL SELECT * FROM VALUES (1), (3), (3) AS e(k)
+             |) b ON p.k = b.k""".stripMargin).queryExecution.executedPlan
+        val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
+        val local = grouped.collect {
+          case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] => a
+        }
+        assert(local.size == 1, grouped.treeString)
+        assert(grouped.output == original.output)
+        assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
+        def keys(plan: SparkPlan): Seq[String] =
+          plan.executeCollect().map(r => if (r.isNullAt(0)) "null" else r.getInt(0).toString)
+            .sorted.toSeq
+        assert(keys(grouped) == keys(original))
+      }
+    }
+  }
+
   test("Independent set inputs group duplicate and null tuples before joining") {
     import org.apache.spark.sql.catalyst.plans.logical.{Except, Intersect}
 

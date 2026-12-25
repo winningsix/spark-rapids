@@ -5683,6 +5683,7 @@ object RapidsPipelinedExchangeUtils {
   // that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
+    import org.apache.spark.sql.catalyst.plans.LeftAnti
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 
@@ -5721,6 +5722,14 @@ object RapidsPipelinedExchangeUtils {
     }
 
     plan.transformUp {
+      // Semi and anti joins only observe existence on the right. Preserve every
+      // left row even when the consumer counts duplicates.
+      case j: SortMergeJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(_.isInstanceOf[Attribute]) =>
+        j.copy(right = compact(j.right))
+      case j: ShuffledHashJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(_.isInstanceOf[Attribute]) =>
+        j.copy(right = compact(j.right))
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
