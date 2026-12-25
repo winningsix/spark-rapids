@@ -2255,6 +2255,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
+  // These reductions ignore nulls, so CASE WHEN p THEN x END can use
+  // FILTER (WHERE p). This exposes the two sides to splitMeasure even
+  // when the condition and the value reference different inputs.
+  private def conditionalMeasure(col: NamedExpression): NamedExpression = col match {
+    case alias @ Alias(agg @ AggregateExpression(f, Complete, false, filter, _), _)
+        if f.children.size == 1 && ordinaryMeasure(col).isDefined =>
+      distinctField(f.children.head) match {
+        case Some((attr, Some(cond))) =>
+          val value = f.withNewChildren(Seq(attr)).asInstanceOf[AggregateFunction]
+          val predicate = filter.map(And(_, cond)).getOrElse(cond)
+          Alias(agg.copy(aggregateFunction = value, filter = Some(predicate)), alias.name)(
+            alias.exprId, alias.qualifier, Some(alias.metadata))
+        case _ => col
+      }
+    case _ => col
+  }
+
   // Each row occurs once per matching row on the opposite side.
   private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
     val terms = splitConjunctivePredicates(join.condition.get)
@@ -2271,7 +2288,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Alias(AggregateExpression(Count(args), Complete, true, None, _), _) =>
         args.forall(keys.contains)
       case col => groups.contains(source(col))
-    }
+    }.map(conditionalMeasure)
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     val mixed = cols.filterNot(c => onLeft(c) || c.references.subsetOf(join.right.outputSet))
