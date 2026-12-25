@@ -2194,28 +2194,36 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // For each common key, every probe row occurs once per matching build row.
-  // Compute that multiplicity in the shared scan instead of producing the pairs.
+  // Each row occurs once per matching row on the opposite side. A partial can
+  // only be computed independently if its operands and FILTER use one side.
   private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
     val terms = splitConjunctivePredicates(join.condition.get)
     val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
     val cols = a.aggregateExpressions
     val functions = cols.flatMap(ordinaryMeasure)
+    def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
     if (pairs.size == terms.size && functions.size == cols.size &&
+        cols.forall(c => onLeft(c) || c.references.subsetOf(join.right.outputSet)) &&
         !functions.exists(_.isInstanceOf[BitXorAgg]) &&
         functions.forall(_.children.forall(safeValue))) {
-      val (buildKeys, probeKeys) = pairs.unzip
+      val (rightKeys, leftKeys) = pairs.unzip
       val parts = cols.map(_.newInstance())
-      val matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
-      val probe = Aggregate(probeKeys, probeKeys ++ parts, join.left)
-      val build = Aggregate(buildKeys, buildKeys :+ matches, join.right)
-      mergeJoined(join.copy(left = probe, right = build)).map { matched =>
+      val (leftParts, rightParts) = parts.partition(onLeft)
+      def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
+      val leftCount = matches
+      val rightCount = matches
+      val left = Aggregate(leftKeys, leftKeys ++ leftParts ++
+        Option.when(rightParts.nonEmpty)(leftCount), join.left)
+      val right = Aggregate(rightKeys, rightKeys ++ rightParts ++
+        Option.when(leftParts.nonEmpty)(rightCount), join.right)
+      mergeJoined(join.copy(left = left, right = right)).map { matched =>
         val totals = cols.zip(parts).zip(functions).map { case ((col, part), f) =>
           // COUNT and legacy integral SUM wrap modulo 2^64. Multiplication
           // must wrap too, even when the session enables ANSI arithmetic.
           val value = f match {
             case _: Count | _: Sum =>
-              Multiply(part.toAttribute, matches.toAttribute, NumericEvalContext(EvalMode.LEGACY))
+              val weight = if (onLeft(col)) rightCount else leftCount
+              Multiply(part.toAttribute, weight.toAttribute, NumericEvalContext(EvalMode.LEGACY))
             case _ => part.toAttribute
           }
           Alias(reducePartial(value, Some(f)), col.name)(
@@ -2258,8 +2266,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case other => other
     }
     membershipJoin match {
-      case j @ Join(left, _, Inner, Some(_), JoinHint.NONE)
-          if a.groupingExpressions.isEmpty && a.references.subsetOf(left.outputSet) =>
+      case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) if a.groupingExpressions.isEmpty =>
         weightedTotal(a, j)
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
