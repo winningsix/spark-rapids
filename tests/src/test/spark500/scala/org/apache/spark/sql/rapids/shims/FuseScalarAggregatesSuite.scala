@@ -1257,6 +1257,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Null-safe exclusion of every key leaves no partial rows to reduce.
       check(membershipTotal.replace("k < 5", "k < 100").replace("a.v =", "a.v <=>"))
       check(membershipTotal + " LEFT SEMI JOIN (SELECT v FROM fact WHERE k > 5) d ON d.v <=> a.v")
+      val bits = membershipTotal.replace("min(a.k)", "bit_xor(a.v)")
+        .replace("count(a.v)", "bit_and(a.k)").replace("max(a.k)", "bit_or(a.k)")
+      check(bits)
+      check(bits.replace("ANTI", "SEMI"))
+      check(bits.replace("a.v =", "a.v <=>").replace("k < 5", "k < 100"))
+      check(bits.replace("bit_xor(a.v)", "bit_xor(DISTINCT a.k)"), scans = 2)
+      check(bits.replace("a.v =", "a.v <=>").replace("bit_and(a.k)", "bit_and(100 DIV a.k)"),
+        scans = 2)
       val keyTotal = membershipTotal.replace("count(a.v)", "count(DISTINCT a.v)")
       check(keyTotal)
       check(keyTotal.replace("ANTI", "SEMI").replace("a.v =", "a.v <=>"))

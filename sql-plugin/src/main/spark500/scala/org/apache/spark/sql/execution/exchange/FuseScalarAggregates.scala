@@ -1440,6 +1440,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // reduction could otherwise change the chosen value (e.g. signed zero).
   private def ordinaryMeasure(col: NamedExpression): Option[AggregateFunction] = col match {
     case Alias(AggregateExpression(f: Count, Complete, false, _, _), _) => Some(f)
+    // Bitwise reductions are associative and ignore null partials. Keep DISTINCT
+    // out of this path because XOR must preserve the parity of repeated values.
+    case Alias(AggregateExpression(f @ (_: BitAndAgg | _: BitOrAgg | _: BitXorAgg),
+        Complete, false, _, _), _) => Some(f)
     // Legacy integral SUM wraps modulo 2^64, so grouping rows by the
     // distinct tuple cannot change the result. ANSI and TRY can overflow
     // in a partial group even when the original sum fits.
@@ -1458,6 +1462,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     ordinary match {
       case Some(_: Min) => Min(n).toAggregateExpression()
       case Some(_: Max) => Max(n).toAggregateExpression()
+      case Some(_: BitAndAgg) => BitAndAgg(n).toAggregateExpression()
+      case Some(_: BitOrAgg) => BitOrAgg(n).toAggregateExpression()
+      case Some(_: BitXorAgg) => BitXorAgg(n).toAggregateExpression()
       // Unlike COUNT, SUM preserves null for empty or all-null inputs.
       case Some(f: Sum) => f.copy(child = n).toAggregateExpression()
       case Some(_: Count) =>
