@@ -2220,25 +2220,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Alias(AggregateExpression(f, Complete, false, filter, _), _) =>
       def left(e: Expression): Boolean = e.references.subsetOf(join.left.outputSet)
       def right(e: Expression): Boolean = e.references.subsetOf(join.right.outputSet)
-      val (leftFilters, rightFilters) =
+      val (leftFilters, rest) =
         filter.toSeq.flatMap(splitConjunctivePredicates).partition(left)
+      val (rightFilters, mixed) = rest.partition(right)
       def partial(fn: AggregateFunction, filters: Seq[Expression]): NamedExpression =
         Alias(fn.toAggregateExpression(
           isDistinct = false, filter = filters.reduceLeftOption(And)), "_qualified")()
       def count(args: Seq[Expression]): Count =
         Count(if (args.isEmpty) Seq(Literal(1)) else args)
 
-      if (!rightFilters.forall(right)) {
-        // A disjunction across inputs cannot be pushed to either side alone.
-        // Count eligible rows both with and without each side's predicate.
-        (f, filter) match {
-          case (Count(args), Some(cond: Or)) if safe(cond) =>
+      if (mixed.nonEmpty) {
+        // For L AND R AND (P OR Q), only rows passing L or R on their
+        // respective side are eligible. Keep those filters on both counts
+        // so the complement of P cannot bring back rows rejected by L.
+        (f, mixed) match {
+          case (Count(args), Seq(cond: Or)) if filter.forall(safe) =>
             val (xs, ys) = args.partition(left)
             val (ps, qs) = splitDisjunctivePredicates(cond).partition(left)
             Option.when(ps.nonEmpty && qs.nonEmpty && ys.forall(right) && qs.forall(right)) {
-              SplitMeasure(partial(count(xs), Seq(ps.reduceLeft(Or))),
-                partial(count(ys), Seq(qs.reduceLeft(Or))),
-                Some(partial(count(xs), Nil) -> partial(count(ys), Nil)))
+              SplitMeasure(partial(count(xs), leftFilters :+ ps.reduceLeft(Or)),
+                partial(count(ys), rightFilters :+ qs.reduceLeft(Or)),
+                Some(partial(count(xs), leftFilters) -> partial(count(ys), rightFilters)))
             }
           case _ => None
         }

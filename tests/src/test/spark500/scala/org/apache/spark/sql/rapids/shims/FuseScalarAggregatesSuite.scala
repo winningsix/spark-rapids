@@ -1389,6 +1389,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(either.replace("a.v =", "a.v <=>") + " GROUP BY a.v ORDER BY a.v")
       check(either.replace("k > 95", "k > 100").replace("k < 5", "k < 0"))
       check(either.replace("a.k > 97", "a.k > b.k"), scans = 2)
+      // Both the qualifying and the eligible counts must respect the
+      // mandatory predicates, even for a single null-extended partner.
+      val restrictedPairs = fullPairs
+        .replace("b.k < 4", "a.k > 96 AND (a.k > 98 OR b.k < 3)")
+        .replace("count(*) n", "count(*) FILTER (WHERE (a.k IS NULL OR a.k > 97) " +
+          "AND b.k > 1 AND (a.k > 98 OR b.k < 4)) n")
+      check(restrictedPairs)
+      check(restrictedPairs.replace("FULL", "RIGHT"))
+      check(restrictedPairs.replace("FULL", "LEFT").replace("k < 5", "k < 0"))
+      check(restrictedPairs.replace("a.v =", "a.v <=>") + " GROUP BY b.v ORDER BY b.v")
+      check(restrictedPairs.replace("b.k > 1", "b.k > a.k"), scans = 2)
+      check(restrictedPairs.replace("b.k > 1", "(b.k > 1 OR a.k < 99)"), scans = 2)
+      check(split.replace("b.k < 4", "(a.k > 2 OR b.k < 4) AND b.k > 1 AND a.k < 75"))
       check(split.replace("b.k < 4", "a.k > b.k"), scans = 2)
       check(split.replace("k < 50", "k < 0"))
       val filteredMax = pairMeasures.replace("count(b.k)", "max(b.k)")
