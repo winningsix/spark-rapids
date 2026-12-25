@@ -1000,6 +1000,27 @@ object RapidsPipelinedExchangeUtils {
       case other => Iterator.single(other)
     }
 
+    // Inside a distinct set operation a union contributes just one bit, even for
+    // UNION ALL. Combine its predicates before assigning bits so overlapping rows
+    // and duplicates in different children cannot change the membership test.
+    def sharedOperands(branches: Seq[LogicalPlan]): Option[LogicalPlan] = {
+      val groups = branches.map(operand).map {
+        case u: Union if !u.byName && !u.allowMissingCol =>
+          u.children.iterator.flatMap(unionInputs).take(maxUnionBranches + 1).toList
+        case other => Seq(other)
+      }
+      if (groups.map(_.size).sum > maxUnionBranches) {
+        None
+      } else {
+        val scans = groups.zip(branches).map { case (group, branch) =>
+          if (group.size > 1 && branch.output == group.head.output) {
+            sharedScan(group, includeMask = false).getOrElse(branch)
+          } else branch
+        }
+        sharedScan(scans, includeMask = true)
+      }
+    }
+
     // Reserve a bit for each right child before descending into the left.
     // An oversized or unsupported subtree stays opaque and fails the scan check.
     def inputs(p: LogicalPlan, budget: Int): Seq[LogicalPlan] = p match {
@@ -1060,7 +1081,7 @@ object RapidsPipelinedExchangeUtils {
               sharedScan(branches, includeMask = false).map(Distinct(_)).getOrElse(d)
             } else if (leaves.size < Integer.SIZE &&
                 leaves.map(_.output.head.exprId).distinct.size == leaves.size) {
-              sharedScan(leaves, includeMask = true).map { tagged =>
+              sharedOperands(leaves).map { tagged =>
                 reduceSetInputs(tagged)(membership(d, leaves, _))
               }.getOrElse(d)
             } else d
@@ -1078,7 +1099,7 @@ object RapidsPipelinedExchangeUtils {
             if (independent(operands)) {
               groupSetInputs(operands)(membership(op, branches, _))
             } else {
-              sharedScan(operands, includeMask = true).map { tagged =>
+              sharedOperands(branches).map { tagged =>
                 reduceSetInputs(tagged)(membership(op, branches, _))
               }.getOrElse(op)
             }
