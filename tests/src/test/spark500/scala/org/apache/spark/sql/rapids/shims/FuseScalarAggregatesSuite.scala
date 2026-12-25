@@ -1227,6 +1227,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM $renamed LEFT JOIN $reordered
         |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s > l.n AND l.id >= r.s
         |ORDER BY l.id""".stripMargin)
+      // Repeated build keys count once for membership. Null keys match only
+      // with null-safe equality, even when the build has a qualifying null.
+      val groupMembershipSql = """SELECT a.v, count(*) n, max(a.k) m FROM fact a
+        |LEFT ANTI JOIN (SELECT v FROM fact WHERE k < 5) b ON a.v = b.v
+        |GROUP BY a.v ORDER BY a.v""".stripMargin
+      Seq("ANTI", "SEMI").foreach { kind =>
+        val sql = groupMembershipSql.replace("ANTI", kind)
+        check(sql)
+        check(sql.replace("a.v = b.v", "b.v <=> a.v"))
+        check(sql.replace("SELECT v", "SELECT DISTINCT v"))
+      }
+      check(groupMembershipSql.replace("k < 5", "k < 0"))
+      check(groupMembershipSql.replace("a.v = b.v", "a.k = b.v"), scans = 2)
+      check(groupMembershipSql.replace("max(a.k)", "max(a.k + 1)"), scans = 2)
+      check(groupMembershipSql.replace("SELECT v", "SELECT v, k")
+        .replace("a.v = b.v", "a.v = b.v AND a.k < b.k"), scans = 2)
       // Semi and anti joins test the same group without projecting it. A
       // null comparison must preserve the left row for an anti join.
       check(s"""SELECT * FROM $right LEFT ANTI JOIN $left

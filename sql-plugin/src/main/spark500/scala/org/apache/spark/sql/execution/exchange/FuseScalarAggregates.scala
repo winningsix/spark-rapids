@@ -2148,6 +2148,36 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A semi or anti join on the complete grouping key keeps or rejects a whole
+  // group. Represent its build as a key-only summary so mergeJoined can test
+  // presence with a filtered count in the probe aggregation. Never introduce
+  // an extra aggregation if the inputs cannot share a scan.
+  private def groupedMembership(a: Aggregate): Option[LogicalPlan] = a.child match {
+    case join @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
+      val terms = splitConjunctivePredicates(cond)
+      val pairs = terms.flatMap(lookupKey(_, left, right))
+      val keys = a.groupingExpressions
+      // The merged aggregate also evaluates measures for rejected groups.
+      // Exclude throwing operands and overflow-sensitive reductions.
+      val total = a.aggregateExpressions.forall {
+        case _: Attribute => true
+        case col => ordinaryMeasure(col).exists(_.children.forall {
+          case _: Attribute | _: Literal => true
+          case _ => false
+        })
+      }
+      if (total && pairs.size == terms.size && pairs.size == keys.size &&
+          pairs.map(_._2).toSet == keys.toSet) {
+        val buildKeys = pairs.map(_._1)
+        val build = right match {
+          case grouped: Aggregate => grouped
+          case _ => Aggregate(buildKeys, buildKeys, right)
+        }
+        mergeJoined(join.copy(left = a.copy(child = left), right = build))
+      } else None
+    case _ => None
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
@@ -2157,6 +2187,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case _ => false
         } && a.resolved && !a.isStreaming =>
       filteredTotals(a).getOrElse(a)
+    case a: Aggregate if a.child.isInstanceOf[Join] && a.groupingExpressions.nonEmpty &&
+        a.hint.isEmpty && a.resolved && !a.isStreaming =>
+      groupedMembership(a).getOrElse(a)
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,
