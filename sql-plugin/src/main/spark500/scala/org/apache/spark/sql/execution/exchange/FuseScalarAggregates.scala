@@ -2237,7 +2237,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case (_, Seq(cond: Or)) if filter.forall(safe) =>
             val (ps, qs) = splitDisjunctivePredicates(cond).partition(left)
             if (ps.isEmpty || qs.isEmpty || !qs.forall(right)) None else {
-              val p = leftFilters :+ ps.reduceLeft(Or)
+              val leftChoice = ps.reduceLeft(Or)
+              val p = leftFilters :+ leftChoice
               val q = rightFilters :+ qs.reduceLeft(Or)
               f match {
                 case Count(args) =>
@@ -2245,6 +2246,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
                   Option.when(ys.forall(right)) {
                     SplitMeasure(partial(count(xs), p), partial(count(ys), q),
                       Some(partial(count(xs), leftFilters) -> partial(count(ys), rightFilters)))
+                  }
+                case s: Sum if pairedArithmetic(s).exists(_.isInstanceOf[Multiply]) =>
+                  // Partition the qualifying pairs into P x all and (P is
+                  // not true) x Q. IF puts unknown P in the second set too.
+                  val (xs, ys) = s.child.children.partition(left)
+                  (xs, ys) match {
+                    case (Seq(x: Attribute), Seq(y: Attribute)) if right(y) =>
+                      val rest = If(leftChoice, Literal.create(null, x.dataType), x)
+                      Some(SplitMeasure(partial(s.copy(child = x), p),
+                        partial(s.copy(child = y), rightFilters),
+                        Some(partial(s.copy(child = rest), leftFilters) ->
+                          partial(s.copy(child = y), q))))
+                    case _ => None
                   }
                 case _: Min | _: Max | _: BitAndAgg | _: BitOrAgg | _: BitXorAgg | _: Sum
                     if f.children.head.isInstanceOf[Attribute] && (left(f) || right(f)) =>
@@ -2476,6 +2490,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               val remaining = Subtract(eligible(nx), partial, legacy)
               Add(Multiply(partial, eligible(ny), legacy), Multiply(remaining, weight, legacy),
                 legacy)
+            case s: Sum if measure.exists(_.extra.isDefined) &&
+                s.child.isInstanceOf[Multiply] =>
+              // Each disjoint set contributes the product of its sums.
+              // Ignore an empty set, but preserve null when both are empty.
+              val (x, y) = measure.get.extra.get
+              val first = Multiply(partial, weight, s.evalContext)
+              val second = Multiply(joined(x), joined(y), s.evalContext)
+              Coalesce(Seq(Add(first, second, s.evalContext), first, second))
             case s: Sum if measure.exists(_.extra.isDefined) &&
                 pairedArithmetic(s).isDefined =>
               // SUM(x +/- y) = SUM(x) * COUNT(y) +/- SUM(y) * COUNT(x).
