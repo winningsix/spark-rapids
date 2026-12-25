@@ -2199,14 +2199,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def weightedTotal(a: Aggregate, join: Join): Option[Aggregate] = {
     val terms = splitConjunctivePredicates(join.condition.get)
     val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
-    val cols = a.aggregateExpressions
+    // Each matched pair of groups has a single value for every join key on
+    // either side. Roll up by any subset, including keys hidden from SELECT.
+    val (rightKeys, leftKeys) = pairs.unzip
+    val keys = (leftKeys ++ rightKeys).toSet[Expression]
+    val groups = a.groupingExpressions
+    val cols = a.aggregateExpressions.filterNot(c => groups.contains(source(c)))
     val functions = cols.flatMap(ordinaryMeasure)
     def onLeft(col: NamedExpression): Boolean = col.references.subsetOf(join.left.outputSet)
-    if (pairs.size == terms.size && functions.size == cols.size &&
+    if (pairs.size == terms.size && groups.forall(keys.contains) &&
+        cols.nonEmpty && functions.size == cols.size &&
         cols.forall(c => onLeft(c) || c.references.subsetOf(join.right.outputSet)) &&
         !functions.exists(_.isInstanceOf[BitXorAgg]) &&
         functions.forall(_.children.forall(safeValue))) {
-      val (rightKeys, leftKeys) = pairs.unzip
       val parts = cols.map(_.newInstance())
       val (leftParts, rightParts) = parts.partition(onLeft)
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
@@ -2226,10 +2231,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               Multiply(part.toAttribute, weight.toAttribute, NumericEvalContext(EvalMode.LEGACY))
             case _ => part.toAttribute
           }
-          Alias(reducePartial(value, Some(f)), col.name)(
+          col.exprId -> Alias(reducePartial(value, Some(f)), col.name)(
             col.exprId, col.qualifier, Some(col.metadata))
-        }
-        a.copy(aggregateExpressions = totals, child = matched)
+        }.toMap
+        val output = a.aggregateExpressions.map(c => totals.getOrElse(c.exprId, c))
+        a.copy(aggregateExpressions = output, child = matched)
       }
     } else None
   }
@@ -2266,7 +2272,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case other => other
     }
     membershipJoin match {
-      case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) if a.groupingExpressions.isEmpty =>
+      case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) =>
         weightedTotal(a, j)
       case j @ Join(left, right, LeftSemi | LeftAnti, Some(cond), JoinHint.NONE) =>
         val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right)).map(_._2)
@@ -2341,6 +2347,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         a.hint.isEmpty && a.resolved && !a.isStreaming =>
       groupedMembership(a, maxMeasures).flatMap(mergeJoined)
         .orElse(membershipTotal(a)).getOrElse(a)
+    // Column pruning can hide join keys that are not used by the final rollup.
+    case a @ Aggregate(_, _, Project(cols, join @ Join(_, _, Inner, Some(_), JoinHint.NONE)), _)
+        if a.groupingExpressions.nonEmpty && a.hint.isEmpty && a.resolved && !a.isStreaming &&
+          cols.forall(_.isInstanceOf[Attribute]) =>
+      weightedTotal(a, join).getOrElse(a)
     case u: Union if !u.byName && u.resolved && !u.isStreaming =>
       mergeUnion(u).getOrElse(u)
     case j @ Join(_, _, Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti,

@@ -1291,6 +1291,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairMeasures.replace("k < 50", "k < 0"))
       check(pairMeasures.replace("b.k < 4", "a.k < 4"), scans = 2)
       check(pairMeasures.replace("count(b.k)", "count(a.k, b.k)"), scans = 2)
+      // Keep grouped keys in their original positions and retain hidden keys
+      // for the final reduction. An empty join must produce no groups.
+      val byPairKey = pairMeasures.replace("count(*) n", "count(*) n, b.v bucket") +
+        " GROUP BY b.v ORDER BY bucket"
+      check(byPairKey)
+      check(byPairKey.replace("a.v =", "a.v <=>"))
+      check(byPairKey.replace("k < 50", "k < 0"))
+      check(pairMeasures + " GROUP BY a.v ORDER BY n, c, lo, hi")
+      check(byPairKey.replace("b.v bucket", "b.k bucket").replace("GROUP BY b.v", "GROUP BY b.k"),
+        scans = 2)
+      val bySubset = byPairKey.replace("a.v = b.v", "a.v <=> b.v AND a.k = b.k")
+      check(bySubset)
+      check(bySubset.replace("b.v bucket", "a.v bucket").replace("GROUP BY b.v", "GROUP BY a.v"))
       check("SELECT count(b.k), max(b.v) FROM fact a JOIN fact b ON a.v <=> b.v")
       check(rawPairs.replace("count(a.v)", "count(100 DIV (a.k + 1))"), scans = 2)
       val repeatedSum = rawPairs.replace("count(a.v)", "sum(a.v)")
