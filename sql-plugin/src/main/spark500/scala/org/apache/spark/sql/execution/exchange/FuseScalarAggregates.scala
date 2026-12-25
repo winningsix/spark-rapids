@@ -2194,9 +2194,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => None
   }
 
-  // Return the partial measure and the qualifying multiplicity on the other side.
-  // COUNT can split its arguments too. Other measures need the entire value on
-  // one input, but can still split independent FILTER conjuncts across inputs.
+  // For each matching key, SUM(x * y) = SUM(x) * SUM(y) when each factor
+  // comes from a different input. Both operations must wrap at the same
+  // width. An INT product can overflow before SUM widens it to BIGINT.
+  private def productFactors(f: AggregateFunction): Option[(Expression, Expression)] = f match {
+    case s: Sum if s.evalContext.evalMode == EvalMode.LEGACY => s.child match {
+      case m: Multiply if m.dataType == LongType && m.evalContext.evalMode == EvalMode.LEGACY &&
+          safeValue(m.left) && safeValue(m.right) => Some(m.left -> m.right)
+      case _ => None
+    }
+    case _ => None
+  }
+
+  // Return the partial measure and its weight on the opposite input.
+  // The weight is a qualifying count, or a second sum for a product.
   private def splitMeasure(
       col: NamedExpression,
       join: Join): Option[(NamedExpression, NamedExpression)] = col match {
@@ -2216,6 +2227,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val (leftArgs, rightArgs) = args.partition(left)
           Option.when(rightArgs.forall(right)) {
             partial(count(leftArgs), leftFilters) -> partial(count(rightArgs), rightFilters)
+          }
+        case s: Sum if s.child.isInstanceOf[Multiply] =>
+          productFactors(s).flatMap { case (x, y) =>
+            def factors(l: Expression, r: Expression) = Option.when(left(l) && right(r)) {
+              partial(s.copy(child = l), leftFilters) -> partial(s.copy(child = r), rightFilters)
+            }
+            factors(x, y).orElse(factors(y, x))
           }
         case _ if left(f) => Some(partial(f, leftFilters) -> partial(count(Nil), rightFilters))
         case _ if right(f) => Some(partial(f, rightFilters) -> partial(count(Nil), leftFilters))
@@ -2241,7 +2259,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (pairs.size == terms.size && groups.forall(keys.contains) &&
         cols.nonEmpty && functions.size == cols.size &&
         !functions.exists(_.isInstanceOf[BitXorAgg]) &&
-        functions.forall(_.children.forall(safeValue)) && split.size == mixed.size) {
+        split.size == mixed.size && cols.zip(functions).forall { case (col, f) =>
+          f.children.forall(safeValue) ||
+            (split.contains(col.exprId) && productFactors(f).isDefined)
+        }) {
       val parts = cols.map(c => split.get(c.exprId).map(_._1).getOrElse(c.newInstance()))
       val (leftParts, rightParts) = (parts ++ split.values.map(_._2)).partition(onLeft)
       def matches = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_matches")()
@@ -2266,9 +2287,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case _ => part.toAttribute
           }
           // A group with no qualifying pairs contributes zero to COUNT, but
-          // no value to SUM, extrema or bitwise reductions. Keep the group.
+          // no value to SUM, extrema or bitwise reductions. A sum weight
+          // already propagates null and its zero is an actual contribution.
           val contribution = qualified match {
-            case Some(n) if !f.isInstanceOf[Count] =>
+            case Some(n) if !f.isInstanceOf[Count] && productFactors(f).isEmpty =>
               If(EqualTo(n, Literal(0L)), Literal.create(null, value.dataType), value)
             case _ => value
           }
