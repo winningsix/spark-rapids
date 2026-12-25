@@ -2202,15 +2202,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Project(cols, j: Join) if cols.forall(_.isInstanceOf[Attribute]) => j
       case other => other
     }
-    // An inner join that consumes only probe columns acts as membership
-    // when each probe matches at most one build group. Keep the original
-    // grouping so mergeJoined must prove complete key coverage before the
-    // rewrite can succeed. Grouping a raw build here would lose duplicates.
+    // Multiple matches repeat the same probe values. Extrema, AND, OR and
+    // distinct counts ignore these repetitions, even with probe-only filters.
+    // The partial reduction below still has to accept every operand and key.
+    def ignoresDuplicates(col: NamedExpression): Boolean = col match {
+      case Alias(AggregateExpression(_: Min | _: Max | _: BitAndAgg | _: BitOrAgg,
+          Complete, false, _, _), _) => true
+      case Alias(AggregateExpression(_: Count, Complete, true, _, _), _) => true
+      case _ => a.groupingExpressions.contains(source(col))
+    }
     val membershipJoin = child match {
-      case j @ Join(left, _: Aggregate | Filter(_, _: Aggregate) |
-          Project(_, Filter(_, _: Aggregate)), Inner, Some(_), JoinHint.NONE)
+      case j @ Join(left, right, Inner, Some(_), JoinHint.NONE)
           if a.references.subsetOf(left.outputSet) =>
-        j.copy(joinType = LeftSemi)
+        right match {
+          // Keep the original grouping. mergeJoined must prove uniqueness
+          // on the complete join key for duplicate-sensitive measures.
+          case _: Aggregate | Filter(_, _: Aggregate) | Project(_, Filter(_, _: Aggregate)) =>
+            j.copy(joinType = LeftSemi)
+          case _ if a.aggregateExpressions.forall(ignoresDuplicates) =>
+            j.copy(joinType = LeftSemi)
+          case _ => j
+        }
       case other => other
     }
     membershipJoin match {

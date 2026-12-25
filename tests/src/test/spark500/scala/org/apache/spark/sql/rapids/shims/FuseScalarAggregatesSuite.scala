@@ -1274,6 +1274,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // A finer grouping or an ungrouped build can multiply probe rows.
       check(inner.replace("GROUP BY v", "GROUP BY v, k"), scans = 2)
       check(membershipTotal.replace("LEFT ANTI", "INNER"), scans = 2)
+      // A raw build can repeat probe rows without changing these totals.
+      val rawInner = membershipTotal.replace("LEFT ANTI", "INNER").replace("k < 5", "k < 50")
+        .replace("count(*)", "bit_and(a.k)").replace("count(a.v)", "bit_or(a.k)")
+      check(rawInner)
+      check(rawInner.replace("a.v =", "a.v <=>").replace("bit_or(a.k)", "count(DISTINCT a.v)"))
+      check(rawInner.replace("k < 50", "k < 0"))
+      check(rawInner.replace("bit_or(a.k)", "bit_xor(a.k)"), scans = 2)
+      check(rawInner.replace("bit_or(a.k)", "count(a.k)"), scans = 2)
+      check(rawInner.replace("a.k < 4", "b.v < 4"), scans = 2)
       check(inner.replace("count(a.v)", "count(b.v)"), scans = 2)
       check(qualified.replace("HAVING max(k) FILTER (WHERE k > 3) > 7",
         "HAVING 100 DIV count(*) > 1"), scans = 2)
