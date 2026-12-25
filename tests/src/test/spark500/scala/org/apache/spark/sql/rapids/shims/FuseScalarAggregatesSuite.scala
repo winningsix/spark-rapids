@@ -1227,6 +1227,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM $renamed LEFT JOIN $reordered
         |ON l.bucket <=> r.tag AND l.id = r.ref AND r.s > l.n AND l.id >= r.s
         |ORDER BY l.id""".stripMargin)
+      // A row witnesses its own membership even when other rows share the key.
+      // Ordinary equality rejects nulls. A null-safe match still needs a true filter.
+      Seq("ANTI", "SEMI").foreach { kind =>
+        val lookup = s"""SELECT a.k, a.v FROM fact a LEFT $kind JOIN
+          |(SELECT v FROM fact WHERE v < 4) b ON b.v <=> a.v ORDER BY a.k""".stripMargin
+        check(lookup)
+        check(lookup.replace("SELECT v", "SELECT DISTINCT v"))
+        check(lookup.replace("v < 4)", "v < 4 GROUP BY v HAVING count(*) > 1)"), scans = 2)
+        check(lookup.replace("v < 4", "v < 4 OR v IS NULL"))
+        check(lookup.replace("<=>", "="))
+        check(lookup.replace("SELECT v", "SELECT v, k")
+          .replace("ORDER BY", "AND a.k = b.k ORDER BY"))
+        check(lookup.replace("v < 4", "k < 4"), scans = 2)
+        check(lookup.replace("b.v <=> a.v", "b.v <=> a.k"), scans = 2)
+      }
       // Repeated build keys count once for membership. Null keys match only
       // with null-safe equality, even when the build has a qualifying null.
       val groupMembershipSql = """SELECT a.v, count(*) n, max(a.k) m FROM fact a
@@ -1687,8 +1702,12 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(subtotal.replace("a.v AS bucket, ", "").replace("ORDER BY bucket", "ORDER BY lo"))
       // A counted grouping column contributes zero for null and one otherwise.
       check(subtotal.replace("DISTINCT a.k", "DISTINCT a.v"))
-      check(subtotal.replace("a.v AS bucket", "a.price AS bucket")
-        .replace("GROUP BY a.v", "GROUP BY a.price"), scans = 2)
+      // Eliminating the join leaves the original grouping and measures intact,
+      // even when they reference a non-key column.
+      val priceGroup = subtotal.replace("a.v AS bucket", "a.price AS bucket")
+        .replace("GROUP BY a.v", "GROUP BY a.price")
+      check(priceGroup)
+      check(priceGroup.replace("k < 5", "price < 5"), scans = 2)
       // Multiple surviving (v, k) pairs can contribute the same v.
       check(composite)
       check(composite.replace("ANTI", "SEMI").replace("k < 5", "k < 50"))
@@ -1702,7 +1721,9 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "CASE WHEN a.price < 10 THEN a.v END"))
       check(composite.replace("DISTINCT a.v)", "DISTINCT a.v) FILTER (WHERE a.k < 20)"))
       check(subtotal.replace("DISTINCT a.k", "DISTINCT if(a.k < 20, a.v, null)"))
-      check(composite.replace("DISTINCT a.v", "DISTINCT if(a.k < 20, a.price, null)"), scans = 2)
+      val priceCount = composite.replace("DISTINCT a.v", "DISTINCT if(a.k < 20, a.price, null)")
+      check(priceCount)
+      check(priceCount.replace("k < 5", "price < 5"), scans = 2)
       check("""SELECT count(DISTINCT a.v) FROM fact a LEFT ANTI JOIN
         |(SELECT k, v FROM fact WHERE k < 5) b ON a.k = b.k AND a.v <=> b.v""".stripMargin)
       // A non-key field can take multiple values within the same group.

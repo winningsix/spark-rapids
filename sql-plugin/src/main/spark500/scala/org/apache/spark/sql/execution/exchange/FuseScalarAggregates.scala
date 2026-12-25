@@ -2161,6 +2161,48 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A probe row is its own witness in a self-lookup on the same columns.
+  // A build filter can rule it out only when every other row with that key
+  // would also fail the filter. Keep the join for predicates on non-key fields.
+  private def selfMembership(join: Join): Option[LogicalPlan] = join.joinType match {
+    case LeftSemi | LeftAnti =>
+      val terms = splitConjunctivePredicates(join.condition.get)
+      val pairs = terms.flatMap(lookupKey(_, join.left, join.right))
+      val keys = AttributeSet(pairs.map(_._1))
+      // The broadcast optimizer may already have deduplicated the build keys.
+      // Removing a plain DISTINCT cannot change whether a matching row exists.
+      val source = join.right match {
+        case Aggregate(group, out, child, None) if group.nonEmpty && group == out &&
+            out.forall(_.isInstanceOf[Attribute]) => child
+        case other => other
+      }
+      for {
+        build <- input(source)
+        if build.base.isInstanceOf[LogicalRelation] && pairs.size == terms.size &&
+          build.predicate.references.subsetOf(keys)
+        probe <- input(join.left)
+        if probe.base.isInstanceOf[LogicalRelation] && probe.base.sameResult(build.base)
+        aligned = AttributeMap(build.base.output.zip(probe.base.output))
+        if pairs.forall { case (b, p) =>
+          p.dataType.isInstanceOf[IntegralType] && aligned.get(b).exists(_.semanticEquals(p))
+        }
+      } yield {
+        val filter = build.predicate.transformUp { case a: Attribute => aligned(a) }
+        val required = terms.zip(pairs).collect {
+          case (_: EqualTo, (_, p)) => IsNotNull(p)
+        }
+        val matches = required.foldLeft(filter)(And)
+        // An unknown filter result rejects a match and thus keeps the anti row.
+        val keep = if (join.joinType == LeftSemi) {
+          matches
+        } else {
+          Not(EqualNullSafe(matches, Literal.TrueLiteral))
+        }
+        Filter(keep, join.left)
+      }
+    case _ => None
+  }
+
   // A semi or anti join on the complete grouping key keeps or rejects a whole
   // group. Summarize raw builds by key, but preserve existing summaries so
   // mergeJoined can check both group presence and HAVING in the shared scan.
@@ -2767,7 +2809,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Some(_: EqualTo | _: EqualNullSafe | _: And),
         JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
-      mergeJoined(j).orElse(mergeTrailingSummaries(j)).getOrElse(j)
+      selfMembership(j).orElse(mergeJoined(j)).orElse(mergeTrailingSummaries(j)).getOrElse(j)
     case j @ Join(_, _, Inner | Cross, None, JoinHint.NONE) =>
       mergeTotals(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
