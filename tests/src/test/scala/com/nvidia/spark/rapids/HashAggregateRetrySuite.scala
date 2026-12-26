@@ -525,7 +525,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuNot}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuNot, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType}
 
@@ -572,11 +572,20 @@ class HashAggregateRetrySuite
     val tiered = GpuCaseWhen(Seq(flag -> product, GpuIsNull(flag) -> unrelated), Some(product))
     val tieredAvg = GpuAggregateExpression(GpuDecimal128Average(tiered, dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(7))
+    val difference = GpuSubtract(product, unrelated, failOnError = true)()
+    val nested = GpuIf(flag, difference, GpuAdd(product, unrelated, failOnError = true)())
+    val conditionalAvg = GpuAggregateExpression(GpuDecimal128Average(
+      GpuSubtract(tiered, product, failOnError = true)(), dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(8))
     val independent = new AggHelper(Seq(flag, factor, price, other), Seq(flag),
-      Seq(mixed, tieredAvg), forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
-    assert(independent.decimalProduct.get._1.keySet == Set(1, 3))
+      Seq(mixed, tieredAvg, sum(nested), conditionalAvg), forceMerge = false,
+      new SQLConf(), isSorted = false, Map.empty)
+    // Both additions and differences spend two price bounds, regardless of the arm.
+    val budget = (BigInt(10).pow(18) - 1) / (2 * 9999999)
+    assert(independent.decimalProduct.get._1 == Map(1 -> budget.toLong, 3 -> budget.toLong))
     val unsupported = GpuCaseWhen(Seq(flag -> product, GpuNot(flag) -> literal(1)))
     assert(helper(sum(unsupported)).decimalProduct.isEmpty)
+    assert(helper(sum(GpuAdd(product, unsupported, failOnError = true)())).decimalProduct.isEmpty)
     // A null predicate selects the second product, including its validity.
     val choice = sum(GpuCaseWhen(Seq(flag -> computed), Some(product)))
     val choiceAvg = GpuAggregateExpression(
@@ -603,6 +612,10 @@ class HashAggregateRetrySuite
                 val (selected, input) = independent.prepareProduct(batch)
                 withResource(input) { _ =>
                   assert((selected eq independent) == (second == Long.MinValue))
+                  if (selected ne independent) {
+                    assert(selected.cudfAggregates.map(_.dataType) ==
+                      Seq(LongType, LongType, IntegerType, LongType, LongType, IntegerType))
+                  }
                 }
                 val outputs = GpuAggFirstPassIterator(Iterator.single(batch), independent, metrics)
                 withResource(outputs.next()) { result =>
@@ -616,6 +629,13 @@ class HashAggregateRetrySuite
                         assert(!c(2).getBoolean(i))
                         assert(c(3).getBigDecimal(i).unscaledValue == expected)
                         assert(c(4).getLong(i) == n / 2)
+                        val delta = if (c(0).isNull(i)) BigInt(second) else -BigInt(second)
+                        val total = (delta - 3) * 125 * (n / 2)
+                        assert(c(5).getBigDecimal(i).unscaledValue == total.bigInteger)
+                        assert(!c(6).getBoolean(i))
+                        val diff = (BigInt(multiplier) + 3) * 125 * (n / 2)
+                        assert(c(7).getBigDecimal(i).unscaledValue == diff.bigInteger)
+                        assert(c(8).getLong(i) == n / 2)
                       }
                     }
                   }

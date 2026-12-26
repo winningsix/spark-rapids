@@ -550,7 +550,7 @@ class AggHelper(
         // This covers every intermediate result without relying on cancellation.
         type Products = (Set[Int], BigInt, Expression)
 
-        def additive(e: Expression): Option[Products] = {
+        def productsIn(e: Expression): Option[Products] = {
           def combine(left: Expression, right: Expression)
               (op: (Expression, Expression) => Expression): Option[Products] = {
             (left.dataType, right.dataType) match {
@@ -561,8 +561,8 @@ class AggHelper(
                   None
                 } else {
                   for {
-                    (ls, maxLeft, x) <- additive(left)
-                    (rs, maxRight, y) <- additive(right)
+                    (ls, maxLeft, x) <- productsIn(left)
+                    (rs, maxRight, y) <- productsIn(right)
                   } yield (ls ++ rs, maxLeft + maxRight, op(x, y))
                 }
               case _ => None
@@ -576,6 +576,14 @@ class AggHelper(
             case GpuAdd(l, r, _) => combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
             case GpuSubtract(l, r, _) =>
               combine(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
+            case GpuCaseWhen(branches, other, fuse) if e.deterministic =>
+              conditional(branches, other) { (arms, default) =>
+                GpuCaseWhen(arms, Some(default), fuse)
+              }
+            case GpuIf(test, value, other) if test.deterministic =>
+              conditional(Seq(test -> value), Some(other)) { (arms, default) =>
+                GpuIf(test, arms.head._2, default)
+              }
             case _ => None
           }
         }
@@ -601,16 +609,12 @@ class AggHelper(
         }
 
         // Only one arm contributes per row. Bound every factor against the largest
-        // price, even if the predicate selects a different factor on each row.
+        // sum of price bounds in any arm, even when different arms use different factors.
         def conditional(branches: Seq[(Expression, Expression)], other: Option[Expression])
             (choose: (Seq[(Expression, Expression)], Expression) => Expression)
-            : Option[BoundedProduct] = {
-          def arm(e: Expression): Option[Term] = e match {
-            case p: GpuDecimalMultiply => term(p)
-            case _ => None
-          }
-          val products = branches.flatMap { case (_, value) => arm(value) }
-          val fallback = other.flatMap(arm)
+            : Option[Products] = {
+          val products = branches.flatMap { case (_, value) => productsIn(value) }
+          val fallback = other.flatMap(productsIn)
           val alternative = other match {
             case None | Some(GpuLiteral(null, _)) => Some(GpuLiteral(null, LongType))
             case Some(GpuLiteral(d: Decimal, _)) if d.isZero => Some(GpuLiteral(0L, LongType))
@@ -622,7 +626,7 @@ class AggHelper(
               val choices = branches.zip(products).map { case ((test, _), (_, _, value)) =>
                 (test, value)
               }
-              result(terms.map(_._1), terms.map(_._2).max, choose(choices, default), 0)
+              (terms.flatMap(_._1).toSet, terms.map(_._2).max, choose(choices, default))
           }
         }
 
@@ -642,17 +646,10 @@ class AggHelper(
             adjusted(p, a)((v, x) => GpuSubtract(v, x, failOnError = false)())
           case GpuSubtract(a, p: GpuDecimalMultiply, _) if smallAdjustment(a) =>
             adjusted(p, a)((v, x) => GpuSubtract(x, v, failOnError = false)())
-          case _: GpuAdd | _: GpuSubtract =>
-            additive(child).map { case (ordinals, maxPrice, value) =>
+          case _ =>
+            productsIn(child).map { case (ordinals, maxPrice, value) =>
               result(ordinals.toSeq, maxPrice, value, 0)
             }
-          case GpuCaseWhen(branches, other, fuse) if child.deterministic =>
-            conditional(branches, other)((arms, default) => GpuCaseWhen(arms, Some(default), fuse))
-          case GpuIf(test, p: GpuDecimalMultiply, other) if test.deterministic =>
-            conditional(Seq(test -> p), Some(other)) { (arms, default) =>
-              GpuIf(test, arms.head._2, default)
-            }
-          case _ => None
         }
       }
 
