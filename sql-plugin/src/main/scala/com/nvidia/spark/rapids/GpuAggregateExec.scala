@@ -469,7 +469,11 @@ class AggHelper(
         right: Expression)(build: Expression => GpuAggregateFunction)
         : Option[BoundedProduct] = {
       (left, right) match {
-        case (cast: GpuCast, price: Attribute) if cast.child.isInstanceOf[Attribute] &&
+        // Keep computed prices intact, including their rounding and null semantics.
+        // The bound depends only on the final decimal precision. AVG can evaluate
+        // the price for both its sum and count, so exclude nondeterministic inputs.
+        case (cast: GpuCast, price) if price.deterministic && !price.foldable &&
+            cast.child.isInstanceOf[Attribute] &&
             cast.child.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
           val factor = cast.child.asInstanceOf[Attribute]
           val ordinal = inputAttributes.indexWhere(_.exprId == factor.exprId)

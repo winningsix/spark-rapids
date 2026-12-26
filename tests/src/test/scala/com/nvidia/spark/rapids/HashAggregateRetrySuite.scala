@@ -276,7 +276,13 @@ class HashAggregateRetrySuite
     val avg = GpuAggregateExpression(GpuDecimal128Average(
       GpuCaseWhen(Seq(flag -> product)), dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(2))
-    val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg)
+    // A null price must contribute neither to the subtotal nor to the AVG count.
+    val nullablePrice = GpuIf(flag, price, GpuLiteral(null, price.dataType))
+    val computed = GpuDecimalMultiply(nullablePrice, product.right, product.dataType)
+    val computedAvg = GpuAggregateExpression(
+      GpuDecimal128Average(computed, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(3))
+    val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg, computedAvg)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -293,7 +299,7 @@ class HashAggregateRetrySuite
             withResource(input) { _ =>
               assert(selected ne grouped)
               val types = selected.cudfAggregates.map(_.dataType)
-              assert(types == Seq(LongType, LongType, IntegerType))
+              assert(types == Seq(LongType, LongType, IntegerType, LongType, IntegerType))
             }
             val partial = GpuAggFirstPassIterator(Iterator.single(batch), grouped, metrics)
             withResource(partial.next()) { result =>
@@ -307,6 +313,8 @@ class HashAggregateRetrySuite
                     assert(!cols(2).getBoolean(i))
                     assert(cols(3).getBigDecimal(i).unscaledValue == total)
                     assert(cols(4).getLong(i) == count)
+                    assert(cols(5).getBigDecimal(i).unscaledValue == total)
+                    assert(cols(6).getLong(i) == count)
                   }
                 }
               }
