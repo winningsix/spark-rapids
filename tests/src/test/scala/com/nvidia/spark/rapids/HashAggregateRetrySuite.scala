@@ -155,14 +155,14 @@ class HashAggregateRetrySuite
     }
   }
 
-  test("bounded decimal sums and averages preserve empty groups and zero defaults") {
+  test("decimal aggregates preserve empty groups and zero defaults") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalDivide, GpuGreaterThan, GpuSubtract}
-    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuBasicMax, GpuBasicMin, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{Decimal, DecimalType}
 
     val key = AttributeReference("k", IntegerType)()
@@ -272,7 +272,27 @@ class HashAggregateRetrySuite
       assert(fn.mergeAggregates.size == 6)
       GpuAggregateExpression(fn, Partial, isDistinct = false, filter, ExprId(42 + aggs.size + i))
     }
-    val helper = new AggHelper(Seq(key, price), Seq(key), aggs ++ avgAggs,
+    val cast = GpuCast(price, highScale, ansiMode = true)()
+    val min = GpuBasicMin(cast)
+    val maxPrice = GpuBasicMax(cast)
+    // Scale loss or a smaller integral range can change nulls or raise an ANSI error.
+    Seq(DecimalType(30, 1), DecimalType(23, 18)).foreach { target =>
+      val unsafe = GpuCast(price, target, ansiMode = true)()
+      assert(GpuBasicMin(unsafe).inputProjection == Seq(unsafe))
+      assert(GpuBasicMax(unsafe).inputProjection == Seq(unsafe))
+    }
+    val extrema = Seq(min, maxPrice).zipWithIndex.map { case (fn, i) =>
+      assert(fn.inputProjection == Seq(price))
+      assert(fn.updateAggregates.head.dataType == price.dataType)
+      assert(fn.postUpdate.head.dataType == highScale)
+      assert(fn.mergeAggregates.head.dataType == highScale)
+      assert(fn.windowInputProjection == Seq(cast))
+      assert(fn.scanInputProjection(true) == Seq(cast))
+      assert(fn.groupByScanInputProjection(true) == Seq(cast))
+      GpuAggregateExpression(fn, Partial, isDistinct = false, if (i == 0) None else Some(positive),
+        ExprId(42 + aggs.size + avgAggs.size + i))
+    }
+    val helper = new AggHelper(Seq(key, price), Seq(key), aggs ++ avgAggs ++ extrema,
       forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
@@ -330,6 +350,15 @@ class HashAggregateRetrySuite
                       assert(cols(38).getLong(i) == (if (group == 1) 2L else 0L))
                       assert(value(39) == total * 2000)
                       assert(cols(40).getLong(i) == count)
+                      assert(cols(41).isNull(i) == (group == 2))
+                      assert(cols(42).isNull(i) == (group != 1))
+                      if (group != 2) {
+                        val minimum = BigInt(if (group == 1) max else -max) * BigInt(10).pow(16)
+                        assert(cols(41).getBigDecimal(i).unscaledValue == minimum.bigInteger)
+                        if (group == 1) {
+                          assert(cols(42).getBigDecimal(i).unscaledValue == minimum.bigInteger)
+                        }
+                      }
                     }
                   }
                 }

@@ -377,8 +377,43 @@ abstract class GpuMin(child: Expression) extends GpuAggregateFunction
   }
 }
 
+// An exact decimal widening preserves order and nulls. Compare at the source
+// width and cast only the partial result back to Spark's merge buffer type.
+private[aggregate] trait GpuBasicExtremum extends GpuAggregateFunction
+    with GpuAggregateWindowFunction with GpuRunningWindowFunction {
+  def child: Expression
+
+  private lazy val widening = child match {
+    case cast: GpuCast => (cast.child.dataType, cast.dataType) match {
+      case (src: DecimalType, dst: DecimalType)
+          if src.precision <= Decimal.MAX_LONG_DIGITS &&
+            dst.precision > Decimal.MAX_LONG_DIGITS &&
+            src.scale >= 0 && src.scale <= dst.scale &&
+            src.precision - src.scale <= dst.precision - dst.scale => Some(cast)
+      case _ => None
+    }
+    case _ => None
+  }
+
+  override lazy val inputProjection: Seq[Expression] = Seq(widening.map(_.child).getOrElse(child))
+  override lazy val postUpdate: Seq[Expression] = widening match {
+    case Some(cast) => Seq(cast.copy(child = postUpdateAttr.head)(cast.origin))
+    case None => postUpdateAttr
+  }
+
+  // Windows and scans bypass postUpdate and must keep the original result type.
+  override lazy val windowInputProjection: Seq[Expression] = Seq(child)
+  override def groupByScanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
+    windowInputProjection
+  override def scanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
+    windowInputProjection
+}
+
 /** Min aggregation without `Nan` handling */
-case class GpuBasicMin(child: Expression) extends GpuMin(child)
+case class GpuBasicMin(child: Expression) extends GpuMin(child) with GpuBasicExtremum {
+  override lazy val updateAggregates: Seq[CudfAggregate] =
+    Seq(new CudfMin(inputProjection.head.dataType))
+}
 
 /** GpuMin for FloatType and DoubleType to handle `Nan`s.
  *
@@ -562,7 +597,10 @@ abstract class GpuMax(child: Expression) extends GpuAggregateFunction
 }
 
 /** Max aggregation without `Nan` handling */
-case class GpuBasicMax(child: Expression) extends GpuMax(child)
+case class GpuBasicMax(child: Expression) extends GpuMax(child) with GpuBasicExtremum {
+  override lazy val updateAggregates: Seq[CudfAggregate] =
+    Seq(new CudfMax(inputProjection.head.dataType))
+}
 
 /** Max aggregation for FloatType and DoubleType to handle `Nan`s.
  *
