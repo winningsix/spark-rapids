@@ -529,7 +529,8 @@ class AggHelper(
       }
 
       agg.aggregateFunction match {
-        case GpuDecimal128Sum(p, acc, ansi, _) if groupingAttributes.nonEmpty =>
+        // The bound covers the entire batch, including a reduction with no grouping keys.
+        case GpuDecimal128Sum(p, acc, ansi, _) =>
           bounded(p, acc) { value =>
             new GpuBasicDecimalSum(p, acc, ansi) {
               override lazy val inputProjection: Seq[Expression] = Seq(value)

@@ -216,8 +216,15 @@ class HashAggregateRetrySuite
                   }
                 }
                 if (!mixed) {
-                  val global = new AggHelper(Seq(key, factor, price, unit), Nil, Seq(avg),
+                  val global = new AggHelper(Seq(key, factor, price, unit), Nil, Seq(avg, agg),
                     forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+                  val (reducer, data) = global.prepareProduct(batch)
+                  withResource(data) { _ =>
+                    assert((reducer ne global) == (x >= -limit && x <= limit))
+                    if (reducer ne global) {
+                      assert(reducer.cudfAggregates.last.dataType == LongType)
+                    }
+                  }
                   val reduced = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
                   withResource(reduced.next()) { result =>
                     withResource(result.getColumnarBatch()) { cb =>
@@ -226,6 +233,8 @@ class HashAggregateRetrySuite
                           val expected = BigInt(x) * -maxPrice * (n / 2)
                           assert(cols(0).getBigDecimal(0).unscaledValue == expected.bigInteger)
                           assert(cols(1).getLong(0) == n / 2)
+                          assert(cols(2).getBigDecimal(0).unscaledValue == expected.bigInteger)
+                          assert(!cols(3).getBoolean(0))
                       }
                     }
                   }
@@ -246,7 +255,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.GpuDecimalMultiply
+    import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuNot}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType}
 
@@ -303,6 +312,22 @@ class HashAggregateRetrySuite
               }
             }
             assert(!partial.hasNext)
+            // No flag is false, so every input to this global SUM is null.
+            val empty = sum(GpuCaseWhen(Seq(GpuNot(flag) -> product)))
+            val global = new AggHelper(Seq(flag, factor, price), Nil, Seq(empty),
+              forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+            assert(global.decimalProduct.isDefined)
+            val reduced = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
+            withResource(reduced.next()) { result =>
+              withResource(result.getColumnarBatch()) { cb =>
+                assert(cb.numRows() == 1)
+                withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                  assert(cols(0).getBigDecimal(0).signum() == 0)
+                  assert(cols(1).getBoolean(0))
+                }
+              }
+            }
+            assert(!reduced.hasNext)
           }
         }
       }
