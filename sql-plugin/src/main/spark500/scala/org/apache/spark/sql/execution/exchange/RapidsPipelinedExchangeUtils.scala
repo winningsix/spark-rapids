@@ -5810,6 +5810,7 @@ object RapidsPipelinedExchangeUtils {
     def longArithmetic(e: Expression): Boolean = e match {
       case _: Attribute | _: Literal => e.dataType == LongType
       case _: If | _: CaseWhen => branchValues(e).forall(longArithmetic)
+      case c: Coalesce => c.children.forall(longArithmetic)
       case a: Add => a.evalContext.evalMode == EvalMode.LEGACY && a.children.forall(longArithmetic)
       case s: Subtract =>
         s.evalContext.evalMode == EvalMode.LEGACY && s.children.forall(longArithmetic)
@@ -5825,7 +5826,7 @@ object RapidsPipelinedExchangeUtils {
       case a: Attribute => payload.contains(a)
       case Literal(null | 0L, _) => true
       case _: If | _: CaseWhen => branchValues(e).forall(distributes(_, payload))
-      case _: Add | _: Subtract => e.children.forall(distributes(_, payload))
+      case _: Add | _: Subtract | _: Coalesce => e.children.forall(distributes(_, payload))
       case m: Multiply =>
         (m.left.references.intersect(payload).isEmpty && distributes(m.right, payload)) ||
           (m.right.references.intersect(payload).isEmpty && distributes(m.left, payload))
@@ -5900,9 +5901,12 @@ object RapidsPipelinedExchangeUtils {
         val arms = sums.flatMap(branchValues)
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size &&
             arms.forall(distributes(_, payload))) {
-          // A single varying column already has the right null semantics in SUM.
-          // Keep joint validity only where different subtotals feed the same arm.
-          val combined = arms.map(_.references.intersect(payload)).filter(_.size > 1)
+          // COALESCE chooses a value by nullness. Keep that choice constant
+          // within each subtotal, including when a fallback uses another column.
+          val combined = arms.flatMap { arm =>
+            val inputs = arm.references.intersect(payload)
+            if (inputs.size > 1 || arm.exists(_.isInstanceOf[Coalesce])) Some(inputs) else None
+          }
           reduce(input, keys, summaries, grouping, combined.foldLeft(AttributeSet.empty)(_ ++ _))
         } else {
           input
