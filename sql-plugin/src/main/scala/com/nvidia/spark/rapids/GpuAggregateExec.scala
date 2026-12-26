@@ -456,15 +456,18 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
-  // For a grouped SUM of an integral factor times a fixed-point value, only
+  // For SUM or AVG of an integral factor times a fixed-point value, only
   // the unscaled product is needed until the partial buffer is written.
   private[rapids] lazy val decimalProduct: Option[(Int, Long, AggHelper)] = {
     import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuMultiply}
-    import org.apache.spark.sql.rapids.aggregate.CudfSum
+    import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
 
-    def narrow(agg: GpuAggregateExpression, sum: GpuDecimal128Sum,
+    type BoundedProduct = (Int, Long, GpuAggregateExpression)
+
+    def narrow(agg: GpuAggregateExpression, accumulator: DecimalType,
         product: GpuDecimalMultiply, left: Expression,
-        right: Expression): Option[(Int, Long, GpuAggregateExpression)] = {
+        right: Expression)(build: Expression => GpuAggregateFunction)
+        : Option[BoundedProduct] = {
       (left, right) match {
         case (cast: GpuCast, price: Attribute) if cast.child.isInstanceOf[Attribute] &&
             cast.child.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
@@ -473,46 +476,69 @@ class AggHelper(
           price.dataType match {
             case d: DecimalType if ordinal >= 0 && d.precision <= Decimal.MAX_INT_DIGITS &&
                 d.scale >= 0 && product.dataType == DecimalType(21 + d.precision, d.scale) &&
-                sum.dt.scale == d.scale && sum.dt.precision >= product.dataType.precision =>
+                accumulator.scale == d.scale &&
+                accumulator.precision >= product.dataType.precision =>
               val unscaled = GpuMultiply(factor, GpuUnscaledValue(price), failOnError = false)()
-              val direct = new GpuBasicDecimalSum(product, sum.dt, sum.failOnErrorOverride) {
-                override lazy val inputProjection: Seq[Expression] = Seq(unscaled)
-                override lazy val updateAggregates: Seq[CudfAggregate] = Seq(new CudfSum(LongType))
-                override lazy val postUpdate: Seq[Expression] = {
-                  val total = updateAggregates.head.attr
-                  val empty = GpuIsNull(total)
-                  val decimal = GpuMakeDecimal(total, Decimal.MAX_LONG_DIGITS, d.scale,
-                    nullOnOverflow = true)
-                  Seq(GpuIf(empty, initialValues.head, GpuCast(decimal, dt)()), empty)
-                }
-              }
               val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
               val maxPrice = BigInt(10).pow(d.precision) - 1
               Some((ordinal, (maxTotal / maxPrice).toLong,
-                agg.copy(origAggregateFunction = direct)))
+                agg.copy(origAggregateFunction = build(unscaled))))
             case _ => None
           }
         case _ => None
       }
     }
 
+    // Both Spark buffers use zero for the sum of an all-null group.
+    def partialSum(total: Expression, dt: DecimalType, zero: Expression): Expression = {
+      val decimal = GpuMakeDecimal(total, Decimal.MAX_LONG_DIGITS, dt.scale,
+        nullOnOverflow = true)
+      GpuIf(GpuIsNull(total), zero, GpuCast(decimal, dt)())
+    }
+
     // Products with the same factor can share one extrema check. Use the tightest
-    // bound across prices, keeping each sum and any counts in Spark buffer order.
-    def productSum(agg: GpuAggregateExpression): Option[(Int, Long, GpuAggregateExpression)] =
+    // bound across prices and keep all partials in Spark buffer order.
+    def productAggregate(agg: GpuAggregateExpression): Option[BoundedProduct] = {
+      def bounded(p: GpuDecimalMultiply, accumulator: DecimalType)
+          (build: Expression => GpuAggregateFunction) = {
+        narrow(agg, accumulator, p, p.left, p.right)(build)
+          .orElse(narrow(agg, accumulator, p, p.right, p.left)(build))
+      }
+
       agg.aggregateFunction match {
-        case sum: GpuDecimal128Sum => sum.child match {
-          case p: GpuDecimalMultiply =>
-            narrow(agg, sum, p, p.left, p.right).orElse(narrow(agg, sum, p, p.right, p.left))
-          case _ => None
+        case GpuDecimal128Sum(p: GpuDecimalMultiply, acc, ansi, _)
+            if groupingAttributes.nonEmpty =>
+          bounded(p, acc) { value =>
+            new GpuBasicDecimalSum(p, acc, ansi) {
+              override lazy val inputProjection: Seq[Expression] = Seq(value)
+              override lazy val updateAggregates: Seq[CudfAggregate] = Seq(new CudfSum(LongType))
+              override lazy val postUpdate: Seq[Expression] = {
+                val total = updateAggregates.head.attr
+                Seq(partialSum(total, dt, initialValues.head), GpuIsNull(total))
+              }
+            }
+          }
+        case GpuDecimal128Average(p: GpuDecimalMultiply, acc, ansi) => bounded(p, acc) { value =>
+          new GpuBasicDecimalAverage(p, acc, ansi) {
+            // Count the same nullable products that contribute to the sum.
+            override lazy val inputProjection: Seq[Expression] = Seq(value, value)
+            override lazy val updateAggregates: Seq[CudfAggregate] =
+              Seq(new CudfSum(LongType), new CudfCount(IntegerType))
+            override lazy val postUpdate: Seq[Expression] = {
+              Seq(partialSum(updateAggregates.head.attr, dt, initialValues.head),
+                GpuCast(updateAggregates.last.attr, LongType)())
+            }
+          }
         }
         case _ => None
       }
+    }
 
-    if (forceMerge || groupingAttributes.isEmpty || aggregateExpressions.exists(
+    if (forceMerge || aggregateExpressions.exists(
         a => a.mode != Partial || a.isDistinct || a.filter.isDefined)) {
       None
     } else {
-      val products = aggregateExpressions.map(productSum)
+      val products = aggregateExpressions.map(productAggregate)
       val bounds = products.flatten
       bounds.headOption.collect {
         case (ordinal, _, _) if bounds.forall(_._1 == ordinal) =>

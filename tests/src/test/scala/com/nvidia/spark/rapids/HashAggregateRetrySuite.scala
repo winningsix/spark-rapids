@@ -132,14 +132,14 @@ class HashAggregateRetrySuite
     }
   }
 
-  test("grouped decimal products narrow only bounded partials and preserve empty groups") {
+  test("decimal product sums and averages narrow only bounded partials") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
     import org.apache.spark.sql.catalyst.expressions.ExprId
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.GpuDecimalMultiply
-    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuCount, GpuDecimal128Sum}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuCount, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.DecimalType
 
     val key = AttributeReference("k", IntegerType)()
@@ -166,8 +166,10 @@ class HashAggregateRetrySuite
       val sum = GpuDecimal128Sum(product, DecimalType(38, 2), failOnErrorOverride = true,
         forceWindowSumToNotBeReplaced = false)
       val agg = GpuAggregateExpression(sum, Partial, isDistinct = false, None, ExprId(42))
-      // Put the stricter bound last, with a count between the two sum buffers.
-      val aggs = if (mixed) Seq(first, count, agg) else Seq(agg)
+      val avg = GpuAggregateExpression(GpuDecimal128Average(product, sum.dt, failOnError = true),
+        Partial, isDistinct = false, None, ExprId(43))
+      // Include a count between the two sum buffers and share the stricter bound with AVG.
+      val aggs = if (mixed) Seq(first, count, agg, avg) else Seq(agg)
       val helper = new AggHelper(Seq(key, factor, price, unit), Seq(key), aggs,
         forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
       withResource(ColumnVector.fromInts(Array.tabulate(n)(_ % 2): _*)) { keys =>
@@ -205,9 +207,29 @@ class HashAggregateRetrySuite
                         val pos = if (mixed) 4 else 1
                         assert(cols(pos).getBigDecimal(i).unscaledValue == expected.bigInteger)
                         assert(cols(pos + 1).getBoolean(i) == empty)
+                        if (mixed) {
+                          assert(cols(6).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                          assert(cols(7).getLong(i) == (if (empty) 0L else n / 2L))
+                        }
                       }
                     }
                   }
+                }
+                if (!mixed) {
+                  val global = new AggHelper(Seq(key, factor, price, unit), Nil, Seq(avg),
+                    forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+                  val reduced = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
+                  withResource(reduced.next()) { result =>
+                    withResource(result.getColumnarBatch()) { cb =>
+                      withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) {
+                        cols =>
+                          val expected = BigInt(x) * -maxPrice * (n / 2)
+                          assert(cols(0).getBigDecimal(0).unscaledValue == expected.bigInteger)
+                          assert(cols(1).getLong(0) == n / 2)
+                      }
+                    }
+                  }
+                  assert(!reduced.hasNext)
                 }
                 assert(!partial.hasNext)
               }
