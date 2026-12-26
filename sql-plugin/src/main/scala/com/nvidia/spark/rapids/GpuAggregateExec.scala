@@ -464,54 +464,83 @@ class AggHelper(
 
     type BoundedProduct = (Seq[(Int, Long)], GpuAggregateExpression)
 
-    // Spark can push a widening cast inside IF or CASE. A zero or null alternative
-    // cannot increase the absolute sum, so check the original column's range.
-    def integralFactor(e: Expression): Option[(Attribute, Expression)] = {
-      def column(cast: GpuCast): Option[Attribute] = cast.child match {
-        case a: Attribute if a.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
-          Some(a)
+    // Bound each row by coefficient times the largest absolute input factor, plus
+    // adjustment. Count repeated operands even though each column is checked only once.
+    case class Products(ordinals: Set[Int], coefficient: BigInt, adjustment: BigInt,
+        value: Expression) {
+      def combine(other: Products, result: Expression): Products =
+        Products(ordinals ++ other.ordinals, coefficient + other.coefficient,
+          adjustment + other.adjustment, result)
+    }
+
+    // Bound every intermediate as well as the final factor. This rules out integral
+    // overflow even for subtraction, cancellation and the most negative Long literal.
+    def factorBound(e: Expression): Option[Products] = {
+      def combine(l: Expression, r: Expression): Option[Products] = for {
+        x <- factorBound(l)
+        y <- factorBound(r)
+      } yield x.combine(y, e)
+
+      e match {
+        case a: Attribute if a.dataType == LongType =>
+          val ordinal = inputAttributes.indexWhere(_.exprId == a.exprId)
+          if (ordinal < 0) None else Some(Products(Set(ordinal), 1, 0, a))
+        case GpuLiteral(n: Long, LongType) => Some(Products(Set.empty, 0, BigInt(n).abs, e))
+        case GpuAdd(l, r, _) if e.dataType == LongType => combine(l, r)
+        case GpuSubtract(l, r, _) if e.dataType == LongType => combine(l, r)
         case _ => None
+      }
+    }
+
+    // Spark can push a widening cast inside IF or CASE. A zero or null alternative
+    // cannot increase the absolute sum.
+    def integralFactor(e: Expression): Option[Products] = {
+      def factor(cast: GpuCast): Option[Products] = {
+        if (cast.dataType == DecimalType(20, 0)) {
+          factorBound(cast.child).filter(_.ordinals.nonEmpty)
+        } else {
+          None
+        }
       }
 
       def conditional(test: Expression, cast: GpuCast, other: Option[Expression])
-          : Option[(Attribute, Expression)] = {
+          : Option[Products] = {
         val alternative = other match {
           case None | Some(GpuLiteral(null, _)) => Some(GpuLiteral(null, LongType))
           case Some(GpuLiteral(d: Decimal, _)) if d.isZero => Some(GpuLiteral(0L, LongType))
           case _ => None
         }
         for {
-          a <- column(cast) if test.deterministic
+          a <- factor(cast) if test.deterministic
           fallback <- alternative
-        } yield (a, GpuIf(test, a, fallback))
+        } yield a.copy(value = GpuIf(test, a.value, fallback))
       }
 
       e match {
-        case cast: GpuCast => column(cast).map(a => (a, a))
+        case cast: GpuCast => factor(cast)
         case GpuIf(test, cast: GpuCast, other) => conditional(test, cast, Some(other))
         case GpuCaseWhen(Seq((test, cast: GpuCast)), other, _) => conditional(test, cast, other)
         case _ => None
       }
     }
 
-    // Factor ordinal, maximum absolute unscaled price, and unscaled product.
-    type Term = (Int, BigInt, Expression)
-
     def narrow(accumulator: DecimalType, product: GpuDecimalMultiply,
-        left: Expression, right: Expression): Option[Term] = {
+        left: Expression, right: Expression): Option[Products] = {
       (integralFactor(left), right) match {
         // Keep computed prices intact, including their rounding and null semantics.
         // The bound depends only on the final decimal precision. AVG can evaluate
         // the price for both its sum and count, so exclude nondeterministic inputs.
-        case (Some((source, factor)), price) if price.deterministic && !price.foldable =>
-          val ordinal = inputAttributes.indexWhere(_.exprId == source.exprId)
+        case (Some(factor), price) if price.deterministic && !price.foldable =>
           price.dataType match {
-            case d: DecimalType if ordinal >= 0 && d.precision <= Decimal.MAX_INT_DIGITS &&
+            case d: DecimalType if d.precision <= Decimal.MAX_INT_DIGITS &&
                 d.scale >= 0 && product.dataType == DecimalType(21 + d.precision, d.scale) &&
                 accumulator.scale == d.scale &&
                 accumulator.precision >= product.dataType.precision =>
-              val unscaled = GpuMultiply(factor, GpuUnscaledValue(price), failOnError = false)()
-              Some((ordinal, BigInt(10).pow(d.precision) - 1, unscaled))
+              val maxPrice = BigInt(10).pow(d.precision) - 1
+              val unscaled = GpuMultiply(factor.value, GpuUnscaledValue(price),
+                failOnError = false)()
+              Some(Products(factor.ordinals, factor.coefficient * maxPrice,
+                factor.adjustment * maxPrice, unscaled))
             case _ => None
           }
         case _ => None
@@ -530,14 +559,9 @@ class AggHelper(
     def productAggregate(agg: GpuAggregateExpression): Option[BoundedProduct] = {
       def bounded(child: Expression, accumulator: DecimalType)
           (build: Expression => GpuAggregateFunction): Option[BoundedProduct] = {
-        def term(p: GpuDecimalMultiply): Option[Term] =
+        def term(p: GpuDecimalMultiply): Option[Products] =
           narrow(accumulator, p, p.left, p.right)
             .orElse(narrow(accumulator, p, p.right, p.left))
-
-        // Bound each row by maxPrice times the largest absolute factor, plus
-        // adjustment. Sum both bounds without relying on cancellation.
-        case class Products(ordinals: Set[Int], maxPrice: BigInt, adjustment: BigInt,
-            value: Expression)
 
         def productsIn(e: Expression): Option[Products] = {
           def combine(left: Expression, right: Expression)
@@ -553,8 +577,7 @@ class AggHelper(
                   for {
                     x <- productsIn(left)
                     y <- productsIn(right)
-                  } yield Products(x.ordinals ++ y.ordinals, x.maxPrice + y.maxPrice,
-                    x.adjustment + y.adjustment, op(x.value, y.value))
+                  } yield x.combine(y, op(x.value, y.value))
                 }
               case _ => None
             }
@@ -565,9 +588,7 @@ class AggHelper(
             case (_, d: DecimalType) if d.precision <= 8 &&
                 d.scale == accumulator.scale && e.deterministic =>
               Some(Products(Set.empty, 0, BigInt(10).pow(d.precision) - 1, GpuUnscaledValue(e)))
-            case (p: GpuDecimalMultiply, _) => term(p).map { case (ordinal, price, value) =>
-              Products(Set(ordinal), price, 0, value)
-            }
+            case (p: GpuDecimalMultiply, _) => term(p)
             case (GpuAdd(l, r, _), _) =>
               combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
             case (GpuSubtract(l, r, _), _) =>
@@ -585,7 +606,7 @@ class AggHelper(
         }
 
         // Only one arm contributes per row. Bound every factor against the largest
-        // sum of price bounds in any arm, even when different arms use different factors.
+        // coefficient in any arm, even when different arms use different factors.
         def conditional(branches: Seq[(Expression, Expression)], other: Option[Expression])
             (choose: (Seq[(Expression, Expression)], Expression) => Expression)
             : Option[Products] = {
@@ -602,7 +623,7 @@ class AggHelper(
               val choices = branches.zip(products).map { case ((test, _), term) =>
                 (test, term.value)
               }
-              Products(terms.flatMap(_.ordinals).toSet, terms.map(_.maxPrice).max,
+              Products(terms.flatMap(_.ordinals).toSet, terms.map(_.coefficient).max,
                 terms.map(_.adjustment).max, choose(choices, default))
           }
         }
@@ -621,7 +642,7 @@ class AggHelper(
               terms <- productsIn(child) if terms.ordinals.nonEmpty
               reserve = terms.adjustment * Int.MaxValue if reserve < maxTotal
             } yield {
-              val budget = ((maxTotal - reserve) / terms.maxPrice).toLong
+              val budget = ((maxTotal - reserve) / terms.coefficient).toLong
               (terms.ordinals.toSeq.map(_ -> budget),
                 agg.copy(origAggregateFunction = build(terms.value)))
             }

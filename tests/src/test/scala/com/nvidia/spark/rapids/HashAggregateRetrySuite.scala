@@ -409,7 +409,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuSubtract}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.DecimalType
 
@@ -436,11 +436,13 @@ class HashAggregateRetrySuite
     val other = AttributeReference("other", LongType)()
     val independent = GpuDecimalMultiply(amount, GpuCast(other, DecimalType(20, 0))(),
       second.dataType)
-    // The input extrema do not bound a computed factor.
-    val doubled = GpuAdd(factor, factor, failOnError = true)()
-    val computed = GpuDecimalMultiply(amount, GpuCast(doubled, DecimalType(20, 0))(),
-      second.dataType)
-    assert(helper(sum(GpuAdd(product, computed, failOnError = true)())).decimalProduct.isEmpty)
+    def scaled(value: Expression) =
+      GpuDecimalMultiply(amount, GpuCast(value, DecimalType(20, 0))(), second.dataType)
+    val doubled = scaled(GpuAdd(factor, factor, failOnError = true)())
+    val net = scaled(GpuSubtract(factor, other, failOnError = true)())
+    def shifted(n: Long) =
+      scaled(GpuAdd(factor, GpuLiteral(n, LongType), failOnError = true)())
+    assert(helper(sum(shifted(Long.MinValue))).decimalProduct.isEmpty)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -463,18 +465,24 @@ class HashAggregateRetrySuite
     val pairLimit = maxSum / (maxPrice + maxAmount) / n
     val nested = GpuSubtract(independent, product, failOnError = true)()
     val nestedLimit = maxSum / (maxPrice * 2 + maxAmount) / n
-    val unsupported = GpuSubtract(second, computed, failOnError = true)()
+    val squared = scaled(GpuMultiply(factor, factor, failOnError = true)())
+    val unsupported = GpuSubtract(second, squared, failOnError = true)()
     assert(helper(sum(GpuAdd(product, unsupported, failOnError = true)())).decimalProduct.isEmpty)
+    val computedLimit = maxSum / (maxPrice + 2 * maxAmount) / n
+    val shift = shifted(-1)
+    val shiftLimit = (maxSum - maxAmount.toLong * Int.MaxValue) / (maxPrice + maxAmount) / n
     val amounts = Array.tabulate[java.lang.Integer](n)(i => if (i % 2 == 0) maxAmount else null)
     withResource(ColumnVector.decimalFromBoxedInts(-2, amounts: _*)) { adjustments =>
       withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(maxPrice): _*)) { prices =>
         for {
           (base, addend, limit) <- Seq((product, amount, singleLimit),
             (plus, amount, doubleLimit), (product, second, pairLimit),
-            (product, independent, pairLimit), (product, nested, nestedLimit))
+            (product, independent, pairLimit), (product, nested, nestedLimit),
+            (product, doubled, computedLimit), (product, net, computedLimit),
+            (product, shift, shiftLimit))
           x <- Seq(limit, -limit, limit + 1, -limit - 1)
           // Exercise either factor outside the budget, and both signs at the boundary.
-          (left, right) <- if (addend == independent || addend == nested) {
+          (left, right) <- if (addend == independent || addend == nested || addend == net) {
             Seq((x, -limit), (limit, x))
           } else {
             Seq((x, x))
@@ -492,6 +500,9 @@ class HashAggregateRetrySuite
           val adjustment = addend match {
             case `amount` => maxAmount.toLong
             case `nested` => right * maxAmount - left * maxPrice
+            case `doubled` => 2 * left * maxAmount
+            case `net` => (left - right) * maxAmount
+            case `shift` => (left - 1) * maxAmount
             case _ => right * maxAmount
           }
           withResource(Seq(left, right).safeMap(v =>
