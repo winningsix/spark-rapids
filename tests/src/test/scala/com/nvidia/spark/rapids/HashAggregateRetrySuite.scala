@@ -558,8 +558,14 @@ class HashAggregateRetrySuite
     val other = AttributeReference("other", LongType)()
     val unrelated = scaled(GpuCast(other, DecimalType(20, 0))())
     val mixed = sum(GpuIf(flag, product, unrelated))
-    assert(new AggHelper(Seq(flag, factor, price, other), Seq(flag), Seq(mixed),
-      forceMerge = false, new SQLConf(), isSorted = false, Map.empty).decimalProduct.isEmpty)
+    val tiered = GpuCaseWhen(Seq(flag -> product, GpuIsNull(flag) -> unrelated), Some(product))
+    val tieredAvg = GpuAggregateExpression(GpuDecimal128Average(tiered, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(7))
+    val independent = new AggHelper(Seq(flag, factor, price, other), Seq(flag),
+      Seq(mixed, tieredAvg), forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    assert(independent.decimalProduct.get._1.keySet == Set(1, 3))
+    val unsupported = GpuCaseWhen(Seq(flag -> product, GpuNot(flag) -> literal(1)))
+    assert(helper(sum(unsupported)).decimalProduct.isEmpty)
     // A null predicate selects the second product, including its validity.
     val choice = sum(GpuCaseWhen(Seq(flag -> computed), Some(product)))
     val choiceAvg = GpuAggregateExpression(
@@ -576,6 +582,37 @@ class HashAggregateRetrySuite
     withResource(ColumnVector.fromBoxedBooleans(flags: _*)) { tests =>
       withResource(ColumnVector.fromLongs(Array.fill(n)(-3L): _*)) { factors =>
         withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(125): _*)) { prices =>
+          // A null predicate falls through to the second factor. Its extrema must be
+          // checked even though the first factor is always small.
+          Seq(7L, Long.MinValue).foreach { second =>
+            withResource(ColumnVector.fromLongs(Array.fill(n)(second): _*)) { others =>
+              withResource(new Table(tests, factors, prices, others)) { table =>
+                def batch = GpuColumnVector.from(table, Array[DataType](
+                  BooleanType, LongType, price.dataType, LongType))
+                val (selected, input) = independent.prepareProduct(batch)
+                withResource(input) { _ =>
+                  assert((selected eq independent) == (second == Long.MinValue))
+                }
+                val outputs = GpuAggFirstPassIterator(Iterator.single(batch), independent, metrics)
+                withResource(outputs.next()) { result =>
+                  withResource(result.getColumnarBatch()) { cb =>
+                    assert(cb.numRows() == 2)
+                    withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { c =>
+                      for (i <- 0 until cb.numRows()) {
+                        val multiplier = if (c(0).isNull(i)) second else -3L
+                        val expected = (BigInt(multiplier) * 125 * (n / 2)).bigInteger
+                        assert(c(1).getBigDecimal(i).unscaledValue == expected)
+                        assert(!c(2).getBoolean(i))
+                        assert(c(3).getBigDecimal(i).unscaledValue == expected)
+                        assert(c(4).getLong(i) == n / 2)
+                      }
+                    }
+                  }
+                }
+                assert(!outputs.hasNext)
+              }
+            }
+          }
           withResource(new Table(tests, factors, prices)) { table =>
             def batch = GpuColumnVector.from(table, Array[DataType](
               BooleanType, LongType, price.dataType))

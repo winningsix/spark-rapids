@@ -573,21 +573,29 @@ class AggHelper(
           }
         }
 
-        // Only one product contributes per row. When both arms use the same
-        // factor column, its extrema and the larger price bound cover either
-        // choice. Preserve nulls for empty groups and the count of an average.
-        def conditional(test: Expression, p: GpuDecimalMultiply, other: Option[Expression]) = {
-          other match {
-            case Some(q: GpuDecimalMultiply) =>
-              for {
-                (ordinal, maxLeft, x) <- term(p)
-                (otherOrdinal, maxRight, y) <- term(q) if ordinal == otherOrdinal
-              } yield result(Seq(ordinal), maxLeft.max(maxRight), GpuIf(test, x, y), 0)
-            case None | Some(GpuLiteral(null, _)) =>
-              product(p)(v => GpuIf(test, v, GpuLiteral(null, LongType)))
-            case Some(GpuLiteral(d: Decimal, _)) if d.isZero =>
-              product(p)(v => GpuIf(test, v, GpuLiteral(0L, LongType)))
+        // Only one arm contributes per row. Bound every factor against the largest
+        // price, even if the predicate selects a different factor on each row.
+        def conditional(branches: Seq[(Expression, Expression)], other: Option[Expression])
+            (choose: (Seq[(Expression, Expression)], Expression) => Expression)
+            : Option[BoundedProduct] = {
+          def arm(e: Expression): Option[Term] = e match {
+            case p: GpuDecimalMultiply => term(p)
             case _ => None
+          }
+          val products = branches.flatMap { case (_, value) => arm(value) }
+          val fallback = other.flatMap(arm)
+          val alternative = other match {
+            case None | Some(GpuLiteral(null, _)) => Some(GpuLiteral(null, LongType))
+            case Some(GpuLiteral(d: Decimal, _)) if d.isZero => Some(GpuLiteral(0L, LongType))
+            case _ => fallback.map(_._3)
+          }
+          alternative.filter(_ => products.nonEmpty && products.size == branches.size).map {
+            default =>
+              val terms = products ++ fallback
+              val choices = branches.zip(products).map { case ((test, _), (_, _, value)) =>
+                (test, value)
+              }
+              result(terms.map(_._1), terms.map(_._2).max, choose(choices, default), 0)
           }
         }
 
@@ -611,10 +619,12 @@ class AggHelper(
             adjusted(p, a)((v, x) => GpuSubtract(v, x, failOnError = false)())
           case GpuSubtract(a, p: GpuDecimalMultiply, _) =>
             adjusted(p, a)((v, x) => GpuSubtract(x, v, failOnError = false)())
-          case GpuCaseWhen(Seq((test, p: GpuDecimalMultiply)), other, _) if test.deterministic =>
-            conditional(test, p, other)
+          case GpuCaseWhen(branches, other, fuse) if child.deterministic =>
+            conditional(branches, other)((arms, default) => GpuCaseWhen(arms, Some(default), fuse))
           case GpuIf(test, p: GpuDecimalMultiply, other) if test.deterministic =>
-            conditional(test, p, Some(other))
+            conditional(Seq(test -> p), Some(other)) { (arms, default) =>
+              GpuIf(test, arms.head._2, default)
+            }
           case _ => None
         }
       }
