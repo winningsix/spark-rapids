@@ -7115,6 +7115,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             hint <- Seq("MERGE", "SHUFFLE_HASH")
             (strict, expr, expected) <- Seq(
               (false, "sum(b.x), sum(b.y)", true),
+              (false, "sum(b.x), max(b.y)", true),
+              (false, "min(b.y), sum(b.x), max(a.v)", true),
+              (false, "bit_and(b.x), sum(b.y)", true),
+              (false, "sum(b.x), min(b.x)", false),
+              (false, "sum(b.x), min(b.y), max(b.y)", false),
+              (false, "max(b.y), sum(b.k)", false),
+              (true, "min(b.x), sum(b.y)", false),
               (false, "sum(b.x), sum(b.k)", false),
               (false, "sum(b.x), sum(a.v)", false),
               (false, "try_sum(b.x)", false),

@@ -5790,7 +5790,8 @@ object RapidsPipelinedExchangeUtils {
     // the same opposite rows. Reduce each side independently, retaining the
     // outer aggregate to combine partitions and groups. Key values never change.
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
-      def summarizeBounds(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
+      val sums = agg.aggregateExpressions.filter(partialLongSum)
+      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
         val payload = input.outputSet -- AttributeSet(keys)
         // The final functions must tolerate every value emitted for their column.
         // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
@@ -5811,34 +5812,24 @@ object RapidsPipelinedExchangeUtils {
               case _ => BitOrAgg(v)
             })
           } else {
-            None
+            local match {
+              case Seq(s: Sum) => Some(v -> Seq(s.copy()))
+              case _ => None
+            }
           }
         }
-        val reduced = if (summaries.nonEmpty && summaries.size == payload.size) {
+        // All sums must come from this side. Keep every opposite row so duplicate
+        // matches repeat the subtotal. Expanding paired bounds would repeat it too.
+        val safeForSums = sums.isEmpty || (sums.forall(_.references.subsetOf(payload)) &&
+          summaries.forall(_._2.size == 1))
+        val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries)
         } else {
           input
         }
-        // Wider unions can still discard duplicate tuples before the shuffle.
-        if (reduced.fastEquals(input)) compact(input, membership = false) else reduced
-      }
-
-      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
-        if (agg.aggregateExpressions.headOption.exists(partialLongSum)) {
-          // Every sum must consume a non-key column from this side. Leave the
-          // opposite input untouched so duplicate matches repeat each subtotal.
-          val payload = input.outputSet -- AttributeSet(keys)
-          val sums = agg.aggregateExpressions.map(_.aggregateFunction.asInstanceOf[Sum])
-          if (sums.forall(_.references.subsetOf(payload)) &&
-              agg.groupingExpressions.forall(_.references.intersect(payload).isEmpty)) {
-            val totals = sums.map(s => s.child.asInstanceOf[Attribute] -> Seq(s.copy()))
-            reduce(input, keys, totals)
-          } else {
-            input
-          }
-        } else {
-          summarizeBounds(input, keys)
-        }
+        // Wider unions may discard duplicate tuples only without sums.
+        if (sums.isEmpty && reduced.fastEquals(input)) compact(input, membership = false)
+        else reduced
       }
 
       child match {
@@ -5877,8 +5868,7 @@ object RapidsPipelinedExchangeUtils {
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-          (a.aggregateExpressions.forall(ignoresDuplicates) ||
-            a.aggregateExpressions.forall(partialLongSum)) =>
+          a.aggregateExpressions.forall(e => ignoresDuplicates(e) || partialLongSum(e)) =>
         a.mapChildren(rewrite(_, a))
     }
   }
