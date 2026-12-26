@@ -132,6 +132,72 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("bounded decimal additions preserve empty groups and zero defaults") {
+    import ai.rapids.cudf.ColumnVector
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuSubtract}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.{Decimal, DecimalType}
+
+    val key = AttributeReference("k", IntegerType)()
+    val price = AttributeReference("price", DecimalType(8, 2))()
+    val wide = DecimalType(12, 2)
+    val out = DecimalType(24, 2)
+    val zero = GpuLiteral(Decimal(0, wide.precision, wide.scale), wide)
+    val filled = GpuCoalesce(Seq(GpuCast(price, wide)(), zero))
+    def sum(e: Expression) = GpuDecimal128Sum(e, out, failOnErrorOverride = true,
+      forceWindowSumToNotBeReplaced = false)
+    def add(a: Expression, b: Expression) = GpuAdd(a, b, failOnError = true)()
+    val twice = add(price, price)
+    val four = add(twice, twice)
+    // Four 8-digit addends fit in 18 digits for Int.MaxValue rows, five may not.
+    assert(sum(four).updateAggregates.head.dataType == LongType)
+    assert(sum(add(four, price)).updateAggregates.head.dataType == out)
+    val rescaled = sum(GpuCast(price, DecimalType(12, 3))()).copy(dt = DecimalType(24, 3))
+    assert(rescaled.updateAggregates.head.dataType == rescaled.dt)
+    val diff = GpuSubtract(filled, twice, failOnError = true)()
+    val aggs = Seq(four, filled, diff).zipWithIndex.map { case (e, i) =>
+      val fn = sum(e)
+      assert(fn.updateAggregates.head.dataType == LongType)
+      assert(fn.mergeAggregates.size == 6)
+      GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
+    }
+    val helper = new AggHelper(Seq(key, price), Seq(key), aggs,
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    val metrics = mock[GpuHashAggregateMetrics]
+    when(metrics.computeAggTime).thenReturn(NoopMetric)
+    when(metrics.opTime).thenReturn(NoopMetric)
+    when(metrics.numAggOps).thenReturn(NoopMetric)
+    val max = 99999999
+    withResource(ColumnVector.fromInts(1, 1, 2, 2, 3, 3)) { keys =>
+      withResource(ColumnVector.decimalFromBoxedInts(-2, max, max, null, null, -max, null)) {
+        values =>
+          withResource(new Table(keys, values)) { table =>
+            val batch = GpuColumnVector.from(table, Array[DataType](IntegerType, price.dataType))
+            withResource(GpuAggregateIterator.computeAggregateAndClose(metrics, batch, helper)) {
+              result =>
+                withResource(result.getColumnarBatch()) { cb =>
+                  assert(cb.numRows() == 3)
+                  withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                    for (i <- 0 until cb.numRows()) {
+                      val group = cols(0).getInt(i)
+                      val total = Map(1 -> 2L * max, 2 -> 0L, 3 -> -max.toLong)(group)
+                      def value(j: Int) = cols(j).getBigDecimal(i).unscaledValue.longValueExact()
+                      assert(value(1) == 4 * total && cols(2).getBoolean(i) == (group == 2))
+                      assert(value(3) == total && !cols(4).getBoolean(i))
+                      assert(value(5) == -total && cols(6).getBoolean(i) == (group == 2))
+                    }
+                  }
+                }
+            }
+          }
+      }
+    }
+  }
+
   test("decimal product sums and averages narrow only bounded partials") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._

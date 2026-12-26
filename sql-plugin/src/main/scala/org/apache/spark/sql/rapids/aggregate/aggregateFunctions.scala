@@ -1314,7 +1314,53 @@ case class GpuDecimal128Sum(
 
   private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
 
-  override lazy val inputProjection: Seq[Expression] = if (directUpdate) {
+  // Widening a price or adding several prices can make Spark request a 128-bit
+  // buffer even when every partial sum fits in 18 digits. Track absolute bounds
+  // in unscaled units, including intermediate results, without reading device data.
+  private lazy val narrowInput: Option[Expression] = {
+    val limit = (BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1) / Int.MaxValue
+    type Term = (Expression, BigInt)
+
+    def unscaled(e: Expression): Option[Term] = e.dataType match {
+      case d: DecimalType if d.scale == dt.scale && d.precision <= Decimal.MAX_LONG_DIGITS =>
+        def combine(left: Expression, right: Expression)
+            (op: (Expression, Expression) => Expression): Option[Term] = for {
+          (x, a) <- unscaled(left)
+          (y, b) <- unscaled(right)
+          if a + b <= limit && a + b < BigInt(10).pow(d.precision)
+        } yield (op(x, y), a + b)
+
+        e match {
+          case GpuAdd(l, r, _) =>
+            combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
+          case GpuSubtract(l, r, _) =>
+            combine(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
+          case GpuCoalesce(Seq(value, GpuLiteral(z: Decimal, _))) if z.isZero =>
+            unscaled(value).map { case (x, bound) =>
+              (GpuCoalesce(Seq(x, GpuLiteral(0L, LongType))), bound)
+            }
+          case cast: GpuCast if cast.child.dataType.isInstanceOf[DecimalType] &&
+              cast.child.dataType.asInstanceOf[DecimalType].precision <= d.precision =>
+            unscaled(cast.child)
+          case _ if d.precision <= 8 =>
+            Some((GpuUnscaledValue(e), BigInt(10).pow(d.precision) - 1))
+          case _ => None
+        }
+      case _ => None
+    }
+
+    if (directUpdate && dt.scale >= 0 && child.deterministic) {
+      unscaled(child).map(_._1)
+    } else {
+      None
+    }
+  }
+
+  private lazy val narrowSum = new CudfSum(LongType)
+
+  override lazy val inputProjection: Seq[Expression] = if (narrowInput.isDefined) {
+    narrowInput.toSeq
+  } else if (directUpdate) {
     inputProjectionImpl
   } else {
     val chunks = (0 until 4).map {
@@ -1327,7 +1373,9 @@ case class GpuDecimal128Sum(
 
   private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = if (directUpdate) {
+  override lazy val updateAggregates: Seq[CudfAggregate] = if (narrowInput.isDefined) {
+    Seq(narrowSum)
+  } else if (directUpdate) {
     Seq(updateSum)
   } else {
     updateSumChunks :+ updateIsEmpty
@@ -1336,8 +1384,14 @@ case class GpuDecimal128Sum(
   override lazy val postUpdate: Seq[Expression] = if (directUpdate) {
     // Here a null cuDF sum can only mean no non-null inputs. Spark expects
     // (zero, true) for that group and reserves a null buffer for overflow.
-    val empty = GpuIsNull(updateSum.attr)
-    Seq(GpuIf(empty, initialValues.head, updateSum.attr), empty)
+    val total = if (narrowInput.isDefined) {
+      GpuCast(GpuMakeDecimal(narrowSum.attr, Decimal.MAX_LONG_DIGITS, dt.scale,
+        nullOnOverflow = true), dt)()
+    } else {
+      updateSum.attr
+    }
+    val empty = GpuIsNull(total)
+    Seq(GpuIf(empty, initialValues.head, total), empty)
   } else {
     Seq(
       // No merge overflow check yet...
