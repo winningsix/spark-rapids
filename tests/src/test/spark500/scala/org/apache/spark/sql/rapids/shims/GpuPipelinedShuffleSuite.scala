@@ -7123,6 +7123,9 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               (false, "sum(if(a.v > 1, b.x, 0L)), sum(b.x)", true),
               (false, "sum(case when b.k = 1 then b.x when a.v > 0 then b.y end)", true),
               (false, "sum(if(a.v > 1, b.x, b.x * a.v))", true),
+              (false, "sum(if(b.y > a.v, b.x, 0L)), sum(b.x)", true),
+              (false, "sum(case when b.y is null then b.x when b.y = 2 then -1L * b.x end)", true),
+              (false, "sum(if(b.y > 1, b.x, b.y))", false),
               (false, "sum(if(b.x > 1, b.x, 0L))", false),
               (false, "sum(if(a.v > 1, b.x, 1L))", false),
               (false, "sum(if(a.v > 1, b.x * b.x, 0L))", false),
@@ -7173,9 +7176,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               (" AND b.y > a.v AND b.y >= a.k", true),
               (" AND b.x > a.v", false),
               (" AND b.y + 1L > a.v", false))
+            extra <- if (residual.isEmpty) Seq("",
+              ", sum(if(b.y IS NULL, b.x, 0L)), sum(case when b.y > a.v then b.x end)")
+              else Seq("")
           } {
             val query = s"SELECT /*+ $hint(b) */ a.v, sum(b.x), min(b.y), max(b.y), " +
-              "sum(if(a.v IS NULL, b.x, 0L)), sum(case when a.v > 1 then b.x end) " +
+              s"sum(if(a.v IS NULL, b.x, 0L)), sum(case when a.v > 1 then b.x end)$extra " +
               "FROM (SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
               s"$kind OUTER JOIN membership_totals b " +
               s"ON a.k = b.k$residual GROUP BY a.v"

@@ -5830,10 +5830,14 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
-      val sums = agg.aggregateExpressions.filter(partialLongSum)
-      // Keep FILTER on the original aggregate, after the join has generated any
-      // unmatched rows. Each local group must agree on every filter operand.
-      val filterKeys = AttributeSet(agg.aggregateExpressions.flatMap(_.filter))
+      val sums = agg.aggregateExpressions.filter(partialLongSum).map { e =>
+        sumBranches(e.aggregateFunction.children.head)
+      }
+      // Retain the operands of FILTER, IF and CASE predicates. This
+      // lets a condition compare columns from both sides without evaluating it
+      // before an outer join has introduced nulls.
+      val branchKeys = sums.flatMap(_._1)
+      val filterKeys = AttributeSet(agg.aggregateExpressions.flatMap(_.filter) ++ branchKeys)
       def summarize(input: SparkPlan, keys: Seq[Expression],
           condition: Option[Expression]): SparkPlan = {
         val grouping = AttributeSet(agg.groupingExpressions) ++ filterKeys ++
@@ -5868,9 +5872,8 @@ object RapidsPipelinedExchangeUtils {
         // Wrapping multiplication distributes over a subtotal only when one
         // factor varies. Count occurrences per arm so x * x remains ineligible.
         // NULL and zero contribute the same sum for any positive multiplicity.
-        val safeForSums = sums.forall { e =>
-          val (tests, values) = sumBranches(e.aggregateFunction.children.head)
-          tests.forall(_.references.intersect(payload).isEmpty) && values.forall {
+        val safeForSums = sums.forall { case (_, values) =>
+          values.forall {
             case Literal(null | 0L, _) => true
             case value => value.collect {
               case a: Attribute if payload.contains(a) => a
