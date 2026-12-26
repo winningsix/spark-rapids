@@ -6954,9 +6954,10 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           hint <- Seq("MERGE", "SHUFFLE_HASH")
           kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER", "EXISTS")
           equality <- Seq("=", "<=>")
+          predicate <- Seq("", " WHERE v > 0")
         } {
           val key = if (equality == "=") "k" else "renamed"
-          val build = s"(SELECT k AS $key FROM membership_data WHERE v > 0) b"
+          val build = s"(SELECT k AS $key FROM membership_data$predicate) b"
           val condition = s"a.k $equality b.$key"
           val query = if (kind == "EXISTS") {
             s"SELECT a.v, EXISTS(SELECT /*+ $hint(b) */ 1 FROM $build WHERE $condition) " +

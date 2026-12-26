@@ -5668,15 +5668,21 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    def scan(child: SparkPlan): Boolean = child match {
+      case _: FileSourceScanExec | FilterExec(_, _: FileSourceScanExec) => true
+      case _ => false
+    }
+
     def eligible(child: SparkPlan, membership: Boolean): Boolean = child match {
       case u: UnionExec =>
         u.output.nonEmpty && u.output.size == u.outputSet.size &&
           u.output.forall(a => isIntegralOrDateType(a.dataType))
-      case ProjectExec(Seq(key), FilterExec(_, _: FileSourceScanExec))
-          if membership && isIntegralOrDateType(key.dataType) =>
-        key match {
-          case _: Attribute | Alias(_: Attribute, _) => true
-          case _ => false
+      // Column pruning can leave just the key in the scan, with no Project or Filter.
+      case build if membership && build.output.size == 1 &&
+          isIntegralOrDateType(build.output.head.dataType) =>
+        build match {
+          case ProjectExec(Seq(_: Attribute | Alias(_: Attribute, _)), input) => scan(input)
+          case other => scan(other)
         }
       case _ => false
     }
