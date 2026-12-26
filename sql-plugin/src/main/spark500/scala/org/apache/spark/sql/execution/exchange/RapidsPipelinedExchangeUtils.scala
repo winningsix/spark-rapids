@@ -5796,10 +5796,20 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // Keep conditional evaluation above the join. Each arm can reuse the same
+    // subtotal, provided the choice of arm is fixed for every row it represents.
+    def branchValues(e: Expression): Seq[Expression] = e match {
+      case If(_, yes, no) => Seq(yes, no)
+      case CaseWhen(branches, otherwise) =>
+        branches.map(_._2) ++ otherwise
+      case _ => Seq(e)
+    }
+
     // Legacy BIGINT addition wraps, so regrouping cannot change overflow behavior.
     // ANSI and TRY sums can observe intermediate overflow.
     def longArithmetic(e: Expression): Boolean = e match {
       case _: Attribute | _: Literal => e.dataType == LongType
+      case _: If | _: CaseWhen => branchValues(e).forall(longArithmetic)
       case a: Add => a.evalContext.evalMode == EvalMode.LEGACY && a.children.forall(longArithmetic)
       case s: Subtract =>
         s.evalContext.evalMode == EvalMode.LEGACY && s.children.forall(longArithmetic)
@@ -5808,22 +5818,13 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    // Keep conditional evaluation above the join. Each arm can reuse the same
-    // subtotal, provided the choice of arm is fixed for every row it represents.
-    def sumBranches(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
-      case If(test, yes, no) => (Seq(test), Seq(yes, no))
-      case CaseWhen(branches, otherwise) =>
-        val (tests, values) = branches.unzip
-        (tests, values ++ otherwise)
-      case _ => (Nil, Seq(e))
-    }
-
     // Check linearity in this input's payload without expanding products of sums.
     // For each matched row on the other side, a factor involving only that row
     // and local grouping keys is fixed. Both factors must never vary together.
     def distributes(e: Expression, payload: AttributeSet): Boolean = e match {
       case a: Attribute => payload.contains(a)
       case Literal(null | 0L, _) => true
+      case _: If | _: CaseWhen => branchValues(e).forall(distributes(_, payload))
       case _: Add | _: Subtract => e.children.forall(distributes(_, payload))
       case m: Multiply =>
         (m.left.references.intersect(payload).isEmpty && distributes(m.right, payload)) ||
@@ -5834,8 +5835,7 @@ object RapidsPipelinedExchangeUtils {
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s: Sum if e.mode == Partial && !e.isDistinct &&
           s.evalContext.evalMode == EvalMode.LEGACY =>
-        val (tests, values) = sumBranches(s.child)
-        tests.forall(_.deterministic) && values.forall(longArithmetic)
+        s.child.deterministic && longArithmetic(s.child)
       case _ => false
     }
 
@@ -5855,12 +5855,16 @@ object RapidsPipelinedExchangeUtils {
 
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       val sums = agg.aggregateExpressions.filter(partialLongSum).map { e =>
-        sumBranches(e.aggregateFunction.children.head)
+        e.aggregateFunction.children.head
       }
       // Retain the operands of FILTER, IF and CASE predicates. This
       // lets a condition compare columns from both sides without evaluating it
       // before an outer join has introduced nulls.
-      val branchKeys = sums.flatMap(_._1)
+      // Include predicates inside arithmetic and nested branches as well.
+      val branchKeys = sums.flatMap(_.collect {
+        case If(test, _, _) => Seq(test)
+        case CaseWhen(branches, _) => branches.map(_._1)
+      }.flatten)
       val filterKeys = AttributeSet(agg.aggregateExpressions.flatMap(_.filter) ++ branchKeys)
       def summarize(input: SparkPlan, keys: Seq[Expression],
           condition: Option[Expression]): SparkPlan = {
@@ -5893,7 +5897,7 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        val arms = sums.flatMap(_._2)
+        val arms = sums.flatMap(branchValues)
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size &&
             arms.forall(distributes(_, payload))) {
           // A single varying column already has the right null semantics in SUM.
