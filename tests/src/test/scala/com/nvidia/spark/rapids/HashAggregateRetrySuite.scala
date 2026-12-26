@@ -249,6 +249,88 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("adjusted decimal products reserve space for every addend") {
+    import ai.rapids.cudf.ColumnVector
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuSubtract}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.DecimalType
+
+    val factor = AttributeReference("factor", LongType)()
+    val price = AttributeReference("price", DecimalType(7, 2))()
+    val amount = AttributeReference("amount", DecimalType(8, 2))()
+    val product = GpuDecimalMultiply(GpuCast(factor, DecimalType(20, 0))(), price,
+      DecimalType(28, 2))
+    val plus = GpuAdd(product, amount, failOnError = true)()
+    // Older Spark versions promote both operands before addition.
+    assume(plus.dataType == DecimalType(29, 2))
+    val dt = DecimalType(38, 2)
+    def sum(child: Expression) = GpuAggregateExpression(
+      GpuDecimal128Sum(child, dt, failOnErrorOverride = true,
+        forceWindowSumToNotBeReplaced = false), Partial, isDistinct = false, None, ExprId(1))
+    def helper(aggs: GpuAggregateExpression*) =
+      new AggHelper(Seq(factor, price, amount), Nil, aggs.toList, forceMerge = false,
+        new SQLConf(), isSorted = false, Map.empty)
+    for (other <- Seq(DecimalType(9, 2), DecimalType(8, 1))) {
+      val adjusted = GpuAdd(product, GpuCast(amount, other)(), failOnError = true)()
+      assert(helper(sum(adjusted)).decimalProduct.isEmpty)
+    }
+    val difference = GpuSubtract(amount, product, failOnError = true)()
+    val avg = GpuAggregateExpression(GpuDecimal128Average(difference, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(2))
+    val global = helper(sum(plus), avg)
+    val metrics = mock[GpuHashAggregateMetrics]
+    when(metrics.computeAggTime).thenReturn(NoopMetric)
+    when(metrics.opTime).thenReturn(NoopMetric)
+    when(metrics.numAggOps).thenReturn(NoopMetric)
+    val n = 65536
+    val maxPrice = 9999999
+    val maxAmount = 99999999
+    val limit = (999999999999999999L - maxAmount.toLong * Int.MaxValue) / maxPrice / n
+    val amounts = Array.tabulate[java.lang.Integer](n)(i => if (i % 2 == 0) maxAmount else null)
+    withResource(ColumnVector.decimalFromBoxedInts(-2, amounts: _*)) { adjustments =>
+      withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(maxPrice): _*)) { prices =>
+        for (x <- Seq(limit, -limit, limit + 1, -limit - 1)) {
+          withResource(ColumnVector.fromLongs(Array.fill(n)(x): _*)) { factors =>
+            withResource(new Table(factors, prices, adjustments)) { table =>
+              def batch = GpuColumnVector.from(table,
+                Array[DataType](LongType, price.dataType, amount.dataType))
+              val (selected, input) = global.prepareProduct(batch)
+              withResource(input) { _ =>
+                if (math.abs(x) <= limit) {
+                  assert(selected ne global)
+                  assert(selected.cudfAggregates.map(_.dataType) ==
+                    Seq(LongType, LongType, IntegerType))
+                } else {
+                  assert(selected eq global)
+                }
+              }
+              val partial = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
+              withResource(partial.next()) { result =>
+                withResource(result.getColumnarBatch()) { cb =>
+                  withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) {
+                    cols =>
+                      def total(v: Long) = BigInt(v * (n / 2)).bigInteger
+                      assert(cols(0).getBigDecimal(0).unscaledValue ==
+                        total(x * maxPrice + maxAmount))
+                      assert(!cols(1).getBoolean(0))
+                      assert(cols(2).getBigDecimal(0).unscaledValue ==
+                        total(maxAmount - x * maxPrice))
+                      assert(cols(3).getLong(0) == n / 2)
+                  }
+                }
+              }
+              assert(!partial.hasNext)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("bounded conditional products preserve zero and null partials") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._

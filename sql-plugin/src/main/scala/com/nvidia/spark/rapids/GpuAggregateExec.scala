@@ -459,7 +459,7 @@ class AggHelper(
   // For SUM or AVG of an integral factor times a fixed-point value, only
   // the unscaled product is needed until the partial buffer is written.
   private[rapids] lazy val decimalProduct: Option[(Int, Long, AggHelper)] = {
-    import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuMultiply}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
 
     type BoundedProduct = (Int, Long, GpuAggregateExpression)
@@ -496,7 +496,7 @@ class AggHelper(
 
     def narrow(agg: GpuAggregateExpression, accumulator: DecimalType,
         product: GpuDecimalMultiply, left: Expression,
-        right: Expression)(build: Expression => GpuAggregateFunction)
+        right: Expression, reserve: BigInt)(build: Expression => GpuAggregateFunction)
         : Option[BoundedProduct] = {
       (integralFactor(left), right) match {
         // Keep computed prices intact, including their rounding and null semantics.
@@ -512,7 +512,7 @@ class AggHelper(
               val unscaled = GpuMultiply(factor, GpuUnscaledValue(price), failOnError = false)()
               val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
               val maxPrice = BigInt(10).pow(d.precision) - 1
-              Some((ordinal, (maxTotal / maxPrice).toLong,
+              Some((ordinal, ((maxTotal - reserve) / maxPrice).toLong,
                 agg.copy(origAggregateFunction = build(unscaled))))
             case _ => None
           }
@@ -532,9 +532,25 @@ class AggHelper(
     def productAggregate(agg: GpuAggregateExpression): Option[BoundedProduct] = {
       def bounded(child: Expression, accumulator: DecimalType)
           (build: Expression => GpuAggregateFunction): Option[BoundedProduct] = {
-        def product(p: GpuDecimalMultiply)(wrap: Expression => Expression) = {
-          narrow(agg, accumulator, p, p.left, p.right)(wrap.andThen(build))
-            .orElse(narrow(agg, accumulator, p, p.right, p.left)(wrap.andThen(build)))
+        def product(p: GpuDecimalMultiply, reserve: BigInt = 0)(wrap: Expression => Expression) = {
+          val project = wrap.andThen(build)
+          narrow(agg, accumulator, p, p.left, p.right, reserve)(project)
+            .orElse(narrow(agg, accumulator, p, p.right, p.left, reserve)(project))
+        }
+
+        // Reserve room for one adjustment per row even in the largest possible batch.
+        // Eight digits times Int.MaxValue still leaves room in the 18-digit sum.
+        def adjusted(p: GpuDecimalMultiply, amount: Expression)
+            (combine: (Expression, Expression) => Expression): Option[BoundedProduct] = {
+          amount.dataType match {
+            case d: DecimalType if d.precision <= 8 && d.scale == accumulator.scale &&
+                p.dataType.precision < DecimalType.MAX_PRECISION &&
+                child.dataType == DecimalType(p.dataType.precision + 1, d.scale) &&
+                amount.deterministic =>
+              val reserve = (BigInt(10).pow(d.precision) - 1) * Int.MaxValue
+              product(p, reserve)(v => combine(v, GpuUnscaledValue(amount)))
+            case _ => None
+          }
         }
 
         // Selecting zero or null cannot increase the absolute sum. Preserve the
@@ -551,6 +567,14 @@ class AggHelper(
 
         child match {
           case p: GpuDecimalMultiply => product(p)(identity)
+          case GpuAdd(p: GpuDecimalMultiply, a, _) =>
+            adjusted(p, a)((v, x) => GpuAdd(v, x, failOnError = false)())
+          case GpuAdd(a, p: GpuDecimalMultiply, _) =>
+            adjusted(p, a)((v, x) => GpuAdd(x, v, failOnError = false)())
+          case GpuSubtract(p: GpuDecimalMultiply, a, _) =>
+            adjusted(p, a)((v, x) => GpuSubtract(v, x, failOnError = false)())
+          case GpuSubtract(a, p: GpuDecimalMultiply, _) =>
+            adjusted(p, a)((v, x) => GpuSubtract(x, v, failOnError = false)())
           case GpuCaseWhen(Seq((test, p: GpuDecimalMultiply)), other, _) if test.deterministic =>
             conditional(test, p, other)
           case GpuIf(test, p: GpuDecimalMultiply, other) if test.deterministic =>
