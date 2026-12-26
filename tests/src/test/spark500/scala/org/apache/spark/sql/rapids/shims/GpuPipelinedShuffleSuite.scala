@@ -7102,6 +7102,38 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(compactJoinInputs(result) == result)
           assert(result.executeCollect().toSet == original.executeCollect().toSet)
         }
+        // Opposite-side duplicates must multiply the subtotal. Cover wraparound,
+        // all-null groups, and sums that cannot be moved to just one side.
+        val totals = dir.resolve("totals").toString
+        spark.sql("SELECT * FROM VALUES (1L, 9223372036854775807L, 6L), (1L, 1L, NULL), " +
+          "(2L, NULL, 2L), (3L, NULL, NULL) t(k,x,y)").coalesce(1).write.parquet(totals)
+        spark.read.parquet(totals).createOrReplaceTempView("membership_totals")
+        val ansi = "spark.sql.ansi.enabled"
+        val previous = spark.conf.get(ansi)
+        try {
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            (strict, expr, expected) <- Seq(
+              (false, "sum(b.x), sum(b.y)", true),
+              (false, "sum(b.x), sum(b.k)", false),
+              (false, "sum(b.x), sum(a.v)", false),
+              (false, "try_sum(b.x)", false),
+              (true, "sum(b.y)", false))
+          } {
+            spark.conf.set(ansi, strict)
+            val query = s"SELECT /*+ $hint(b) */ a.v, $expr " +
+              "FROM (SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
+              "JOIN membership_totals b ON a.k = b.k GROUP BY a.v"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            assert((result != original) == expected, result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
+        } finally {
+          spark.conf.set(ansi, previous)
+        }
         // Grouping on the sorted join key can avoid partial aggregation.
         // A single sort aggregate has no partial hash stage to rewrite.
         val sorted = spark.sql("SELECT /*+ MERGE(b) */ a.k, min(b.v), max(b.v) " +

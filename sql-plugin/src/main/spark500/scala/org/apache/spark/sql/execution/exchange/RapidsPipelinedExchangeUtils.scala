@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Coalesce, IsNull, Not}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Coalesce, EvalMode, IsNull, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.LeftExistence
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5777,11 +5777,20 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // Legacy BIGINT addition wraps, so regrouping cannot change overflow behavior.
+    // ANSI and TRY sums can observe intermediate overflow.
+    def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
+      case s @ Sum(v: Attribute, _) =>
+        e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
+          v.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
+      case _ => false
+    }
+
     // For an unconditional inner equijoin all rows with the same key match
     // the same opposite rows. Reduce each side independently, retaining the
     // outer aggregate to combine partitions and groups. Key values never change.
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
-      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
+      def summarizeBounds(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
         val payload = input.outputSet -- AttributeSet(keys)
         // The final functions must tolerate every value emitted for their column.
         // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
@@ -5812,6 +5821,24 @@ object RapidsPipelinedExchangeUtils {
         }
         // Wider unions can still discard duplicate tuples before the shuffle.
         if (reduced.fastEquals(input)) compact(input, membership = false) else reduced
+      }
+
+      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
+        if (agg.aggregateExpressions.headOption.exists(partialLongSum)) {
+          // Every sum must consume a non-key column from this side. Leave the
+          // opposite input untouched so duplicate matches repeat each subtotal.
+          val payload = input.outputSet -- AttributeSet(keys)
+          val sums = agg.aggregateExpressions.map(_.aggregateFunction.asInstanceOf[Sum])
+          if (sums.forall(_.references.subsetOf(payload)) &&
+              agg.groupingExpressions.forall(_.references.intersect(payload).isEmpty)) {
+            val totals = sums.map(s => s.child.asInstanceOf[Attribute] -> Seq(s.copy()))
+            reduce(input, keys, totals)
+          } else {
+            input
+          }
+        } else {
+          summarizeBounds(input, keys)
+        }
       }
 
       child match {
@@ -5850,7 +5877,8 @@ object RapidsPipelinedExchangeUtils {
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-          a.aggregateExpressions.forall(ignoresDuplicates) =>
+          (a.aggregateExpressions.forall(ignoresDuplicates) ||
+            a.aggregateExpressions.forall(partialLongSum)) =>
         a.mapChildren(rewrite(_, a))
     }
   }
