@@ -5713,33 +5713,42 @@ object RapidsPipelinedExchangeUtils {
     // key per partition suffices. An all-null group still cannot match.
     def compactBuild(input: SparkPlan, keys: Seq[Expression],
         condition: Option[Expression]): SparkPlan = {
-      def bound(smaller: Attribute, larger: Attribute): Option[(Attribute, Boolean)] = {
+      import org.apache.spark.sql.catalyst.expressions.{NamedExpression, Not}
+      import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
+
+      type Bounds = (Attribute, Seq[AggregateFunction])
+      def bound(smaller: Attribute, larger: Attribute): Option[Bounds] = {
         if (input.outputSet.contains(smaller) && !input.outputSet.contains(larger)) {
-          Some((smaller, false))
+          Some((smaller, Seq(Min(smaller))))
         } else if (input.outputSet.contains(larger) && !input.outputSet.contains(smaller)) {
-          Some((larger, true))
+          Some((larger, Seq(Max(larger))))
         } else {
           None
         }
       }
 
-      def reduce(plan: SparkPlan, value: Attribute, upper: Boolean): SparkPlan = plan match {
-        case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, value, upper))
+      def reduce(plan: SparkPlan, value: Attribute,
+          extrema: Seq[AggregateFunction]): SparkPlan = plan match {
+        case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, value, extrema))
         case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
             if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
               h.expressions == keys && !h.references.contains(value) &&
               child.output.size == 2 && eligible(child, h, membership = true) =>
           val key = keys.head.asInstanceOf[Attribute]
-          val extreme = if (upper) Max(value) else Min(value)
-          val buffer = extreme.aggBufferAttributes
+          val buffer = extrema.flatMap(_.aggBufferAttributes)
           val local = HashAggregateExec(None, false, None, Seq(key),
-            Seq(extreme.toAggregateExpression().copy(mode = Partial)), buffer, 0,
+            extrema.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
             key +: buffer, child)
-          val output = child.output.map {
-            case a if a.semanticEquals(value) => Alias(buffer.head, a.name)(exprId = a.exprId)
+          def output(expr: NamedExpression): Seq[NamedExpression] = child.output.map {
+            case a if a.semanticEquals(value) => expr
             case a => a
           }
-          s.withNewChildren(Seq(ProjectExec(output, local)))
+          val rows = if (buffer.size == 1) {
+            ProjectExec(output(Alias(buffer.head, value.name)(exprId = value.exprId)), local)
+          } else {
+            ExpandExec(buffer.map(output), child.output, local)
+          }
+          s.withNewChildren(Seq(rows))
         case other => other
       }
 
@@ -5751,9 +5760,15 @@ object RapidsPipelinedExchangeUtils {
             case LessThanOrEqual(a: Attribute, b: Attribute) => bound(a, b)
             case GreaterThan(a: Attribute, b: Attribute) => bound(b, a)
             case GreaterThanOrEqual(a: Attribute, b: Attribute) => bound(b, a)
+            // A non-null probe differs from some value iff it differs from at
+            // least one endpoint. Emit both under the original build attribute
+            // so the join still applies SQL null semantics to the comparison.
+            case Not(EqualTo(a: Attribute, b: Attribute)) =>
+              bound(a, b).map { case (v, _) => (v, Seq(Min(v), Max(v))) }
             case _ => None
           }
-          limit.map { case (value, upper) => reduce(input, value, upper) }.getOrElse(input)
+          limit.map { case (value, extrema) => reduce(input, value, extrema) }
+            .getOrElse(input)
       }
     }
 

@@ -6981,16 +6981,16 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }
         // Use a separate build scan so Spark cannot reuse the probe exchange.
         val bounds = dir.resolve("bounds").toString
-        spark.sql("SELECT * FROM VALUES (1, 1), (1, 3), (1, NULL), (2, NULL), " +
+        spark.sql("SELECT * FROM VALUES (1, 2), (1, 3), (1, NULL), (2, NULL), " +
           "(3, 2), (NULL, 4) t(k,v)").coalesce(1).write.parquet(bounds)
         spark.read.parquet(bounds).createOrReplaceTempView("membership_bounds")
-        // A single comparison admits a per-key extreme. Conjunctions can require
+        // A single comparison admits per-key extrema. Conjunctions can require
         // both comparisons to hold on the same row, and must keep all values.
         for {
           hint <- Seq("MERGE", "SHUFFLE_HASH")
           kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER")
           test <- Seq("a.v < b.v", "a.v >= b.v", "b.v <= a.v", "b.v > a.v",
-            "a.v < b.v AND b.v < a.v + 2")
+            "a.v <> b.v", "b.v <> a.v", "a.v < b.v AND b.v < a.v + 2")
         } {
           val query = s"SELECT /*+ $hint(b) */ a.v FROM membership_data a " +
             s"$kind JOIN membership_bounds b ON a.k = b.k AND $test"
@@ -6998,6 +6998,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           val result = compactJoinInputs(original)
           val expected = kind != "INNER" && !test.contains("AND")
           assert((result != original) == expected, original.treeString)
+          if (expected && test.contains("<>")) {
+            assert(result.collect { case a: HashAggregateExec =>
+              a.aggregateExpressions.size
+            } == Seq(2), result.treeString)
+          }
           assert(result.output == original.output)
           assert(compactJoinInputs(result) == result)
           def values(plan: SparkPlan): Seq[Int] =
