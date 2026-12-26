@@ -456,8 +456,10 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
-  // For SUM or AVG of an integral factor times a fixed-point value, only
-  // the unscaled product is needed until the partial buffer is written.
+  private val minBoundedRows = 64 * 1024
+
+  // For SUM or AVG of bounded integers and fixed-point products, only
+  // the integer sum is needed until the partial buffer is written.
   private[rapids] lazy val decimalProduct: Option[(Map[Int, Long], AggHelper)] = {
     import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalDivide, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
@@ -652,11 +654,36 @@ class AggHelper(
         }
       }
 
+      // A nonnegative scale only appends zeros to an integer. Guard the original
+      // per-row cast as well as the sum so ANSI errors and nulls are preserved.
+      def integralCast(cast: GpuCast, acc: DecimalType)
+          (build: (Expression, Rescale) => GpuAggregateFunction): Option[BoundedProduct] = {
+        val source = cast.child match {
+          case wide: GpuCast if wide.child.dataType == IntegerType => wide.child
+          case other => other
+        }
+        (source, cast.dataType) match {
+          case (a: Attribute, d: DecimalType) if cast.child.dataType == LongType &&
+              d.scale >= 0 && d.scale == acc.scale &&
+              acc.precision - acc.scale >= Decimal.MAX_LONG_DIGITS =>
+            inputAttributes.zipWithIndex.find(_._1.exprId == a.exprId).map { case (_, ordinal) =>
+              // prepareProduct divides the budget by at least minBoundedRows.
+              val rowLimit = BigInt(10).pow(d.precision - d.scale) - 1
+              val sumLimit = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
+              val budget = sumLimit.min(rowLimit * minBoundedRows).toLong
+              (Seq(ordinal -> budget),
+                agg.copy(origAggregateFunction = build(cast.child, decimal(_, 0))))
+            }
+          case _ => None
+        }
+      }
+
       // Apply a constant rate once per partial group only when no row rounds and
       // the operation can also represent the entire 18-digit unscaled partial sum.
       def prepare(child: Expression, acc: DecimalType)
           (build: (Expression, Rescale) => GpuAggregateFunction)
           : Option[BoundedProduct] = child match {
+        case cast: GpuCast => integralCast(cast, acc)(build)
         case div: GpuDecimalDivide if div.dataType.scale == acc.scale &&
             div.dataType.precision <= acc.precision =>
           // Exact division needs enough extra digits for the reciprocal.
@@ -755,7 +782,7 @@ class AggHelper(
   // Check both signs without abs(Long.MinValue). Splitting a batch on retry
   // preserves the bound. Subsequent merges still use the wide Spark buffers.
   private[rapids] def prepareProduct(cb: ColumnarBatch): (AggHelper, ColumnarBatch) = {
-    if (cb.numRows() < 64 * 1024 || decimalProduct.isEmpty) {
+    if (cb.numRows() < minBoundedRows || decimalProduct.isEmpty) {
       (this, cb)
     } else {
       val (budgets, helper) = decimalProduct.get
@@ -765,8 +792,10 @@ class AggHelper(
           val bounded = budgets.forall { case (ordinal, budget) =>
             val limit = budget / batch.numRows()
             val factors = batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase
-            withResource(factors.min())(v => v.isValid && v.getLong >= -limit) &&
-              withResource(factors.max())(v => v.isValid && v.getLong <= limit)
+            def value(v: cudf.Scalar): Long =
+              if (inputAttributes(ordinal).dataType == IntegerType) v.getInt.toLong else v.getLong
+            withResource(factors.min())(v => v.isValid && value(v) >= -limit) &&
+              withResource(factors.max())(v => v.isValid && value(v) <= limit)
           }
           (if (bounded) helper else this, batch)
         }
