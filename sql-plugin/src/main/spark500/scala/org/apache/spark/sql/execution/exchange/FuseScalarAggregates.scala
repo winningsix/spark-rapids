@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
-import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CAST, SCALAR_SUBQUERY}
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -3108,6 +3108,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
+  // Hash the source keys when both operands use the same injective widening.
+  // Preserve the comparison itself so null-safe equality still matches nulls.
+  private def narrowJoinKeys(condition: Expression): Expression =
+    condition.transformDownWithPruning(_.containsPattern(CAST)) {
+      case eq @ (_: EqualTo | _: EqualNullSafe) =>
+        eq.children match {
+          case Seq(l: Cast, r: Cast) if l.child.isInstanceOf[Attribute] &&
+              r.child.isInstanceOf[Attribute] && l.child.dataType == r.child.dataType &&
+              l.dataType == r.dataType && exactKeyWidening(l) =>
+            eq.withNewChildren(Seq(l.child, r.child))
+          case _ => eq
+        }
+    }
+
   // Catalyst projects computed grouping keys below the aggregate. A lossless
   // widening preserves equality and nulls, so hash and shuffle the original
   // values and restore the cast only for keys returned to the caller.
@@ -3170,6 +3184,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case j @ Join(_, _, _, Some(cond), _) if cond.containsPattern(CAST) &&
+        j.resolved && !j.isStreaming =>
+      val narrow = narrowJoinKeys(cond)
+      fuse(if (narrow eq cond) j else j.copy(condition = Some(narrow)))
     case a @ Aggregate(groups, _, p: Project, None) if groups.nonEmpty &&
         groups.forall(_.isInstanceOf[Attribute]) && p.projectList.exists {
           case Alias(c: Cast, _) => c.child.isInstanceOf[Attribute] && exactKeyWidening(c)

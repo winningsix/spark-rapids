@@ -25,7 +25,7 @@ import java.nio.file.Files
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.NamedExpression
+import org.apache.spark.sql.catalyst.expressions.{Cast, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -1058,6 +1058,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // One fewer integral digit may overflow. Preserve the offending cast.
       assert(groupingTypes(groupedIds.replace("38,19", "38,20")) == Seq(DecimalType(38, 20)))
       assert(distinctTypes(distinctIds.replace("28,18", "27,18")) == Seq(DecimalType(27, 18)))
+
+      def joinCasts(sql: String): Int = {
+        spark.sql(sql).queryExecution.optimizedPlan.collect {
+          case j: Join => j.condition.toSeq.flatMap(_.collect { case c: Cast => c }).size
+        }.sum
+      }
+      val joinIds = """SELECT a.k, b.k, a.g, b.g FROM ids a LEFT JOIN ids b
+        |ON cast(a.k AS decimal(38,19)) <=> cast(b.k AS decimal(38,19))
+        |AND cast(a.g AS decimal(28,18)) = cast(b.g AS decimal(28,18))
+        |ORDER BY 1, 2, 3, 4""".stripMargin
+      check(joinIds, 2)
+      assert(joinCasts(joinIds) == 0)
+      assert(joinCasts(joinIds.replace("38,19", "38,20")) == 2)
+      val joinPrices = """SELECT a.x, b.x FROM bands a JOIN bands b
+        |ON cast(a.price AS decimal(38,18)) = cast(b.price AS decimal(38,18))
+        |ORDER BY 1, 2""".stripMargin
+      check(joinPrices, 2)
+      assert(joinCasts(joinPrices) == 0)
+      val roundedPrices = joinPrices.replace("38,18", "30,0")
+      check(roundedPrices, 2)
+      assert(joinCasts(roundedPrices) == 2)
+      assert(joinCasts(joinPrices.replace("b.price", "b.wide")) == 2)
 
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
