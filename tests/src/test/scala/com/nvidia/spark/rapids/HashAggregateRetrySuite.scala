@@ -364,6 +364,11 @@ class HashAggregateRetrySuite
     val computedAvg = GpuAggregateExpression(
       GpuDecimal128Average(computed, dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(3))
+    val defaulted = GpuCoalesce(Seq(computed, literal(0)))
+    assert(helper(sum(GpuCoalesce(Seq(computed, literal(1))))).decimalProduct.isEmpty)
+    val defaultedAvg = GpuAggregateExpression(
+      GpuDecimal128Average(defaulted, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(5))
     def scaled(value: Expression) = GpuDecimalMultiply(value, price, product.dataType)
     def defaultFactor(n: Int) =
       GpuIf(flag, product.right, GpuLiteral(Decimal(n, 20, 0), product.right.dataType))
@@ -374,7 +379,7 @@ class HashAggregateRetrySuite
       GpuDecimal128Average(nullFactor, dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(4))
     val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg, computedAvg,
-      sum(zeroFactor), factorAvg)
+      sum(zeroFactor), factorAvg, sum(defaulted), defaultedAvg)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -392,7 +397,7 @@ class HashAggregateRetrySuite
               assert(selected ne grouped)
               val types = selected.cudfAggregates.map(_.dataType)
               assert(types == Seq(LongType, LongType, IntegerType, LongType, IntegerType,
-                LongType, LongType, IntegerType))
+                LongType, LongType, IntegerType, LongType, LongType, IntegerType))
             }
             val partial = GpuAggFirstPassIterator(Iterator.single(batch), grouped, metrics)
             withResource(partial.next()) { result =>
@@ -412,6 +417,11 @@ class HashAggregateRetrySuite
                     assert(!cols(8).getBoolean(i))
                     assert(cols(9).getBigDecimal(i).unscaledValue == total)
                     assert(cols(10).getLong(i) == count)
+                    // The null prices contribute zero and count toward the average.
+                    assert(cols(11).getBigDecimal(i).unscaledValue == total)
+                    assert(!cols(12).getBoolean(i))
+                    assert(cols(13).getBigDecimal(i).unscaledValue == total)
+                    assert(cols(14).getLong(i) == n / 2L)
                   }
                 }
               }

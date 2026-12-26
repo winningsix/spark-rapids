@@ -567,6 +567,12 @@ class AggHelper(
 
         child match {
           case p: GpuDecimalMultiply => product(p)(identity)
+          // A zero default cannot increase the bound. Apply it after computing the
+          // entire nullable expression so AVG counts the substituted rows as well.
+          case GpuCoalesce(Seq(value, GpuLiteral(d: Decimal, _))) if d.isZero =>
+            bounded(value, accumulator) { v =>
+              build(GpuCoalesce(Seq(v, GpuLiteral(0L, LongType))))
+            }
           case GpuAdd(p: GpuDecimalMultiply, a, _) =>
             adjusted(p, a)((v, x) => GpuAdd(v, x, failOnError = false)())
           case GpuAdd(a, p: GpuDecimalMultiply, _) =>
