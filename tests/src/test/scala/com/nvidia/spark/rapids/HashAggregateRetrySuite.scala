@@ -230,11 +230,22 @@ class HashAggregateRetrySuite
       price.dataType))))
     val mixed = multi.copy(elseValue = Some(widen(different)))
     val unchecked = multi.copy(branches = branches :+ (positive, widen(large)))
-    Seq(mixed, unchecked).foreach { e =>
+    val wideZero = GpuLiteral(Decimal(0, 38, 18), highScale)
+    val first = GpuIf(positive, price, GpuLiteral(null, price.dataType))
+    val coalesced = GpuCoalesce(Seq(widen(first), widen(fallback)))
+    val orDefault = GpuCoalesce(coalesced.children :+ wideZero)
+    val orNull = GpuIf(positive, widen(price), GpuLiteral(null, highScale))
+    val caseZero = multi.copy(elseValue = Some(wideZero))
+    val nonzero = GpuLiteral(Decimal(1, 38, 18), highScale)
+    Seq(mixed, unchecked, GpuCoalesce(Seq(widen(price), widen(different)))).foreach { e =>
       assert(sum(e).copy(dt = highScale).updateAggregates.head.dataType == highScale)
     }
+    // A nonzero literal also prevents the direct decimal update.
+    Seq(GpuCoalesce(Seq(widen(price), nonzero)), multi.copy(elseValue = Some(nonzero))).foreach {
+      e => assert(sum(e).copy(dt = highScale).updateAggregates.size == 5)
+    }
     val expressions = Seq(four, filled, diff, selected, defaulted, choice,
-      fifth, negative, orZero, picked, multi, withDefault)
+      fifth, negative, orZero, picked, multi, withDefault, coalesced, orDefault, orNull, caseZero)
     val aggs = expressions.zipWithIndex.map { case (e, i) =>
       val fn = e.dataType match {
         case `highScale` => sum(e).copy(dt = highScale)
@@ -286,6 +297,15 @@ class HashAggregateRetrySuite
                       assert(cols(22).getBoolean(i) == (group == 2))
                       assert(cols(23).getBigDecimal(i).unscaledValue == expected.bigInteger)
                       assert(!cols(24).getBoolean(i))
+                      assert(cols(25).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(cols(26).getBoolean(i) == (group == 2))
+                      assert(cols(27).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(!cols(28).getBoolean(i))
+                      val positiveOnly = BigInt(positiveTotal) * BigInt(10).pow(16)
+                      assert(cols(29).getBigDecimal(i).unscaledValue == positiveOnly.bigInteger)
+                      assert(cols(30).getBoolean(i) == (group != 1))
+                      assert(cols(31).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(!cols(32).getBoolean(i))
                     }
                   }
                 }

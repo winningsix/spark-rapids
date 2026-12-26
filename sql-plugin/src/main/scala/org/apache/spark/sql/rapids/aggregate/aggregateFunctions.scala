@@ -1412,16 +1412,28 @@ case class GpuDecimal128Sum(
     // possible value must use the same units, with no rounding or overflow.
     def conditionalCast(values: Seq[Expression])(select: Seq[Expression] => Expression)
         : Option[(Expression, Int, Long)] = {
-      val inputs = values.collect {
-        case c: GpuCast if c.dataType == childDecimalType => c.child
+      val source = values.collectFirst {
+        case c: GpuCast => c.child.dataType
       }
-      inputs.headOption.map(_.dataType) match {
-        case Some(src: DecimalType) if inputs.size == values.size &&
-            inputs.forall(_.dataType == src) && src.scale >= 0 &&
+      source match {
+        case Some(src: DecimalType) if src.scale >= 0 &&
             src.scale <= childDecimalType.scale &&
             src.precision - src.scale <= childDecimalType.precision - childDecimalType.scale &&
             BigInt(10).pow(src.precision) - 1 <= limit =>
-          Some((GpuUnscaledValue(select(inputs)), src.scale, 1L))
+          // Spark folds constant defaults at the wider type. Zero and null are
+          // exact in any source scale, including between two nonconstant arms.
+          val inputs = values.collect {
+            case c: GpuCast if c.dataType == childDecimalType && c.child.dataType == src =>
+              c.child
+            case GpuLiteral(null, _) => GpuLiteral(null, src)
+            case GpuLiteral(z: Decimal, _) if z.isZero =>
+              GpuLiteral(Decimal(0, src.precision, src.scale), src)
+          }
+          if (inputs.size == values.size) {
+            Some((GpuUnscaledValue(select(inputs)), src.scale, 1L))
+          } else {
+            None
+          }
         case _ => None
       }
     }
@@ -1429,6 +1441,8 @@ case class GpuDecimal128Sum(
     if (directUpdate && dt.scale >= 0 && child.deterministic) {
       unscaled(child, dt.scale).map(t => (t._1, dt.scale, 1L)).orElse {
         child match {
+          case GpuCoalesce(values) =>
+            conditionalCast(values)(inputs => GpuCoalesce(inputs))
           case GpuIf(test, yes, no) =>
             conditionalCast(Seq(yes, no))(v => GpuIf(test, v.head, v.last))
               .orElse(conditionalQuotient(test, yes, no))
