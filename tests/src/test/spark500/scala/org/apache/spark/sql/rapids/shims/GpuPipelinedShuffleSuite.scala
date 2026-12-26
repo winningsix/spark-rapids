@@ -6947,18 +6947,21 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     try {
       withCustomSession(conf) { spark =>
         val path = dir.resolve("data").toString
-        spark.sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 0), (3, 2), (NULL, 4) t(k,v)")
-          .coalesce(1).write.parquet(path)
+        spark.sql("SELECT * FROM VALUES (1, 2), (1, 2), (1, 3), (2, 0), (3, 2), " +
+          "(NULL, 4), (NULL, 4), (0, 5) t(k,v)").coalesce(1).write.parquet(path)
         spark.read.parquet(path).createOrReplaceTempView("membership_data")
         for {
           hint <- Seq("MERGE", "SHUFFLE_HASH")
           kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER", "EXISTS")
           equality <- Seq("=", "<=>")
           predicate <- Seq("", " WHERE v > 0")
+          pair <- Seq(false, true)
         } {
           val key = if (equality == "=") "k" else "renamed"
-          val build = s"(SELECT k AS $key FROM membership_data$predicate) b"
-          val condition = s"a.k $equality b.$key"
+          val columns = if (pair) s"k AS $key, v" else s"k AS $key"
+          val build = s"(SELECT $columns FROM membership_data$predicate) b"
+          val first = s"a.k $equality b.$key"
+          val condition = if (pair) s"$first AND a.v + 1 $equality b.v" else first
           val query = if (kind == "EXISTS") {
             s"SELECT a.v, EXISTS(SELECT /*+ $hint(b) */ 1 FROM $build WHERE $condition) " +
               "FROM membership_data a"

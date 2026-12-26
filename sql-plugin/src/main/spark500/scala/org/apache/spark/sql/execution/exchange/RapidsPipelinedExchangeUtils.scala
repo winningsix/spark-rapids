@@ -5673,18 +5673,25 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def eligible(child: SparkPlan, membership: Boolean): Boolean = child match {
-      case u: UnionExec =>
-        u.output.nonEmpty && u.output.size == u.outputSet.size &&
-          u.output.forall(a => isIntegralOrDateType(a.dataType))
-      // Column pruning can leave just the key in the scan, with no Project or Filter.
-      case build if membership && build.output.size == 1 &&
-          isIntegralOrDateType(build.output.head.dataType) =>
-        build match {
-          case ProjectExec(Seq(_: Attribute | Alias(_: Attribute, _)), input) => scan(input)
-          case other => scan(other)
+    def eligible(child: SparkPlan, membership: Boolean): Boolean = {
+      val keys = child.output
+      if (keys.isEmpty || keys.size != child.outputSet.size ||
+          !keys.forall(a => isIntegralOrDateType(a.dataType))) {
+        false
+      } else {
+        child match {
+          case _: UnionExec => true
+          // Limit scan grouping to single keys and pairs. Group the entire pair together,
+          // since membership of each component alone does not imply a match.
+          case _ if !membership || keys.size > 2 => false
+          case ProjectExec(columns, input) =>
+            scan(input) && columns.forall {
+              case _: Attribute | Alias(_: Attribute, _) => true
+              case _ => false
+            }
+          case _ => scan(child)
         }
-      case _ => false
+      }
     }
 
     def compact(input: SparkPlan, membership: Boolean): SparkPlan = input match {
