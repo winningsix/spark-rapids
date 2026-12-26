@@ -5730,10 +5730,18 @@ object RapidsPipelinedExchangeUtils {
             columns.get(a).map(b => Alias(b.head, a.name)(exprId = a.exprId)).getOrElse(a)
           }, local)
         } else {
-          // Each final function reads one column independently. Pair bounds by
-          // position and repeat singleton summaries instead of a Cartesian product.
+          // Pair bounds by position. Repeat singleton extrema, but contribute each
+          // subtotal only once. Padding a nullable sum with zero would turn an
+          // all-null group into zero. Keep non-nullable columns non-null.
+          val totals = AttributeSet(summaries.collect { case (v, Seq(_: Sum)) => v })
           val projections = Seq(0, 1).map { i =>
-            child.output.map(a => columns.get(a).map(b => b.lift(i).getOrElse(b.head)).getOrElse(a))
+            child.output.map { a =>
+              if (i == 1 && totals.contains(a)) {
+                if (a.nullable) Literal.create(null, LongType) else Literal(0L)
+              } else {
+                columns.get(a).map(b => b.lift(i).getOrElse(b.head)).getOrElse(a)
+              }
+            }
           }
           ExpandExec(projections, child.output, local)
         }
@@ -5819,9 +5827,8 @@ object RapidsPipelinedExchangeUtils {
           }
         }
         // All sums must come from this side. Keep every opposite row so duplicate
-        // matches repeat the subtotal. Expanding paired bounds would repeat it too.
-        val safeForSums = sums.isEmpty || (sums.forall(_.references.subsetOf(payload)) &&
-          summaries.forall(_._2.size == 1))
+        // matches repeat the subtotal.
+        val safeForSums = sums.forall(_.references.subsetOf(payload))
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries)
         } else {
