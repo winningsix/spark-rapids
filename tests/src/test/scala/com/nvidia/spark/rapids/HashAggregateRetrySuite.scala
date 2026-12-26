@@ -155,14 +155,14 @@ class HashAggregateRetrySuite
     }
   }
 
-  test("bounded decimal additions preserve empty groups and zero defaults") {
+  test("bounded decimal sums and averages preserve empty groups and zero defaults") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalDivide, GpuGreaterThan, GpuSubtract}
-    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{Decimal, DecimalType}
 
     val key = AttributeReference("k", IntegerType)()
@@ -257,7 +257,22 @@ class HashAggregateRetrySuite
       assert(fn.mergeAggregates.size == 6)
       GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
     }
-    val helper = new AggHelper(Seq(key, price), Seq(key), aggs,
+    def average(e: Expression) = GpuDecimal128Average(e, highScale, failOnError = true)
+    assert(average(mixed).updateAggregates.head.dataType == highScale)
+    assert(average(tooLarge).updateAggregates.head.dataType == highScale)
+    assert(average(GpuCoalesce(Seq(widen(price), nonzero))).updateAggregates.size == 5)
+    val averages = Seq(
+      (average(multi), None),
+      (average(orDefault), None),
+      (average(orDefault), Some(positive)),
+      (GpuDecimal128Average(fifth, scaledOut, failOnError = true), None))
+    val avgAggs = averages.zipWithIndex.map { case ((fn, filter), i) =>
+      assert(fn.updateAggregates.head.dataType == LongType)
+      assert(fn.updateAggregates.last.isInstanceOf[CudfCount])
+      assert(fn.mergeAggregates.size == 6)
+      GpuAggregateExpression(fn, Partial, isDistinct = false, filter, ExprId(42 + aggs.size + i))
+    }
+    val helper = new AggHelper(Seq(key, price), Seq(key), aggs ++ avgAggs,
       forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
@@ -306,6 +321,15 @@ class HashAggregateRetrySuite
                       assert(cols(30).getBoolean(i) == (group != 1))
                       assert(cols(31).getBigDecimal(i).unscaledValue == expected.bigInteger)
                       assert(!cols(32).getBoolean(i))
+                      val count = Map(1 -> 2L, 2 -> 0L, 3 -> 1L)(group)
+                      assert(cols(33).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(cols(34).getLong(i) == count)
+                      assert(cols(35).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(cols(36).getLong(i) == 2L)
+                      assert(cols(37).getBigDecimal(i).unscaledValue == positiveOnly.bigInteger)
+                      assert(cols(38).getLong(i) == (if (group == 1) 2L else 0L))
+                      assert(value(39) == total * 2000)
+                      assert(cols(40).getLong(i) == count)
                     }
                   }
                 }

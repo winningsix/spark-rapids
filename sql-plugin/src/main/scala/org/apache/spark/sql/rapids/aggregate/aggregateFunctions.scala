@@ -1276,56 +1276,12 @@ case class GpuBasicDecimalSum(
     failOnErrorOverride: Boolean)
     extends GpuDecimalSum(child, dt, failOnErrorOverride)
 
-/**
- * Sum aggregations for DECIMAL128.
- *
- * Merges and updates that can overflow split 128-bit values into 32-bit chunks
- * to detect overflow. A single batch with sufficient headroom can sum directly.
- *
- * The chunked approach to sum aggregation works as follows. The 128-bit value is split into its
- * four 32-bit chunks, with the most significant chunk being an INT32 and the remaining three
- * chunks being UINT32. When these are sum aggregated, cudf will implicitly upscale the accumulated
- * result to a 64-bit value. Since cudf only allows up to 2**31 rows to be aggregated at a time,
- * the "extra" upper 32-bits of the upscaled 64-bit accumulation values will be enough to hold the
- * worst-case "carry" bits from summing each 32-bit chunk.
- *
- * After the cudf aggregation has completed, the four 64-bit chunks are reassembled into a 128-bit
- * value. The lowest 32-bits of the least significant 64-bit chunk are used directly as the lowest
- * 32-bits of the final value, and the remaining 32-bits are added to the next most significant
- * 64-bit chunk. The lowest 32-bits of that chunk then become the next 32-bits of the 128-bit value
- * and the remaining 32-bits are added to the next 64-bit chunk, and so on. Finally after the
- * 128-bit value is constructed, the remaining "carry" bits of the most significant chunk after
- * reconstruction are checked against the sign bit of the 128-bit result to see if there was an
- * overflow.
- */
-case class GpuDecimal128Sum(
-    child: Expression,
-    dt: DecimalType,
-    failOnErrorOverride: Boolean,
-    forceWindowSumToNotBeReplaced: Boolean)
-    extends GpuDecimalSum(child, dt, failOnErrorOverride) with GpuReplaceWindowFunction {
-  private lazy val childIsDecimal: Boolean =
-    child.dataType.isInstanceOf[DecimalType]
-
-  private lazy val childDecimalType: DecimalType =
-    child.dataType.asInstanceOf[DecimalType]
-
-  private lazy val needsDec128UpdateOverflowChecks: Boolean =
-    childIsDecimal &&
-        childDecimalType.precision > GpuDecimalSumOverflow.updateCutoffPrecision
-
-  // For some operations we need to sum the higher digits in addition to the regular value so
-  // we can detect overflow. This is the type of the higher digits SUM value.
-  private lazy val higherDigitsCheckType: DecimalType = {
-    DecimalType(dt.precision - GpuDecimalSumOverflow.updateCutoffPrecision, 0)
-  }
-
-  private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
-
+private object NarrowDecimalSum {
   // Widening a price or adding several prices can make Spark request a 128-bit
   // buffer even when every partial sum fits in 18 digits. Track absolute bounds
   // in unscaled units, including intermediate results, without reading device data.
-  private lazy val narrowInput: Option[(Expression, Int, Long)] = {
+  def input(child: Expression, dt: DecimalType): Option[(Expression, Int, Long)] = {
+    val childDecimalType = child.dataType.asInstanceOf[DecimalType]
     val limit = (BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1) / Int.MaxValue
     type Term = (Expression, BigInt)
 
@@ -1438,7 +1394,7 @@ case class GpuDecimal128Sum(
       }
     }
 
-    if (directUpdate && dt.scale >= 0 && child.deterministic) {
+    if (dt.scale >= 0 && child.deterministic) {
       unscaled(child, dt.scale).map(t => (t._1, dt.scale, 1L)).orElse {
         child match {
           case GpuCoalesce(values) =>
@@ -1464,6 +1420,65 @@ case class GpuDecimal128Sum(
       None
     }
   }
+
+  def restore(total: Expression, scale: Int, multiplier: Long, dt: DecimalType): Expression = {
+    val scaled = if (multiplier == 1L) {
+      total
+    } else {
+      GpuMultiply(total, GpuLiteral(multiplier, LongType), failOnError = false)()
+    }
+    GpuCast(GpuMakeDecimal(scaled, Decimal.MAX_LONG_DIGITS, scale,
+      nullOnOverflow = true), dt)()
+  }
+}
+
+/**
+ * Sum aggregations for DECIMAL128.
+ *
+ * Merges and updates that can overflow split 128-bit values into 32-bit chunks
+ * to detect overflow. A single batch with sufficient headroom can sum directly.
+ *
+ * The chunked approach to sum aggregation works as follows. The 128-bit value is split into its
+ * four 32-bit chunks, with the most significant chunk being an INT32 and the remaining three
+ * chunks being UINT32. When these are sum aggregated, cudf will implicitly upscale the accumulated
+ * result to a 64-bit value. Since cudf only allows up to 2**31 rows to be aggregated at a time,
+ * the "extra" upper 32-bits of the upscaled 64-bit accumulation values will be enough to hold the
+ * worst-case "carry" bits from summing each 32-bit chunk.
+ *
+ * After the cudf aggregation has completed, the four 64-bit chunks are reassembled into a 128-bit
+ * value. The lowest 32-bits of the least significant 64-bit chunk are used directly as the lowest
+ * 32-bits of the final value, and the remaining 32-bits are added to the next most significant
+ * 64-bit chunk. The lowest 32-bits of that chunk then become the next 32-bits of the 128-bit value
+ * and the remaining 32-bits are added to the next 64-bit chunk, and so on. Finally after the
+ * 128-bit value is constructed, the remaining "carry" bits of the most significant chunk after
+ * reconstruction are checked against the sign bit of the 128-bit result to see if there was an
+ * overflow.
+ */
+case class GpuDecimal128Sum(
+    child: Expression,
+    dt: DecimalType,
+    failOnErrorOverride: Boolean,
+    forceWindowSumToNotBeReplaced: Boolean)
+    extends GpuDecimalSum(child, dt, failOnErrorOverride) with GpuReplaceWindowFunction {
+  private lazy val childIsDecimal: Boolean =
+    child.dataType.isInstanceOf[DecimalType]
+
+  private lazy val childDecimalType: DecimalType =
+    child.dataType.asInstanceOf[DecimalType]
+
+  private lazy val needsDec128UpdateOverflowChecks: Boolean =
+    childIsDecimal &&
+        childDecimalType.precision > GpuDecimalSumOverflow.updateCutoffPrecision
+
+  // For some operations we need to sum the higher digits in addition to the regular value so
+  // we can detect overflow. This is the type of the higher digits SUM value.
+  private lazy val higherDigitsCheckType: DecimalType = {
+    DecimalType(dt.precision - GpuDecimalSumOverflow.updateCutoffPrecision, 0)
+  }
+
+  private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
+
+  private lazy val narrowInput = if (directUpdate) NarrowDecimalSum.input(child, dt) else None
 
   private lazy val narrowSum = new CudfSum(LongType)
 
@@ -1493,17 +1508,10 @@ case class GpuDecimal128Sum(
   override lazy val postUpdate: Seq[Expression] = if (directUpdate) {
     // Here a null cuDF sum can only mean no non-null inputs. Spark expects
     // (zero, true) for that group and reserves a null buffer for overflow.
-    val total = if (narrowInput.isDefined) {
-      val (_, scale, multiplier) = narrowInput.get
-      val scaled = if (multiplier == 1L) {
-        narrowSum.attr
-      } else {
-        GpuMultiply(narrowSum.attr, GpuLiteral(multiplier, LongType), failOnError = false)()
-      }
-      GpuCast(GpuMakeDecimal(scaled, Decimal.MAX_LONG_DIGITS, scale,
-        nullOnOverflow = true), dt)()
-    } else {
-      updateSum.attr
+    val total = narrowInput match {
+      case Some((_, scale, multiplier)) =>
+        NarrowDecimalSum.restore(narrowSum.attr, scale, multiplier, dt)
+      case None => updateSum.attr
     }
     val empty = GpuIsNull(total)
     Seq(GpuIf(empty, initialValues.head, total), empty)
@@ -1888,7 +1896,16 @@ case class GpuDecimal128Average(child: Expression, dt: DecimalType, failOnError:
 
   private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
 
-  override lazy val inputProjection: Seq[Expression] = {
+  private lazy val narrowInput = if (directUpdate) NarrowDecimalSum.input(child, dt) else None
+  private lazy val narrowSum = new CudfSum(LongType)
+  private lazy val narrowCount = new CudfCount(IntegerType)
+
+  // Count the same nullable input as the sum. A batch fits in an Int, while
+  // the count merged across batches still needs a Long.
+  override lazy val inputProjection: Seq[Expression] = if (narrowInput.isDefined) {
+    val value = narrowInput.get._1
+    Seq(value, value)
+  } else {
     val value = GpuCast(child, dt)()
     val sums = if (directUpdate) {
       Seq(value)
@@ -1898,15 +1915,30 @@ case class GpuDecimal128Average(child: Expression, dt: DecimalType, failOnError:
     sums :+ GpuCast(GpuIsNotNull(child), LongType)()
   }
 
+  override def filteredInputProjection(filter: Expression): Seq[Expression] = {
+    if (narrowInput.isDefined) {
+      // A zero here would incorrectly count rows rejected by FILTER.
+      inputProjection.map(e => GpuIf(filter, e, GpuLiteral(null, LongType)))
+    } else {
+      super.filteredInputProjection(filter)
+    }
+  }
+
   private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = if (directUpdate) {
+  override lazy val updateAggregates: Seq[CudfAggregate] = if (narrowInput.isDefined) {
+    Seq(narrowSum, narrowCount)
+  } else if (directUpdate) {
     Seq(updateSum, updateCount)
   } else {
     updateSumChunks :+ updateCount
   }
 
-  override lazy val postUpdate: Seq[Expression] = if (directUpdate) {
+  override lazy val postUpdate: Seq[Expression] = if (narrowInput.isDefined) {
+    val (_, scale, multiplier) = narrowInput.get
+    val total = NarrowDecimalSum.restore(narrowSum.attr, scale, multiplier, dt)
+    Seq(GpuCoalesce(Seq(total, initialValues.head)), GpuCast(narrowCount.attr, LongType)())
+  } else if (directUpdate) {
     // An all-null group must contribute zero. A null sum signals merge overflow.
     Seq(GpuCoalesce(Seq(updateSum.attr, initialValues.head)), updateCount.attr)
   } else CurrentOrigin.withOrigin(capturedOrigin) {
