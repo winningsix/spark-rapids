@@ -1408,31 +1408,41 @@ case class GpuDecimal128Sum(
       (fallback, bound) <- unscaled(no, dt.scale) if bound == 0
     } yield (GpuIf(test, value, fallback), scale, multiplier)
 
-    // Select before widening and restore the scale once per partial sum. Both
-    // arms must use the same units, and neither cast may round or overflow.
-    def conditionalCast(test: Expression, yes: Expression, no: Expression)
-        : Option[(Expression, Int, Long)] = (yes, no) match {
-      case (a: GpuCast, b: GpuCast) if a.dataType == b.dataType &&
-          a.child.dataType == b.child.dataType =>
-        a.child.dataType match {
-          case src: DecimalType if src.scale >= 0 && src.scale <= childDecimalType.scale &&
-              src.precision - src.scale <= childDecimalType.precision - childDecimalType.scale &&
-              BigInt(10).pow(src.precision) - 1 <= limit =>
-            val selected = GpuIf(test, a.child, b.child)
-            Some((GpuUnscaledValue(selected), src.scale, 1L))
-          case _ => None
-        }
-      case _ => None
+    // Select before widening and restore the scale once per partial sum. Every
+    // possible value must use the same units, with no rounding or overflow.
+    def conditionalCast(values: Seq[Expression])(select: Seq[Expression] => Expression)
+        : Option[(Expression, Int, Long)] = {
+      val inputs = values.collect {
+        case c: GpuCast if c.dataType == childDecimalType => c.child
+      }
+      inputs.headOption.map(_.dataType) match {
+        case Some(src: DecimalType) if inputs.size == values.size &&
+            inputs.forall(_.dataType == src) && src.scale >= 0 &&
+            src.scale <= childDecimalType.scale &&
+            src.precision - src.scale <= childDecimalType.precision - childDecimalType.scale &&
+            BigInt(10).pow(src.precision) - 1 <= limit =>
+          Some((GpuUnscaledValue(select(inputs)), src.scale, 1L))
+        case _ => None
+      }
     }
 
     if (directUpdate && dt.scale >= 0 && child.deterministic) {
       unscaled(child, dt.scale).map(t => (t._1, dt.scale, 1L)).orElse {
         child match {
           case GpuIf(test, yes, no) =>
-            conditionalCast(test, yes, no).orElse(conditionalQuotient(test, yes, no))
-          case GpuCaseWhen(Seq((test, yes)), no, _) =>
-            val other = no.getOrElse(GpuLiteral(null, child.dataType))
-            conditionalCast(test, yes, other).orElse(conditionalQuotient(test, yes, other))
+            conditionalCast(Seq(yes, no))(v => GpuIf(test, v.head, v.last))
+              .orElse(conditionalQuotient(test, yes, no))
+          case c @ GpuCaseWhen(branches, other, _) =>
+            conditionalCast(branches.map(_._2) ++ other) { inputs =>
+              c.copy(branches = branches.map(_._1).zip(inputs),
+                elseValue = other.map(_ => inputs.last))
+            }.orElse {
+              branches match {
+                case Seq((test, yes)) =>
+                  conditionalQuotient(test, yes, other.getOrElse(GpuLiteral(null, child.dataType)))
+                case _ => None
+              }
+            }
           case _ => quotient(child)
         }
       }

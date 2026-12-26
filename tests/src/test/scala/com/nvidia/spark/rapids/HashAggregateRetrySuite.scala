@@ -222,8 +222,19 @@ class HashAggregateRetrySuite
     val large = AttributeReference("large", DecimalType(9, 2))()
     val tooLarge = GpuIf(positive, widen(large), widen(large))
     assert(sum(tooLarge).copy(dt = highScale).updateAggregates.head.dataType == highScale)
+    // Both predicates match positive rows. The second value would give zero
+    // for those rows, so this also checks first-match order and omitted ELSE.
+    val branches = Seq((positive, widen(price)), (GpuIsNotNull(price), widen(fallback)))
+    val multi = GpuCaseWhen(branches)
+    val withDefault = multi.copy(elseValue = Some(widen(GpuLiteral(Decimal(0, 8, 2),
+      price.dataType))))
+    val mixed = multi.copy(elseValue = Some(widen(different)))
+    val unchecked = multi.copy(branches = branches :+ (positive, widen(large)))
+    Seq(mixed, unchecked).foreach { e =>
+      assert(sum(e).copy(dt = highScale).updateAggregates.head.dataType == highScale)
+    }
     val expressions = Seq(four, filled, diff, selected, defaulted, choice,
-      fifth, negative, orZero, picked)
+      fifth, negative, orZero, picked, multi, withDefault)
     val aggs = expressions.zipWithIndex.map { case (e, i) =>
       val fn = e.dataType match {
         case `highScale` => sum(e).copy(dt = highScale)
@@ -271,6 +282,10 @@ class HashAggregateRetrySuite
                       val expected = BigInt(total) * BigInt(10).pow(16)
                       assert(cols(19).getBigDecimal(i).unscaledValue == expected.bigInteger)
                       assert(cols(20).getBoolean(i) == (group == 2))
+                      assert(cols(21).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(cols(22).getBoolean(i) == (group == 2))
+                      assert(cols(23).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(!cols(24).getBoolean(i))
                     }
                   }
                 }
