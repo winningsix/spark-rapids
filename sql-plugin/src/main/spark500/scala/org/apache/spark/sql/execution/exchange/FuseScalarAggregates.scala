@@ -3094,7 +3094,48 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // A lossless decimal widening is injective and preserves nulls. Keep the
+  // narrow key through local deduplication, shuffle and final deduplication.
+  // Leave shared DISTINCT sets intact if another function needs the cast.
+  private def narrowDistinctCount(a: Aggregate): Aggregate = {
+    val distinct = a.aggregateExpressions.flatMap(_.collect {
+      case e: AggregateExpression if e.isDistinct => e
+    })
+    distinct match {
+      case Seq(e @ AggregateExpression(Count(keys), Complete, true, None, _)) =>
+        val narrow = keys.map {
+          case c: Cast => (c.child.dataType, c.dataType) match {
+            case (src: DecimalType, dst: DecimalType)
+                if src.precision <= Decimal.MAX_LONG_DIGITS &&
+                  dst.precision > Decimal.MAX_LONG_DIGITS &&
+                  src.scale >= 0 && src.scale <= dst.scale &&
+                  src.precision - src.scale <= dst.precision - dst.scale => c.child
+            case _ => c
+          }
+          case key => key
+        }
+        if (keys == narrow) a else {
+          a.transformExpressionsDown {
+            case expr: AggregateExpression if expr eq e =>
+              e.copy(aggregateFunction = Count(narrow))
+          }
+        }
+      case _ => a
+    }
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.exists {
+          case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
+            keys.exists(_.isInstanceOf[Cast])
+          case _ => false
+        } && a.resolved && !a.isStreaming =>
+      // The unwrapped keys may also enable membership or join aggregation.
+      fuse(narrowDistinctCount(a))
+    case other => fuse(other)
+  }
+
+  private def fuse(plan: LogicalPlan): LogicalPlan = plan match {
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
           case Alias(AggregateExpression(c @ (_: Count | _: Sum | _: Average),
@@ -3160,5 +3201,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case s: ScalarSubquery if replacements.contains(s.exprId) => replacements(s.exprId)
         }
       }
+    case _ => plan
   }
 }

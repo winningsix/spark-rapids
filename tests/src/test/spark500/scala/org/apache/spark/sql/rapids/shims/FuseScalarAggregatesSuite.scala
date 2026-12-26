@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
+import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.util.Utils
 
 class FuseScalarAggregatesSuite extends AnyFunSuite {
@@ -58,6 +59,34 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      // An exact widening preserves distinct tuples, including null exclusion.
+      val widePrice = "cast(price as decimal(38,18))"
+      val distinctPrice = s"SELECT count(DISTINCT $widePrice) FROM fact"
+      check(distinctPrice)
+      check(distinctPrice + " WHERE k < 0")
+      val pricePairs = s"SELECT k % 3 g, count(DISTINCT $widePrice, v), count(*) FROM fact " +
+        "GROUP BY k % 3 ORDER BY g"
+      check(pricePairs)
+      def distinctTypes(sql: String): Seq[DecimalType] = {
+        spark.sql(sql).queryExecution.optimizedPlan.collect {
+          case a: Aggregate => a.aggregateExpressions.flatMap(_.collect {
+            case e: AggregateExpression if e.isDistinct =>
+              e.aggregateFunction.children.map(_.dataType).collect { case d: DecimalType => d }
+          }.flatten)
+        }.flatten
+      }
+      assert(distinctTypes(distinctPrice) == Seq(DecimalType(7, 2)))
+      assert(distinctTypes(pricePairs) == Seq(DecimalType(7, 2)))
+      // A distinct sum still needs the original key and must share it with count.
+      val sharedPrice = s"SELECT count(DISTINCT $widePrice), sum(DISTINCT $widePrice) FROM fact"
+      check(sharedPrice)
+      assert(distinctTypes(sharedPrice) == Seq.fill(2)(DecimalType(38, 18)))
+      val rounded = distinctPrice.replace("decimal(38,18)", "decimal(30,0)")
+      check(rounded)
+      assert(distinctTypes(rounded) == Seq(DecimalType(30, 0)))
+      val overflow = distinctPrice.replace("decimal(38,18)", "decimal(22,18)")
+      assert(distinctTypes(overflow) == Seq(DecimalType(22, 18)))
+
       // Duplicate build keys and repeated nulls must contribute only one bit.
       val labels = dir.resolve("labels").toString
       spark.range(200).selectExpr("id % 100 id", "cast(id % 2 as string) label")
