@@ -5798,10 +5798,13 @@ object RapidsPipelinedExchangeUtils {
 
     // Legacy BIGINT addition wraps, so regrouping cannot change overflow behavior.
     // ANSI and TRY sums can observe intermediate overflow.
-    def longProduct(e: Expression): Boolean = e match {
+    def longArithmetic(e: Expression): Boolean = e match {
       case _: Attribute | _: Literal => e.dataType == LongType
-      case m: Multiply => m.evalContext.evalMode == EvalMode.LEGACY &&
-        longProduct(m.left) && longProduct(m.right)
+      case a: Add => a.evalContext.evalMode == EvalMode.LEGACY && a.children.forall(longArithmetic)
+      case s: Subtract =>
+        s.evalContext.evalMode == EvalMode.LEGACY && s.children.forall(longArithmetic)
+      case m: Multiply =>
+        m.evalContext.evalMode == EvalMode.LEGACY && m.children.forall(longArithmetic)
       case _ => false
     }
 
@@ -5815,19 +5818,24 @@ object RapidsPipelinedExchangeUtils {
       case _ => (Nil, Seq(e))
     }
 
-    // Keep the original signs and expression order above the join. Each term
-    // must independently distribute over the local subtotals.
-    def terms(value: Expression): Seq[Expression] = value match {
-      case a: Add if a.evalContext.evalMode == EvalMode.LEGACY => a.children.flatMap(terms)
-      case s: Subtract if s.evalContext.evalMode == EvalMode.LEGACY => s.children.flatMap(terms)
-      case _ => Seq(value)
+    // Check linearity in this input's payload without expanding products of sums.
+    // For each matched row on the other side, a factor involving only that row
+    // and local grouping keys is fixed. Both factors must never vary together.
+    def distributes(e: Expression, payload: AttributeSet): Boolean = e match {
+      case a: Attribute => payload.contains(a)
+      case Literal(null | 0L, _) => true
+      case _: Add | _: Subtract => e.children.forall(distributes(_, payload))
+      case m: Multiply =>
+        (m.left.references.intersect(payload).isEmpty && distributes(m.right, payload)) ||
+          (m.right.references.intersect(payload).isEmpty && distributes(m.left, payload))
+      case _ => false
     }
 
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s: Sum if e.mode == Partial && !e.isDistinct &&
           s.evalContext.evalMode == EvalMode.LEGACY =>
         val (tests, values) = sumBranches(s.child)
-        tests.forall(_.deterministic) && values.forall(v => terms(v).forall(longProduct))
+        tests.forall(_.deterministic) && values.forall(longArithmetic)
       case _ => false
     }
 
@@ -5885,21 +5893,13 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        // Wrapping multiplication distributes over a subtotal only when one
-        // factor varies. Count occurrences per term so x * x remains ineligible.
-        // NULL and zero contribute the same sum for any positive multiplicity.
-        val arms = sums.flatMap(_._2).map(terms)
-        val safeForSums = arms.forall { products =>
-          products.forall {
-            case Literal(null | 0L, _) => true
-            case value => value.collect {
-              case a: Attribute if payload.contains(a) => a
-            }.size == 1
-          }
-        }
-        val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
-          val combined = arms.filter(_.size > 1).flatten
-          reduce(input, keys, summaries, grouping, AttributeSet(combined).intersect(payload))
+        val arms = sums.flatMap(_._2)
+        val reduced = if (summaries.nonEmpty && summaries.size == payload.size &&
+            arms.forall(distributes(_, payload))) {
+          // A single varying column already has the right null semantics in SUM.
+          // Keep joint validity only where different subtotals feed the same arm.
+          val combined = arms.map(_.references.intersect(payload)).filter(_.size > 1)
+          reduce(input, keys, summaries, grouping, combined.foldLeft(AttributeSet.empty)(_ ++ _))
         } else {
           input
         }
