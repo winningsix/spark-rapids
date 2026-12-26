@@ -483,10 +483,18 @@ class AggHelper(
         y <- factorBound(r)
       } yield x.combine(y, e)
 
+      def column(a: Attribute): Option[Products] = {
+        val ordinal = inputAttributes.indexWhere(_.exprId == a.exprId)
+        if (ordinal < 0) None else Some(Products(Set(ordinal), 1, 0, e))
+      }
+
       e match {
-        case a: Attribute if a.dataType == LongType =>
-          val ordinal = inputAttributes.indexWhere(_.exprId == a.exprId)
-          if (ordinal < 0) None else Some(Products(Set(ordinal), 1, 0, a))
+        case a: Attribute if a.dataType == LongType => column(a)
+        case wide: GpuCast if wide.dataType == LongType && wide.child.dataType == IntegerType =>
+          wide.child match {
+            case a: Attribute => column(a)
+            case _ => None
+          }
         case GpuLiteral(n: Long, LongType) => Some(Products(Set.empty, 0, BigInt(n).abs, e))
         case GpuAdd(l, r, _) if e.dataType == LongType => combine(l, r)
         case GpuSubtract(l, r, _) if e.dataType == LongType => combine(l, r)
@@ -658,20 +666,41 @@ class AggHelper(
       // per-row cast as well as the sum so ANSI errors and nulls are preserved.
       def integralCast(cast: GpuCast, acc: DecimalType)
           (build: (Expression, Rescale) => GpuAggregateFunction): Option[BoundedProduct] = {
-        val source = cast.child match {
-          case wide: GpuCast if wide.child.dataType == IntegerType => wide.child
-          case other => other
-        }
-        (source, cast.dataType) match {
-          case (a: Attribute, d: DecimalType) if cast.child.dataType == LongType &&
+        cast.dataType match {
+          case d: DecimalType if cast.child.dataType == LongType &&
               d.scale >= 0 && d.scale == acc.scale &&
               acc.precision - acc.scale >= Decimal.MAX_LONG_DIGITS =>
-            inputAttributes.zipWithIndex.find(_._1.exprId == a.exprId).map { case (_, ordinal) =>
-              // prepareProduct divides the budget by at least minBoundedRows.
-              val rowLimit = BigInt(10).pow(d.precision - d.scale) - 1
-              val sumLimit = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
-              val budget = sumLimit.min(rowLimit * minBoundedRows).toLong
-              (Seq(ordinal -> budget),
+            val rowLimit = BigInt(10).pow(d.precision - d.scale) - 1
+            val sumLimit = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
+            // prepareProduct divides by at least minBoundedRows. Reserve literals
+            // once per row for the cast and for every possible row in the sum.
+            def linearBudget(term: Products): Option[Long] = {
+              val rowBudget = (rowLimit - term.adjustment) * minBoundedRows
+              val sumBudget = sumLimit - term.adjustment * Int.MaxValue
+              val available = rowBudget.min(sumBudget)
+              if (available < 0 || term.ordinals.isEmpty) None
+              else Some((available / term.coefficient).toLong)
+            }
+
+            val bounds = cast.child match {
+              case GpuMultiply(left, right, _) =>
+                // For a product of columns, cap both magnitudes by the square root
+                // at the smallest batch. The linear limit decreases faster than
+                // the square root as batches grow. Correct any rounding upwards.
+                val limit = rowLimit.min(sumLimit / minBoundedRows).toLong
+                val root = math.sqrt(limit.toDouble).toLong
+                val safe = if (root * root > limit) root - 1 else root
+                for {
+                  x <- factorBound(left) if x.coefficient == 1 && x.adjustment == 0
+                  y <- factorBound(right) if y.coefficient == 1 && y.adjustment == 0
+                } yield (x.ordinals ++ y.ordinals, safe * minBoundedRows)
+              case other => for {
+                term <- factorBound(other)
+                budget <- linearBudget(term)
+              } yield (term.ordinals, budget)
+            }
+            bounds.map { case (ordinals, budget) =>
+              (ordinals.toSeq.map(_ -> budget),
                 agg.copy(origAggregateFunction = build(cast.child, decimal(_, 0))))
             }
           case _ => None

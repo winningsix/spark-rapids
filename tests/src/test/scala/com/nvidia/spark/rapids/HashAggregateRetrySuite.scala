@@ -409,6 +409,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.ExprId
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.DecimalType
 
@@ -434,19 +435,48 @@ class HashAggregateRetrySuite
     when(metrics.numAggOps).thenReturn(NoopMetric)
     val n = 65536
     val rowLimit = 9999999999L
+    val net = GpuSubtract(amount, widened.child, failOnError = true)()
+    def adjusted(offset: Long) = GpuCast(
+      GpuAdd(net, GpuLiteral(offset, LongType), failOnError = true)(), cast.dataType)()
+    val computed = helper(sum(adjusted(7L), dt))
+    val square = GpuMultiply(amount, amount, failOnError = true)()
+    val squared = helper(sum(GpuCast(square, cast.dataType)(), dt))
+    // Largest magnitude whose square fits ten digits.
+    val squareLimit = 99999L
+    val netLimit = (rowLimit - 7) / 2
+    assert(helper(sum(adjusted(Long.MinValue), dt)).decimalProduct.isEmpty)
+    assert(helper(sum(adjusted(1000000000L), dt)).decimalProduct.isEmpty)
     val batchLimit = 999999999999999999L / n
     val counts = Array.tabulate[java.lang.Integer](n)(i => if (i % 2 == 0) null else -3)
     withResource(ColumnVector.fromBoxedInts(counts: _*)) { ints =>
-      for (x <- Seq(rowLimit, -rowLimit, rowLimit + 1, -rowLimit - 1, batchLimit,
+      for (x <- Seq(squareLimit, -squareLimit, squareLimit + 1, -squareLimit - 1,
+          netLimit, -netLimit, netLimit + 1, -netLimit - 1,
+          rowLimit, -rowLimit, rowLimit + 1, -rowLimit - 1, batchLimit,
           batchLimit + 1, Long.MinValue)) {
         withResource(ColumnVector.fromLongs(Array.fill(n)(x): _*)) { longs =>
           withResource(new Table(longs, ints)) { table =>
             def batch = GpuColumnVector.from(table, Array[DataType](LongType, IntegerType))
-            for ((agg, limit) <- Seq(global -> rowLimit, wide -> batchLimit)) {
+            for ((agg, limit) <- Seq(global -> rowLimit, wide -> batchLimit,
+                computed -> netLimit, squared -> squareLimit)) {
               val (selected, input) = agg.prepareProduct(batch)
               withResource(input) { _ =>
                 assert((selected ne agg) == (x >= -limit && x <= limit))
               }
+            }
+            val cases = Seq((computed, netLimit, (x + 3 + 7) * (n / 2)),
+              (squared, squareLimit, x * x * n))
+            for ((agg, limit, total) <- cases if x >= -limit && x <= limit) {
+              val partial = GpuAggFirstPassIterator(Iterator.single(batch), agg, metrics)
+              withResource(partial.next()) { result =>
+                withResource(result.getColumnarBatch()) { cb =>
+                  withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                    val expected = BigInt(total) * 100
+                    assert(cols(0).getBigDecimal(0).unscaledValue == expected.bigInteger)
+                    assert(!cols(1).getBoolean(0))
+                  }
+                }
+              }
+              assert(!partial.hasNext)
             }
             if (x >= -rowLimit && x <= rowLimit) {
               val partial = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
