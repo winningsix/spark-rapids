@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Coalesce, EvalMode, IsNull, Not}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, EvalMode, IsNull, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, JoinType, LeftExistence, LeftOuter, RightOuter}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5797,19 +5797,26 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    // Without a residual predicate, rows with the same key match the same
-    // opposite rows. For a preserved unmatched key (including null), every
-    // row receives the same null extension. Grouping retains that key and
-    // its contributions, and never creates a match for a missing key.
-    def canSummarize(kind: JoinType): Boolean = kind match {
-      case Inner | LeftOuter | RightOuter | FullOuter => true
+    // Retain the operands of residual comparisons as local grouping keys. Rows
+    // in a group then match exactly the same partners, including when a null
+    // operand causes an outer join to emit an unmatched group.
+    def safeComparison(e: Expression): Boolean = e match {
+      case And(l, r) => safeComparison(l) && safeComparison(r)
+      case c: BinaryComparison => c.children.forall(_.isInstanceOf[Attribute])
+      case _ => false
+    }
+
+    def canSummarize(kind: JoinType, condition: Option[Expression]): Boolean = kind match {
+      case Inner | LeftOuter | RightOuter | FullOuter => condition.forall(safeComparison)
       case _ => false
     }
 
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       val sums = agg.aggregateExpressions.filter(partialLongSum)
-      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
-        val grouping = AttributeSet(agg.groupingExpressions)
+      def summarize(input: SparkPlan, keys: Seq[Expression],
+          condition: Option[Expression]): SparkPlan = {
+        val grouping = AttributeSet(agg.groupingExpressions) ++
+          condition.map(_.references).getOrElse(AttributeSet.empty)
         val payload = input.outputSet -- AttributeSet(keys) -- grouping
         // The final functions must tolerate every value emitted for their column.
         // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
@@ -5852,12 +5859,14 @@ object RapidsPipelinedExchangeUtils {
       child match {
         case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
           p.mapChildren(rewrite(_, agg))
-        case j: SortMergeJoinExec if canSummarize(j.joinType) && j.condition.isEmpty &&
-            !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-          j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
-        case j: ShuffledHashJoinExec if canSummarize(j.joinType) && j.condition.isEmpty &&
-            !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-          j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
+        case j: SortMergeJoinExec if canSummarize(j.joinType, j.condition) &&
+            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(_.isInstanceOf[Attribute]) =>
+          j.copy(left = summarize(j.left, j.leftKeys, j.condition),
+            right = summarize(j.right, j.rightKeys, j.condition))
+        case j: ShuffledHashJoinExec if canSummarize(j.joinType, j.condition) &&
+            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(_.isInstanceOf[Attribute]) =>
+          j.copy(left = summarize(j.left, j.leftKeys, j.condition),
+            right = summarize(j.right, j.rightKeys, j.condition))
         case other => other
       }
     }

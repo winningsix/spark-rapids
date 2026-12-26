@@ -7144,20 +7144,26 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(result.executeCollect().toSet == original.executeCollect().toSet)
           }
           // Preserve unmatched rows on either side, including repeated null keys.
-          // A residual predicate can split a key's matches, so keep its inputs intact.
+          // A residual comparison splits the matches for a key. Retain y for
+          // the comparison, but never replace a compared x with its subtotal.
           spark.conf.set(ansi, false)
           for {
             hint <- Seq("MERGE", "SHUFFLE_HASH")
             kind <- Seq("LEFT", "RIGHT", "FULL")
-            residual <- Seq("", " AND b.y > a.v")
+            (residual, expected) <- Seq(
+              ("", true),
+              (" AND b.y > a.v", true),
+              (" AND b.y > a.v AND b.y >= a.k", true),
+              (" AND b.x > a.v", false),
+              (" AND b.y + 1L > a.v", false))
           } {
             val query = s"SELECT /*+ $hint(b) */ a.v, sum(b.x), min(b.y), max(b.y) " +
-              "FROM (SELECT CAST(k AS BIGINT) k, v FROM membership_data) a " +
+              "FROM (SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
               s"$kind OUTER JOIN membership_totals b " +
               s"ON a.k = b.k$residual GROUP BY a.v"
             val original = spark.sql(query).queryExecution.executedPlan
             val result = compactJoinInputs(original)
-            assert((result != original) == residual.isEmpty, result.treeString)
+            assert((result != original) == expected, result.treeString)
             assert(result.output == original.output)
             assert(compactJoinInputs(result) == result)
             assert(result.executeCollect().toSet == original.executeCollect().toSet)
