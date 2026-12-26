@@ -7117,6 +7117,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             (strict, expr, expected) <- Seq(
               (false, "sum(b.x), sum(b.y)", true),
               (false, "sum(b.x * a.v), sum(b.x), sum(a.v * b.y)", true),
+              (false, "sum(b.x * b.k), sum(b.k * b.y)", true),
+              (false, "sum(b.x * b.k * a.v), sum(2L * b.y)", true),
+              (false, "sum(b.x * b.y) FILTER (WHERE b.y > 0L)", true),
+              (false, "sum(b.x * b.k), sum(b.k * b.k)", false),
+              (false, "sum(b.x * b.k * b.x)", false),
               (false, "sum(b.x * b.y)", false),
               (false, "sum(b.x * b.x)", false),
               (false, "sum(try_multiply(b.x, a.v))", false),
@@ -7180,6 +7185,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             kind <- Seq("INNER", "FULL OUTER")
           } {
             val query = s"SELECT /*+ $hint(b) */ a.y, sum(a.x * b.x), " +
+              "sum(a.y * a.x * b.x * b.k), " +
               "sum(b.y * a.x) FILTER (WHERE a.y IS NOT NULL) " +
               s"FROM membership_totals a $kind JOIN " +
               "(SELECT * FROM membership_totals WHERE y IS NOT NULL) b ON a.k <=> b.k " +

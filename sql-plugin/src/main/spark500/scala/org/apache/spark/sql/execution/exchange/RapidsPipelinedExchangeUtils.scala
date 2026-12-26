@@ -5790,15 +5790,17 @@ object RapidsPipelinedExchangeUtils {
 
     // Legacy BIGINT addition wraps, so regrouping cannot change overflow behavior.
     // ANSI and TRY sums can observe intermediate overflow.
+    def longProduct(e: Expression): Boolean = e match {
+      case _: Attribute | _: Literal => e.dataType == LongType
+      case m: Multiply => m.evalContext.evalMode == EvalMode.LEGACY &&
+        longProduct(m.left) && longProduct(m.right)
+      case _ => false
+    }
+
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s: Sum if e.mode == Partial && !e.isDistinct &&
           s.evalContext.evalMode == EvalMode.LEGACY =>
-        s.child match {
-          case v: Attribute => v.dataType == LongType
-          case m: Multiply => m.evalContext.evalMode == EvalMode.LEGACY &&
-            m.children.forall(c => c.isInstanceOf[Attribute] && c.dataType == LongType)
-          case _ => false
-        }
+        longProduct(s.child)
       case _ => false
     }
 
@@ -5852,17 +5854,14 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        // Each sum needs one factor from this payload. For a product, the other
-        // factor must come from the opposite input. Wrapping BIGINT multiplication
-        // distributes over addition, so the join can multiply the two subtotals.
-        // A null subtotal still yields null, including on an unmatched outer row.
+        // Exactly one factor per sum may vary within a local group. Join keys,
+        // retained columns and the partner row are constant, so wrapping BIGINT
+        // multiplication distributes over the subtotal. Count occurrences, not
+        // distinct references: sum(x * x) cannot use the subtotal of x.
         val safeForSums = sums.forall { e =>
-          e.aggregateFunction match {
-            case Sum(m: Multiply, _) =>
-              m.children.count(_.references.subsetOf(input.outputSet)) == 1 &&
-                m.children.exists(_.references.subsetOf(payload))
-            case f => f.references.subsetOf(payload)
-          }
+          e.aggregateFunction.collect {
+            case a: Attribute if payload.contains(a) => a
+          }.size == 1
         }
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries, grouping)
