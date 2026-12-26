@@ -1317,16 +1317,16 @@ case class GpuDecimal128Sum(
   // Widening a price or adding several prices can make Spark request a 128-bit
   // buffer even when every partial sum fits in 18 digits. Track absolute bounds
   // in unscaled units, including intermediate results, without reading device data.
-  private lazy val narrowInput: Option[Expression] = {
+  private lazy val narrowInput: Option[(Expression, Int, Long)] = {
     val limit = (BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1) / Int.MaxValue
     type Term = (Expression, BigInt)
 
-    def unscaled(e: Expression): Option[Term] = e.dataType match {
-      case d: DecimalType if d.scale == dt.scale && d.precision <= Decimal.MAX_LONG_DIGITS =>
+    def unscaled(e: Expression, scale: Int): Option[Term] = e.dataType match {
+      case d: DecimalType if d.scale == scale && d.precision <= Decimal.MAX_LONG_DIGITS =>
         def combine(left: Expression, right: Expression)
             (op: (Expression, Expression) => Expression): Option[Term] = for {
-          (x, a) <- unscaled(left)
-          (y, b) <- unscaled(right)
+          (x, a) <- unscaled(left, scale)
+          (y, b) <- unscaled(right, scale)
           if a + b <= limit && a + b < BigInt(10).pow(d.precision)
         } yield (op(x, y), a + b)
 
@@ -1334,8 +1334,8 @@ case class GpuDecimal128Sum(
         // the alternative. Keep the selection inside the sum so an omitted ELSE
         // still produces an empty group, while ELSE 0 contributes a real zero.
         def conditional(test: Expression, yes: Expression, no: Expression): Option[Term] = for {
-          (x, a) <- unscaled(yes)
-          (y, b) <- unscaled(no)
+          (x, a) <- unscaled(yes, scale)
+          (y, b) <- unscaled(no, scale)
         } yield (GpuIf(test, x, y), a.max(b))
 
         e match {
@@ -1350,12 +1350,12 @@ case class GpuDecimal128Sum(
           case GpuSubtract(l, r, _) =>
             combine(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
           case GpuCoalesce(Seq(value, GpuLiteral(z: Decimal, _))) if z.isZero =>
-            unscaled(value).map { case (x, bound) =>
+            unscaled(value, scale).map { case (x, bound) =>
               (GpuCoalesce(Seq(x, GpuLiteral(0L, LongType))), bound)
             }
           case cast: GpuCast if cast.child.dataType.isInstanceOf[DecimalType] &&
               cast.child.dataType.asInstanceOf[DecimalType].precision <= d.precision =>
-            unscaled(cast.child)
+            unscaled(cast.child, scale)
           case _ if d.precision <= 8 =>
             Some((GpuUnscaledValue(e), BigInt(10).pow(d.precision) - 1))
           case _ => None
@@ -1363,8 +1363,52 @@ case class GpuDecimal128Sum(
       case _ => None
     }
 
+    // For an exact reciprocal, sum the numerators and rescale once per group.
+    // For example, dividing cents by 2 needs only one extra digit (multiply by 5).
+    // Bound both the per-row quotient and the rescaled partial before removing DIVIDE.
+    def quotient(e: Expression): Option[(Expression, Int, Long)] = e match {
+      // CASE can widen a quotient to match an integral zero alternative.
+      case cast: GpuCast =>
+        (cast.child.dataType, cast.dataType) match {
+          case (src: DecimalType, dst: DecimalType)
+              if src.scale == dst.scale && src.precision <= dst.precision =>
+            quotient(cast.child)
+          case _ => None
+        }
+      case div: GpuDecimalDivide if div.dataType.scale == dt.scale =>
+        (div.left.dataType, div.right) match {
+          case (src: DecimalType, GpuLiteral(v: Decimal, DecimalType.Fixed(_, 0)))
+              if src.scale >= 0 && !v.isZero =>
+            val divisor = BigInt(v.toJavaBigDecimal.unscaledValue)
+            for {
+              (value, bound) <- unscaled(div.left, src.scale)
+              scale <- (src.scale to dt.scale).find(s =>
+                BigInt(10).pow(s - src.scale) % divisor == 0)
+              multiplier = BigInt(10).pow(scale - src.scale) / divisor
+              if scale <= Decimal.MAX_LONG_DIGITS && bound * multiplier.abs <= limit &&
+                bound * multiplier.abs * BigInt(10).pow(dt.scale - scale) <
+                  BigInt(10).pow(div.dataType.precision)
+            } yield (value, scale, multiplier.toLong)
+          case _ => None
+        }
+      case _ => None
+    }
+
+    def conditionalQuotient(test: Expression, yes: Expression, no: Expression)
+        : Option[(Expression, Int, Long)] = for {
+      (value, scale, multiplier) <- quotient(yes)
+      (fallback, bound) <- unscaled(no, dt.scale) if bound == 0
+    } yield (GpuIf(test, value, fallback), scale, multiplier)
+
     if (directUpdate && dt.scale >= 0 && child.deterministic) {
-      unscaled(child).map(_._1)
+      unscaled(child, dt.scale).map(t => (t._1, dt.scale, 1L)).orElse {
+        child match {
+          case GpuIf(test, yes, no) => conditionalQuotient(test, yes, no)
+          case GpuCaseWhen(Seq((test, yes)), no, _) =>
+            conditionalQuotient(test, yes, no.getOrElse(GpuLiteral(null, child.dataType)))
+          case _ => quotient(child)
+        }
+      }
     } else {
       None
     }
@@ -1373,7 +1417,7 @@ case class GpuDecimal128Sum(
   private lazy val narrowSum = new CudfSum(LongType)
 
   override lazy val inputProjection: Seq[Expression] = if (narrowInput.isDefined) {
-    narrowInput.toSeq
+    narrowInput.toSeq.map(_._1)
   } else if (directUpdate) {
     inputProjectionImpl
   } else {
@@ -1399,7 +1443,13 @@ case class GpuDecimal128Sum(
     // Here a null cuDF sum can only mean no non-null inputs. Spark expects
     // (zero, true) for that group and reserves a null buffer for overflow.
     val total = if (narrowInput.isDefined) {
-      GpuCast(GpuMakeDecimal(narrowSum.attr, Decimal.MAX_LONG_DIGITS, dt.scale,
+      val (_, scale, multiplier) = narrowInput.get
+      val scaled = if (multiplier == 1L) {
+        narrowSum.attr
+      } else {
+        GpuMultiply(narrowSum.attr, GpuLiteral(multiplier, LongType), failOnError = false)()
+      }
+      GpuCast(GpuMakeDecimal(scaled, Decimal.MAX_LONG_DIGITS, scale,
         nullOnOverflow = true), dt)()
     } else {
       updateSum.attr

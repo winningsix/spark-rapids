@@ -138,7 +138,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.{GpuAdd, GpuGreaterThan, GpuSubtract}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalDivide, GpuGreaterThan, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{Decimal, DecimalType}
 
@@ -167,9 +167,31 @@ class HashAggregateRetrySuite
     val choice = GpuIf(positive, four, cancelled)
     val unknown = AttributeReference("unknown", wide)()
     assert(sum(GpuIf(positive, filled, unknown)).updateAggregates.head.dataType == out)
-    val expressions = Seq(four, filled, diff, selected, defaulted, choice)
+    val quotientType = DecimalType(12, 6)
+    def divide(n: Int) = GpuDecimalDivide(price,
+      GpuLiteral(Decimal(n, 1, 0), DecimalType(1, 0)), quotientType,
+      failOnError = true, failOnDivideByZero = true)
+    val scaledOut = DecimalType(22, 6)
+    def dividedSum(e: Expression) = sum(e).copy(dt = scaledOut)
+    // Division by 3 rounds, zero must still throw, and multiplying an eight-digit
+    // numerator by 5 (for halves) can exceed the batch budget.
+    Seq(3, 0, 2).foreach { n =>
+      assert(dividedSum(divide(n)).updateAggregates.head.dataType == scaledOut)
+    }
+    val fifth = divide(5)
+    val negative = GpuCaseWhen(Seq((positive, divide(-5))))
+    val wider = DecimalType(16, 6)
+    val orZero = GpuIf(positive, GpuCast(fifth, wider)(), GpuLiteral(Decimal(0, 16, 6), wider))
+    val reduced = GpuCast(fifth, DecimalType(10, 6))()
+    assert(dividedSum(reduced).updateAggregates.head.dataType == scaledOut)
+    val expressions = Seq(four, filled, diff, selected, defaulted, choice,
+      fifth, negative, orZero)
     val aggs = expressions.zipWithIndex.map { case (e, i) =>
-      val fn = sum(e)
+      val fn = e.dataType match {
+        case `quotientType` => dividedSum(e)
+        case `wider` => sum(e).copy(dt = DecimalType(26, 6))
+        case _ => sum(e)
+      }
       assert(fn.updateAggregates.head.dataType == LongType)
       assert(fn.mergeAggregates.size == 6)
       GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
@@ -202,6 +224,11 @@ class HashAggregateRetrySuite
                       assert(value(7) == selectedSum && cols(8).getBoolean(i) == (group != 1))
                       assert(value(9) == selectedSum && !cols(10).getBoolean(i))
                       assert(value(11) == selectedSum && cols(12).getBoolean(i) == (group == 2))
+                      val positiveTotal = if (group == 1) total else 0L
+                      assert(value(13) == total * 2000 && cols(14).getBoolean(i) == (group == 2))
+                      assert(value(15) == -positiveTotal * 2000 &&
+                        cols(16).getBoolean(i) == (group != 1))
+                      assert(value(17) == positiveTotal * 2000 && !cols(18).getBoolean(i))
                     }
                   }
                 }
