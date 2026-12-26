@@ -464,19 +464,46 @@ class AggHelper(
 
     type BoundedProduct = (Int, Long, GpuAggregateExpression)
 
+    // Spark can push a widening cast inside IF or CASE. A zero or null alternative
+    // cannot increase the absolute sum, so check the original column's range.
+    def integralFactor(e: Expression): Option[(Attribute, Expression)] = {
+      def column(cast: GpuCast): Option[Attribute] = cast.child match {
+        case a: Attribute if a.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
+          Some(a)
+        case _ => None
+      }
+
+      def conditional(test: Expression, cast: GpuCast, other: Option[Expression])
+          : Option[(Attribute, Expression)] = {
+        val alternative = other match {
+          case None | Some(GpuLiteral(null, _)) => Some(GpuLiteral(null, LongType))
+          case Some(GpuLiteral(d: Decimal, _)) if d.isZero => Some(GpuLiteral(0L, LongType))
+          case _ => None
+        }
+        for {
+          a <- column(cast) if test.deterministic
+          fallback <- alternative
+        } yield (a, GpuIf(test, a, fallback))
+      }
+
+      e match {
+        case cast: GpuCast => column(cast).map(a => (a, a))
+        case GpuIf(test, cast: GpuCast, other) => conditional(test, cast, Some(other))
+        case GpuCaseWhen(Seq((test, cast: GpuCast)), other, _) => conditional(test, cast, other)
+        case _ => None
+      }
+    }
+
     def narrow(agg: GpuAggregateExpression, accumulator: DecimalType,
         product: GpuDecimalMultiply, left: Expression,
         right: Expression)(build: Expression => GpuAggregateFunction)
         : Option[BoundedProduct] = {
-      (left, right) match {
+      (integralFactor(left), right) match {
         // Keep computed prices intact, including their rounding and null semantics.
         // The bound depends only on the final decimal precision. AVG can evaluate
         // the price for both its sum and count, so exclude nondeterministic inputs.
-        case (cast: GpuCast, price) if price.deterministic && !price.foldable &&
-            cast.child.isInstanceOf[Attribute] &&
-            cast.child.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
-          val factor = cast.child.asInstanceOf[Attribute]
-          val ordinal = inputAttributes.indexWhere(_.exprId == factor.exprId)
+        case (Some((source, factor)), price) if price.deterministic && !price.foldable =>
+          val ordinal = inputAttributes.indexWhere(_.exprId == source.exprId)
           price.dataType match {
             case d: DecimalType if ordinal >= 0 && d.precision <= Decimal.MAX_INT_DIGITS &&
                 d.scale >= 0 && product.dataType == DecimalType(21 + d.precision, d.scale) &&

@@ -282,7 +282,17 @@ class HashAggregateRetrySuite
     val computedAvg = GpuAggregateExpression(
       GpuDecimal128Average(computed, dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(3))
-    val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg, computedAvg)
+    def scaled(value: Expression) = GpuDecimalMultiply(value, price, product.dataType)
+    def defaultFactor(n: Int) =
+      GpuIf(flag, product.right, GpuLiteral(Decimal(n, 20, 0), product.right.dataType))
+    assert(helper(sum(scaled(defaultFactor(1)))).decimalProduct.isEmpty)
+    val zeroFactor = scaled(defaultFactor(0))
+    val nullFactor = scaled(GpuCaseWhen(Seq(flag -> product.right)))
+    val factorAvg = GpuAggregateExpression(
+      GpuDecimal128Average(nullFactor, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(4))
+    val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg, computedAvg,
+      sum(zeroFactor), factorAvg)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -299,7 +309,8 @@ class HashAggregateRetrySuite
             withResource(input) { _ =>
               assert(selected ne grouped)
               val types = selected.cudfAggregates.map(_.dataType)
-              assert(types == Seq(LongType, LongType, IntegerType, LongType, IntegerType))
+              assert(types == Seq(LongType, LongType, IntegerType, LongType, IntegerType,
+                LongType, LongType, IntegerType))
             }
             val partial = GpuAggFirstPassIterator(Iterator.single(batch), grouped, metrics)
             withResource(partial.next()) { result =>
@@ -315,6 +326,10 @@ class HashAggregateRetrySuite
                     assert(cols(4).getLong(i) == count)
                     assert(cols(5).getBigDecimal(i).unscaledValue == total)
                     assert(cols(6).getLong(i) == count)
+                    assert(cols(7).getBigDecimal(i).unscaledValue == total)
+                    assert(!cols(8).getBoolean(i))
+                    assert(cols(9).getBigDecimal(i).unscaledValue == total)
+                    assert(cols(10).getLong(i) == count)
                   }
                 }
               }
