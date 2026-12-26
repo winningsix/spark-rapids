@@ -403,11 +403,11 @@ class HashAggregateRetrySuite
     }
   }
 
-  test("decimal product partials defer only exact division") {
+  test("decimal product partials defer only exact division and multiplication") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
-    import org.apache.spark.sql.catalyst.expressions.ExprId
+    import org.apache.spark.sql.catalyst.expressions.{ExprId, Expression}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.{GpuDecimalDivide, GpuDecimalMultiply}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
@@ -421,8 +421,8 @@ class HashAggregateRetrySuite
     def divide(n: Int, precision: Int = 32) = GpuDecimalDivide(product,
       GpuLiteral(Decimal(n, 1, 0), DecimalType(1, 0)), DecimalType(precision, 6),
       failOnError = true, failOnDivideByZero = true)
-    def sum(div: GpuDecimalDivide) = GpuAggregateExpression(
-      GpuDecimal128Sum(div, dt, failOnErrorOverride = true,
+    def sum(value: Expression) = GpuAggregateExpression(
+      GpuDecimal128Sum(value, dt, failOnErrorOverride = true,
         forceWindowSumToNotBeReplaced = false), Partial, isDistinct = false, None, ExprId(1))
     def helper(aggs: GpuAggregateExpression*) =
       new AggHelper(Seq(factor, price), Nil, aggs.toList, forceMerge = false,
@@ -432,7 +432,19 @@ class HashAggregateRetrySuite
     assert(helper(sum(divide(2, 21))).decimalProduct.isEmpty)
     val avg = GpuAggregateExpression(GpuDecimal128Average(divide(-4), dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(2))
-    val global = helper(sum(divide(2)), avg)
+    val rate = GpuLiteral(Decimal(BigDecimal("-0.8125")), DecimalType(4, 4))
+    val scaled = GpuDecimalMultiply(product, rate, DecimalType(33, 6))
+    val reverse = GpuDecimalMultiply(rate, product, scaled.dataType)
+    val scaledAvg = GpuAggregateExpression(GpuDecimal128Average(reverse, dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(3))
+    assert(helper(sum(scaled)).decimalProduct.isDefined)
+    assert(helper(scaledAvg).decimalProduct.isDefined)
+    assert(helper(sum(GpuDecimalMultiply(product, rate, DecimalType(31, 6))))
+      .decimalProduct.isEmpty)
+    val rounded = GpuLiteral(Decimal(BigDecimal("0.81251")), DecimalType(5, 5))
+    assert(helper(sum(GpuDecimalMultiply(product, rounded, DecimalType(34, 6))))
+      .decimalProduct.isEmpty)
+    val global = helper(sum(divide(2)), avg, sum(scaled), scaledAvg)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -461,6 +473,11 @@ class HashAggregateRetrySuite
                   assert(cols(1).getBoolean(0) == (count == 0))
                   assert(cols(2).getBigDecimal(0).unscaledValue == (total / -4).bigInteger)
                   assert(cols(3).getLong(0) == count)
+                  val expected = (total * -8125 / 10000).bigInteger
+                  assert(cols(4).getBigDecimal(0).unscaledValue == expected)
+                  assert(cols(5).getBoolean(0) == (count == 0))
+                  assert(cols(6).getBigDecimal(0).unscaledValue == expected)
+                  assert(cols(7).getLong(0) == count)
                 }
               }
             }
