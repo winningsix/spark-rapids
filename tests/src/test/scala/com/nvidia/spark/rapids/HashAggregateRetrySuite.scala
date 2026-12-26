@@ -74,8 +74,23 @@ class HashAggregateRetrySuite
     assert(sum.mergeAggregates.size == 6)
     assert(sum.copy(dt = DecimalType(37, 2)).updateAggregates.size == 5)
     assert(sum.copy(dt = DecimalType(38, 3)).updateAggregates.size == 5)
-    val agg = GpuAggregateExpression(sum, Partial, isDistinct = false, None, ExprId(42))
-    val helper = new AggHelper(Seq(key, value), Seq(key), Seq(agg),
+    def widened(source: DataType, scale: Int): GpuDecimal128Sum = {
+      val target = DecimalType(38, scale)
+      sum.copy(child = GpuCast(AttributeReference("source", source)(), target)(), dt = target)
+    }
+    assert(widened(LongType, 9).updateAggregates.size == 1)
+    assert(widened(LongType, 10).updateAggregates.size == 5)
+    assert(widened(DecimalType(27, 1), 2).updateAggregates.size == 1)
+    assert(widened(in, 3).updateAggregates.size == 5)
+    assert(widened(in, 1).updateAggregates.size == 5)
+    assert(widened(org.apache.spark.sql.types.DoubleType, 2).updateAggregates.size == 5)
+    val castSum = sum.copy(child = GpuCast(value, out)())
+    assert(castSum.updateAggregates.size == 1)
+    assert(castSum.mergeAggregates.size == 6)
+    val aggs = Seq(sum, castSum).zipWithIndex.map { case (fn, i) =>
+      GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
+    }
+    val helper = new AggHelper(Seq(key, value), Seq(key), aggs,
       forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
@@ -98,6 +113,8 @@ class HashAggregateRetrySuite
                   val group = cols(0).getInt(i)
                   assert(cols(1).getBigDecimal(i).unscaledValue == expected(group))
                   assert(cols(2).getBoolean(i) == (group == 2))
+                  assert(cols(3).getBigDecimal(i) == cols(1).getBigDecimal(i))
+                  assert(cols(4).getBoolean(i) == cols(2).getBoolean(i))
                 }
               }
             }

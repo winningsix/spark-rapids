@@ -1292,11 +1292,26 @@ case class GpuDecimal128Sum(
     DecimalType(dt.precision - GpuDecimalSumOverflow.updateCutoffPrecision, 0)
   }
 
+  // A widening cast can hide the headroom available for a partial sum. Keep
+  // the cast in the projection, but bound its unscaled result by the source
+  // precision plus any added fractional digits. Scale reduction can round up.
+  private lazy val updatePrecision: Int = child match {
+    case cast: GpuCast =>
+      val declared = childDecimalType.precision
+      val scale = childDecimalType.scale
+      DecimalUtil.optionallyAsDecimalType(cast.child.dataType) match {
+        case Some(source) if source.scale <= scale =>
+          math.min(declared, source.precision + (scale - source.scale))
+        case _ => declared
+      }
+    case _ => childDecimalType.precision
+  }
+
   // A batch has at most Int.MaxValue rows, so ten more decimal digits cover
   // every intermediate sum, even when the batch is split and retried. This
   // bound does not apply to merging partials from an arbitrary number of rows.
   private lazy val directUpdate = childIsDecimal && childDecimalType.scale == dt.scale &&
-    childDecimalType.precision + 10 <= dt.precision
+    updatePrecision + 10 <= dt.precision
 
   override lazy val inputProjection: Seq[Expression] = if (directUpdate) {
     inputProjectionImpl
