@@ -5579,33 +5579,6 @@ object RapidsPipelinedExchangeUtils {
     case _ => false
   }
 
-  // Semi and anti joins only need existence. Repeated build keys in one
-  // scan task can be discarded before exchange, including repeated nulls.
-  private[sql] def compactMembershipBuilds(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.plans.LeftAnti
-    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
-    import org.apache.spark.sql.execution.joins.SortMergeJoinExec
-
-    plan.transformUp {
-      case j: SortMergeJoinExec if (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
-          j.condition.isEmpty && j.right.output.size == 1 && j.rightKeys.size == 1 &&
-          j.rightKeys.head.semanticEquals(j.right.output.head) &&
-          isIntegralOrDateType(j.right.output.head.dataType) =>
-        j.right match {
-          case sort: SortExec => sort.child match {
-            case s @ ShuffleExchangeExec(_,
-                p @ ProjectExec(Seq(_: Attribute), FilterExec(_, _: FileSourceScanExec)),
-                ENSURE_REQUIREMENTS, _, _) =>
-              val keys = p.output
-              val local = HashAggregateExec(None, false, None, keys, Nil, Nil, 0, keys, p)
-              j.copy(right = sort.copy(child = s.copy(child = local)))
-            case _ => j
-          }
-          case _ => j
-        }
-    }
-  }
-
   // A composite anti join and a subsequent group can share a partition key.
   // Hash both join inputs on that key, keeping the complete join and grouping
   // expressions. Validate all sibling distributions together before committing.
@@ -5679,9 +5652,9 @@ object RapidsPipelinedExchangeUtils {
 
   // Grouping, extrema and bitwise OR/AND ignore duplicate matches. Discard repeated
   // narrow probe tuples locally before the exchange, while AQE can still see
-  // the union and its consumer together. Keep the global reduction for keys
-  // that occur in more than one partition or match multiple dimension rows.
-  private[sql] def compactUnionProbes(plan: SparkPlan): SparkPlan = {
+  // the scan or union and its consumer together. Keep the global reduction for
+  // keys that occur in more than one partition or match multiple dimension rows.
+  private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.LeftExistence
@@ -5695,13 +5668,26 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def compact(input: SparkPlan): SparkPlan = input match {
-      case sort: SortExec if !sort.global => sort.mapChildren(compact)
-      case s @ ShuffleExchangeExec(h: HashPartitioning, u: UnionExec,
+    def eligible(child: SparkPlan, membership: Boolean): Boolean = child match {
+      case u: UnionExec =>
+        u.output.nonEmpty && u.output.size == u.outputSet.size &&
+          u.output.forall(a => isIntegralOrDateType(a.dataType))
+      case ProjectExec(Seq(key), FilterExec(_, _: FileSourceScanExec))
+          if membership && isIntegralOrDateType(key.dataType) =>
+        key match {
+          case _: Attribute | Alias(_: Attribute, _) => true
+          case _ => false
+        }
+      case _ => false
+    }
+
+    def compact(input: SparkPlan, membership: Boolean): SparkPlan = input match {
+      case sort: SortExec if !sort.global => sort.mapChildren(compact(_, membership))
+      case s @ ShuffleExchangeExec(h: HashPartitioning, child,
           ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(membershipKey) &&
-          u.output.nonEmpty && u.output.size == u.outputSet.size &&
-          u.output.forall(a => isIntegralOrDateType(a.dataType)) =>
-        val local = HashAggregateExec(None, false, None, u.output, Nil, Nil, 0, u.output, u)
+          eligible(child, membership) =>
+        val keys = child.output
+        val local = HashAggregateExec(None, false, None, keys, Nil, Nil, 0, keys, child)
         s.withNewChildren(Seq(local))
       case other => other
     }
@@ -5711,10 +5697,10 @@ object RapidsPipelinedExchangeUtils {
         p.mapChildren(rewrite)
       case j: SortMergeJoinExec if j.joinType == Inner && j.condition.isEmpty &&
           !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-        j.mapChildren(compact)
+        j.mapChildren(compact(_, membership = false))
       case j: ShuffledHashJoinExec if j.joinType == Inner && j.condition.isEmpty &&
           !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-        j.mapChildren(compact)
+        j.mapChildren(compact(_, membership = false))
       case other => other
     }
 
@@ -5734,10 +5720,10 @@ object RapidsPipelinedExchangeUtils {
       // Preserve every left row, including those that receive a false marker.
       case j: SortMergeJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
           j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
-        j.copy(right = compact(j.right))
+        j.copy(right = compact(j.right, membership = true))
       case j: ShuffledHashJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
           j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
-        j.copy(right = compact(j.right))
+        j.copy(right = compact(j.right, membership = true))
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
@@ -5769,8 +5755,8 @@ object RapidsPipelinedExchangeUtils {
     val conf = cleaned.conf
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
-      val groups = alignAntiJoinGroups(compactMembershipBuilds(DisjointParquetAggregation(cleaned)))
-      val local = compactUnionProbes(groups)
+      val groups = alignAntiJoinGroups(DisjointParquetAggregation(cleaned))
+      val local = compactJoinInputs(groups)
       val deduped = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(local)
       val mustMaterializeCanon = mutable.HashSet.empty[SparkPlan]
       val execIdOpt = org.apache.spark.SparkContext.getActive.flatMap(sc =>

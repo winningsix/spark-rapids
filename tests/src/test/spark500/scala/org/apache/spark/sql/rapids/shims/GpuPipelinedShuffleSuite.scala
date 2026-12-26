@@ -6682,19 +6682,19 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         Seq("bit_or(flag), bit_and(flag)", "min(flag), max(flag)", "min(flag), bit_or(flag)",
             "name AS grouped_name").foreach { expr =>
           val original = query(expr, hint)
-          val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
+          val grouped = RapidsPipelinedExchangeUtils.compactJoinInputs(original)
           assert(grouped.exists {
             case a: HashAggregateExec => a.child.isInstanceOf[UnionExec]
             case _ => false
           }, grouped.treeString)
           assert(grouped.output == original.output)
-          assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
+          assert(RapidsPipelinedExchangeUtils.compactJoinInputs(grouped).fastEquals(grouped))
           assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
         }
         Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)", "min(flag), count(*)",
             "max(flag) FILTER (WHERE flag > 3)").foreach { expr =>
           val plan = query(expr, hint)
-          assert(RapidsPipelinedExchangeUtils.compactUnionProbes(plan).fastEquals(plan))
+          assert(RapidsPipelinedExchangeUtils.compactJoinInputs(plan).fastEquals(plan))
         }
       }
     }
@@ -6727,13 +6727,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             s"SELECT /*+ $hint(b) */ p.k FROM $probe LEFT $kind JOIN $build ON p.k $equality b.k"
         }
         val original = spark.sql(query).queryExecution.executedPlan
-        val grouped = RapidsPipelinedExchangeUtils.compactUnionProbes(original)
+        val grouped = RapidsPipelinedExchangeUtils.compactJoinInputs(original)
         val local = grouped.collect {
           case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] => a
         }
         assert(local.size == 1, grouped.treeString)
         assert(grouped.output == original.output)
-        assert(RapidsPipelinedExchangeUtils.compactUnionProbes(grouped).fastEquals(grouped))
+        assert(RapidsPipelinedExchangeUtils.compactJoinInputs(grouped).fastEquals(grouped))
         def rows(plan: SparkPlan): Seq[String] =
           plan.executeCollect().map { r =>
             val key = if (r.isNullAt(0)) "null" else r.getInt(0).toString
@@ -6938,7 +6938,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
   test("Compact integral build keys only for pure membership joins") {
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
-      .compactMembershipBuilds
+      .compactJoinInputs
 
     val dir = Files.createTempDirectory(tmpRoot, "membership-build")
     val conf = baseGpuConf("local[2]").set("spark.sql.adaptive.enabled", "false")
@@ -6950,16 +6950,29 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         spark.sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 0), (3, 2), (NULL, 4) t(k,v)")
           .coalesce(1).write.parquet(path)
         spark.read.parquet(path).createOrReplaceTempView("membership_data")
-        for (kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER")) {
-          val original = spark.sql(s"SELECT a.v FROM membership_data a $kind JOIN " +
-            "(SELECT k FROM membership_data WHERE v > 0) b ON a.k = b.k")
-            .queryExecution.executedPlan
-          val result = compactMembershipBuilds(original)
+        for {
+          hint <- Seq("MERGE", "SHUFFLE_HASH")
+          kind <- Seq("LEFT SEMI", "LEFT ANTI", "INNER", "EXISTS")
+          equality <- Seq("=", "<=>")
+        } {
+          val key = if (equality == "=") "k" else "renamed"
+          val build = s"(SELECT k AS $key FROM membership_data WHERE v > 0) b"
+          val condition = s"a.k $equality b.$key"
+          val query = if (kind == "EXISTS") {
+            s"SELECT a.v, EXISTS(SELECT /*+ $hint(b) */ 1 FROM $build WHERE $condition) " +
+              "FROM membership_data a"
+          } else {
+            s"SELECT /*+ $hint(b) */ a.v FROM membership_data a $kind JOIN $build ON $condition"
+          }
+          val original = spark.sql(query).queryExecution.executedPlan
+          val result = compactJoinInputs(original)
           assert((result != original) == (kind != "INNER"), original.treeString)
           assert(result.output == original.output)
-          assert(compactMembershipBuilds(result) == result)
-          assert(result.executeCollect().map(_.getInt(0)).sorted.toList ==
-            original.executeCollect().map(_.getInt(0)).sorted.toList)
+          assert(compactJoinInputs(result) == result)
+          def rows(plan: SparkPlan): Seq[(Int, Boolean)] =
+            plan.executeCollect().map(r => (r.getInt(0), kind == "EXISTS" && r.getBoolean(1)))
+              .sorted.toSeq
+          assert(rows(result) == rows(original))
         }
       }
     } finally {
