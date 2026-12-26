@@ -5709,19 +5709,22 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def reduce(plan: SparkPlan, keys: Seq[Expression],
-        summaries: Seq[(Attribute, Seq[AggregateFunction])]): SparkPlan = plan match {
-      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, summaries))
+        summaries: Seq[(Attribute, Seq[AggregateFunction])],
+        grouping: AttributeSet = AttributeSet.empty): SparkPlan = plan match {
+      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, summaries, grouping))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
-          if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
-            h.expressions == keys && child.output.size == summaries.size + 1 &&
-            (child.outputSet -- h.references) == AttributeSet(summaries.map(_._1)) &&
+          if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) && h.expressions == keys &&
+            (child.outputSet -- h.references -- grouping) == AttributeSet(summaries.map(_._1)) &&
             eligible(child, h, membership = true, summarizing = true) =>
-        val key = keys.head.asInstanceOf[Attribute]
+        // Rows may share a join partner but contribute to different result groups.
+        // Preserve both sets of keys, once each and in the input's attribute order.
+        val retained = h.references ++ grouping
+        val localKeys = child.output.filter(retained.contains)
         val functions = summaries.flatMap(_._2)
         val buffer = functions.flatMap(_.aggBufferAttributes)
-        val local = HashAggregateExec(None, false, None, Seq(key),
+        val local = HashAggregateExec(None, false, None, localKeys,
           functions.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
-          key +: buffer, child)
+          localKeys ++ buffer, child)
         val columns = AttributeMap(summaries.map { case (v, fs) =>
           v -> fs.flatMap(_.aggBufferAttributes)
         })
@@ -5806,14 +5809,15 @@ object RapidsPipelinedExchangeUtils {
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       val sums = agg.aggregateExpressions.filter(partialLongSum)
       def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
-        val payload = input.outputSet -- AttributeSet(keys)
+        val grouping = AttributeSet(agg.groupingExpressions)
+        val payload = input.outputSet -- AttributeSet(keys) -- grouping
         // The final functions must tolerate every value emitted for their column.
         // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
         // Mixing families on the same column could introduce a new extreme.
         val summaries = input.output.filter(payload.contains).flatMap { v =>
           val local = agg.aggregateExpressions.map(_.aggregateFunction)
             .filter(_.references.contains(v))
-          if (local.isEmpty || agg.groupingExpressions.exists(_.references.contains(v))) {
+          if (local.isEmpty) {
             None
           } else if (local.forall(f => f.isInstanceOf[Min] || f.isInstanceOf[Max])) {
             Some(v -> local.map {
@@ -5836,7 +5840,7 @@ object RapidsPipelinedExchangeUtils {
         // matches repeat the subtotal.
         val safeForSums = sums.forall(_.references.subsetOf(payload))
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
-          reduce(input, keys, summaries)
+          reduce(input, keys, summaries, grouping)
         } else {
           input
         }

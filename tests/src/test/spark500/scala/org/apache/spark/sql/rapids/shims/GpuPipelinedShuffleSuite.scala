@@ -6691,8 +6691,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(RapidsPipelinedExchangeUtils.compactJoinInputs(grouped).fastEquals(grouped))
           assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
         }
-        // The extra grouping column prevents a per-key reduction, but repeated
-        // union tuples can still be dropped before shuffling.
+        // Combine flags within a bucket, but keep separate buckets for the same join key.
         val wide = spark.sql(
           s"""SELECT /*+ $hint(d) */ name, bucket, bit_or(flag) FROM (
              | SELECT * FROM VALUES (1, 1, 3), (1, 1, 3) AS a(k, bucket, flag)
@@ -6703,7 +6702,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val compacted = RapidsPipelinedExchangeUtils.compactJoinInputs(wide)
         assert(compacted.exists {
           case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] =>
-            a.groupingExpressions.size == 3 && a.aggregateExpressions.isEmpty
+            a.groupingExpressions.map(_.name) == Seq("k", "bucket") &&
+              a.aggregateExpressions.map(_.aggregateFunction.prettyName) == Seq("bit_or")
           case _ => false
         }, compacted.treeString)
         assert(compacted.executeCollect().toSet == wide.executeCollect().toSet)
@@ -7158,6 +7158,28 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             val original = spark.sql(query).queryExecution.executedPlan
             val result = compactJoinInputs(original)
             assert((result != original) == residual.isEmpty, result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
+          // A join key alone cannot distinguish the final groups. Keep y even
+          // when it is also part of a composite key, and never subtotal SUM(y).
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            condition <- Seq("", " AND a.v = b.y")
+            total <- Seq("sum(b.x)", "sum(b.y), max(b.x)")
+          } {
+            val query = s"SELECT /*+ $hint(b) */ a.v, b.y, $total " +
+              "FROM (SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
+              s"FULL OUTER JOIN membership_totals b ON a.k = b.k$condition GROUP BY a.v, b.y"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            val groups = result.collect {
+              case a: HashAggregateExec if a.groupingExpressions.exists(_.name == "k") =>
+                a.groupingExpressions.map(_.name)
+            }
+            assert(groups == (if (total == "sum(b.x)") Seq(Seq("k", "y")) else Nil),
+              result.treeString)
             assert(result.output == original.output)
             assert(compactJoinInputs(result) == result)
             assert(result.executeCollect().toSet == original.executeCollect().toSet)
