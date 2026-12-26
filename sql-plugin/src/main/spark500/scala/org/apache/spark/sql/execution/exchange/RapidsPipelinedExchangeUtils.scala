@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, EvalMode, IsNull, Multiply, Not}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, CaseWhen, Coalesce, EvalMode, If, IsNull, Multiply, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, JoinType, LeftExistence, LeftOuter, RightOuter}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5797,10 +5797,21 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
+    // Keep conditional evaluation above the join. Each arm can reuse the same
+    // subtotal, provided the choice of arm is fixed for every row it represents.
+    def sumBranches(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
+      case If(test, yes, no) => (Seq(test), Seq(yes, no))
+      case CaseWhen(branches, otherwise) =>
+        val (tests, values) = branches.unzip
+        (tests, values ++ otherwise)
+      case _ => (Nil, Seq(e))
+    }
+
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s: Sum if e.mode == Partial && !e.isDistinct &&
           s.evalContext.evalMode == EvalMode.LEGACY =>
-        longProduct(s.child)
+        val (tests, values) = sumBranches(s.child)
+        tests.forall(_.deterministic) && values.forall(longProduct)
       case _ => false
     }
 
@@ -5854,14 +5865,17 @@ object RapidsPipelinedExchangeUtils {
             }
           }
         }
-        // Exactly one factor per sum may vary within a local group. Join keys,
-        // retained columns and the partner row are constant, so wrapping BIGINT
-        // multiplication distributes over the subtotal. Count occurrences, not
-        // distinct references: sum(x * x) cannot use the subtotal of x.
+        // Wrapping multiplication distributes over a subtotal only when one
+        // factor varies. Count occurrences per arm so x * x remains ineligible.
+        // NULL and zero contribute the same sum for any positive multiplicity.
         val safeForSums = sums.forall { e =>
-          e.aggregateFunction.collect {
-            case a: Attribute if payload.contains(a) => a
-          }.size == 1
+          val (tests, values) = sumBranches(e.aggregateFunction.children.head)
+          tests.forall(_.references.intersect(payload).isEmpty) && values.forall {
+            case Literal(null | 0L, _) => true
+            case value => value.collect {
+              case a: Attribute if payload.contains(a) => a
+            }.size == 1
+          }
         }
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries, grouping)
