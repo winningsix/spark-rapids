@@ -7168,6 +7168,27 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(compactJoinInputs(result) == result)
             assert(result.executeCollect().toSet == original.executeCollect().toSet)
           }
+          // Spark expands <=> into two shuffle expressions. Group the original
+          // key once, keeping null separate from the default value of zero.
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            condition <- Seq("a.k <=> b.k", "a.k <=> b.k AND a.y = b.y")
+          } {
+            val query = s"SELECT /*+ $hint(b) */ a.y, sum(b.x) FROM " +
+              "(SELECT * FROM VALUES (NULL, 1L), (NULL, 1L), (0L, 2L), (1L, 6L) t(k,y)) a " +
+              s"FULL OUTER JOIN membership_totals b ON $condition GROUP BY a.y"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            val groups = result.collect {
+              case a: HashAggregateExec if a.groupingExpressions.exists(_.name == "k") =>
+                a.groupingExpressions.map(_.name)
+            }
+            val expected = if (condition.contains("AND")) Seq("k", "y") else Seq("k")
+            assert(groups == Seq(expected), result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
           // A join key alone cannot distinguish the final groups. Keep y even
           // when it is also part of a composite key, and never subtotal SUM(y).
           for {

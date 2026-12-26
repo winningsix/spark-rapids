@@ -5663,7 +5663,7 @@ object RapidsPipelinedExchangeUtils {
 
     // Spark implements null-safe equality with a defaulted key and a null flag.
     // Group the original tuple so null stays distinct from the default value.
-    def membershipKey(e: Expression): Boolean = e match {
+    def simpleJoinKey(e: Expression): Boolean = e match {
       case _: Attribute | Coalesce(Seq(_: Attribute, _: Literal)) | IsNull(_: Attribute) => true
       case _ => false
     }
@@ -5700,7 +5700,7 @@ object RapidsPipelinedExchangeUtils {
     def compact(input: SparkPlan, membership: Boolean): SparkPlan = input match {
       case sort: SortExec if !sort.global => sort.mapChildren(compact(_, membership))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child,
-          ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(membershipKey) &&
+          ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(simpleJoinKey) &&
           eligible(child, h, membership) =>
         val keys = child.output
         val local = HashAggregateExec(None, false, None, keys, Nil, Nil, 0, keys, child)
@@ -5713,7 +5713,7 @@ object RapidsPipelinedExchangeUtils {
         grouping: AttributeSet = AttributeSet.empty): SparkPlan = plan match {
       case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, summaries, grouping))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
-          if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) && h.expressions == keys &&
+          if keys.nonEmpty && keys.forall(simpleJoinKey) && h.expressions == keys &&
             (child.outputSet -- h.references -- grouping) == AttributeSet(summaries.map(_._1)) &&
             eligible(child, h, membership = true, summarizing = true) =>
         // Rows may share a join partner but contribute to different result groups.
@@ -5860,11 +5860,11 @@ object RapidsPipelinedExchangeUtils {
         case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
           p.mapChildren(rewrite(_, agg))
         case j: SortMergeJoinExec if canSummarize(j.joinType, j.condition) &&
-            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(_.isInstanceOf[Attribute]) =>
+            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(simpleJoinKey) =>
           j.copy(left = summarize(j.left, j.leftKeys, j.condition),
             right = summarize(j.right, j.rightKeys, j.condition))
         case j: ShuffledHashJoinExec if canSummarize(j.joinType, j.condition) &&
-            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(_.isInstanceOf[Attribute]) =>
+            !j.isSkewJoin && (j.leftKeys ++ j.rightKeys).forall(simpleJoinKey) =>
           j.copy(left = summarize(j.left, j.leftKeys, j.condition),
             right = summarize(j.right, j.rightKeys, j.condition))
         case other => other
@@ -5886,10 +5886,10 @@ object RapidsPipelinedExchangeUtils {
       // Semi, anti and projected EXISTS joins observe only right-side membership.
       // Preserve every left row, including those that receive a false marker.
       case j: SortMergeJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
-          !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
+          !j.isSkewJoin && j.rightKeys.forall(simpleJoinKey) =>
         j.copy(right = compactBuild(j.right, j.rightKeys, j.condition))
       case j: ShuffledHashJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
-          !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
+          !j.isSkewJoin && j.rightKeys.forall(simpleJoinKey) =>
         j.copy(right = compactBuild(j.right, j.rightKeys, j.condition))
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
