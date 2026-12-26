@@ -3099,6 +3099,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       src.precision <= Decimal.MAX_LONG_DIGITS && dst.precision > Decimal.MAX_LONG_DIGITS &&
         src.scale >= 0 && src.scale <= dst.scale &&
         src.precision - src.scale <= dst.precision - dst.scale
+    case (src: IntegralType, dst: DecimalType) =>
+      // The sign does not consume a precision digit. Even Long.MinValue
+      // needs only 19 digits, though Spark infers DECIMAL(20,0) for long.
+      val digits = if (src == LongType) 19 else DecimalType.forType(src).precision
+      dst.precision > Decimal.MAX_LONG_DIGITS && dst.scale >= 0 &&
+        dst.precision - dst.scale >= digits
     case _ => false
   }
 

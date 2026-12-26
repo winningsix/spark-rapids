@@ -1040,6 +1040,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val tooSmall = groups.replace("decimal(38,18)", "decimal(22,18)")
       assert(groupingTypes(tooSmall) == Seq(DecimalType(22, 18)))
 
+      // Keep both integral keys narrow, including signed bounds and nulls.
+      val idPath = dir.resolve("ids").toString
+      spark.sql(s"""SELECT cast(k AS bigint) k, g FROM VALUES
+        |(${Long.MinValue}, -1), (${Long.MaxValue}, 1), (${Long.MaxValue}, 1),
+        |(NULL, 1), (0, NULL), (NULL, NULL) AS t(k, g)""".stripMargin).write.parquet(idPath)
+      spark.read.parquet(idPath).createOrReplaceTempView("ids")
+      val key = "cast(k AS decimal(38,19))"
+      val code = "cast(g AS decimal(28,18))"
+      val groupedIds = s"SELECT $key id, $code c, count(*) FROM ids " +
+        s"GROUP BY $key, $code ORDER BY id, c"
+      check(groupedIds)
+      assert(groupingTypes(groupedIds).isEmpty)
+      val distinctIds = s"SELECT count(DISTINCT $key, $code) FROM ids"
+      check(distinctIds)
+      assert(distinctTypes(distinctIds).isEmpty)
+      // One fewer integral digit may overflow. Preserve the offending cast.
+      assert(groupingTypes(groupedIds.replace("38,19", "38,20")) == Seq(DecimalType(38, 20)))
+      assert(distinctTypes(distinctIds.replace("28,18", "27,18")) == Seq(DecimalType(27, 18)))
+
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
         |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
