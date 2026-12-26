@@ -61,7 +61,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.ExprId
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
     import org.apache.spark.sql.types.DecimalType
 
     val in = DecimalType(28, 2)
@@ -87,7 +87,13 @@ class HashAggregateRetrySuite
     val castSum = sum.copy(child = GpuCast(value, out)())
     assert(castSum.updateAggregates.size == 1)
     assert(castSum.mergeAggregates.size == 6)
-    val aggs = Seq(sum, castSum).zipWithIndex.map { case (fn, i) =>
+    val avg = GpuDecimal128Average(value, out, failOnError = true)
+    assert(avg.updateAggregates.size == 2)
+    assert(avg.copy(child = castSum.child).updateAggregates.size == 2)
+    assert(avg.copy(dt = DecimalType(37, 2)).updateAggregates.size == 5)
+    assert(avg.copy(dt = DecimalType(38, 3)).updateAggregates.size == 5)
+    assert(avg.mergeAggregates.size == 6)
+    val aggs = Seq(sum, castSum, avg).zipWithIndex.map { case (fn, i) =>
       GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
     }
     val helper = new AggHelper(Seq(key, value), Seq(key), aggs,
@@ -115,6 +121,8 @@ class HashAggregateRetrySuite
                   assert(cols(2).getBoolean(i) == (group == 2))
                   assert(cols(3).getBigDecimal(i) == cols(1).getBigDecimal(i))
                   assert(cols(4).getBoolean(i) == cols(2).getBoolean(i))
+                  assert(cols(5).getBigDecimal(i) == cols(1).getBigDecimal(i))
+                  assert(cols(6).getLong(i) == Map(1 -> 2L, 2 -> 0L, 3 -> 1L)(group))
                 }
               }
             }

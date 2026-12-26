@@ -836,6 +836,26 @@ object GpuDecimalSumOverflow {
    * batch.
    */
   val updateCutoffPrecision: Int = 28
+
+  // At most Int.MaxValue rows per batch, so ten extra digits cover every
+  // intermediate sum. Merging batches still requires overflow checks.
+  def canSumBatchDirectly(child: Expression, accumulator: DecimalType): Boolean = {
+    child.dataType match {
+      case input: DecimalType if input.scale == accumulator.scale =>
+        // A widening cast may hide unused digits. Scale reduction can round up.
+        val precision = child match {
+          case cast: GpuCast =>
+            DecimalUtil.optionallyAsDecimalType(cast.child.dataType) match {
+              case Some(source) if source.scale <= input.scale =>
+                math.min(input.precision, source.precision + (input.scale - source.scale))
+              case _ => input.precision
+            }
+          case _ => input.precision
+        }
+        precision + sumPrecisionIncrease <= accumulator.precision
+      case _ => false
+    }
+  }
 }
 
 /**
@@ -1292,26 +1312,7 @@ case class GpuDecimal128Sum(
     DecimalType(dt.precision - GpuDecimalSumOverflow.updateCutoffPrecision, 0)
   }
 
-  // A widening cast can hide the headroom available for a partial sum. Keep
-  // the cast in the projection, but bound its unscaled result by the source
-  // precision plus any added fractional digits. Scale reduction can round up.
-  private lazy val updatePrecision: Int = child match {
-    case cast: GpuCast =>
-      val declared = childDecimalType.precision
-      val scale = childDecimalType.scale
-      DecimalUtil.optionallyAsDecimalType(cast.child.dataType) match {
-        case Some(source) if source.scale <= scale =>
-          math.min(declared, source.precision + (scale - source.scale))
-        case _ => declared
-      }
-    case _ => childDecimalType.precision
-  }
-
-  // A batch has at most Int.MaxValue rows, so ten more decimal digits cover
-  // every intermediate sum, even when the batch is split and retried. This
-  // bound does not apply to merging partials from an arbitrary number of rows.
-  private lazy val directUpdate = childIsDecimal && childDecimalType.scale == dt.scale &&
-    updatePrecision + 10 <= dt.precision
+  private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
 
   override lazy val inputProjection: Seq[Expression] = if (directUpdate) {
     inputProjectionImpl
@@ -1710,27 +1711,36 @@ case class GpuBasicDecimalAverage(child: Expression, dt: DecimalType, failOnErro
 /**
  * Average aggregations for DECIMAL128.
  *
- * To avoid the significantly slower sort-based aggregations in cudf for DECIMAL128 columns,
- * the incoming DECIMAL128 values are split into four 32-bit chunks which are summed separately
- * into 64-bit intermediate results and then recombined into a 128-bit result with overflow
- * checking. See GpuDecimal128Sum for more details.
+ * Use one sum per batch when it cannot overflow. Otherwise split into
+ * chunks as in GpuDecimal128Sum. Merges always use checked chunks.
  */
 case class GpuDecimal128Average(child: Expression, dt: DecimalType, failOnError: Boolean)
     extends GpuDecimalAverage(child, dt, failOnError) {
 
+  private lazy val directUpdate = GpuDecimalSumOverflow.canSumBatchDirectly(child, dt)
+
   override lazy val inputProjection: Seq[Expression] = {
-    val chunks = (0 until 4).map {
-      GpuExtractChunk32(GpuCast(child, dt)(), _, replaceNullsWithZero = true)
+    val value = GpuCast(child, dt)()
+    val sums = if (directUpdate) {
+      Seq(value)
+    } else {
+      (0 until 4).map(GpuExtractChunk32(value, _, replaceNullsWithZero = true))
     }
-    val forCount = GpuCast(GpuIsNotNull(child), LongType)()
-    chunks :+ forCount
+    sums :+ GpuCast(GpuIsNotNull(child), LongType)()
   }
 
   private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = updateSumChunks :+ updateCount
+  override lazy val updateAggregates: Seq[CudfAggregate] = if (directUpdate) {
+    Seq(updateSum, updateCount)
+  } else {
+    updateSumChunks :+ updateCount
+  }
 
-  override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
+  override lazy val postUpdate: Seq[Expression] = if (directUpdate) {
+    // An all-null group must contribute zero. A null sum signals merge overflow.
+    Seq(GpuCoalesce(Seq(updateSum.attr, initialValues.head)), updateCount.attr)
+  } else CurrentOrigin.withOrigin(capturedOrigin) {
     val assembleExpr = GpuAssembleSumChunks(updateSumChunks.map(_.attr), dt,
       nullOnOverflow = !failOnError, None)
     Seq(GpuCheckOverflow(assembleExpr, dt, nullOnOverflow = !failOnError), updateCount.attr)
