@@ -7052,6 +7052,35 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(compactJoinInputs(result) == result)
           assert(result.executeCollect().toSet == original.executeCollect().toSet)
         }
+        // Each payload can emit a pair of compatible bounds. A bitwise
+        // summary and a numeric extreme cannot generally share a payload.
+        for {
+          hint <- Seq("MERGE", "SHUFFLE_HASH")
+          (expr, pairs) <- Seq(
+            ("min(b.v), max(b.v)", 1),
+            ("bit_or(b.v), bit_and(b.v)", 1),
+            ("max(a.v), min(a.v), bit_and(b.v), bit_or(b.v)", 2),
+            ("min(b.v), bit_or(b.v)", 0),
+            ("max(b.v), min(b.v), count(*)", 0))
+        } {
+          val query = s"SELECT /*+ $hint(b) */ $expr FROM membership_data a " +
+            "JOIN membership_bounds b ON a.k = b.k"
+          val original = spark.sql(query).queryExecution.executedPlan
+          val result = compactJoinInputs(original)
+          assert(result.collect {
+            case e: org.apache.spark.sql.execution.ExpandExec => e
+          }.size == pairs, result.treeString)
+          assert(result.output == original.output)
+          assert(compactJoinInputs(result) == result)
+          assert(result.executeCollect().toSet == original.executeCollect().toSet)
+        }
+        // Grouping on the sorted join key can avoid partial aggregation.
+        // A single sort aggregate has no partial hash stage to rewrite.
+        val sorted = spark.sql("SELECT /*+ MERGE(b) */ a.k, min(b.v), max(b.v) " +
+          "FROM membership_data a JOIN membership_bounds b ON a.k = b.k GROUP BY a.k")
+          .queryExecution.executedPlan
+        assert(sorted.exists(_.nodeName == "SortAggregate"), sorted.treeString)
+        assert(compactJoinInputs(sorted) == sorted)
         // Keep null-only groups and combine groups spanning multiple join keys.
         // When the payload itself is a grouping key, every distinct value matters.
         for {

@@ -5770,25 +5770,32 @@ object RapidsPipelinedExchangeUtils {
     }
 
     // For an unconditional inner equijoin all rows with the same key match
-    // the same opposite rows. A single mergeable reduction can therefore run
-    // on each partition before shuffling. Keep the outer aggregate to combine
-    // partitions and groups. Never collapse a value that defines a group.
+    // the same opposite rows. Reduce each side independently, retaining the
+    // outer aggregate to combine partitions and groups. Key values never change.
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
-        val local = agg.aggregateExpressions match {
-          case Seq(expr) => expr.aggregateFunction match {
-            case Min(v: Attribute) => Some(v -> Min(v))
-            case Max(v: Attribute) => Some(v -> Max(v))
-            case BitOrAgg(v: Attribute) => Some(v -> BitOrAgg(v))
-            case BitAndAgg(v: Attribute) => Some(v -> BitAndAgg(v))
-            case _ => None
-          }
-          case _ => None
-        }
-        val reduced = local match {
-          case Some((v, fn)) if input.outputSet.contains(v) &&
-              !agg.groupingExpressions.exists(_.references.contains(v)) =>
-            reduce(input, keys, v, Seq(fn))
+        val payload = input.outputSet -- AttributeSet(keys)
+        val local = agg.aggregateExpressions.map(_.aggregateFunction)
+          .filter(_.references.intersect(payload).nonEmpty)
+        // The final functions must tolerate every emitted value. Both extrema
+        // survive MIN/MAX, and AND/OR absorb each other's result. Mixing the
+        // two families could lose bits or introduce a new extreme.
+        val reduced = payload.toSeq match {
+          case Seq(v) if local.nonEmpty && !agg.groupingExpressions.exists(
+              _.references.contains(v)) =>
+            if (local.forall(f => f.isInstanceOf[Min] || f.isInstanceOf[Max])) {
+              reduce(input, keys, v, local.map {
+                case _: Min => Min(v)
+                case _ => Max(v)
+              })
+            } else if (local.forall(f => f.isInstanceOf[BitAndAgg] || f.isInstanceOf[BitOrAgg])) {
+              reduce(input, keys, v, local.map {
+                case _: BitAndAgg => BitAndAgg(v)
+                case _ => BitOrAgg(v)
+              })
+            } else {
+              input
+            }
           case _ => input
         }
         // Wider unions can still discard duplicate tuples before the shuffle.
