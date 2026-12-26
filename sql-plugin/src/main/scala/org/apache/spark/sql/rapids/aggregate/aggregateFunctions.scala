@@ -842,17 +842,25 @@ object GpuDecimalSumOverflow {
   def canSumBatchDirectly(child: Expression, accumulator: DecimalType): Boolean = {
     child.dataType match {
       case input: DecimalType if input.scale == accumulator.scale =>
-        // A widening cast may hide unused digits. Scale reduction can round up.
-        val precision = child match {
+        val maxPrecision = accumulator.precision - sumPrecisionIncrease
+        // Each row contributes at most one alternative. Check every possible value,
+        // including ELSE, while keeping the original projection and its null semantics.
+        def fits(value: Expression): Boolean = value.dataType == input && (value match {
+          case GpuLiteral(null, _) => true
+          case GpuLiteral(d: Decimal, _) => d.isZero
+          case GpuIf(_, yes, no) => fits(yes) && fits(no)
+          case GpuCaseWhen(branches, other, _) =>
+            branches.forall(b => fits(b._2)) && other.forall(fits)
+          case GpuCoalesce(values) => values.forall(fits)
+          // A widening cast may hide unused digits. Scale reduction can round up.
           case cast: GpuCast =>
-            DecimalUtil.optionallyAsDecimalType(cast.child.dataType) match {
-              case Some(source) if source.scale <= input.scale =>
-                math.min(input.precision, source.precision + (input.scale - source.scale))
-              case _ => input.precision
+            DecimalUtil.optionallyAsDecimalType(cast.child.dataType).exists { source =>
+              source.scale <= input.scale &&
+                source.precision + (input.scale - source.scale) <= maxPrecision
             }
-          case _ => input.precision
-        }
-        precision + sumPrecisionIncrease <= accumulator.precision
+          case _ => false
+        })
+        input.precision <= maxPrecision || fits(child)
       case _ => false
     }
   }

@@ -62,7 +62,8 @@ class HashAggregateRetrySuite
     import org.apache.spark.sql.catalyst.expressions.ExprId
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
-    import org.apache.spark.sql.types.DecimalType
+    import org.apache.spark.sql.rapids.GpuGreaterThan
+    import org.apache.spark.sql.types.{Decimal, DecimalType}
 
     val in = DecimalType(28, 2)
     val out = DecimalType(38, 2)
@@ -93,7 +94,24 @@ class HashAggregateRetrySuite
     assert(avg.copy(dt = DecimalType(37, 2)).updateAggregates.size == 5)
     assert(avg.copy(dt = DecimalType(38, 3)).updateAggregates.size == 5)
     assert(avg.mergeAggregates.size == 6)
-    val aggs = Seq(sum, castSum, avg).zipWithIndex.map { case (fn, i) =>
+    val selected = GpuGreaterThan(key, GpuLiteral(1, IntegerType))
+    val zero = GpuLiteral(Decimal(0, 38, 2), out)
+    val choice = GpuCaseWhen(Seq((selected, castSum.child)))
+    val conditionalSum = sum.copy(child = choice)
+    val filled = GpuCoalesce(Seq(GpuIf(selected, castSum.child, zero), zero))
+    val conditionalAvg = avg.copy(child = filled)
+    assert(conditionalSum.updateAggregates.size == 1)
+    assert(conditionalAvg.updateAggregates.size == 2)
+    assert(conditionalSum.mergeAggregates.size == 6)
+    assert(conditionalAvg.mergeAggregates.size == 6)
+    val unsafe = AttributeReference("wide", out)()
+    val mixed = GpuCaseWhen(Seq((selected, castSum.child), (selected, unsafe)))
+    assert(sum.copy(child = mixed).updateAggregates.size == 5)
+    assert(sum.copy(child = GpuIf(selected, castSum.child, unsafe)).updateAggregates.size == 5)
+    assert(avg.copy(child = GpuCoalesce(Seq(choice, unsafe))).updateAggregates.size == 5)
+    assert(conditionalSum.copy(dt = DecimalType(37, 2)).updateAggregates.size == 5)
+    val functions = Seq(sum, castSum, avg, conditionalSum, conditionalAvg)
+    val aggs = functions.zipWithIndex.map { case (fn, i) =>
       GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(42 + i))
     }
     val helper = new AggHelper(Seq(key, value), Seq(key), aggs,
@@ -123,6 +141,11 @@ class HashAggregateRetrySuite
                   assert(cols(4).getBoolean(i) == cols(2).getBoolean(i))
                   assert(cols(5).getBigDecimal(i) == cols(1).getBigDecimal(i))
                   assert(cols(6).getLong(i) == Map(1 -> 2L, 2 -> 0L, 3 -> 1L)(group))
+                  val subtotal = if (group == 3) max.negate() else BigInteger.ZERO
+                  assert(cols(7).getBigDecimal(i).unscaledValue == subtotal)
+                  assert(cols(8).getBoolean(i) == (group != 3))
+                  assert(cols(9).getBigDecimal(i).unscaledValue == subtotal)
+                  assert(cols(10).getLong(i) == 2L)
                 }
               }
             }
