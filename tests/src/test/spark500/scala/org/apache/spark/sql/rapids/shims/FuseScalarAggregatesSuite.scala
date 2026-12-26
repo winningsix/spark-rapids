@@ -1094,17 +1094,38 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(textGroups)
       val textCount = "SELECT count(DISTINCT cast(k AS string), cast(g AS string)) FROM ids"
       check(textCount)
-      val groupKeys = spark.sql(textGroups).queryExecution.optimizedPlan.collect {
-        case a: Aggregate => a.groupingExpressions
-      }.flatten
-      val countKeys = spark.sql(textCount).queryExecution.optimizedPlan.collect {
-        case a: Aggregate => a.aggregateExpressions.flatMap(_.collect {
-          case e: AggregateExpression if e.isDistinct => e.aggregateFunction.children
-        }.flatten)
-      }.flatten
-      Seq(groupKeys, countKeys).foreach { keys =>
-        assert(keys.map(_.dataType) == spark.table("ids").schema.map(_.dataType))
+      def checkNumericKeys(groupSql: String, countSql: String): Unit = {
+        val groupKeys = spark.sql(groupSql).queryExecution.optimizedPlan.collect {
+          case a: Aggregate => a.groupingExpressions
+        }.flatten
+        val countKeys = spark.sql(countSql).queryExecution.optimizedPlan.collect {
+          case a: Aggregate => a.aggregateExpressions.flatMap(_.collect {
+            case e: AggregateExpression if e.isDistinct => e.aggregateFunction.children
+          }.flatten)
+        }.flatten
+        Seq(groupKeys, countKeys).foreach { keys =>
+          assert(keys.map(_.dataType) == spark.table("ids").schema.map(_.dataType))
+        }
       }
+      checkNumericKeys(textGroups, textCount)
+
+      // A constant prefix and suffix preserve equality only if both encodings agree.
+      def formatted(id: String): String = s"concat('id-', cast($id AS string), '-v1')"
+      val formattedJoin = textJoin.replace("cast(a.k AS string)", formatted("a.k"))
+        .replace("cast(b.k AS string)", formatted("b.k"))
+      check(formattedJoin, 2)
+      assert(joinCasts(formattedJoin) == 0)
+      val differentPrefix = formattedJoin.replace(formatted("b.k"),
+        formatted("b.k").replace("id-", "other-"))
+      check(differentPrefix, 2)
+      assert(joinCasts(differentPrefix) == 2)
+      val ambiguous = formattedJoin.replace("'-v1'", "cast(a.g AS string)")
+      assert(joinCasts(ambiguous) == 4)
+      val groupedText = textGroups.replace("cast(k AS string)", formatted("k"))
+      val countedText = textCount.replace("cast(k AS string)", formatted("k"))
+      check(groupedText)
+      check(countedText)
+      checkNumericKeys(groupedText, countedText)
 
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),

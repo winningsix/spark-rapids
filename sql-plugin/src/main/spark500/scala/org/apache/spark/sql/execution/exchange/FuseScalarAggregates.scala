@@ -3111,29 +3111,50 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
-  // Hash the source keys when both operands use the same injective cast.
-  // Preserve the comparison itself so null-safe equality still matches nulls.
+  // Fixed, non-null text around one integer preserves binary equality and
+  // nulls. Two variable fields could collide, for example (1, 23) and (12, 3).
+  private def keySource(key: Expression): Option[Expression] = key match {
+    case c: Cast if injectiveKeyCast(c) => Some(c.child)
+    case Concat(parts) if key.dataType == StringType =>
+      parts.filterNot {
+        case Literal(value, StringType) => value != null
+        case _ => false
+      } match {
+        case Seq(c: Cast) if c.dataType == StringType && injectiveKeyCast(c) => Some(c.child)
+        case _ => None
+      }
+    case _ => None
+  }
+
+  // Only rebuild keys with a single source attribute.
+  private def keyAttribute(key: Expression): Option[Attribute] =
+    keySource(key).collect { case attr: Attribute => attr }
+
+  private def withKeyAttribute(key: Expression, attr: Attribute): Expression =
+    key.transformDown { case _: Attribute => attr }
+
+  // Compare the entire encoding, including literal values and their positions.
+  // Preserve the original equality operator for null-safe joins.
   private def narrowJoinKeys(condition: Expression): Expression =
     condition.transformDownWithPruning(_.containsPattern(CAST)) {
       case eq @ (_: EqualTo | _: EqualNullSafe) =>
-        eq.children match {
-          case Seq(l: Cast, r: Cast) if l.child.isInstanceOf[Attribute] &&
-              r.child.isInstanceOf[Attribute] && l.child.dataType == r.child.dataType &&
-              l.dataType == r.dataType && injectiveKeyCast(l) =>
-            eq.withNewChildren(Seq(l.child, r.child))
-          case _ => eq
-        }
+        val Seq(left, right) = eq.children
+        (for {
+          l <- keyAttribute(left)
+          r <- keyAttribute(right) if l.dataType == r.dataType
+          if left == withKeyAttribute(right, l)
+        } yield eq.withNewChildren(Seq(l, r))).getOrElse(eq)
     }
 
   // Catalyst projects computed grouping keys below the aggregate. An injective
-  // cast preserves equality and nulls, so hash and shuffle the original
-  // values and restore the cast only for keys returned to the caller.
+  // encoding preserves equality and nulls, so hash and shuffle the original
+  // values and restore the encoding only for keys returned to the caller.
   private def narrowGroupingKeys(a: Aggregate, p: Project): Aggregate = {
     val groups = AttributeSet(a.groupingExpressions)
-    val keys = p.projectList.collect {
-      case col @ Alias(c: Cast, _) if groups.contains(col.toAttribute) &&
-          c.child.isInstanceOf[Attribute] && injectiveKeyCast(c) =>
-        (col.toAttribute, (Alias(c.child, col.name)(), c))
+    val keys = p.projectList.flatMap {
+      case col @ Alias(expr, _) if groups.contains(col.toAttribute) =>
+        keyAttribute(expr).map(attr => (col.toAttribute, (Alias(attr, col.name)(), expr)))
+      case _ => None
     }
     if (keys.isEmpty) a else {
       val replacements = AttributeMap(keys)
@@ -3152,8 +3173,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
         val outputs = a.aggregateExpressions.map {
           case out @ Alias(attr: Attribute, _) if replacements.contains(attr) =>
-            val (key, cast) = replacements(attr)
-            out.withNewChildren(Seq(cast.withNewChildren(Seq(key.toAttribute))))
+            val (key, expr) = replacements(attr)
+            out.withNewChildren(Seq(withKeyAttribute(expr, key.toAttribute)))
               .asInstanceOf[NamedExpression]
           case out => out
         }
@@ -3163,8 +3184,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // These injective casts preserve nulls. Keep the
-  // narrow key through local deduplication, shuffle and final deduplication.
+  // Keep the narrow key through local deduplication, shuffle and final deduplication.
   // Leave shared DISTINCT sets intact if another function needs the cast.
   private def narrowDistinctCount(a: Aggregate): Aggregate = {
     val distinct = a.aggregateExpressions.flatMap(_.collect {
@@ -3172,10 +3192,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     })
     distinct match {
       case Seq(e @ AggregateExpression(Count(keys), Complete, true, None, _)) =>
-        val narrow = keys.map {
-          case c: Cast if injectiveKeyCast(c) => c.child
-          case key => key
-        }
+        val narrow = keys.map(key => keySource(key).getOrElse(key))
         if (keys == narrow) a else {
           a.transformExpressionsDown {
             case expr: AggregateExpression if expr eq e =>
@@ -3193,13 +3210,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       fuse(if (narrow eq cond) j else j.copy(condition = Some(narrow)))
     case a @ Aggregate(groups, _, p: Project, None) if groups.nonEmpty &&
         groups.forall(_.isInstanceOf[Attribute]) && p.projectList.exists {
-          case Alias(c: Cast, _) => c.child.isInstanceOf[Attribute] && injectiveKeyCast(c)
+          case Alias(key, _) => keyAttribute(key).isDefined
           case _ => false
         } && a.resolved && !a.isStreaming =>
       fuse(narrowDistinctCount(narrowGroupingKeys(a, p)))
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.exists {
           case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
-            keys.exists(_.isInstanceOf[Cast])
+            keys.exists(_.containsPattern(CAST))
           case _ => false
         } && a.resolved && !a.isStreaming =>
       // The unwrapped keys may also enable membership or join aggregation.
