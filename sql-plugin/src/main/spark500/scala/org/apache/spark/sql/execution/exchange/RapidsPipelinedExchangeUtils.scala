@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, CaseWhen, Coalesce, EvalMode, If, IsNull, Multiply, Not}
+    import org.apache.spark.sql.catalyst.expressions.{Add, AttributeMap, BinaryComparison, CaseWhen, Coalesce, EvalMode, If, IsNull, Multiply, Not, Subtract}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, JoinType, LeftExistence, LeftOuter, RightOuter}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5710,8 +5710,10 @@ object RapidsPipelinedExchangeUtils {
 
     def reduce(plan: SparkPlan, keys: Seq[Expression],
         summaries: Seq[(Attribute, Seq[AggregateFunction])],
-        grouping: AttributeSet = AttributeSet.empty): SparkPlan = plan match {
-      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, summaries, grouping))
+        grouping: AttributeSet = AttributeSet.empty,
+        nullKeys: AttributeSet = AttributeSet.empty): SparkPlan = plan match {
+      case sort: SortExec if !sort.global =>
+        sort.mapChildren(reduce(_, keys, summaries, grouping, nullKeys))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
           if keys.nonEmpty && keys.forall(simpleJoinKey) && h.expressions == keys &&
             (child.outputSet -- h.references -- grouping) == AttributeSet(summaries.map(_._1)) &&
@@ -5719,12 +5721,18 @@ object RapidsPipelinedExchangeUtils {
         // Rows may share a join partner but contribute to different result groups.
         // Preserve both sets of keys, once each and in the input's attribute order.
         val retained = h.references ++ grouping
-        val localKeys = child.output.filter(retained.contains)
+        // SUM(x + y) skips the whole row if either operand is null. Group by
+        // nullness so independent subtotals always cover the same contributing rows.
+        val flags = child.output.collect {
+          case a if a.nullable && nullKeys.contains(a) => Alias(IsNull(a), "is_null")()
+        }
+        val source = if (flags.isEmpty) child else ProjectExec(child.output ++ flags, child)
+        val localKeys = child.output.filter(retained.contains) ++ flags.map(_.toAttribute)
         val functions = summaries.flatMap(_._2)
         val buffer = functions.flatMap(_.aggBufferAttributes)
         val local = HashAggregateExec(None, false, None, localKeys,
           functions.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
-          localKeys ++ buffer, child)
+          localKeys ++ buffer, source)
         val columns = AttributeMap(summaries.map { case (v, fs) =>
           v -> fs.flatMap(_.aggBufferAttributes)
         })
@@ -5807,11 +5815,19 @@ object RapidsPipelinedExchangeUtils {
       case _ => (Nil, Seq(e))
     }
 
+    // Keep the original signs and expression order above the join. Each term
+    // must independently distribute over the local subtotals.
+    def terms(value: Expression): Seq[Expression] = value match {
+      case a: Add if a.evalContext.evalMode == EvalMode.LEGACY => a.children.flatMap(terms)
+      case s: Subtract if s.evalContext.evalMode == EvalMode.LEGACY => s.children.flatMap(terms)
+      case _ => Seq(value)
+    }
+
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s: Sum if e.mode == Partial && !e.isDistinct &&
           s.evalContext.evalMode == EvalMode.LEGACY =>
         val (tests, values) = sumBranches(s.child)
-        tests.forall(_.deterministic) && values.forall(longProduct)
+        tests.forall(_.deterministic) && values.forall(v => terms(v).forall(longProduct))
       case _ => false
     }
 
@@ -5870,10 +5886,11 @@ object RapidsPipelinedExchangeUtils {
           }
         }
         // Wrapping multiplication distributes over a subtotal only when one
-        // factor varies. Count occurrences per arm so x * x remains ineligible.
+        // factor varies. Count occurrences per term so x * x remains ineligible.
         // NULL and zero contribute the same sum for any positive multiplicity.
-        val safeForSums = sums.forall { case (_, values) =>
-          values.forall {
+        val arms = sums.flatMap(_._2).map(terms)
+        val safeForSums = arms.forall { products =>
+          products.forall {
             case Literal(null | 0L, _) => true
             case value => value.collect {
               case a: Attribute if payload.contains(a) => a
@@ -5881,7 +5898,8 @@ object RapidsPipelinedExchangeUtils {
           }
         }
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
-          reduce(input, keys, summaries, grouping)
+          val combined = arms.filter(_.size > 1).flatten
+          reduce(input, keys, summaries, grouping, AttributeSet(combined).intersect(payload))
         } else {
           input
         }
