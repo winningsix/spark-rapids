@@ -5708,6 +5708,55 @@ object RapidsPipelinedExchangeUtils {
       case other => other
     }
 
+    // For each probe, a match with a smaller build value also implies a match
+    // with the maximum (and conversely for a lower bound). One extreme per
+    // key per partition suffices. An all-null group still cannot match.
+    def compactBuild(input: SparkPlan, keys: Seq[Expression],
+        condition: Option[Expression]): SparkPlan = {
+      def bound(smaller: Attribute, larger: Attribute): Option[(Attribute, Boolean)] = {
+        if (input.outputSet.contains(smaller) && !input.outputSet.contains(larger)) {
+          Some((smaller, false))
+        } else if (input.outputSet.contains(larger) && !input.outputSet.contains(smaller)) {
+          Some((larger, true))
+        } else {
+          None
+        }
+      }
+
+      def reduce(plan: SparkPlan, value: Attribute, upper: Boolean): SparkPlan = plan match {
+        case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, value, upper))
+        case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
+            if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
+              h.expressions == keys && !h.references.contains(value) &&
+              child.output.size == 2 && eligible(child, h, membership = true) =>
+          val key = keys.head.asInstanceOf[Attribute]
+          val extreme = if (upper) Max(value) else Min(value)
+          val buffer = extreme.aggBufferAttributes
+          val local = HashAggregateExec(None, false, None, Seq(key),
+            Seq(extreme.toAggregateExpression().copy(mode = Partial)), buffer, 0,
+            key +: buffer, child)
+          val output = child.output.map {
+            case a if a.semanticEquals(value) => Alias(buffer.head, a.name)(exprId = a.exprId)
+            case a => a
+          }
+          s.withNewChildren(Seq(ProjectExec(output, local)))
+        case other => other
+      }
+
+      condition match {
+        case None => compact(input, membership = true)
+        case Some(test) =>
+          val limit = test match {
+            case LessThan(a: Attribute, b: Attribute) => bound(a, b)
+            case LessThanOrEqual(a: Attribute, b: Attribute) => bound(a, b)
+            case GreaterThan(a: Attribute, b: Attribute) => bound(b, a)
+            case GreaterThanOrEqual(a: Attribute, b: Attribute) => bound(b, a)
+            case _ => None
+          }
+          limit.map { case (value, upper) => reduce(input, value, upper) }.getOrElse(input)
+      }
+    }
+
     def rewrite(child: SparkPlan): SparkPlan = child match {
       case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
         p.mapChildren(rewrite)
@@ -5735,11 +5784,11 @@ object RapidsPipelinedExchangeUtils {
       // Semi, anti and projected EXISTS joins observe only right-side membership.
       // Preserve every left row, including those that receive a false marker.
       case j: SortMergeJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
-          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
-        j.copy(right = compact(j.right, membership = true))
+          !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
+        j.copy(right = compactBuild(j.right, j.rightKeys, j.condition))
       case j: ShuffledHashJoinExec if LeftExistence.unapply(j.joinType).isDefined &&
-          j.condition.isEmpty && !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
-        j.copy(right = compact(j.right, membership = true))
+          !j.isSkewJoin && j.rightKeys.forall(membershipKey) =>
+        j.copy(right = compactBuild(j.right, j.rightKeys, j.condition))
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
