@@ -114,7 +114,7 @@ class HashAggregateRetrySuite
     import org.apache.spark.sql.catalyst.expressions.ExprId
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
     import org.apache.spark.sql.rapids.GpuDecimalMultiply
-    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuCount, GpuDecimal128Sum}
     import org.apache.spark.sql.types.DecimalType
 
     val key = AttributeReference("k", IntegerType)()
@@ -128,22 +128,35 @@ class HashAggregateRetrySuite
     val n = 65536
     val maxPrice = 9999999
     val limit = 999999999999999999L / maxPrice / n
-    for (reverse <- Seq(false, true)) {
+    val unit = AttributeReference("unit", DecimalType(5, 2))()
+    val small = GpuDecimalMultiply(cast, unit, DecimalType(26, 2))
+    val subtotal = GpuDecimal128Sum(small, DecimalType(36, 2), failOnErrorOverride = true,
+      forceWindowSumToNotBeReplaced = false)
+    val first = GpuAggregateExpression(subtotal, Partial, isDistinct = false, None, ExprId(40))
+    val count = GpuAggregateExpression(GpuCount(Seq(GpuLiteral(1, IntegerType))),
+      Partial, isDistinct = false, None, ExprId(41))
+    for (reverse <- Seq(false, true); mixed <- Seq(false, true)) {
       val product = if (reverse) GpuDecimalMultiply(price, cast, DecimalType(28, 2))
         else GpuDecimalMultiply(cast, price, DecimalType(28, 2))
       val sum = GpuDecimal128Sum(product, DecimalType(38, 2), failOnErrorOverride = true,
         forceWindowSumToNotBeReplaced = false)
       val agg = GpuAggregateExpression(sum, Partial, isDistinct = false, None, ExprId(42))
-      val helper = new AggHelper(Seq(key, factor, price), Seq(key), Seq(agg),
+      // Put the stricter bound last, with a count between the two sum buffers.
+      val aggs = if (mixed) Seq(first, count, agg) else Seq(agg)
+      val helper = new AggHelper(Seq(key, factor, price, unit), Seq(key), aggs,
         forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
       withResource(ColumnVector.fromInts(Array.tabulate(n)(_ % 2): _*)) { keys =>
         withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(-maxPrice): _*)) { prices =>
           for (x <- Seq(limit, -limit, limit + 1, -limit - 1, Long.MinValue, Long.MaxValue)) {
             val values = Array.tabulate[java.lang.Long](n)(i => if (i % 2 == 0) x else null)
             withResource(ColumnVector.fromBoxedLongs(values: _*)) { factors =>
-              withResource(new Table(keys, factors, prices)) { table =>
+              val inputTable = withResource(
+                  ColumnVector.decimalFromInts(-2, Array.fill(n)(1): _*)) { units =>
+                new Table(keys, factors, prices, units)
+              }
+              withResource(inputTable) { table =>
                 def batch = GpuColumnVector.from(table,
-                  Array[DataType](IntegerType, LongType, price.dataType))
+                  Array[DataType](IntegerType, LongType, price.dataType, unit.dataType))
                 val (selected, input) = helper.prepareProduct(batch)
                 withResource(input) { _ =>
                   val narrow = x >= -limit && x <= limit
@@ -158,8 +171,15 @@ class HashAggregateRetrySuite
                       for (i <- 0 until cb.numRows()) {
                         val empty = cols(0).getInt(i) == 1
                         val expected = if (empty) BigInt(0) else BigInt(x) * -maxPrice * (n / 2)
-                        assert(cols(1).getBigDecimal(i).unscaledValue == expected.bigInteger)
-                        assert(cols(2).getBoolean(i) == empty)
+                        if (mixed) {
+                          val total = if (empty) BigInt(0) else BigInt(x) * (n / 2)
+                          assert(cols(1).getBigDecimal(i).unscaledValue == total.bigInteger)
+                          assert(cols(2).getBoolean(i) == empty)
+                          assert(cols(3).getLong(i) == n / 2)
+                        }
+                        val pos = if (mixed) 4 else 1
+                        assert(cols(pos).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                        assert(cols(pos + 1).getBoolean(i) == empty)
                       }
                     }
                   }

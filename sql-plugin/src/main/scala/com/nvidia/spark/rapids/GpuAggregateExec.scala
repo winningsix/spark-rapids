@@ -462,8 +462,9 @@ class AggHelper(
     import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuMultiply}
     import org.apache.spark.sql.rapids.aggregate.CudfSum
 
-    def narrow(sum: GpuDecimal128Sum, product: GpuDecimalMultiply,
-        left: Expression, right: Expression): Option[(Int, Long, AggHelper)] = {
+    def narrow(agg: GpuAggregateExpression, sum: GpuDecimal128Sum,
+        product: GpuDecimalMultiply, left: Expression,
+        right: Expression): Option[(Int, Long, GpuAggregateExpression)] = {
       (left, right) match {
         case (cast: GpuCast, price: Attribute) if cast.child.isInstanceOf[Attribute] &&
             cast.child.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
@@ -485,27 +486,44 @@ class AggHelper(
                   Seq(GpuIf(empty, initialValues.head, GpuCast(decimal, dt)()), empty)
                 }
               }
-              val agg = aggregateExpressions.head.copy(origAggregateFunction = direct)
-              val helper = new AggHelper(inputAttributes, groupingExpressions, Seq(agg),
-                forceMerge = false, conf, doSortAgg, metrics)
               val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
               val maxPrice = BigInt(10).pow(d.precision) - 1
-              Some((ordinal, (maxTotal / maxPrice).toLong, helper))
+              Some((ordinal, (maxTotal / maxPrice).toLong,
+                agg.copy(origAggregateFunction = direct)))
             case _ => None
           }
         case _ => None
       }
     }
 
-    aggregateExpressions match {
-      case Seq(GpuAggregateExpression(sum: GpuDecimal128Sum, Partial, false, None, _))
-          if !forceMerge && groupingAttributes.nonEmpty =>
-        sum.child match {
+    // Products with the same factor can share one extrema check. Use the tightest
+    // bound across prices, keeping each sum and any counts in Spark buffer order.
+    def productSum(agg: GpuAggregateExpression): Option[(Int, Long, GpuAggregateExpression)] =
+      agg.aggregateFunction match {
+        case sum: GpuDecimal128Sum => sum.child match {
           case p: GpuDecimalMultiply =>
-            narrow(sum, p, p.left, p.right).orElse(narrow(sum, p, p.right, p.left))
+            narrow(agg, sum, p, p.left, p.right).orElse(narrow(agg, sum, p, p.right, p.left))
           case _ => None
         }
-      case _ => None
+        case _ => None
+      }
+
+    if (forceMerge || groupingAttributes.isEmpty || aggregateExpressions.exists(
+        a => a.mode != Partial || a.isDistinct || a.filter.isDefined)) {
+      None
+    } else {
+      val products = aggregateExpressions.map(productSum)
+      val bounds = products.flatten
+      bounds.headOption.collect {
+        case (ordinal, _, _) if bounds.forall(_._1 == ordinal) =>
+          val adjusted = aggregateExpressions.zip(products).map {
+            case (_, Some((_, _, direct))) => direct
+            case (original, None) => original
+          }
+          val helper = new AggHelper(inputAttributes, groupingExpressions, adjusted,
+            forceMerge = false, conf, doSortAgg, metrics)
+          (ordinal, bounds.map(_._2).min, helper)
+      }
     }
   }
 
