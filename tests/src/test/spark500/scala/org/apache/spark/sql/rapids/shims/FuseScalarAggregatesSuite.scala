@@ -1081,6 +1081,31 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       assert(joinCasts(roundedPrices) == 2)
       assert(joinCasts(joinPrices.replace("b.price", "b.wide")) == 2)
 
+      // Signed decimal strings are unique, but their ordering is lexical.
+      val textJoin = joinIds.replace("decimal(38,19)", "string").replace("decimal(28,18)", "string")
+      check(textJoin, 2)
+      assert(joinCasts(textJoin) == 0)
+      assert(joinCasts(textJoin.replace("b.k AS", "b.g AS")) == 2)
+      val orderedJoin = textJoin.replace("<=>", "<")
+      check(orderedJoin, 2)
+      assert(joinCasts(orderedJoin) == 2)
+      val textGroups = groupedIds.replace("decimal(38,19)", "string")
+        .replace("decimal(28,18)", "string")
+      check(textGroups)
+      val textCount = "SELECT count(DISTINCT cast(k AS string), cast(g AS string)) FROM ids"
+      check(textCount)
+      val groupKeys = spark.sql(textGroups).queryExecution.optimizedPlan.collect {
+        case a: Aggregate => a.groupingExpressions
+      }.flatten
+      val countKeys = spark.sql(textCount).queryExecution.optimizedPlan.collect {
+        case a: Aggregate => a.aggregateExpressions.flatMap(_.collect {
+          case e: AggregateExpression if e.isDistinct => e.aggregateFunction.children
+        }.flatten)
+      }.flatten
+      Seq(groupKeys, countKeys).foreach { keys =>
+        assert(keys.map(_.dataType) == spark.table("ids").schema.map(_.dataType))
+      }
+
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
         |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
