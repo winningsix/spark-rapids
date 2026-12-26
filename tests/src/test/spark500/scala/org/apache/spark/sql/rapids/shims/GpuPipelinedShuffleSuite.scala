@@ -7106,7 +7106,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         // all-null groups, and sums that cannot be moved to just one side.
         val totals = dir.resolve("totals").toString
         spark.sql("SELECT * FROM VALUES (1L, 9223372036854775807L, 6L), (1L, 1L, NULL), " +
-          "(2L, NULL, 2L), (3L, NULL, NULL) t(k,x,y)").coalesce(1).write.parquet(totals)
+          "(2L, NULL, 2L), (3L, NULL, NULL), (4L, 5L, 9L), (NULL, 3L, 1L), " +
+          "(NULL, 6L, 2L) t(k,x,y)").coalesce(1).write.parquet(totals)
         spark.read.parquet(totals).createOrReplaceTempView("membership_totals")
         val ansi = "spark.sql.ansi.enabled"
         val previous = spark.conf.get(ansi)
@@ -7138,6 +7139,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             val original = spark.sql(query).queryExecution.executedPlan
             val result = compactJoinInputs(original)
             assert((result != original) == expected, result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
+          // Preserve unmatched rows on either side, including repeated null keys.
+          // A residual predicate can split a key's matches, so keep its inputs intact.
+          spark.conf.set(ansi, false)
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            kind <- Seq("LEFT", "RIGHT", "FULL")
+            residual <- Seq("", " AND b.y > a.v")
+          } {
+            val query = s"SELECT /*+ $hint(b) */ a.v, sum(b.x), min(b.y), max(b.y) " +
+              "FROM (SELECT CAST(k AS BIGINT) k, v FROM membership_data) a " +
+              s"$kind OUTER JOIN membership_totals b " +
+              s"ON a.k = b.k$residual GROUP BY a.v"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            assert((result != original) == residual.isEmpty, result.treeString)
             assert(result.output == original.output)
             assert(compactJoinInputs(result) == result)
             assert(result.executeCollect().toSet == original.executeCollect().toSet)

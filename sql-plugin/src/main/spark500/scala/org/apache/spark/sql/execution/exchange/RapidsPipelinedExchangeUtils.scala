@@ -5657,7 +5657,7 @@ object RapidsPipelinedExchangeUtils {
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Coalesce, EvalMode, IsNull, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
-    import org.apache.spark.sql.catalyst.plans.LeftExistence
+    import org.apache.spark.sql.catalyst.plans.{FullOuter, JoinType, LeftExistence, LeftOuter, RightOuter}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 
@@ -5794,9 +5794,15 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    // For an unconditional inner equijoin all rows with the same key match
-    // the same opposite rows. Reduce each side independently, retaining the
-    // outer aggregate to combine partitions and groups. Key values never change.
+    // Without a residual predicate, rows with the same key match the same
+    // opposite rows. For a preserved unmatched key (including null), every
+    // row receives the same null extension. Grouping retains that key and
+    // its contributions, and never creates a match for a missing key.
+    def canSummarize(kind: JoinType): Boolean = kind match {
+      case Inner | LeftOuter | RightOuter | FullOuter => true
+      case _ => false
+    }
+
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       val sums = agg.aggregateExpressions.filter(partialLongSum)
       def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
@@ -5842,10 +5848,10 @@ object RapidsPipelinedExchangeUtils {
       child match {
         case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
           p.mapChildren(rewrite(_, agg))
-        case j: SortMergeJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+        case j: SortMergeJoinExec if canSummarize(j.joinType) && j.condition.isEmpty &&
             !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
           j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
-        case j: ShuffledHashJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+        case j: ShuffledHashJoinExec if canSummarize(j.joinType) && j.condition.isEmpty &&
             !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
           j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
         case other => other
