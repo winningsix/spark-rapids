@@ -458,7 +458,7 @@ class AggHelper(
 
   // For SUM or AVG of an integral factor times a fixed-point value, only
   // the unscaled product is needed until the partial buffer is written.
-  private[rapids] lazy val decimalProduct: Option[(Int, Long, AggHelper)] = {
+  private[rapids] lazy val decimalProduct: Option[(Map[Int, Long], AggHelper)] = {
     import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
 
@@ -655,15 +655,21 @@ class AggHelper(
     } else {
       val products = aggregateExpressions.map(productAggregate)
       val bounds = products.flatten
-      bounds.headOption.collect {
-        case (ordinal, _, _) if bounds.forall(_._1 == ordinal) =>
-          val adjusted = aggregateExpressions.zip(products).map {
-            case (_, Some((_, _, direct))) => direct
-            case (original, None) => original
-          }
-          val helper = new AggHelper(inputAttributes, groupingExpressions, adjusted,
-            forceMerge = false, conf, doSortAgg, metrics)
-          (ordinal, bounds.map(_._2).min, helper)
+      if (bounds.isEmpty) {
+        None
+      } else {
+        // Independent aggregates can use different factors. Check each input column
+        // once against the tightest budget of the products that depend on it.
+        val budgets = bounds.groupBy(_._1).map { case (ordinal, terms) =>
+          ordinal -> terms.map(_._2).min
+        }
+        val adjusted = aggregateExpressions.zip(products).map {
+          case (_, Some((_, _, direct))) => direct
+          case (original, None) => original
+        }
+        val helper = new AggHelper(inputAttributes, groupingExpressions, adjusted,
+          forceMerge = false, conf, doSortAgg, metrics)
+        Some((budgets, helper))
       }
     }
   }
@@ -675,14 +681,16 @@ class AggHelper(
     if (cb.numRows() < 64 * 1024 || decimalProduct.isEmpty) {
       (this, cb)
     } else {
-      val (ordinal, budget, helper) = decimalProduct.get
-      val limit = budget / cb.numRows()
+      val (budgets, helper) = decimalProduct.get
       val input = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
       withRetryNoSplit(input) { attempt =>
         closeOnExcept(attempt.getColumnarBatch()) { batch =>
-          val factors = batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase
-          val bounded = withResource(factors.min())(v => v.isValid && v.getLong >= -limit) &&
-            withResource(factors.max())(v => v.isValid && v.getLong <= limit)
+          val bounded = budgets.forall { case (ordinal, budget) =>
+            val limit = budget / batch.numRows()
+            val factors = batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase
+            withResource(factors.min())(v => v.isValid && v.getLong >= -limit) &&
+              withResource(factors.max())(v => v.isValid && v.getLong <= limit)
+          }
           (if (bounded) helper else this, batch)
         }
       }

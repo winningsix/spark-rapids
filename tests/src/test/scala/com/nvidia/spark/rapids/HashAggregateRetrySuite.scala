@@ -328,6 +328,54 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("independent decimal aggregates check a separate budget for each factor") {
+    import ai.rapids.cudf.ColumnVector
+
+    import org.apache.spark.sql.catalyst.expressions.ExprId
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.GpuDecimalMultiply
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.DecimalType
+
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val price = AttributeReference("price", DecimalType(7, 2))()
+    val unit = AttributeReference("unit", DecimalType(5, 2))()
+    val total = GpuDecimal128Sum(
+      GpuDecimalMultiply(GpuCast(a, DecimalType(20, 0))(), price, DecimalType(28, 2)),
+      DecimalType(38, 2), failOnErrorOverride = true, forceWindowSumToNotBeReplaced = false)
+    val mean = GpuDecimal128Average(
+      GpuDecimalMultiply(unit, GpuCast(b, DecimalType(20, 0))(), DecimalType(26, 2)),
+      DecimalType(36, 2), failOnError = true)
+    val aggs = Seq(total, mean).zipWithIndex.map { case (fn, i) =>
+      GpuAggregateExpression(fn, Partial, isDistinct = false, None, ExprId(i))
+    }
+    val attrs = Seq(a, b, price, unit)
+    val helper = new AggHelper(attrs, Nil, aggs, forceMerge = false,
+      new SQLConf(), isSorted = false, Map.empty)
+    val n = 65536
+    val maxSum = 999999999999999999L
+    val x = maxSum / 9999999 / n
+    val y = maxSum / 99999 / n
+    withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(9999999): _*)) { prices =>
+      withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(99999): _*)) { units =>
+        for ((i, j) <- Seq((x, -y), (x + 1, -y), (x, -y - 1), (0L, Long.MinValue))) {
+          withResource(ColumnVector.fromLongs(Array.fill(n)(i): _*)) { first =>
+            withResource(ColumnVector.fromLongs(Array.fill(n)(j): _*)) { second =>
+              withResource(new Table(first, second, prices, units)) { table =>
+                val batch = GpuColumnVector.from(table, attrs.map(_.dataType).toArray)
+                val (selected, input) = helper.prepareProduct(batch)
+                withResource(input) { _ =>
+                  assert((selected ne helper) == (i == x && j == -y))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("adjusted decimal products reserve space for every addend") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
