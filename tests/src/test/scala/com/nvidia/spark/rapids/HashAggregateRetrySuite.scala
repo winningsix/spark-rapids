@@ -472,8 +472,18 @@ class HashAggregateRetrySuite
     val factorAvg = GpuAggregateExpression(
       GpuDecimal128Average(nullFactor, dt, failOnError = true),
       Partial, isDistinct = false, None, ExprId(4))
+    val other = AttributeReference("other", LongType)()
+    val unrelated = scaled(GpuCast(other, DecimalType(20, 0))())
+    val mixed = sum(GpuIf(flag, product, unrelated))
+    assert(new AggHelper(Seq(flag, factor, price, other), Seq(flag), Seq(mixed),
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty).decimalProduct.isEmpty)
+    // A null predicate selects the second product, including its validity.
+    val choice = sum(GpuCaseWhen(Seq(flag -> computed), Some(product)))
+    val choiceAvg = GpuAggregateExpression(
+      GpuDecimal128Average(GpuIf(flag, product, computed), dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(6))
     val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg, computedAvg,
-      sum(zeroFactor), factorAvg, sum(defaulted), defaultedAvg)
+      sum(zeroFactor), factorAvg, sum(defaulted), defaultedAvg, choice, choiceAvg)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -491,7 +501,8 @@ class HashAggregateRetrySuite
               assert(selected ne grouped)
               val types = selected.cudfAggregates.map(_.dataType)
               assert(types == Seq(LongType, LongType, IntegerType, LongType, IntegerType,
-                LongType, LongType, IntegerType, LongType, LongType, IntegerType))
+                LongType, LongType, IntegerType, LongType, LongType, IntegerType,
+                LongType, LongType, IntegerType))
             }
             val partial = GpuAggFirstPassIterator(Iterator.single(batch), grouped, metrics)
             withResource(partial.next()) { result =>
@@ -516,6 +527,11 @@ class HashAggregateRetrySuite
                     assert(!cols(12).getBoolean(i))
                     assert(cols(13).getBigDecimal(i).unscaledValue == total)
                     assert(cols(14).getLong(i) == n / 2L)
+                    val full = BigInt(-375L * n / 2).bigInteger
+                    assert(cols(15).getBigDecimal(i).unscaledValue == full)
+                    assert(!cols(16).getBoolean(i))
+                    assert(cols(17).getBigDecimal(i).unscaledValue == total)
+                    assert(cols(18).getLong(i) == count)
                   }
                 }
               }

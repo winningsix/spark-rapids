@@ -574,10 +574,16 @@ class AggHelper(
           }
         }
 
-        // Selecting zero or null cannot increase the absolute sum. Preserve the
-        // distinction for empty groups and the non-null count of an average.
+        // Only one product contributes per row. When both arms use the same
+        // factor column, its extrema and the larger price bound cover either
+        // choice. Preserve nulls for empty groups and the count of an average.
         def conditional(test: Expression, p: GpuDecimalMultiply, other: Option[Expression]) = {
           other match {
+            case Some(q: GpuDecimalMultiply) =>
+              for {
+                (ordinal, maxLeft, x) <- term(p)
+                (otherOrdinal, maxRight, y) <- term(q) if ordinal == otherOrdinal
+              } yield result(ordinal, maxLeft.max(maxRight), GpuIf(test, x, y), 0)
             case None | Some(GpuLiteral(null, _)) =>
               product(p)(v => GpuIf(test, v, GpuLiteral(null, LongType)))
             case Some(GpuLiteral(d: Decimal, _)) if d.isZero =>
