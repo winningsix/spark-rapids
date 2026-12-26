@@ -456,6 +456,80 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
+  // For a grouped SUM of an integral factor times a fixed-point value, only
+  // the unscaled product is needed until the partial buffer is written.
+  private[rapids] lazy val decimalProduct: Option[(Int, Long, AggHelper)] = {
+    import org.apache.spark.sql.rapids.{GpuDecimalMultiply, GpuMultiply}
+    import org.apache.spark.sql.rapids.aggregate.CudfSum
+
+    def narrow(sum: GpuDecimal128Sum, product: GpuDecimalMultiply,
+        left: Expression, right: Expression): Option[(Int, Long, AggHelper)] = {
+      (left, right) match {
+        case (cast: GpuCast, price: Attribute) if cast.child.isInstanceOf[Attribute] &&
+            cast.child.dataType == LongType && cast.dataType == DecimalType(20, 0) =>
+          val factor = cast.child.asInstanceOf[Attribute]
+          val ordinal = inputAttributes.indexWhere(_.exprId == factor.exprId)
+          price.dataType match {
+            case d: DecimalType if ordinal >= 0 && d.precision <= Decimal.MAX_INT_DIGITS &&
+                d.scale >= 0 && product.dataType == DecimalType(21 + d.precision, d.scale) &&
+                sum.dt.scale == d.scale && sum.dt.precision >= product.dataType.precision =>
+              val unscaled = GpuMultiply(factor, GpuUnscaledValue(price), failOnError = false)()
+              val direct = new GpuBasicDecimalSum(product, sum.dt, sum.failOnErrorOverride) {
+                override lazy val inputProjection: Seq[Expression] = Seq(unscaled)
+                override lazy val updateAggregates: Seq[CudfAggregate] = Seq(new CudfSum(LongType))
+                override lazy val postUpdate: Seq[Expression] = {
+                  val total = updateAggregates.head.attr
+                  val empty = GpuIsNull(total)
+                  val decimal = GpuMakeDecimal(total, Decimal.MAX_LONG_DIGITS, d.scale,
+                    nullOnOverflow = true)
+                  Seq(GpuIf(empty, initialValues.head, GpuCast(decimal, dt)()), empty)
+                }
+              }
+              val agg = aggregateExpressions.head.copy(origAggregateFunction = direct)
+              val helper = new AggHelper(inputAttributes, groupingExpressions, Seq(agg),
+                forceMerge = false, conf, doSortAgg, metrics)
+              val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
+              val maxPrice = BigInt(10).pow(d.precision) - 1
+              Some((ordinal, (maxTotal / maxPrice).toLong, helper))
+            case _ => None
+          }
+        case _ => None
+      }
+    }
+
+    aggregateExpressions match {
+      case Seq(GpuAggregateExpression(sum: GpuDecimal128Sum, Partial, false, None, _))
+          if !forceMerge && groupingAttributes.nonEmpty =>
+        sum.child match {
+          case p: GpuDecimalMultiply =>
+            narrow(sum, p, p.left, p.right).orElse(narrow(sum, p, p.right, p.left))
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  // Bound the sum of absolute products even if all rows have the same key.
+  // Check both signs without abs(Long.MinValue). Splitting a batch on retry
+  // preserves the bound. Subsequent merges still use the wide Spark buffers.
+  private[rapids] def prepareProduct(cb: ColumnarBatch): (AggHelper, ColumnarBatch) = {
+    if (cb.numRows() < 64 * 1024 || decimalProduct.isEmpty) {
+      (this, cb)
+    } else {
+      val (ordinal, budget, helper) = decimalProduct.get
+      val limit = budget / cb.numRows()
+      val input = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      withRetryNoSplit(input) { attempt =>
+        closeOnExcept(attempt.getColumnarBatch()) { batch =>
+          val factors = batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase
+          val bounded = withResource(factors.min())(v => v.isValid && v.getLong >= -limit) &&
+            withResource(factors.max())(v => v.isValid && v.getLong <= limit)
+          (if (bounded) helper else this, batch)
+        }
+      }
+    }
+  }
+
   // Merge inputs are partial sums, so their original input precision no longer
   // bounds them. Only inspect a single grouped sum in Spark buffer order.
   private val maxPartialPrecision = DecimalType.MAX_PRECISION - 10
@@ -843,6 +917,11 @@ object GpuAggFirstPassIterator {
     }
 
     aggHelper.exactPlan match {
+      case None if aggHelper.decimalProduct.isDefined =>
+        cbIter.flatMap { cb =>
+          val (selected, batch) = aggHelper.prepareProduct(cb)
+          regular(Iterator.single(batch), selected)
+        }
       case None if aggHelper.decimalMerge.isDefined =>
         cbIter.flatMap { cb =>
           val (selected, batch) = aggHelper.prepareMerge(cb)
