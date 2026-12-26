@@ -7116,6 +7116,11 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             hint <- Seq("MERGE", "SHUFFLE_HASH")
             (strict, expr, expected) <- Seq(
               (false, "sum(b.x), sum(b.y)", true),
+              (false, "sum(b.x * a.v), sum(b.x), sum(a.v * b.y)", true),
+              (false, "sum(b.x * b.y)", false),
+              (false, "sum(b.x * b.x)", false),
+              (false, "sum(try_multiply(b.x, a.v))", false),
+              (true, "sum(b.y * a.v)", false),
               (false, "sum(b.x), max(b.y)", true),
               (false, "min(b.y), sum(b.x), max(a.v)", true),
               (false, "bit_and(b.x), sum(b.y)", true),
@@ -7164,6 +7169,25 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             val original = spark.sql(query).queryExecution.executedPlan
             val result = compactJoinInputs(original)
             assert((result != original) == expected, result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
+          // Both sides have duplicate and null keys. Factor each product into
+          // two independent subtotals, including groups that overflow BIGINT.
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            kind <- Seq("INNER", "FULL OUTER")
+          } {
+            val query = s"SELECT /*+ $hint(b) */ a.y, sum(a.x * b.x), " +
+              "sum(b.y * a.x) FILTER (WHERE a.y IS NOT NULL) " +
+              s"FROM membership_totals a $kind JOIN " +
+              "(SELECT * FROM membership_totals WHERE y IS NOT NULL) b ON a.k <=> b.k " +
+              "GROUP BY a.y"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            assert(result.collect { case a: HashAggregateExec => a }.size ==
+              original.collect { case a: HashAggregateExec => a }.size + 2, result.treeString)
             assert(result.output == original.output)
             assert(compactJoinInputs(result) == result)
             assert(result.executeCollect().toSet == original.executeCollect().toSet)

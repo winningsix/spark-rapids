@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, EvalMode, IsNull, Not}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, BinaryComparison, Coalesce, EvalMode, IsNull, Multiply, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.{FullOuter, JoinType, LeftExistence, LeftOuter, RightOuter}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5791,9 +5791,14 @@ object RapidsPipelinedExchangeUtils {
     // Legacy BIGINT addition wraps, so regrouping cannot change overflow behavior.
     // ANSI and TRY sums can observe intermediate overflow.
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
-      case s @ Sum(v: Attribute, _) =>
-        e.mode == Partial && !e.isDistinct &&
-          v.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
+      case s: Sum if e.mode == Partial && !e.isDistinct &&
+          s.evalContext.evalMode == EvalMode.LEGACY =>
+        s.child match {
+          case v: Attribute => v.dataType == LongType
+          case m: Multiply => m.evalContext.evalMode == EvalMode.LEGACY &&
+            m.children.forall(c => c.isInstanceOf[Attribute] && c.dataType == LongType)
+          case _ => false
+        }
       case _ => false
     }
 
@@ -5842,14 +5847,23 @@ object RapidsPipelinedExchangeUtils {
             })
           } else {
             local match {
-              case Seq(s: Sum) => Some(v -> Seq(s.copy()))
+              case Seq(s: Sum) => Some(v -> Seq(s.copy(child = v)))
               case _ => None
             }
           }
         }
-        // All sums must come from this side. Keep every opposite row so duplicate
-        // matches repeat the subtotal.
-        val safeForSums = sums.forall(_.aggregateFunction.references.subsetOf(payload))
+        // Each sum needs one factor from this payload. For a product, the other
+        // factor must come from the opposite input. Wrapping BIGINT multiplication
+        // distributes over addition, so the join can multiply the two subtotals.
+        // A null subtotal still yields null, including on an unmatched outer row.
+        val safeForSums = sums.forall { e =>
+          e.aggregateFunction match {
+            case Sum(m: Multiply, _) =>
+              m.children.count(_.references.subsetOf(input.outputSet)) == 1 &&
+                m.children.exists(_.references.subsetOf(payload))
+            case f => f.references.subsetOf(payload)
+          }
+        }
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries, grouping)
         } else {
