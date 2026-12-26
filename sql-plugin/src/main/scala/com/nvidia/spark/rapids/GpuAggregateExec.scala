@@ -462,7 +462,7 @@ class AggHelper(
     import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
 
-    type BoundedProduct = (Int, Long, GpuAggregateExpression)
+    type BoundedProduct = (Seq[(Int, Long)], GpuAggregateExpression)
 
     // Spark can push a widening cast inside IF or CASE. A zero or null alternative
     // cannot increase the absolute sum, so check the original column's range.
@@ -534,29 +534,28 @@ class AggHelper(
           narrow(accumulator, p, p.left, p.right)
             .orElse(narrow(accumulator, p, p.right, p.left))
 
-        def result(ordinal: Int, maxPrice: BigInt, value: Expression,
+        def result(ordinals: Seq[Int], maxPrice: BigInt, value: Expression,
             reserve: BigInt): BoundedProduct = {
           val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
-          (ordinal, ((maxTotal - reserve) / maxPrice).toLong,
-            agg.copy(origAggregateFunction = build(value)))
+          val budget = ((maxTotal - reserve) / maxPrice).toLong
+          (ordinals.distinct.map(_ -> budget), agg.copy(origAggregateFunction = build(value)))
         }
 
         def product(p: GpuDecimalMultiply, reserve: BigInt = 0)(wrap: Expression => Expression) =
           term(p).map { case (ordinal, maxPrice, value) =>
-            result(ordinal, maxPrice, wrap(value), reserve)
+            result(Seq(ordinal), maxPrice, wrap(value), reserve)
           }
 
-        // Bound each product separately even for subtraction. Both use the same
-        // factor column and scale, so one extrema check covers their absolute sum.
+        // If both factors have magnitude at most F, the absolute sum or difference
+        // is bounded by F * (maxLeft + maxRight), even when their signs differ.
         def paired(left: GpuDecimalMultiply, right: GpuDecimalMultiply)
             (combine: (Expression, Expression) => Expression): Option[BoundedProduct] = {
           val precision = math.max(left.dataType.precision, right.dataType.precision) + 1
           for {
             (ordinal, maxLeft, x) <- term(left)
-            (other, maxRight, y) <- term(right) if ordinal == other &&
-              precision <= accumulator.precision &&
+            (other, maxRight, y) <- term(right) if precision <= accumulator.precision &&
               child.dataType == DecimalType(precision, accumulator.scale)
-          } yield result(ordinal, maxLeft + maxRight, combine(x, y), 0)
+          } yield result(Seq(ordinal, other), maxLeft + maxRight, combine(x, y), 0)
         }
 
         // Reserve room for one adjustment per row even in the largest possible batch.
@@ -583,7 +582,7 @@ class AggHelper(
               for {
                 (ordinal, maxLeft, x) <- term(p)
                 (otherOrdinal, maxRight, y) <- term(q) if ordinal == otherOrdinal
-              } yield result(ordinal, maxLeft.max(maxRight), GpuIf(test, x, y), 0)
+              } yield result(Seq(ordinal), maxLeft.max(maxRight), GpuIf(test, x, y), 0)
             case None | Some(GpuLiteral(null, _)) =>
               product(p)(v => GpuIf(test, v, GpuLiteral(null, LongType)))
             case Some(GpuLiteral(d: Decimal, _)) if d.isZero =>
@@ -654,17 +653,17 @@ class AggHelper(
       None
     } else {
       val products = aggregateExpressions.map(productAggregate)
-      val bounds = products.flatten
+      val bounds = products.flatten.flatMap(_._1)
       if (bounds.isEmpty) {
         None
       } else {
-        // Independent aggregates can use different factors. Check each input column
+        // Products can use different factors within and across aggregates. Check each column
         // once against the tightest budget of the products that depend on it.
         val budgets = bounds.groupBy(_._1).map { case (ordinal, terms) =>
           ordinal -> terms.map(_._2).min
         }
         val adjusted = aggregateExpressions.zip(products).map {
-          case (_, Some((_, _, direct))) => direct
+          case (_, Some((_, direct))) => direct
           case (original, None) => original
         }
         val helper = new AggHelper(inputAttributes, groupingExpressions, adjusted,
