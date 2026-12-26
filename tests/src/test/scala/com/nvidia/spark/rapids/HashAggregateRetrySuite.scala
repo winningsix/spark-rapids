@@ -278,10 +278,13 @@ class HashAggregateRetrySuite
       val adjusted = GpuAdd(product, GpuCast(amount, other)(), failOnError = true)()
       assert(helper(sum(adjusted)).decimalProduct.isEmpty)
     }
-    val difference = GpuSubtract(amount, product, failOnError = true)()
-    val avg = GpuAggregateExpression(GpuDecimal128Average(difference, dt, failOnError = true),
-      Partial, isDistinct = false, None, ExprId(2))
-    val global = helper(sum(plus), avg)
+    val second = GpuDecimalMultiply(amount, product.left, DecimalType(29, 2))
+    val other = AttributeReference("other", LongType)()
+    val unrelated = GpuDecimalMultiply(GpuCast(other, DecimalType(20, 0))(), price,
+      product.dataType)
+    val mixed = sum(GpuAdd(product, unrelated, failOnError = true)())
+    assert(new AggHelper(Seq(factor, price, amount, other), Nil, Seq(mixed),
+      forceMerge = false, new SQLConf(), isSorted = false, Map.empty).decimalProduct.isEmpty)
     val metrics = mock[GpuHashAggregateMetrics]
     when(metrics.computeAggTime).thenReturn(NoopMetric)
     when(metrics.opTime).thenReturn(NoopMetric)
@@ -289,11 +292,23 @@ class HashAggregateRetrySuite
     val n = 65536
     val maxPrice = 9999999
     val maxAmount = 99999999
-    val limit = (999999999999999999L - maxAmount.toLong * Int.MaxValue) / maxPrice / n
+    val maxSum = 999999999999999999L
+    val singleLimit = (maxSum - maxAmount.toLong * Int.MaxValue) / maxPrice / n
+    val pairLimit = maxSum / (maxPrice + maxAmount) / n
     val amounts = Array.tabulate[java.lang.Integer](n)(i => if (i % 2 == 0) maxAmount else null)
     withResource(ColumnVector.decimalFromBoxedInts(-2, amounts: _*)) { adjustments =>
       withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(maxPrice): _*)) { prices =>
-        for (x <- Seq(limit, -limit, limit + 1, -limit - 1)) {
+        for {
+          (addend, limit) <- Seq((amount, singleLimit), (second, pairLimit))
+          x <- Seq(limit, -limit, limit + 1, -limit - 1)
+        } {
+          val addition = GpuAdd(product, addend, failOnError = true)()
+          val difference = GpuSubtract(addend, product, failOnError = true)()
+          val avg = GpuAggregateExpression(
+            GpuDecimal128Average(difference, dt, failOnError = true),
+            Partial, isDistinct = false, None, ExprId(2))
+          val global = helper(sum(addition), avg)
+          val adjustment = if (addend == amount) maxAmount.toLong else x * maxAmount
           withResource(ColumnVector.fromLongs(Array.fill(n)(x): _*)) { factors =>
             withResource(new Table(factors, prices, adjustments)) { table =>
               def batch = GpuColumnVector.from(table,
@@ -315,10 +330,10 @@ class HashAggregateRetrySuite
                     cols =>
                       def total(v: Long) = BigInt(v * (n / 2)).bigInteger
                       assert(cols(0).getBigDecimal(0).unscaledValue ==
-                        total(x * maxPrice + maxAmount))
+                        total(x * maxPrice + adjustment))
                       assert(!cols(1).getBoolean(0))
                       assert(cols(2).getBigDecimal(0).unscaledValue ==
-                        total(maxAmount - x * maxPrice))
+                        total(adjustment - x * maxPrice))
                       assert(cols(3).getLong(0) == n / 2)
                   }
                 }
