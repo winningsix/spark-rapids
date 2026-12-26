@@ -7074,6 +7074,34 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(compactJoinInputs(result) == result)
           assert(result.executeCollect().toSet == original.executeCollect().toSet)
         }
+        // Independent summaries can come from different rows. Exercise mixed
+        // types, unequal numbers of bounds and a group with only null payloads.
+        val wide = dir.resolve("wide").toString
+        spark.sql("SELECT * FROM VALUES (1, 2L, 6), (1, 7L, 1), (1, NULL, 4), " +
+          "(2, NULL, NULL), (3, 8L, NULL) t(k,x,y)").coalesce(1).write.parquet(wide)
+        spark.read.parquet(wide).createOrReplaceTempView("wide_bounds")
+        for {
+          hint <- Seq("MERGE", "SHUFFLE_HASH")
+          (expr, expected) <- Seq(
+            ("bit_or(b.y), max(b.x)", 2),
+            ("min(b.x), max(b.x), bit_and(b.y)", 3),
+            ("bit_or(b.y), max(b.x), min(b.x), bit_and(b.y)", 4),
+            ("min(b.x), bit_or(b.x), max(b.y)", 0),
+            ("min(b.x), max(b.y), count(*)", 0))
+        } {
+          val query = s"SELECT /*+ $hint(b) */ a.v, $expr FROM membership_data a " +
+            "JOIN wide_bounds b ON a.k = b.k GROUP BY a.v"
+          val original = spark.sql(query).queryExecution.executedPlan
+          val result = compactJoinInputs(original)
+          val sizes = result.collect {
+            case a: HashAggregateExec if a.groupingExpressions.map(_.name) == Seq("k") =>
+              a.aggregateExpressions.size
+          }
+          assert(sizes == (if (expected == 0) Nil else Seq(expected)), result.treeString)
+          assert(result.output == original.output)
+          assert(compactJoinInputs(result) == result)
+          assert(result.executeCollect().toSet == original.executeCollect().toSet)
+        }
         // Grouping on the sorted join key can avoid partial aggregation.
         // A single sort aggregate has no partial hash stage to rewrite.
         val sorted = spark.sql("SELECT /*+ MERGE(b) */ a.k, min(b.v), max(b.v) " +

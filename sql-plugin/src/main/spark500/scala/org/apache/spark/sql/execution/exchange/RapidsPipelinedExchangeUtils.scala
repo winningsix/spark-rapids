@@ -5655,7 +5655,7 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull, NamedExpression, Not}
+    import org.apache.spark.sql.catalyst.expressions.{AttributeMap, Coalesce, IsNull, Not}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.LeftExistence
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -5674,7 +5674,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def eligible(child: SparkPlan, partitioning: HashPartitioning,
-        membership: Boolean): Boolean = {
+        membership: Boolean, summarizing: Boolean = false): Boolean = {
       val keys = child.output
       if (keys.isEmpty || keys.size != child.outputSet.size ||
           !keys.forall(a => isIntegralOrDateType(a.dataType))) {
@@ -5685,7 +5685,7 @@ object RapidsPipelinedExchangeUtils {
           // For an inner join under a duplicate-insensitive aggregate, a key-only
           // input acts as a membership test. Avoid grouping payload columns that
           // could make nearly every row distinct. Keep composite keys together.
-          case _ if keys.size > 2 => false
+          case _ if keys.size > 2 && !summarizing => false
           case _ if !membership && !child.outputSet.subsetOf(partitioning.references) => false
           case ProjectExec(columns, input) =>
             scan(input) && columns.forall {
@@ -5708,26 +5708,34 @@ object RapidsPipelinedExchangeUtils {
       case other => other
     }
 
-    def reduce(plan: SparkPlan, keys: Seq[Expression], value: Attribute,
-        functions: Seq[AggregateFunction]): SparkPlan = plan match {
-      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, value, functions))
+    def reduce(plan: SparkPlan, keys: Seq[Expression],
+        summaries: Seq[(Attribute, Seq[AggregateFunction])]): SparkPlan = plan match {
+      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, summaries))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
           if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
-            h.expressions == keys && !h.references.contains(value) &&
-            child.output.size == 2 && eligible(child, h, membership = true) =>
+            h.expressions == keys && child.output.size == summaries.size + 1 &&
+            (child.outputSet -- h.references) == AttributeSet(summaries.map(_._1)) &&
+            eligible(child, h, membership = true, summarizing = true) =>
         val key = keys.head.asInstanceOf[Attribute]
+        val functions = summaries.flatMap(_._2)
         val buffer = functions.flatMap(_.aggBufferAttributes)
         val local = HashAggregateExec(None, false, None, Seq(key),
           functions.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
           key +: buffer, child)
-        def output(expr: NamedExpression): Seq[NamedExpression] = child.output.map {
-          case a if a.semanticEquals(value) => expr
-          case a => a
-        }
-        val rows = if (buffer.size == 1) {
-          ProjectExec(output(Alias(buffer.head, value.name)(exprId = value.exprId)), local)
+        val columns = AttributeMap(summaries.map { case (v, fs) =>
+          v -> fs.flatMap(_.aggBufferAttributes)
+        })
+        val rows = if (buffer.size == summaries.size) {
+          ProjectExec(child.output.map { a =>
+            columns.get(a).map(b => Alias(b.head, a.name)(exprId = a.exprId)).getOrElse(a)
+          }, local)
         } else {
-          ExpandExec(buffer.map(output), child.output, local)
+          // Each final function reads one column independently. Pair bounds by
+          // position and repeat singleton summaries instead of a Cartesian product.
+          val projections = Seq(0, 1).map { i =>
+            child.output.map(a => columns.get(a).map(b => b.lift(i).getOrElse(b.head)).getOrElse(a))
+          }
+          ExpandExec(projections, child.output, local)
         }
         s.withNewChildren(Seq(rows))
       case other => other
@@ -5764,7 +5772,7 @@ object RapidsPipelinedExchangeUtils {
               bound(a, b).map { case (v, _) => (v, Seq(Min(v), Max(v))) }
             case _ => None
           }
-          limit.map { case (value, extrema) => reduce(input, keys, value, extrema) }
+          limit.map { case (value, extrema) => reduce(input, keys, Seq(value -> extrema)) }
             .getOrElse(input)
       }
     }
@@ -5775,28 +5783,32 @@ object RapidsPipelinedExchangeUtils {
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
         val payload = input.outputSet -- AttributeSet(keys)
-        val local = agg.aggregateExpressions.map(_.aggregateFunction)
-          .filter(_.references.intersect(payload).nonEmpty)
-        // The final functions must tolerate every emitted value. Both extrema
-        // survive MIN/MAX, and AND/OR absorb each other's result. Mixing the
-        // two families could lose bits or introduce a new extreme.
-        val reduced = payload.toSeq match {
-          case Seq(v) if local.nonEmpty && !agg.groupingExpressions.exists(
-              _.references.contains(v)) =>
-            if (local.forall(f => f.isInstanceOf[Min] || f.isInstanceOf[Max])) {
-              reduce(input, keys, v, local.map {
-                case _: Min => Min(v)
-                case _ => Max(v)
-              })
-            } else if (local.forall(f => f.isInstanceOf[BitAndAgg] || f.isInstanceOf[BitOrAgg])) {
-              reduce(input, keys, v, local.map {
-                case _: BitAndAgg => BitAndAgg(v)
-                case _ => BitOrAgg(v)
-              })
-            } else {
-              input
-            }
-          case _ => input
+        // The final functions must tolerate every value emitted for their column.
+        // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
+        // Mixing families on the same column could introduce a new extreme.
+        val summaries = input.output.filter(payload.contains).flatMap { v =>
+          val local = agg.aggregateExpressions.map(_.aggregateFunction)
+            .filter(_.references.contains(v))
+          if (local.isEmpty || agg.groupingExpressions.exists(_.references.contains(v))) {
+            None
+          } else if (local.forall(f => f.isInstanceOf[Min] || f.isInstanceOf[Max])) {
+            Some(v -> local.map {
+              case _: Min => Min(v)
+              case _ => Max(v)
+            })
+          } else if (local.forall(f => f.isInstanceOf[BitAndAgg] || f.isInstanceOf[BitOrAgg])) {
+            Some(v -> local.map {
+              case _: BitAndAgg => BitAndAgg(v)
+              case _ => BitOrAgg(v)
+            })
+          } else {
+            None
+          }
+        }
+        val reduced = if (summaries.nonEmpty && summaries.size == payload.size) {
+          reduce(input, keys, summaries)
+        } else {
+          input
         }
         // Wider unions can still discard duplicate tuples before the shuffle.
         if (reduced.fastEquals(input)) compact(input, membership = false) else reduced
