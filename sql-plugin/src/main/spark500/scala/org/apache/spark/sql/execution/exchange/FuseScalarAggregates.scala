@@ -3094,6 +3094,52 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  private def exactKeyWidening(c: Cast): Boolean = (c.child.dataType, c.dataType) match {
+    case (src: DecimalType, dst: DecimalType) =>
+      src.precision <= Decimal.MAX_LONG_DIGITS && dst.precision > Decimal.MAX_LONG_DIGITS &&
+        src.scale >= 0 && src.scale <= dst.scale &&
+        src.precision - src.scale <= dst.precision - dst.scale
+    case _ => false
+  }
+
+  // Catalyst projects computed grouping keys below the aggregate. A lossless
+  // widening preserves equality and nulls, so hash and shuffle the original
+  // values and restore the cast only for keys returned to the caller.
+  private def narrowGroupingKeys(a: Aggregate, p: Project): Aggregate = {
+    val groups = AttributeSet(a.groupingExpressions)
+    val keys = p.projectList.collect {
+      case col @ Alias(c: Cast, _) if groups.contains(col.toAttribute) &&
+          c.child.isInstanceOf[Attribute] && exactKeyWidening(c) =>
+        (col.toAttribute, (Alias(c.child, col.name)(), c))
+    }
+    if (keys.isEmpty) a else {
+      val replacements = AttributeMap(keys)
+      // Leave a key used inside a measure or another expression untouched.
+      val supported = a.aggregateExpressions.forall {
+        case Alias(_: Attribute, _) => true
+        case expr => !expr.references.exists(replacements.contains)
+      }
+      if (!supported) a else {
+        val input = p.projectList.map { col =>
+          replacements.get(col.toAttribute).map(_._1).getOrElse(col)
+        }
+        val grouping = a.groupingExpressions.map {
+          case attr: Attribute if replacements.contains(attr) => replacements(attr)._1.toAttribute
+          case key => key
+        }
+        val outputs = a.aggregateExpressions.map {
+          case out @ Alias(attr: Attribute, _) if replacements.contains(attr) =>
+            val (key, cast) = replacements(attr)
+            out.withNewChildren(Seq(cast.withNewChildren(Seq(key.toAttribute))))
+              .asInstanceOf[NamedExpression]
+          case out => out
+        }
+        a.copy(groupingExpressions = grouping, aggregateExpressions = outputs,
+          child = p.copy(projectList = input))
+      }
+    }
+  }
+
   // A lossless decimal widening is injective and preserves nulls. Keep the
   // narrow key through local deduplication, shuffle and final deduplication.
   // Leave shared DISTINCT sets intact if another function needs the cast.
@@ -3104,14 +3150,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     distinct match {
       case Seq(e @ AggregateExpression(Count(keys), Complete, true, None, _)) =>
         val narrow = keys.map {
-          case c: Cast => (c.child.dataType, c.dataType) match {
-            case (src: DecimalType, dst: DecimalType)
-                if src.precision <= Decimal.MAX_LONG_DIGITS &&
-                  dst.precision > Decimal.MAX_LONG_DIGITS &&
-                  src.scale >= 0 && src.scale <= dst.scale &&
-                  src.precision - src.scale <= dst.precision - dst.scale => c.child
-            case _ => c
-          }
+          case c: Cast if exactKeyWidening(c) => c.child
           case key => key
         }
         if (keys == narrow) a else {
@@ -3125,6 +3164,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case a @ Aggregate(groups, _, p: Project, None) if groups.nonEmpty &&
+        groups.forall(_.isInstanceOf[Attribute]) && p.projectList.exists {
+          case Alias(c: Cast, _) => c.child.isInstanceOf[Attribute] && exactKeyWidening(c)
+          case _ => false
+        } && a.resolved && !a.isStreaming =>
+      fuse(narrowDistinctCount(narrowGroupingKeys(a, p)))
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.exists {
           case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
             keys.exists(_.isInstanceOf[Cast])

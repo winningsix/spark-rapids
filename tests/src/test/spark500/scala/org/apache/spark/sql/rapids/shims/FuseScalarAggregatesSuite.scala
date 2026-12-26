@@ -1018,6 +1018,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(2, 3, NULL), (NULL, 5, -99999999.99), (NULL, 4, -0.01) AS t(g, x, v)""".stripMargin)
         .write.parquet(pricePath)
       spark.read.parquet(pricePath).createOrReplaceTempView("bands")
+      // A projected grouping key can stay narrow until the final result.
+      def groupingTypes(sql: String): Seq[DecimalType] = {
+        spark.sql(sql).queryExecution.optimizedPlan.collect {
+          case a: Aggregate => a.groupingExpressions.map(_.dataType).collect {
+            case d: DecimalType => d
+          }
+        }.flatten
+      }
+      val groups = s"SELECT $widePrice p, g, count(*) n FROM bands " +
+        s"GROUP BY $widePrice, g ORDER BY p, g"
+      check(groups)
+      assert(groupingTypes(groups) == Seq(DecimalType(10, 2)))
+      val hidden = s"SELECT count(*) n FROM bands GROUP BY $widePrice ORDER BY n"
+      check(hidden)
+      check(hidden.replace("GROUP BY", "WHERE g < 0 GROUP BY"))
+      assert(groupingTypes(hidden) == Seq(DecimalType(10, 2)))
+      val lossy = groups.replace("decimal(38,18)", "decimal(30,0)")
+      check(lossy)
+      assert(groupingTypes(lossy) == Seq(DecimalType(30, 0)))
+      val tooSmall = groups.replace("decimal(38,18)", "decimal(22,18)")
+      assert(groupingTypes(tooSmall) == Seq(DecimalType(22, 18)))
+
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
         |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
