@@ -534,21 +534,10 @@ class AggHelper(
           narrow(accumulator, p, p.left, p.right)
             .orElse(narrow(accumulator, p, p.right, p.left))
 
-        def result(ordinals: Seq[Int], maxPrice: BigInt, value: Expression,
-            reserve: BigInt): BoundedProduct = {
-          val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
-          val budget = ((maxTotal - reserve) / maxPrice).toLong
-          (ordinals.distinct.map(_ -> budget), agg.copy(origAggregateFunction = build(value)))
-        }
-
-        def product(p: GpuDecimalMultiply, reserve: BigInt = 0)(wrap: Expression => Expression) =
-          term(p).map { case (ordinal, maxPrice, value) =>
-            result(Seq(ordinal), maxPrice, wrap(value), reserve)
-          }
-
-        // Sum the absolute price bounds across the tree, including repeated terms.
-        // This covers every intermediate result without relying on cancellation.
-        type Products = (Set[Int], BigInt, Expression)
+        // Bound each row by maxPrice times the largest absolute factor, plus
+        // adjustment. Sum both bounds without relying on cancellation.
+        case class Products(ordinals: Set[Int], maxPrice: BigInt, adjustment: BigInt,
+            value: Expression)
 
         def productsIn(e: Expression): Option[Products] = {
           def combine(left: Expression, right: Expression)
@@ -556,54 +545,41 @@ class AggHelper(
             (left.dataType, right.dataType) match {
               case (l: DecimalType, r: DecimalType) =>
                 val precision = math.max(l.precision, r.precision) + 1
-                if (precision > accumulator.precision ||
+                if (l.scale != accumulator.scale || r.scale != accumulator.scale ||
+                    precision > accumulator.precision ||
                     e.dataType != DecimalType(precision, accumulator.scale)) {
                   None
                 } else {
                   for {
-                    (ls, maxLeft, x) <- productsIn(left)
-                    (rs, maxRight, y) <- productsIn(right)
-                  } yield (ls ++ rs, maxLeft + maxRight, op(x, y))
+                    x <- productsIn(left)
+                    y <- productsIn(right)
+                  } yield Products(x.ordinals ++ y.ordinals, x.maxPrice + y.maxPrice,
+                    x.adjustment + y.adjustment, op(x.value, y.value))
                 }
               case _ => None
             }
           }
 
-          e match {
-            case p: GpuDecimalMultiply => term(p).map { case (ordinal, price, value) =>
-              (Set(ordinal), price, value)
+          (e, e.dataType) match {
+            // Keep small adjustments intact, including their rounding and null semantics.
+            case (_, d: DecimalType) if d.precision <= 8 &&
+                d.scale == accumulator.scale && e.deterministic =>
+              Some(Products(Set.empty, 0, BigInt(10).pow(d.precision) - 1, GpuUnscaledValue(e)))
+            case (p: GpuDecimalMultiply, _) => term(p).map { case (ordinal, price, value) =>
+              Products(Set(ordinal), price, 0, value)
             }
-            case GpuAdd(l, r, _) => combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
-            case GpuSubtract(l, r, _) =>
+            case (GpuAdd(l, r, _), _) =>
+              combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
+            case (GpuSubtract(l, r, _), _) =>
               combine(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
-            case GpuCaseWhen(branches, other, fuse) if e.deterministic =>
+            case (GpuCaseWhen(branches, other, fuse), _) if e.deterministic =>
               conditional(branches, other) { (arms, default) =>
                 GpuCaseWhen(arms, Some(default), fuse)
               }
-            case GpuIf(test, value, other) if test.deterministic =>
+            case (GpuIf(test, value, other), _) if test.deterministic =>
               conditional(Seq(test -> value), Some(other)) { (arms, default) =>
                 GpuIf(test, arms.head._2, default)
               }
-            case _ => None
-          }
-        }
-
-        def smallAdjustment(amount: Expression): Boolean = amount.dataType match {
-          case d: DecimalType => d.precision <= 8
-          case _ => false
-        }
-
-        // Reserve room for one adjustment per row even in the largest possible batch.
-        // Eight digits times Int.MaxValue still leaves room in the 18-digit sum.
-        def adjusted(p: GpuDecimalMultiply, amount: Expression)
-            (combine: (Expression, Expression) => Expression): Option[BoundedProduct] = {
-          amount.dataType match {
-            case d: DecimalType if d.scale == accumulator.scale &&
-                p.dataType.precision < DecimalType.MAX_PRECISION &&
-                child.dataType == DecimalType(p.dataType.precision + 1, d.scale) &&
-                amount.deterministic =>
-              val reserve = (BigInt(10).pow(d.precision) - 1) * Int.MaxValue
-              product(p, reserve)(v => combine(v, GpuUnscaledValue(amount)))
             case _ => None
           }
         }
@@ -618,37 +594,36 @@ class AggHelper(
           val alternative = other match {
             case None | Some(GpuLiteral(null, _)) => Some(GpuLiteral(null, LongType))
             case Some(GpuLiteral(d: Decimal, _)) if d.isZero => Some(GpuLiteral(0L, LongType))
-            case _ => fallback.map(_._3)
+            case _ => fallback.map(_.value)
           }
           alternative.filter(_ => products.nonEmpty && products.size == branches.size).map {
             default =>
               val terms = products ++ fallback
-              val choices = branches.zip(products).map { case ((test, _), (_, _, value)) =>
-                (test, value)
+              val choices = branches.zip(products).map { case ((test, _), term) =>
+                (test, term.value)
               }
-              (terms.flatMap(_._1).toSet, terms.map(_._2).max, choose(choices, default))
+              Products(terms.flatMap(_.ordinals).toSet, terms.map(_.maxPrice).max,
+                terms.map(_.adjustment).max, choose(choices, default))
           }
         }
 
         child match {
-          case p: GpuDecimalMultiply => product(p)(identity)
           // A zero default cannot increase the bound. Apply it after computing the
           // entire nullable expression so AVG counts the substituted rows as well.
           case GpuCoalesce(Seq(value, GpuLiteral(d: Decimal, _))) if d.isZero =>
             bounded(value, accumulator) { v =>
               build(GpuCoalesce(Seq(v, GpuLiteral(0L, LongType))))
             }
-          case GpuAdd(p: GpuDecimalMultiply, a, _) if smallAdjustment(a) =>
-            adjusted(p, a)((v, x) => GpuAdd(v, x, failOnError = false)())
-          case GpuAdd(a, p: GpuDecimalMultiply, _) if smallAdjustment(a) =>
-            adjusted(p, a)((v, x) => GpuAdd(x, v, failOnError = false)())
-          case GpuSubtract(p: GpuDecimalMultiply, a, _) if smallAdjustment(a) =>
-            adjusted(p, a)((v, x) => GpuSubtract(v, x, failOnError = false)())
-          case GpuSubtract(a, p: GpuDecimalMultiply, _) if smallAdjustment(a) =>
-            adjusted(p, a)((v, x) => GpuSubtract(x, v, failOnError = false)())
           case _ =>
-            productsIn(child).map { case (ordinals, maxPrice, value) =>
-              result(ordinals.toSeq, maxPrice, value, 0)
+            val maxTotal = BigInt(10).pow(Decimal.MAX_LONG_DIGITS) - 1
+            // Reserve room for all adjustments even in the largest possible batch.
+            for {
+              terms <- productsIn(child) if terms.ordinals.nonEmpty
+              reserve = terms.adjustment * Int.MaxValue if reserve < maxTotal
+            } yield {
+              val budget = ((maxTotal - reserve) / terms.maxPrice).toLong
+              (terms.ordinals.toSeq.map(_ -> budget),
+                agg.copy(origAggregateFunction = build(terms.value)))
             }
         }
       }

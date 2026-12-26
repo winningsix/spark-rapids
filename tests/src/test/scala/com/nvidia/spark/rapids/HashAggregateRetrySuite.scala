@@ -450,6 +450,16 @@ class HashAggregateRetrySuite
     val maxAmount = 99999999
     val maxSum = 999999999999999999L
     val singleLimit = (maxSum - maxAmount.toLong * Int.MaxValue) / maxPrice / n
+    val doubleLimit = (maxSum - 2L * maxAmount * Int.MaxValue) / maxPrice / n
+    val twice = GpuAdd(plus, amount, failOnError = true)()
+    val choice = GpuIf(GpuIsNull(amount), twice,
+      GpuSubtract(plus, amount, failOnError = true)())
+    assert(helper(sum(choice)).decimalProduct.get._1(0) / n == doubleLimit)
+    // Five eight-digit adjustments can exhaust the entire partial sum budget.
+    val excessive = (1 to 5).foldLeft[Expression](product) { (value, _) =>
+      GpuAdd(value, amount, failOnError = true)()
+    }
+    assert(helper(sum(excessive)).decimalProduct.isEmpty)
     val pairLimit = maxSum / (maxPrice + maxAmount) / n
     val nested = GpuSubtract(independent, product, failOnError = true)()
     val nestedLimit = maxSum / (maxPrice * 2 + maxAmount) / n
@@ -459,8 +469,9 @@ class HashAggregateRetrySuite
     withResource(ColumnVector.decimalFromBoxedInts(-2, amounts: _*)) { adjustments =>
       withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(maxPrice): _*)) { prices =>
         for {
-          (addend, limit) <- Seq((amount, singleLimit), (second, pairLimit),
-            (independent, pairLimit), (nested, nestedLimit))
+          (base, addend, limit) <- Seq((product, amount, singleLimit),
+            (plus, amount, doubleLimit), (product, second, pairLimit),
+            (product, independent, pairLimit), (product, nested, nestedLimit))
           x <- Seq(limit, -limit, limit + 1, -limit - 1)
           // Exercise either factor outside the budget, and both signs at the boundary.
           (left, right) <- if (addend == independent || addend == nested) {
@@ -469,14 +480,15 @@ class HashAggregateRetrySuite
             Seq((x, x))
           }
         } {
-          val addition = GpuAdd(product, addend, failOnError = true)()
-          val difference = GpuSubtract(addend, product, failOnError = true)()
+          val addition = GpuAdd(base, addend, failOnError = true)()
+          val difference = GpuSubtract(addend, base, failOnError = true)()
           val avg = GpuAggregateExpression(
             GpuDecimal128Average(difference, dt, failOnError = true),
             Partial, isDistinct = false, None, ExprId(2))
           val attrs = Seq(factor, price, amount, other)
           val global = new AggHelper(attrs, Nil, Seq(sum(addition), avg), forceMerge = false,
             new SQLConf(), isSorted = false, Map.empty)
+          val subtotal = left * maxPrice + (if (base == plus) maxAmount else 0)
           val adjustment = addend match {
             case `amount` => maxAmount.toLong
             case `nested` => right * maxAmount - left * maxPrice
@@ -503,10 +515,10 @@ class HashAggregateRetrySuite
                     cols =>
                       def total(v: Long) = BigInt(v * (n / 2)).bigInteger
                       assert(cols(0).getBigDecimal(0).unscaledValue ==
-                        total(left * maxPrice + adjustment))
+                        total(subtotal + adjustment))
                       assert(!cols(1).getBoolean(0))
                       assert(cols(2).getBigDecimal(0).unscaledValue ==
-                        total(adjustment - left * maxPrice))
+                        total(adjustment - subtotal))
                       assert(cols(3).getLong(0) == n / 2)
                   }
                 }
