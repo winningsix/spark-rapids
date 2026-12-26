@@ -451,16 +451,23 @@ class HashAggregateRetrySuite
     val maxSum = 999999999999999999L
     val singleLimit = (maxSum - maxAmount.toLong * Int.MaxValue) / maxPrice / n
     val pairLimit = maxSum / (maxPrice + maxAmount) / n
+    val nested = GpuSubtract(independent, product, failOnError = true)()
+    val nestedLimit = maxSum / (maxPrice * 2 + maxAmount) / n
+    val unsupported = GpuSubtract(second, computed, failOnError = true)()
+    assert(helper(sum(GpuAdd(product, unsupported, failOnError = true)())).decimalProduct.isEmpty)
     val amounts = Array.tabulate[java.lang.Integer](n)(i => if (i % 2 == 0) maxAmount else null)
     withResource(ColumnVector.decimalFromBoxedInts(-2, amounts: _*)) { adjustments =>
       withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(maxPrice): _*)) { prices =>
         for {
           (addend, limit) <- Seq((amount, singleLimit), (second, pairLimit),
-            (independent, pairLimit))
+            (independent, pairLimit), (nested, nestedLimit))
           x <- Seq(limit, -limit, limit + 1, -limit - 1)
           // Exercise either factor outside the budget, and both signs at the boundary.
-          (left, right) <- if (addend == independent) Seq((x, -limit), (limit, x))
-            else Seq((x, x))
+          (left, right) <- if (addend == independent || addend == nested) {
+            Seq((x, -limit), (limit, x))
+          } else {
+            Seq((x, x))
+          }
         } {
           val addition = GpuAdd(product, addend, failOnError = true)()
           val difference = GpuSubtract(addend, product, failOnError = true)()
@@ -470,7 +477,11 @@ class HashAggregateRetrySuite
           val attrs = Seq(factor, price, amount, other)
           val global = new AggHelper(attrs, Nil, Seq(sum(addition), avg), forceMerge = false,
             new SQLConf(), isSorted = false, Map.empty)
-          val adjustment = if (addend == amount) maxAmount.toLong else right * maxAmount
+          val adjustment = addend match {
+            case `amount` => maxAmount.toLong
+            case `nested` => right * maxAmount - left * maxPrice
+            case _ => right * maxAmount
+          }
           withResource(Seq(left, right).safeMap(v =>
               ColumnVector.fromLongs(Array.fill(n)(v): _*))) { factors =>
             withResource(new Table(factors.head, prices, adjustments, factors.last)) { table =>

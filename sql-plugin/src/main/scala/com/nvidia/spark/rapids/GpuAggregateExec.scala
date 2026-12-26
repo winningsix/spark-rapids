@@ -546,16 +546,43 @@ class AggHelper(
             result(Seq(ordinal), maxPrice, wrap(value), reserve)
           }
 
-        // If both factors have magnitude at most F, the absolute sum or difference
-        // is bounded by F * (maxLeft + maxRight), even when their signs differ.
-        def paired(left: GpuDecimalMultiply, right: GpuDecimalMultiply)
-            (combine: (Expression, Expression) => Expression): Option[BoundedProduct] = {
-          val precision = math.max(left.dataType.precision, right.dataType.precision) + 1
-          for {
-            (ordinal, maxLeft, x) <- term(left)
-            (other, maxRight, y) <- term(right) if precision <= accumulator.precision &&
-              child.dataType == DecimalType(precision, accumulator.scale)
-          } yield result(Seq(ordinal, other), maxLeft + maxRight, combine(x, y), 0)
+        // Sum the absolute price bounds across the tree, including repeated terms.
+        // This covers every intermediate result without relying on cancellation.
+        type Products = (Set[Int], BigInt, Expression)
+
+        def additive(e: Expression): Option[Products] = {
+          def combine(left: Expression, right: Expression)
+              (op: (Expression, Expression) => Expression): Option[Products] = {
+            (left.dataType, right.dataType) match {
+              case (l: DecimalType, r: DecimalType) =>
+                val precision = math.max(l.precision, r.precision) + 1
+                if (precision > accumulator.precision ||
+                    e.dataType != DecimalType(precision, accumulator.scale)) {
+                  None
+                } else {
+                  for {
+                    (ls, maxLeft, x) <- additive(left)
+                    (rs, maxRight, y) <- additive(right)
+                  } yield (ls ++ rs, maxLeft + maxRight, op(x, y))
+                }
+              case _ => None
+            }
+          }
+
+          e match {
+            case p: GpuDecimalMultiply => term(p).map { case (ordinal, price, value) =>
+              (Set(ordinal), price, value)
+            }
+            case GpuAdd(l, r, _) => combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
+            case GpuSubtract(l, r, _) =>
+              combine(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
+            case _ => None
+          }
+        }
+
+        def smallAdjustment(amount: Expression): Boolean = amount.dataType match {
+          case d: DecimalType => d.precision <= 8
+          case _ => false
         }
 
         // Reserve room for one adjustment per row even in the largest possible batch.
@@ -563,7 +590,7 @@ class AggHelper(
         def adjusted(p: GpuDecimalMultiply, amount: Expression)
             (combine: (Expression, Expression) => Expression): Option[BoundedProduct] = {
           amount.dataType match {
-            case d: DecimalType if d.precision <= 8 && d.scale == accumulator.scale &&
+            case d: DecimalType if d.scale == accumulator.scale &&
                 p.dataType.precision < DecimalType.MAX_PRECISION &&
                 child.dataType == DecimalType(p.dataType.precision + 1, d.scale) &&
                 amount.deterministic =>
@@ -607,18 +634,18 @@ class AggHelper(
             bounded(value, accumulator) { v =>
               build(GpuCoalesce(Seq(v, GpuLiteral(0L, LongType))))
             }
-          case GpuAdd(l: GpuDecimalMultiply, r: GpuDecimalMultiply, _) =>
-            paired(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
-          case GpuSubtract(l: GpuDecimalMultiply, r: GpuDecimalMultiply, _) =>
-            paired(l, r)((x, y) => GpuSubtract(x, y, failOnError = false)())
-          case GpuAdd(p: GpuDecimalMultiply, a, _) =>
+          case GpuAdd(p: GpuDecimalMultiply, a, _) if smallAdjustment(a) =>
             adjusted(p, a)((v, x) => GpuAdd(v, x, failOnError = false)())
-          case GpuAdd(a, p: GpuDecimalMultiply, _) =>
+          case GpuAdd(a, p: GpuDecimalMultiply, _) if smallAdjustment(a) =>
             adjusted(p, a)((v, x) => GpuAdd(x, v, failOnError = false)())
-          case GpuSubtract(p: GpuDecimalMultiply, a, _) =>
+          case GpuSubtract(p: GpuDecimalMultiply, a, _) if smallAdjustment(a) =>
             adjusted(p, a)((v, x) => GpuSubtract(v, x, failOnError = false)())
-          case GpuSubtract(a, p: GpuDecimalMultiply, _) =>
+          case GpuSubtract(a, p: GpuDecimalMultiply, _) if smallAdjustment(a) =>
             adjusted(p, a)((v, x) => GpuSubtract(x, v, failOnError = false)())
+          case _: GpuAdd | _: GpuSubtract =>
+            additive(child).map { case (ordinals, maxPrice, value) =>
+              result(ordinals.toSeq, maxPrice, value, 0)
+            }
           case GpuCaseWhen(branches, other, fuse) if child.deterministic =>
             conditional(branches, other)((arms, default) => GpuCaseWhen(arms, Some(default), fuse))
           case GpuIf(test, p: GpuDecimalMultiply, other) if test.deterministic =>
