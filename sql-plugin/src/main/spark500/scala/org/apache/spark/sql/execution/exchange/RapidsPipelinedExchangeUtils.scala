@@ -5655,8 +5655,8 @@ object RapidsPipelinedExchangeUtils {
   // the scan or union and its consumer together. Keep the global reduction for
   // keys that occur in more than one partition or match multiple dimension rows.
   private[sql] def compactJoinInputs(plan: SparkPlan): SparkPlan = {
-    import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull}
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{BitAndAgg, Max, Min, Partial}
+    import org.apache.spark.sql.catalyst.expressions.{Coalesce, IsNull, NamedExpression, Not}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, BitAndAgg, Max, Min, Partial}
     import org.apache.spark.sql.catalyst.plans.LeftExistence
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
@@ -5708,14 +5708,36 @@ object RapidsPipelinedExchangeUtils {
       case other => other
     }
 
+    def reduce(plan: SparkPlan, keys: Seq[Expression], value: Attribute,
+        functions: Seq[AggregateFunction]): SparkPlan = plan match {
+      case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, keys, value, functions))
+      case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
+          if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
+            h.expressions == keys && !h.references.contains(value) &&
+            child.output.size == 2 && eligible(child, h, membership = true) =>
+        val key = keys.head.asInstanceOf[Attribute]
+        val buffer = functions.flatMap(_.aggBufferAttributes)
+        val local = HashAggregateExec(None, false, None, Seq(key),
+          functions.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
+          key +: buffer, child)
+        def output(expr: NamedExpression): Seq[NamedExpression] = child.output.map {
+          case a if a.semanticEquals(value) => expr
+          case a => a
+        }
+        val rows = if (buffer.size == 1) {
+          ProjectExec(output(Alias(buffer.head, value.name)(exprId = value.exprId)), local)
+        } else {
+          ExpandExec(buffer.map(output), child.output, local)
+        }
+        s.withNewChildren(Seq(rows))
+      case other => other
+    }
+
     // For each probe, a match with a smaller build value also implies a match
     // with the maximum (and conversely for a lower bound). One extreme per
     // key per partition suffices. An all-null group still cannot match.
     def compactBuild(input: SparkPlan, keys: Seq[Expression],
         condition: Option[Expression]): SparkPlan = {
-      import org.apache.spark.sql.catalyst.expressions.{NamedExpression, Not}
-      import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
-
       type Bounds = (Attribute, Seq[AggregateFunction])
       def bound(smaller: Attribute, larger: Attribute): Option[Bounds] = {
         if (input.outputSet.contains(smaller) && !input.outputSet.contains(larger)) {
@@ -5725,31 +5747,6 @@ object RapidsPipelinedExchangeUtils {
         } else {
           None
         }
-      }
-
-      def reduce(plan: SparkPlan, value: Attribute,
-          extrema: Seq[AggregateFunction]): SparkPlan = plan match {
-        case sort: SortExec if !sort.global => sort.mapChildren(reduce(_, value, extrema))
-        case s @ ShuffleExchangeExec(h: HashPartitioning, child, ENSURE_REQUIREMENTS, None, _)
-            if keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
-              h.expressions == keys && !h.references.contains(value) &&
-              child.output.size == 2 && eligible(child, h, membership = true) =>
-          val key = keys.head.asInstanceOf[Attribute]
-          val buffer = extrema.flatMap(_.aggBufferAttributes)
-          val local = HashAggregateExec(None, false, None, Seq(key),
-            extrema.map(_.toAggregateExpression().copy(mode = Partial)), buffer, 0,
-            key +: buffer, child)
-          def output(expr: NamedExpression): Seq[NamedExpression] = child.output.map {
-            case a if a.semanticEquals(value) => expr
-            case a => a
-          }
-          val rows = if (buffer.size == 1) {
-            ProjectExec(output(Alias(buffer.head, value.name)(exprId = value.exprId)), local)
-          } else {
-            ExpandExec(buffer.map(output), child.output, local)
-          }
-          s.withNewChildren(Seq(rows))
-        case other => other
       }
 
       condition match {
@@ -5767,21 +5764,48 @@ object RapidsPipelinedExchangeUtils {
               bound(a, b).map { case (v, _) => (v, Seq(Min(v), Max(v))) }
             case _ => None
           }
-          limit.map { case (value, extrema) => reduce(input, value, extrema) }
+          limit.map { case (value, extrema) => reduce(input, keys, value, extrema) }
             .getOrElse(input)
       }
     }
 
-    def rewrite(child: SparkPlan): SparkPlan = child match {
-      case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
-        p.mapChildren(rewrite)
-      case j: SortMergeJoinExec if j.joinType == Inner && j.condition.isEmpty &&
-          !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-        j.mapChildren(compact(_, membership = false))
-      case j: ShuffledHashJoinExec if j.joinType == Inner && j.condition.isEmpty &&
-          !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
-        j.mapChildren(compact(_, membership = false))
-      case other => other
+    // For an unconditional inner equijoin all rows with the same key match
+    // the same opposite rows. A single mergeable reduction can therefore run
+    // on each partition before shuffling. Keep the outer aggregate to combine
+    // partitions and groups. Never collapse a value that defines a group.
+    def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
+      def summarize(input: SparkPlan, keys: Seq[Expression]): SparkPlan = {
+        val local = agg.aggregateExpressions match {
+          case Seq(expr) => expr.aggregateFunction match {
+            case Min(v: Attribute) => Some(v -> Min(v))
+            case Max(v: Attribute) => Some(v -> Max(v))
+            case BitOrAgg(v: Attribute) => Some(v -> BitOrAgg(v))
+            case BitAndAgg(v: Attribute) => Some(v -> BitAndAgg(v))
+            case _ => None
+          }
+          case _ => None
+        }
+        val reduced = local match {
+          case Some((v, fn)) if input.outputSet.contains(v) &&
+              !agg.groupingExpressions.exists(_.references.contains(v)) =>
+            reduce(input, keys, v, Seq(fn))
+          case _ => input
+        }
+        // Wider unions can still discard duplicate tuples before the shuffle.
+        if (reduced.fastEquals(input)) compact(input, membership = false) else reduced
+      }
+
+      child match {
+        case p: ProjectExec if p.projectList.forall(_.isInstanceOf[Attribute]) =>
+          p.mapChildren(rewrite(_, agg))
+        case j: SortMergeJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+            !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
+          j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
+        case j: ShuffledHashJoinExec if j.joinType == Inner && j.condition.isEmpty &&
+            !j.isSkewJoin && j.expressions.forall(_.isInstanceOf[Attribute]) =>
+          j.copy(left = summarize(j.left, j.leftKeys), right = summarize(j.right, j.rightKeys))
+        case other => other
+      }
     }
 
     def ignoresDuplicates(e: AggregateExpression): Boolean = {
@@ -5808,7 +5832,7 @@ object RapidsPipelinedExchangeUtils {
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
           a.aggregateExpressions.forall(ignoresDuplicates) =>
-        a.mapChildren(rewrite)
+        a.mapChildren(rewrite(_, a))
     }
   }
 

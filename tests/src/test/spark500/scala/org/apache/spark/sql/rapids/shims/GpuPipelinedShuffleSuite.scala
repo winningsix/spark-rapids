@@ -6691,6 +6691,22 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           assert(RapidsPipelinedExchangeUtils.compactJoinInputs(grouped).fastEquals(grouped))
           assert(grouped.executeCollect().toSet == original.executeCollect().toSet)
         }
+        // The extra grouping column prevents a per-key reduction, but repeated
+        // union tuples can still be dropped before shuffling.
+        val wide = spark.sql(
+          s"""SELECT /*+ $hint(d) */ name, bucket, bit_or(flag) FROM (
+             | SELECT * FROM VALUES (1, 1, 3), (1, 1, 3) AS a(k, bucket, flag)
+             | UNION ALL
+             | SELECT * FROM VALUES (1, 1, 5), (1, 2, 7) AS b(k, bucket, flag)
+             |) u JOIN VALUES (1, 'a'), (1, 'b') AS d(id, name)
+             |ON u.k = d.id GROUP BY name, bucket""".stripMargin).queryExecution.executedPlan
+        val compacted = RapidsPipelinedExchangeUtils.compactJoinInputs(wide)
+        assert(compacted.exists {
+          case a: HashAggregateExec if a.child.isInstanceOf[UnionExec] =>
+            a.groupingExpressions.size == 3 && a.aggregateExpressions.isEmpty
+          case _ => false
+        }, compacted.treeString)
+        assert(compacted.executeCollect().toSet == wide.executeCollect().toSet)
         Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)", "min(flag), count(*)",
             "max(flag) FILTER (WHERE flag > 3)").foreach { expr =>
           val plan = query(expr, hint)
@@ -7009,12 +7025,13 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             plan.executeCollect().map(_.getInt(0)).sorted.toSeq
           assert(values(result) == values(original))
         }
-        // Only the key-only scan can be compacted. The other scan supplies
-        // the value being reduced, and multiple values can share a key.
+        // Reduce the payload per key and deduplicate the opposite keys. A count
+        // needs every matching row, including duplicates on both sides.
         for {
           hint <- Seq("MERGE", "SHUFFLE_HASH")
           side <- Seq("a", "b")
-          expr <- Seq(s"min($side.v)", s"bit_or($side.v)", s"max($side.v), count(*)")
+          expr <- Seq(s"min($side.v)", s"max($side.v)", s"bit_or($side.v)",
+            s"bit_and($side.v)", s"max($side.v), count(*)")
         } {
           val query = s"SELECT /*+ $hint(b) */ $expr FROM membership_data a " +
             "JOIN membership_data b ON a.k = b.k"
@@ -7027,9 +7044,31 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             assert(result == original)
           } else {
             assert(grouped == Seq(1), result.treeString)
+            assert(result.collect { case a: HashAggregateExec =>
+              a.aggregateExpressions.size
+            }.count(_ == 1) == 3, result.treeString)
           }
           assert(result.output == original.output)
           assert(compactJoinInputs(result) == result)
+          assert(result.executeCollect().toSet == original.executeCollect().toSet)
+        }
+        // Keep null-only groups and combine groups spanning multiple join keys.
+        // When the payload itself is a grouping key, every distinct value matters.
+        for {
+          hint <- Seq("MERGE", "SHUFFLE_HASH")
+          group <- Seq("a.v", "b.v")
+        } {
+          val query = s"SELECT /*+ $hint(b) */ $group, max(b.v) FROM membership_data a " +
+            s"JOIN membership_bounds b ON a.k = b.k GROUP BY $group"
+          val original = spark.sql(query).queryExecution.executedPlan
+          val result = compactJoinInputs(original)
+          // The opposite input can still be deduplicated when it is key-only.
+          def reductions(plan: SparkPlan): Int = plan.collect {
+            case a: HashAggregateExec if a.aggregateExpressions.nonEmpty => a
+          }.size
+          val added = if (group == "a.v") 1 else 0
+          assert(reductions(result) == reductions(original) + added, result.treeString)
+          assert(result.output == original.output)
           assert(result.executeCollect().toSet == original.executeCollect().toSet)
         }
       }
