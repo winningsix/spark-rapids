@@ -459,7 +459,7 @@ class AggHelper(
   // For SUM or AVG of an integral factor times a fixed-point value, only
   // the unscaled product is needed until the partial buffer is written.
   private[rapids] lazy val decimalProduct: Option[(Map[Int, Long], AggHelper)] = {
-    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuDecimalDivide, GpuDecimalMultiply, GpuMultiply, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{CudfSum, GpuAggregateFunction, GpuBasicDecimalAverage, GpuDecimal128Average}
 
     type BoundedProduct = (Seq[(Int, Long)], GpuAggregateExpression)
@@ -548,10 +548,18 @@ class AggHelper(
     }
 
     // Both Spark buffers use zero for the sum of an all-null group.
-    def partialSum(total: Expression, dt: DecimalType, zero: Expression): Expression = {
-      val decimal = GpuMakeDecimal(total, Decimal.MAX_LONG_DIGITS, dt.scale,
-        nullOnOverflow = true)
-      GpuIf(GpuIsNull(total), zero, GpuCast(decimal, dt)())
+    def partialSum(total: Expression, dt: DecimalType, zero: Expression,
+        division: Option[GpuDecimalDivide]): Expression = {
+      def decimal(scale: Int) =
+        GpuMakeDecimal(total, Decimal.MAX_LONG_DIGITS, scale, nullOnOverflow = true)
+
+      val value = division match {
+        case Some(div) =>
+          val src = div.left.dataType.asInstanceOf[DecimalType]
+          div.copy(left = GpuCast(decimal(src.scale), src)())
+        case None => decimal(dt.scale)
+      }
+      GpuIf(GpuIsNull(total), zero, GpuCast(value, dt)())
     }
 
     // Products with the same factor can share one extrema check. Use the tightest
@@ -649,27 +657,51 @@ class AggHelper(
         }
       }
 
+      // Move division to the partial buffer only when no row could round. The
+      // absolute numerator sum fits in 18 digits, so reserve those digits plus
+      // the scale increase in the quotient even when every row has the same sign.
+      def prepare(child: Expression, acc: DecimalType)
+          (build: (Expression, Option[GpuDecimalDivide]) => GpuAggregateFunction)
+          : Option[BoundedProduct] = child match {
+        case div: GpuDecimalDivide if div.dataType.scale == acc.scale &&
+            div.dataType.precision <= acc.precision =>
+          (div.left.dataType, div.right) match {
+            case (src: DecimalType, GpuLiteral(n: Decimal, d: DecimalType))
+                if d.scale == 0 && !n.isZero && src.scale >= 0 &&
+                  src.precision >= Decimal.MAX_LONG_DIGITS =>
+              val extra = acc.scale - src.scale
+              if (extra >= 0 && Decimal.MAX_LONG_DIGITS + extra <= div.dataType.precision &&
+                  BigInt(10).pow(extra) % BigInt(n.toJavaBigDecimal.unscaledValue) == 0) {
+                bounded(div.left, src)(value => build(value, Some(div)))
+              } else {
+                None
+              }
+            case _ => None
+          }
+        case _ => bounded(child, acc)(value => build(value, None))
+      }
+
       agg.aggregateFunction match {
         // The bound covers the entire batch, including a reduction with no grouping keys.
         case GpuDecimal128Sum(p, acc, ansi, _) =>
-          bounded(p, acc) { value =>
+          prepare(p, acc) { (value, division) =>
             new GpuBasicDecimalSum(p, acc, ansi) {
               override lazy val inputProjection: Seq[Expression] = Seq(value)
               override lazy val updateAggregates: Seq[CudfAggregate] = Seq(new CudfSum(LongType))
               override lazy val postUpdate: Seq[Expression] = {
                 val total = updateAggregates.head.attr
-                Seq(partialSum(total, dt, initialValues.head), GpuIsNull(total))
+                Seq(partialSum(total, dt, initialValues.head, division), GpuIsNull(total))
               }
             }
           }
-        case GpuDecimal128Average(p, acc, ansi) => bounded(p, acc) { value =>
+        case GpuDecimal128Average(p, acc, ansi) => prepare(p, acc) { (value, division) =>
           new GpuBasicDecimalAverage(p, acc, ansi) {
             // Count the same nullable products that contribute to the sum.
             override lazy val inputProjection: Seq[Expression] = Seq(value, value)
             override lazy val updateAggregates: Seq[CudfAggregate] =
               Seq(new CudfSum(LongType), new CudfCount(IntegerType))
             override lazy val postUpdate: Seq[Expression] = {
-              Seq(partialSum(updateAggregates.head.attr, dt, initialValues.head),
+              Seq(partialSum(updateAggregates.head.attr, dt, initialValues.head, division),
                 GpuCast(updateAggregates.last.attr, LongType)())
             }
           }

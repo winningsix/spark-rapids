@@ -403,6 +403,74 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("decimal product partials defer only exact division") {
+    import ai.rapids.cudf.ColumnVector
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.ExprId
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.{GpuDecimalDivide, GpuDecimalMultiply}
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.{Decimal, DecimalType}
+
+    val factor = AttributeReference("factor", LongType)()
+    val price = AttributeReference("price", DecimalType(7, 2))()
+    val product = GpuDecimalMultiply(GpuCast(factor, DecimalType(20, 0))(), price,
+      DecimalType(28, 2))
+    val dt = DecimalType(38, 6)
+    def divide(n: Int, precision: Int = 32) = GpuDecimalDivide(product,
+      GpuLiteral(Decimal(n, 1, 0), DecimalType(1, 0)), DecimalType(precision, 6),
+      failOnError = true, failOnDivideByZero = true)
+    def sum(div: GpuDecimalDivide) = GpuAggregateExpression(
+      GpuDecimal128Sum(div, dt, failOnErrorOverride = true,
+        forceWindowSumToNotBeReplaced = false), Partial, isDistinct = false, None, ExprId(1))
+    def helper(aggs: GpuAggregateExpression*) =
+      new AggHelper(Seq(factor, price), Nil, aggs.toList, forceMerge = false,
+        new SQLConf(), isSorted = false, Map.empty)
+    assert(helper(sum(divide(0))).decimalProduct.isEmpty)
+    assert(helper(sum(divide(3))).decimalProduct.isEmpty)
+    assert(helper(sum(divide(2, 21))).decimalProduct.isEmpty)
+    val avg = GpuAggregateExpression(GpuDecimal128Average(divide(-4), dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(2))
+    val global = helper(sum(divide(2)), avg)
+    val metrics = mock[GpuHashAggregateMetrics]
+    when(metrics.computeAggTime).thenReturn(NoopMetric)
+    when(metrics.opTime).thenReturn(NoopMetric)
+    when(metrics.numAggOps).thenReturn(NoopMetric)
+    val n = 65536
+    val limit = 999999999999999999L / n / 9999999
+    for (x <- Seq(limit, -limit, limit + 1, -limit - 1, 0L)) {
+      val prices = Array.tabulate[java.lang.Integer](n) { i =>
+        if (x == 0 || i % 2 == 0) null else 9999999
+      }
+      withResource(ColumnVector.decimalFromBoxedInts(-2, prices: _*)) { amounts =>
+        withResource(ColumnVector.fromLongs(Array.fill(n)(x): _*)) { factors =>
+          withResource(new Table(factors, amounts)) { table =>
+            def batch = GpuColumnVector.from(table, Array[DataType](LongType, price.dataType))
+            val (selected, input) = global.prepareProduct(batch)
+            withResource(input) { _ =>
+              assert((selected ne global) == (math.abs(x) <= limit))
+            }
+            val partial = GpuAggFirstPassIterator(Iterator.single(batch), global, metrics)
+            withResource(partial.next()) { result =>
+              withResource(result.getColumnarBatch()) { cb =>
+                withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                  val count = if (x == 0) 0 else n / 2
+                  val total = BigInt(x) * 9999999 * count * 10000
+                  assert(cols(0).getBigDecimal(0).unscaledValue == (total / 2).bigInteger)
+                  assert(cols(1).getBoolean(0) == (count == 0))
+                  assert(cols(2).getBigDecimal(0).unscaledValue == (total / -4).bigInteger)
+                  assert(cols(3).getLong(0) == count)
+                }
+              }
+            }
+            assert(!partial.hasNext)
+          }
+        }
+      }
+    }
+  }
+
   test("adjusted decimal products reserve space for every addend") {
     import ai.rapids.cudf.ColumnVector
     import com.nvidia.spark.rapids.RapidsPluginImplicits._
