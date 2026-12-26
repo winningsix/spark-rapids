@@ -6680,7 +6680,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
 
       Seq("MERGE", "SHUFFLE_HASH").foreach { hint =>
         Seq("bit_or(flag), bit_and(flag)", "min(flag), max(flag)", "min(flag), bit_or(flag)",
-            "name AS grouped_name").foreach { expr =>
+            "max(flag) FILTER (WHERE flag > 3)", "name AS grouped_name").foreach { expr =>
           val original = query(expr, hint)
           val grouped = RapidsPipelinedExchangeUtils.compactJoinInputs(original)
           assert(grouped.exists {
@@ -6708,7 +6708,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         }, compacted.treeString)
         assert(compacted.executeCollect().toSet == wide.executeCollect().toSet)
         Seq("bit_or(flag), count(*)", "bit_xor(flag)", "sum(flag)", "min(flag), count(*)",
-            "max(flag) FILTER (WHERE flag > 3)").foreach { expr =>
+            "count(flag) FILTER (WHERE flag > 3)").foreach { expr =>
           val plan = query(expr, hint)
           assert(RapidsPipelinedExchangeUtils.compactJoinInputs(plan).fastEquals(plan))
         }
@@ -7161,6 +7161,29 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
               "FROM (SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
               s"$kind OUTER JOIN membership_totals b " +
               s"ON a.k = b.k$residual GROUP BY a.v"
+            val original = spark.sql(query).queryExecution.executedPlan
+            val result = compactJoinInputs(original)
+            assert((result != original) == expected, result.treeString)
+            assert(result.output == original.output)
+            assert(compactJoinInputs(result) == result)
+            assert(result.executeCollect().toSet == original.executeCollect().toSet)
+          }
+          // Keep FILTER operands even if they are neither join nor grouping keys.
+          // A subtotal cannot replace the value tested by its own filter.
+          for {
+            hint <- Seq("MERGE", "SHUFFLE_HASH")
+            (predicate, expected) <- Seq(
+              ("b.y > 1", true),
+              ("b.y > a.v", true),
+              ("a.v IS NULL", true),
+              ("b.x > 1", false))
+          } {
+            val query = s"SELECT /*+ $hint(b) */ a.k, sum(b.x) FILTER (WHERE $predicate), " +
+              "sum(b.x) FILTER (WHERE a.v IS NULL), min(b.y) FILTER (WHERE a.v > 1), " +
+              "min(b.y) FILTER (WHERE a.v IS NULL), max(b.y) FILTER (WHERE a.v IS NOT NULL) " +
+              "FROM " +
+              "(SELECT CAST(k AS BIGINT) k, CAST(v AS BIGINT) v FROM membership_data) a " +
+              "FULL OUTER JOIN membership_totals b ON a.k = b.k GROUP BY a.k"
             val original = spark.sql(query).queryExecution.executedPlan
             val result = compactJoinInputs(original)
             assert((result != original) == expected, result.treeString)

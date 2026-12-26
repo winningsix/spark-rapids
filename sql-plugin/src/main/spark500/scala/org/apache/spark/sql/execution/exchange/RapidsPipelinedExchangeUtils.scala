@@ -5792,7 +5792,7 @@ object RapidsPipelinedExchangeUtils {
     // ANSI and TRY sums can observe intermediate overflow.
     def partialLongSum(e: AggregateExpression): Boolean = e.aggregateFunction match {
       case s @ Sum(v: Attribute, _) =>
-        e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
+        e.mode == Partial && !e.isDistinct &&
           v.dataType == LongType && s.evalContext.evalMode == EvalMode.LEGACY
       case _ => false
     }
@@ -5813,17 +5813,21 @@ object RapidsPipelinedExchangeUtils {
 
     def rewrite(child: SparkPlan, agg: HashAggregateExec): SparkPlan = {
       val sums = agg.aggregateExpressions.filter(partialLongSum)
+      // Keep FILTER on the original aggregate, after the join has generated any
+      // unmatched rows. Each local group must agree on every filter operand.
+      val filterKeys = AttributeSet(agg.aggregateExpressions.flatMap(_.filter))
       def summarize(input: SparkPlan, keys: Seq[Expression],
           condition: Option[Expression]): SparkPlan = {
-        val grouping = AttributeSet(agg.groupingExpressions) ++
+        val grouping = AttributeSet(agg.groupingExpressions) ++ filterKeys ++
           condition.map(_.references).getOrElse(AttributeSet.empty)
         val payload = input.outputSet -- AttributeSet(keys) -- grouping
         // The final functions must tolerate every value emitted for their column.
         // Both extrema survive MIN/MAX, and AND/OR absorb each other's result.
         // Mixing families on the same column could introduce a new extreme.
         val summaries = input.output.filter(payload.contains).flatMap { v =>
+          // Different filters can share one subtotal or bound per local group.
           val local = agg.aggregateExpressions.map(_.aggregateFunction)
-            .filter(_.references.contains(v))
+            .filter(_.references.contains(v)).distinctBy(_.getClass)
           if (local.isEmpty) {
             None
           } else if (local.forall(f => f.isInstanceOf[Min] || f.isInstanceOf[Max])) {
@@ -5845,7 +5849,7 @@ object RapidsPipelinedExchangeUtils {
         }
         // All sums must come from this side. Keep every opposite row so duplicate
         // matches repeat the subtotal.
-        val safeForSums = sums.forall(_.references.subsetOf(payload))
+        val safeForSums = sums.forall(_.aggregateFunction.references.subsetOf(payload))
         val reduced = if (summaries.nonEmpty && summaries.size == payload.size && safeForSums) {
           reduce(input, keys, summaries, grouping)
         } else {
@@ -5872,7 +5876,7 @@ object RapidsPipelinedExchangeUtils {
     }
 
     def ignoresDuplicates(e: AggregateExpression): Boolean = {
-      e.mode == Partial && !e.isDistinct && e.filter.isEmpty &&
+      e.mode == Partial && !e.isDistinct &&
         e.aggregateFunction.children.forall(_.isInstanceOf[Attribute]) &&
         (e.aggregateFunction match {
           case _: BitOrAgg | _: BitAndAgg => true
@@ -5894,7 +5898,8 @@ object RapidsPipelinedExchangeUtils {
       case a: HashAggregateExec if !a.isStreaming &&
           (a.groupingExpressions.nonEmpty || a.aggregateExpressions.nonEmpty) &&
           a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
-          a.aggregateExpressions.forall(e => ignoresDuplicates(e) || partialLongSum(e)) =>
+          a.aggregateExpressions.forall(e => e.filter.forall(_.deterministic) &&
+            (ignoresDuplicates(e) || partialLongSum(e))) =>
         a.mapChildren(rewrite(_, a))
     }
   }
