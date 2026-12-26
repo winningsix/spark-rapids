@@ -5673,7 +5673,8 @@ object RapidsPipelinedExchangeUtils {
       case _ => false
     }
 
-    def eligible(child: SparkPlan, membership: Boolean): Boolean = {
+    def eligible(child: SparkPlan, partitioning: HashPartitioning,
+        membership: Boolean): Boolean = {
       val keys = child.output
       if (keys.isEmpty || keys.size != child.outputSet.size ||
           !keys.forall(a => isIntegralOrDateType(a.dataType))) {
@@ -5681,9 +5682,11 @@ object RapidsPipelinedExchangeUtils {
       } else {
         child match {
           case _: UnionExec => true
-          // Limit scan grouping to single keys and pairs. Group the entire pair together,
-          // since membership of each component alone does not imply a match.
-          case _ if !membership || keys.size > 2 => false
+          // For an inner join under a duplicate-insensitive aggregate, a key-only
+          // input acts as a membership test. Avoid grouping payload columns that
+          // could make nearly every row distinct. Keep composite keys together.
+          case _ if keys.size > 2 => false
+          case _ if !membership && !child.outputSet.subsetOf(partitioning.references) => false
           case ProjectExec(columns, input) =>
             scan(input) && columns.forall {
               case _: Attribute | Alias(_: Attribute, _) => true
@@ -5698,7 +5701,7 @@ object RapidsPipelinedExchangeUtils {
       case sort: SortExec if !sort.global => sort.mapChildren(compact(_, membership))
       case s @ ShuffleExchangeExec(h: HashPartitioning, child,
           ENSURE_REQUIREMENTS, None, _) if h.expressions.forall(membershipKey) &&
-          eligible(child, membership) =>
+          eligible(child, h, membership) =>
         val keys = child.output
         val local = HashAggregateExec(None, false, None, keys, Nil, Nil, 0, keys, child)
         s.withNewChildren(Seq(local))

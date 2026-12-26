@@ -6936,7 +6936,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     }
   }
 
-  test("Compact integral build keys only for pure membership joins") {
+  test("Compact integral build keys for membership and duplicate-insensitive joins") {
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
     import org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
       .compactJoinInputs
 
@@ -6977,6 +6978,29 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             plan.executeCollect().map(r => (r.getInt(0), kind == "EXISTS" && r.getBoolean(1)))
               .sorted.toSeq
           assert(rows(result) == rows(original))
+        }
+        // Only the key-only scan can be compacted. The other scan supplies
+        // the value being reduced, and multiple values can share a key.
+        for {
+          hint <- Seq("MERGE", "SHUFFLE_HASH")
+          side <- Seq("a", "b")
+          expr <- Seq(s"min($side.v)", s"bit_or($side.v)", s"max($side.v), count(*)")
+        } {
+          val query = s"SELECT /*+ $hint(b) */ $expr FROM membership_data a " +
+            "JOIN membership_data b ON a.k = b.k"
+          val original = spark.sql(query).queryExecution.executedPlan
+          val result = compactJoinInputs(original)
+          val grouped = result.collect {
+            case a: HashAggregateExec if a.aggregateExpressions.isEmpty => a.output.size
+          }
+          if (expr.contains("count")) {
+            assert(result == original)
+          } else {
+            assert(grouped == Seq(1), result.treeString)
+          }
+          assert(result.output == original.output)
+          assert(compactJoinInputs(result) == result)
+          assert(result.executeCollect().toSet == original.executeCollect().toSet)
         }
       }
     } finally {
