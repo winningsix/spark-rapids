@@ -138,7 +138,7 @@ class HashAggregateRetrySuite
 
     import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
     import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
-    import org.apache.spark.sql.rapids.{GpuAdd, GpuSubtract}
+    import org.apache.spark.sql.rapids.{GpuAdd, GpuGreaterThan, GpuSubtract}
     import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Sum}
     import org.apache.spark.sql.types.{Decimal, DecimalType}
 
@@ -159,7 +159,16 @@ class HashAggregateRetrySuite
     val rescaled = sum(GpuCast(price, DecimalType(12, 3))()).copy(dt = DecimalType(24, 3))
     assert(rescaled.updateAggregates.head.dataType == rescaled.dt)
     val diff = GpuSubtract(filled, twice, failOnError = true)()
-    val aggs = Seq(four, filled, diff).zipWithIndex.map { case (e, i) =>
+    val positive = GpuGreaterThan(price, GpuLiteral(Decimal(0, 8, 2), price.dataType))
+    val selected = GpuCaseWhen(Seq((positive, four)))
+    val defaulted = GpuIf(positive, GpuCast(four, wide)(), zero)
+    val cancelled = GpuSubtract(twice, twice, failOnError = true)()
+    // The bound is the larger of the two branch bounds, not their sum.
+    val choice = GpuIf(positive, four, cancelled)
+    val unknown = AttributeReference("unknown", wide)()
+    assert(sum(GpuIf(positive, filled, unknown)).updateAggregates.head.dataType == out)
+    val expressions = Seq(four, filled, diff, selected, defaulted, choice)
+    val aggs = expressions.zipWithIndex.map { case (e, i) =>
       val fn = sum(e)
       assert(fn.updateAggregates.head.dataType == LongType)
       assert(fn.mergeAggregates.size == 6)
@@ -189,6 +198,10 @@ class HashAggregateRetrySuite
                       assert(value(1) == 4 * total && cols(2).getBoolean(i) == (group == 2))
                       assert(value(3) == total && !cols(4).getBoolean(i))
                       assert(value(5) == -total && cols(6).getBoolean(i) == (group == 2))
+                      val selectedSum = if (group == 1) 4 * total else 0L
+                      assert(value(7) == selectedSum && cols(8).getBoolean(i) == (group != 1))
+                      assert(value(9) == selectedSum && !cols(10).getBoolean(i))
+                      assert(value(11) == selectedSum && cols(12).getBoolean(i) == (group == 2))
                     }
                   }
                 }

@@ -1330,7 +1330,21 @@ case class GpuDecimal128Sum(
           if a + b <= limit && a + b < BigInt(10).pow(d.precision)
         } yield (op(x, y), a + b)
 
+        // Only one arm contributes per row, even when a null predicate selects
+        // the alternative. Keep the selection inside the sum so an omitted ELSE
+        // still produces an empty group, while ELSE 0 contributes a real zero.
+        def conditional(test: Expression, yes: Expression, no: Expression): Option[Term] = for {
+          (x, a) <- unscaled(yes)
+          (y, b) <- unscaled(no)
+        } yield (GpuIf(test, x, y), a.max(b))
+
         e match {
+          case GpuLiteral(null, _) => Some((GpuLiteral(null, LongType), BigInt(0)))
+          case GpuLiteral(z: Decimal, _) if z.isZero =>
+            Some((GpuLiteral(0L, LongType), BigInt(0)))
+          case GpuIf(test, yes, no) => conditional(test, yes, no)
+          case GpuCaseWhen(Seq((test, yes)), no, _) =>
+            conditional(test, yes, no.getOrElse(GpuLiteral(null, d)))
           case GpuAdd(l, r, _) =>
             combine(l, r)((x, y) => GpuAdd(x, y, failOnError = false)())
           case GpuSubtract(l, r, _) =>
