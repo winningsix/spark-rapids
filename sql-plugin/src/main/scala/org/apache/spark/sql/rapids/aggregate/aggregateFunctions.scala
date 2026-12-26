@@ -1408,12 +1408,31 @@ case class GpuDecimal128Sum(
       (fallback, bound) <- unscaled(no, dt.scale) if bound == 0
     } yield (GpuIf(test, value, fallback), scale, multiplier)
 
+    // Select before widening and restore the scale once per partial sum. Both
+    // arms must use the same units, and neither cast may round or overflow.
+    def conditionalCast(test: Expression, yes: Expression, no: Expression)
+        : Option[(Expression, Int, Long)] = (yes, no) match {
+      case (a: GpuCast, b: GpuCast) if a.dataType == b.dataType &&
+          a.child.dataType == b.child.dataType =>
+        a.child.dataType match {
+          case src: DecimalType if src.scale >= 0 && src.scale <= childDecimalType.scale &&
+              src.precision - src.scale <= childDecimalType.precision - childDecimalType.scale &&
+              BigInt(10).pow(src.precision) - 1 <= limit =>
+            val selected = GpuIf(test, a.child, b.child)
+            Some((GpuUnscaledValue(selected), src.scale, 1L))
+          case _ => None
+        }
+      case _ => None
+    }
+
     if (directUpdate && dt.scale >= 0 && child.deterministic) {
       unscaled(child, dt.scale).map(t => (t._1, dt.scale, 1L)).orElse {
         child match {
-          case GpuIf(test, yes, no) => conditionalQuotient(test, yes, no)
+          case GpuIf(test, yes, no) =>
+            conditionalCast(test, yes, no).orElse(conditionalQuotient(test, yes, no))
           case GpuCaseWhen(Seq((test, yes)), no, _) =>
-            conditionalQuotient(test, yes, no.getOrElse(GpuLiteral(null, child.dataType)))
+            val other = no.getOrElse(GpuLiteral(null, child.dataType))
+            conditionalCast(test, yes, other).orElse(conditionalQuotient(test, yes, other))
           case _ => quotient(child)
         }
       }

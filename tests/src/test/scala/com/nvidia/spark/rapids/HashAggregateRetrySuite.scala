@@ -207,10 +207,26 @@ class HashAggregateRetrySuite
     val orZero = GpuIf(positive, GpuCast(fifth, wider)(), GpuLiteral(Decimal(0, 16, 6), wider))
     val reduced = GpuCast(fifth, DecimalType(10, 6))()
     assert(dividedSum(reduced).updateAggregates.head.dataType == scaledOut)
+    val highScale = DecimalType(38, 18)
+    def widen(e: Expression) = GpuCast(e, highScale)()
+    val fallback = GpuIf(positive, GpuLiteral(Decimal(0, 8, 2), price.dataType), price)
+    val picked = GpuCaseWhen(Seq((positive, widen(price))), Some(widen(fallback)))
+    def castSum(other: Expression, target: DecimalType = highScale) =
+      sum(GpuIf(positive, GpuCast(price, target)(), GpuCast(other, target)())).copy(dt = target)
+    assert(castSum(fallback).updateAggregates.head.dataType == LongType)
+    val different = AttributeReference("other", DecimalType(8, 3))()
+    assert(castSum(different).updateAggregates.head.dataType == highScale)
+    Seq(DecimalType(30, 1), DecimalType(23, 18)).foreach { target =>
+      assert(castSum(price, target).updateAggregates.size == 5)
+    }
+    val large = AttributeReference("large", DecimalType(9, 2))()
+    val tooLarge = GpuIf(positive, widen(large), widen(large))
+    assert(sum(tooLarge).copy(dt = highScale).updateAggregates.head.dataType == highScale)
     val expressions = Seq(four, filled, diff, selected, defaulted, choice,
-      fifth, negative, orZero)
+      fifth, negative, orZero, picked)
     val aggs = expressions.zipWithIndex.map { case (e, i) =>
       val fn = e.dataType match {
+        case `highScale` => sum(e).copy(dt = highScale)
         case `quotientType` => dividedSum(e)
         case `wider` => sum(e).copy(dt = DecimalType(26, 6))
         case _ => sum(e)
@@ -252,6 +268,9 @@ class HashAggregateRetrySuite
                       assert(value(15) == -positiveTotal * 2000 &&
                         cols(16).getBoolean(i) == (group != 1))
                       assert(value(17) == positiveTotal * 2000 && !cols(18).getBoolean(i))
+                      val expected = BigInt(total) * BigInt(10).pow(16)
+                      assert(cols(19).getBigDecimal(i).unscaledValue == expected.bigInteger)
+                      assert(cols(20).getBoolean(i) == (group == 2))
                     }
                   }
                 }
