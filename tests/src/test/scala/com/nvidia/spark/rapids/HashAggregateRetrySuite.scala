@@ -240,6 +240,75 @@ class HashAggregateRetrySuite
     }
   }
 
+  test("bounded conditional products preserve zero and null partials") {
+    import ai.rapids.cudf.ColumnVector
+    import com.nvidia.spark.rapids.RapidsPluginImplicits._
+
+    import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
+    import org.apache.spark.sql.rapids.GpuDecimalMultiply
+    import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuDecimal128Average, GpuDecimal128Sum}
+    import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType}
+
+    val flag = AttributeReference("flag", BooleanType)()
+    val factor = AttributeReference("factor", LongType)()
+    val price = AttributeReference("price", DecimalType(7, 2))()
+    val product = GpuDecimalMultiply(price, GpuCast(factor, DecimalType(20, 0))(),
+      DecimalType(28, 2))
+    val dt = DecimalType(38, 2)
+    def literal(n: Int) = GpuLiteral(Decimal(n, 28, 2), product.dataType)
+    def sum(child: Expression) = GpuAggregateExpression(
+      GpuDecimal128Sum(child, dt, failOnErrorOverride = true,
+        forceWindowSumToNotBeReplaced = false), Partial, isDistinct = false, None, ExprId(1))
+    def helper(aggs: GpuAggregateExpression*) =
+      new AggHelper(Seq(flag, factor, price), Seq(flag), aggs.toList,
+        forceMerge = false, new SQLConf(), isSorted = false, Map.empty)
+    assert(helper(sum(GpuIf(flag, product, literal(1)))).decimalProduct.isEmpty)
+    val avg = GpuAggregateExpression(GpuDecimal128Average(
+      GpuCaseWhen(Seq(flag -> product)), dt, failOnError = true),
+      Partial, isDistinct = false, None, ExprId(2))
+    val grouped = helper(sum(GpuIf(flag, product, literal(0))), avg)
+    val metrics = mock[GpuHashAggregateMetrics]
+    when(metrics.computeAggTime).thenReturn(NoopMetric)
+    when(metrics.opTime).thenReturn(NoopMetric)
+    when(metrics.numAggOps).thenReturn(NoopMetric)
+    val n = 65536
+    val flags = Array.tabulate[java.lang.Boolean](n)(i => if (i % 2 == 0) true else null)
+    withResource(ColumnVector.fromBoxedBooleans(flags: _*)) { tests =>
+      withResource(ColumnVector.fromLongs(Array.fill(n)(-3L): _*)) { factors =>
+        withResource(ColumnVector.decimalFromInts(-2, Array.fill(n)(125): _*)) { prices =>
+          withResource(new Table(tests, factors, prices)) { table =>
+            def batch = GpuColumnVector.from(table, Array[DataType](
+              BooleanType, LongType, price.dataType))
+            val (selected, input) = grouped.prepareProduct(batch)
+            withResource(input) { _ =>
+              assert(selected ne grouped)
+              val types = selected.cudfAggregates.map(_.dataType)
+              assert(types == Seq(LongType, LongType, IntegerType))
+            }
+            val partial = GpuAggFirstPassIterator(Iterator.single(batch), grouped, metrics)
+            withResource(partial.next()) { result =>
+              withResource(result.getColumnarBatch()) { cb =>
+                assert(cb.numRows() == 2)
+                withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+                  for (i <- 0 until cb.numRows()) {
+                    val count = if (cols(0).isNull(i)) 0L else n / 2L
+                    val total = BigInt(-375L * count).bigInteger
+                    assert(cols(1).getBigDecimal(i).unscaledValue == total)
+                    assert(!cols(2).getBoolean(i))
+                    assert(cols(3).getBigDecimal(i).unscaledValue == total)
+                    assert(cols(4).getLong(i) == count)
+                  }
+                }
+              }
+            }
+            assert(!partial.hasNext)
+          }
+        }
+      }
+    }
+  }
+
   test("grouped decimal merges recheck bounds and overflow markers for every batch") {
     import java.math.BigInteger
 

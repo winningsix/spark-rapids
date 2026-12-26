@@ -499,15 +499,37 @@ class AggHelper(
     // Products with the same factor can share one extrema check. Use the tightest
     // bound across prices and keep all partials in Spark buffer order.
     def productAggregate(agg: GpuAggregateExpression): Option[BoundedProduct] = {
-      def bounded(p: GpuDecimalMultiply, accumulator: DecimalType)
-          (build: Expression => GpuAggregateFunction) = {
-        narrow(agg, accumulator, p, p.left, p.right)(build)
-          .orElse(narrow(agg, accumulator, p, p.right, p.left)(build))
+      def bounded(child: Expression, accumulator: DecimalType)
+          (build: Expression => GpuAggregateFunction): Option[BoundedProduct] = {
+        def product(p: GpuDecimalMultiply)(wrap: Expression => Expression) = {
+          narrow(agg, accumulator, p, p.left, p.right)(wrap.andThen(build))
+            .orElse(narrow(agg, accumulator, p, p.right, p.left)(wrap.andThen(build)))
+        }
+
+        // Selecting zero or null cannot increase the absolute sum. Preserve the
+        // distinction for empty groups and the non-null count of an average.
+        def conditional(test: Expression, p: GpuDecimalMultiply, other: Option[Expression]) = {
+          other match {
+            case None | Some(GpuLiteral(null, _)) =>
+              product(p)(v => GpuIf(test, v, GpuLiteral(null, LongType)))
+            case Some(GpuLiteral(d: Decimal, _)) if d.isZero =>
+              product(p)(v => GpuIf(test, v, GpuLiteral(0L, LongType)))
+            case _ => None
+          }
+        }
+
+        child match {
+          case p: GpuDecimalMultiply => product(p)(identity)
+          case GpuCaseWhen(Seq((test, p: GpuDecimalMultiply)), other, _) if test.deterministic =>
+            conditional(test, p, other)
+          case GpuIf(test, p: GpuDecimalMultiply, other) if test.deterministic =>
+            conditional(test, p, Some(other))
+          case _ => None
+        }
       }
 
       agg.aggregateFunction match {
-        case GpuDecimal128Sum(p: GpuDecimalMultiply, acc, ansi, _)
-            if groupingAttributes.nonEmpty =>
+        case GpuDecimal128Sum(p, acc, ansi, _) if groupingAttributes.nonEmpty =>
           bounded(p, acc) { value =>
             new GpuBasicDecimalSum(p, acc, ansi) {
               override lazy val inputProjection: Seq[Expression] = Seq(value)
@@ -518,7 +540,7 @@ class AggHelper(
               }
             }
           }
-        case GpuDecimal128Average(p: GpuDecimalMultiply, acc, ansi) => bounded(p, acc) { value =>
+        case GpuDecimal128Average(p, acc, ansi) => bounded(p, acc) { value =>
           new GpuBasicDecimalAverage(p, acc, ansi) {
             // Count the same nullable products that contribute to the sum.
             override lazy val inputProjection: Seq[Expression] = Seq(value, value)
