@@ -1197,8 +1197,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys("""SELECT k, x, g FROM dates JOIN
         |(VALUES (DATE '1969-12-31'), (DATE '2000-02-29')) t(x) ON x = k
         |ORDER BY k, g""".stripMargin)
-      localKeys("""SELECT * FROM ids JOIN (VALUES (0L, 1), (1L, 2)) t(x, y)
-        |ON k = x ORDER BY k, g""".stripMargin, eliminated = false)
+      val payload = "(VALUES (5, 0L), (NULL, 1L), (7, NULL)) t(y, x)"
+      for (op <- Seq("=", "<=>")) {
+        val query = s"SELECT * FROM ids JOIN $payload ON k $op x ORDER BY k, g, y"
+        localKeys(query)
+        localKeys(s"SELECT * FROM $payload JOIN ids ON x $op k ORDER BY k, g, y")
+        localKeys(query.replace("1L", "0L"), eliminated = false)
+        localKeys(query.replace("1L", "NULL"), eliminated = op == "=")
+      }
+      localKeys("""SELECT * FROM dates JOIN (VALUES (DATE '1969-12-31', DATE '2000-02-29'),
+        |(DATE '2000-02-29', NULL)) t(x, y) ON k = x ORDER BY k, g""".stripMargin)
+      val lookupPayload = "SELECT * FROM ids JOIN (VALUES (0L, 1), (1L, 2)) t(x, y)" +
+        " ON k = x ORDER BY k, g"
+      localKeys(lookupPayload)
+      localKeys(lookupPayload.replace("(0L, 1), (1L, 2)", "(0L, 'a')"), eliminated = false)
+      val oversizedPayload = (0 to 8).map(i => s"(${i}L, $i)").mkString(", ")
+      localKeys(lookupPayload.replace("(0L, 1), (1L, 2)", oversizedPayload), eliminated = false)
       localKeys(s"SELECT * FROM ids JOIN (VALUES $oversized) t(x) ON k = x ORDER BY k, g",
         eliminated = false)
 

@@ -3329,12 +3329,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val input = if (buildLeft) join.right else join.left
     // Bound planning work and the size of the predicate sent to each scan.
     val maxLocalRows = 256
+    // A payload adds a linear CASE expression evaluated on surviving probes.
+    val maxPayloadRows = 8
+    def supported(a: Attribute): Boolean =
+      a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     join.condition match {
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
           (key, probe) <- lookupKey(eq, input, build)
-          if probe.dataType == key.dataType &&
-            (key.dataType.isInstanceOf[IntegralType] || key.dataType == DateType)
+          if probe.dataType == key.dataType && supported(key)
+          if join.joinType != Inner || build.output.size == 1 ||
+            (build.output.size == 2 && build.data.sizeIs <= maxPayloadRows &&
+              build.output.forall(supported))
           index = build.output.indexWhere(_.exprId == key.exprId)
           if index >= 0
           nonNull = build.data.iterator.filterNot(_.isNullAt(index))
@@ -3345,19 +3351,32 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           matchNull = eq.isInstanceOf[EqualNullSafe] && nulls > 0
           // Inner joins must preserve multiplicity. Ordinary equality never
           // matches null rows, so repeated nulls are harmless in that case.
-          if join.joinType != Inner || (build.output.size == 1 &&
-            values.size == nonNull.size && (!matchNull || nulls == 1))
+          if join.joinType != Inner ||
+            (values.size == nonNull.size && (!matchNull || nulls == 1))
         } yield {
           val anti = join.joinType == LeftAnti
           val in = InSet(probe, values)
           val test = if (anti) Not(in) else in
           val filtered = Filter(if (anti != matchNull) Or(IsNull(probe), test) else test, input)
           if (join.joinType == Inner) {
-            // Every surviving probe supplies the matching key. Keep the build
-            // attribute's identity and position for consumers above the join.
-            val copied = Alias(probe, key.name)(exprId = key.exprId, qualifier = key.qualifier,
-              explicitMetadata = Some(key.metadata))
-            Project(if (buildLeft) copied +: input.output else input.output :+ copied, filtered)
+            // The filter guarantees one matching row. Recover the key from the
+            // probe and any payload from that row, retaining both output IDs.
+            val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
+              val value = if (ordinal == index) {
+                probe
+              } else {
+                val branches = build.data.iterator.filter(row => matchNull || !row.isNullAt(index))
+                  .map { row =>
+                    val k = Literal.create(row.get(index, key.dataType), key.dataType)
+                    val v = Literal.create(row.get(ordinal, attr.dataType), attr.dataType)
+                    EqualNullSafe(probe, k) -> v
+                  }.toSeq
+                CaseWhen(branches)
+              }
+              Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
+                explicitMetadata = Some(attr.metadata))
+            }
+            Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
           } else {
             filtered
           }
