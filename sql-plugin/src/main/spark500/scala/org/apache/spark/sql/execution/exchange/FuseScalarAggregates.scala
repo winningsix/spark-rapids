@@ -219,7 +219,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   private def safeWithThreshold(e: Expression): Boolean = e match {
     // Inner joins infer a null check on the computed key below its projection.
-    case IsNotNull(key) if shareableKeyType(key) && safeValue(key) => true
+    case IsNotNull(key) if shareableKey(key) => true
     // Spark can simplify IS NOT NULL on a CASE key to a boolean CASE.
     case c: CaseWhen if c.dataType == BooleanType => safeValue(c)
     case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
@@ -1545,7 +1545,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // A shared group must reproduce each branch's key exactly. Fixed-scale decimals
   // have one representation per value. Collated strings can have several spellings.
   private def shareableKeyType(key: Expression): Boolean =
-    compactNumericKey(key) || key.dataType == StringType
+    compactNumericKey(key) || key.dataType == StringType || key.dataType == BooleanType
+
+  // A predicate can group rows into true, false and null. Preserve it as a
+  // projected key rather than filtering out the false and null groups.
+  private def shareableKey(key: Expression): Boolean =
+    shareableKeyType(key) && (safeValue(key) || (key.dataType == BooleanType && safe(key)))
 
   // Spark projects computed grouping keys below the aggregate. Keep the aliases
   // on the shared input so sameResult compares their expressions as well as the
@@ -1553,7 +1558,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def groupedSource(plan: LogicalPlan): Option[Input] = plan match {
     case Project(cols, child) if cols.exists(_.isInstanceOf[Alias]) =>
       val aliases = cols.collect {
-        case a: Alias if shareableKeyType(a) && safeValue(a.child) => a
+        case a: Alias if shareableKey(a.child) => a
       }
       for {
         source <- input(child, allowThresholds = true)
