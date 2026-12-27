@@ -1512,6 +1512,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         val dimensions = Seq("bounded", "uniqueLabels", "sameLabel", "sameId", "largeId")
         dimensions.foreach { name =>
           val key = name match {
+            case "uniqueLabels" =>
+              "CASE id WHEN 2046 THEN -2147483648L WHEN 2047 THEN 2147483647L ELSE id END"
             case "sameId" => "IF(id = 2047, 2L, id)"
             case "largeId" => "IF(id = 2047, 2147483648L, id)"
             case _ => "id"
@@ -1522,7 +1524,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
             case _ => "id"
           }
           table(name, s"""SELECT $key k, 1L small, 2L medium, 3L wide,
-            |IF(id < 2, NULL, concat('桃', cast($value AS STRING))) label,
+            |CASE WHEN id < 2 THEN NULL WHEN $value = 3 THEN ''
+            |ELSE concat('桃', cast($value AS STRING)) END label,
             |'headABCtail' code FROM range(2048)""".stripMargin)
         }
         val reference = dimensions.map(name => query(name).collect().toList.sortBy(_.toString))

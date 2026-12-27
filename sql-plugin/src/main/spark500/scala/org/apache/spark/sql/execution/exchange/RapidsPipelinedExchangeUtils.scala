@@ -7284,6 +7284,22 @@ object RapidsPipelinedExchangeUtils {
       }
     }
 
+    // Borrow a non-null string only while the broadcast host batch is open. Copy
+    // dictionary entries that survive the scan, never the repeated occurrences.
+    def broadcastString(col: org.apache.spark.sql.vectorized.ColumnVector, row: Int):
+        org.apache.spark.unsafe.types.UTF8String = {
+      import org.apache.spark.unsafe.types.UTF8String
+      col match {
+        case host: com.nvidia.spark.rapids.RapidsHostColumnVector =>
+          val base = host.getBase
+          val start = base.getStartListOffset(row)
+          val length = (base.getEndListOffset(row) - start).toInt
+          if (length == 0) UTF8String.EMPTY_UTF8
+          else UTF8String.fromAddress(null, base.getData.getAddress + start, length)
+        case _ => col.getUTF8String(row)
+      }
+    }
+
     // Retain one dictionary per repeated string key. Check the entire materialized
     // broadcast, including duplicates, before using a hash as a grouping key.
     def dictionary(exchange: SparkPlan, index: Int, source: Attribute,
@@ -7308,7 +7324,7 @@ object RapidsPipelinedExchangeUtils {
           val col = cb.column(index)
           (0 until cb.numRows()).forall { i =>
             col.isNullAt(i) || {
-              val value = col.getUTF8String(i)
+              val value = broadcastString(col, i)
               if (value.numBytes() > maxValueBytes) {
                 false
               } else {
@@ -7421,8 +7437,8 @@ object RapidsPipelinedExchangeUtils {
         output: Attribute, code: Encoding)
 
     def lookup(child: SparkPlan, source: Attribute, out: Attribute): Option[Lookup] = {
-      import org.apache.spark.sql.catalyst.expressions.If
-      import org.apache.spark.unsafe.types.UTF8String
+      import org.apache.spark.sql.catalyst.expressions.{If, XXH64}
+      import org.apache.spark.util.collection.OpenHashSet
 
       child match {
         case p @ ProjectExec(cols, j: BroadcastHashJoinExec)
@@ -7450,11 +7466,22 @@ object RapidsPipelinedExchangeUtils {
             if com.nvidia.spark.rapids.Arm.withResource(batch.hostBatch) { cb =>
               val ids = cb.column(idIndex)
               val labels = cb.column(labelIndex)
-              val seen = mutable.HashSet.empty[UTF8String]
-              val keys = mutable.HashSet.empty[Long]
+              // The bounded batch gives an upper bound on both sets. Keep at least half
+              // the slots free to avoid resizing and store the checked IDs unboxed.
+              val capacity = 2 * cb.numRows()
+              // A repeated fingerprint (including a collision) rejects the optimization.
+              // Only distinct fingerprints prove that the binary labels are unique.
+              val seen = new OpenHashSet[Long](capacity)
+              val keys = new OpenHashSet[Int](capacity)
+              // addWithoutResize sets the sign bit for a newly inserted value.
               (0 until cb.numRows()).forall { row =>
-                !ids.isNullAt(row) && ids.getLong(row).isValidInt && keys.add(ids.getLong(row)) &&
-                  (labels.isNullAt(row) || seen.add(labels.getUTF8String(row).copy()))
+                !ids.isNullAt(row) && {
+                  val id = ids.getLong(row)
+                  id.isValidInt && keys.addWithoutResize(id.toInt) < 0
+                } && (labels.isNullAt(row) || {
+                  val label = broadcastString(labels, row)
+                  seen.addWithoutResize(XXH64.hashUTF8String(label, 0L)) < 0
+                })
               } && seen.size > 128
             }
           } yield {
