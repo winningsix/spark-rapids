@@ -656,15 +656,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |FROM fact WHERE k > 90 GROUP BY v""".stripMargin
       val joinedProducts = s"""SELECT * FROM ($productsByKey) a LEFT JOIN ($offsets) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+      // Only the second branch admits k = 0. A shared group can also have
+      // no rows matching its filtered count, even when the group exists.
+      val remainders = """SELECT v, sum(100L % k) s FROM fact WHERE k > 0 GROUP BY v
+        |UNION ALL SELECT v, sum(k) % count(*) FILTER (WHERE k > 0) s
+        |FROM fact WHERE k < 10 GROUP BY v ORDER BY v, s""".stripMargin
       val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         check(balances, scans = 2)
         check(joinedProducts, scans = 2)
+        check(remainders, scans = 2)
         check(ratios.replace("k > 100", "k >= 0").replace("k >= 10", "k >= 0"), scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(balances)
         check(joinedProducts)
+        check(remainders)
+        check(remainders.replace("k > 0 GROUP", "k >= 0 GROUP").replace("k > 0)", "k > 9)"))
+        check("""SELECT (SELECT sum(k) % count(*) FROM fact WHERE k < 0),
+          |(SELECT sum(k) % count(*) FROM fact WHERE k > 50)""".stripMargin)
         check(s"$productsByKey UNION ALL $offsets ORDER BY v, s".replace("k <= 1", "k <= 8"))
         check(joinedProducts.replace("k + v", "k DIV v"), scans = 2)
         check(ratios)

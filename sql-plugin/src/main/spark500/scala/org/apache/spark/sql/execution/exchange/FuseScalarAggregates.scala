@@ -362,7 +362,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def safeArithmetic(
       e: BinaryArithmetic,
       valid: Expression => Boolean): Boolean = e match {
-    case op @ (_: Add | _: Subtract | _: Multiply) if op.dataType.isInstanceOf[IntegralType] =>
+    // An extra row or group can have a zero divisor. Legacy remainder
+    // returns null in that case, while ANSI remainder raises an error.
+    case op @ (_: Add | _: Subtract | _: Multiply | _: Remainder)
+        if op.dataType.isInstanceOf[IntegralType] =>
       op.evalContext.evalMode == EvalMode.LEGACY && op.children.forall(valid)
     // Check each decimal intermediate before Spark caps its precision.
     // An extra row could overflow even if the final value fits.
@@ -450,7 +453,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def isCompound(col: Expression): Boolean = col match {
     case Alias(d: Divide, _) if !d.right.isInstanceOf[Literal] => true
     case Alias(_: Least | _: Greatest, _) => true
-    case Alias(_: Add | _: Subtract | _: Multiply | _: Coalesce | _: If | _: CaseWhen, _) => true
+    case Alias(_: Add | _: Subtract | _: Multiply | _: Remainder, _) => true
+    case Alias(_: Coalesce | _: If | _: CaseWhen, _) => true
     case _ => false
   }
 
