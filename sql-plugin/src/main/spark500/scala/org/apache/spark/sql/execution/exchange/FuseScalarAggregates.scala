@@ -362,6 +362,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def safeArithmetic(
       e: BinaryArithmetic,
       valid: Expression => Boolean): Boolean = e match {
+    // Bit masks cannot overflow, even in ANSI mode. Keep the original
+    // operand widths and check nested expressions for throwing operations.
+    case _: BitwiseAnd | _: BitwiseOr | _: BitwiseXor =>
+      e.dataType.isInstanceOf[IntegralType] &&
+        e.children.forall(arg => arg.isInstanceOf[Literal] || valid(arg))
     // An extra row or group can have a zero divisor. Legacy remainder
     // returns null in that case, while ANSI remainder raises an error.
     case op @ (_: Add | _: Subtract | _: Multiply | _: Remainder)
@@ -453,6 +458,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def isCompound(col: Expression): Boolean = col match {
     case Alias(d: Divide, _) if !d.right.isInstanceOf[Literal] => true
     case Alias(_: Least | _: Greatest, _) => true
+    case Alias(_: BitwiseAnd | _: BitwiseOr | _: BitwiseXor, _) => true
     case Alias(_: Add | _: Subtract | _: Multiply | _: Remainder, _) => true
     case Alias(_: Coalesce | _: If | _: CaseWhen, _) => true
     case _ => false

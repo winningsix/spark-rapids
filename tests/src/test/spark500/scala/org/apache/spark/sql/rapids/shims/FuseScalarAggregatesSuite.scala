@@ -661,9 +661,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val remainders = """SELECT v, sum(100L % k) s FROM fact WHERE k > 0 GROUP BY v
         |UNION ALL SELECT v, sum(k) % count(*) FILTER (WHERE k > 0) s
         |FROM fact WHERE k < 10 GROUP BY v ORDER BY v, s""".stripMargin
+      val masked = """SELECT v, sum((k & 7L) | v) s FROM fact WHERE k > 0 GROUP BY v
+        |UNION ALL SELECT v, (max(k) FILTER (WHERE k < 3) ^
+        |min(k) FILTER (WHERE k > 5)) & 3L s FROM fact WHERE k < 10 GROUP BY v
+        |ORDER BY v, s""".stripMargin
       val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(masked)
+        check(masked.replace("k & 7L", "(100L % k) & 7L"), scans = 2)
+        check("""SELECT (SELECT max(k) FILTER (WHERE k < 3) |
+          |min(k) FILTER (WHERE k > 5) FROM fact WHERE k < 10),
+          |(SELECT max(k) & 7L FROM fact WHERE k > 100)""".stripMargin)
         check(balances, scans = 2)
         check(joinedProducts, scans = 2)
         check(remainders, scans = 2)
