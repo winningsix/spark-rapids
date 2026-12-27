@@ -2034,7 +2034,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     def key(e: Expression): Boolean =
       e.isInstanceOf[Attribute] && e.dataType.isInstanceOf[IntegralType]
 
-    def insensitive(e: NamedExpression): Boolean = e match {
+    def supported(e: NamedExpression): Boolean = e match {
+      case Alias(AggregateExpression(Count(args), Complete, false, None, _), _) =>
+        args.forall(arg => key(arg) || arg.isInstanceOf[Literal])
       case Alias(AggregateExpression(f @ (_: Min | _: Max | _: BitAndAgg | _: BitOrAgg),
           Complete, _, None, _), _) => f.children.forall(key)
       case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
@@ -2042,7 +2044,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => key(e)
     }
 
-    if (!a.groupingExpressions.forall(key) || !a.aggregateExpressions.forall(insensitive)) {
+    val counts = a.aggregateExpressions.count {
+      case Alias(AggregateExpression(_: Count, _, false, _, _), _) => true
+      case _ => false
+    }
+    if (!a.groupingExpressions.forall(key) || !a.aggregateExpressions.forall(supported) ||
+        counts * union.children.size > maxMeasures) {
       None
     } else {
       val inputs = union.children.flatMap(input)
@@ -2060,7 +2067,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           in.predicate.transformUp { case attr: Attribute => mapping(attr) }
         }
         val filtered = BooleanSimplification(Filter(predicates.distinct.reduceLeft(Or), base))
-        a.copy(child = scans.head.copy(child = filtered))
+        // Keep every branch mask for ordinary counts, even repeated predicates.
+        // COUNT handles null arguments and returns zero for empty input. Apply
+        // its filters directly to the scan so they can use non-projected keys.
+        val measures = a.aggregateExpressions.map {
+          case col @ Alias(AggregateExpression(Count(args), _, false, _, _), _) =>
+            // Each filter needs a fresh Count with its own partial buffer attribute.
+            val parts = predicates.map { predicate =>
+              Count(args).toAggregateExpression(isDistinct = false, filter = Some(predicate))
+            }
+            val total = parts.reduceLeft[Expression] { (left, right) =>
+              Add(left, right, NumericEvalContext(EvalMode.LEGACY))
+            }
+            col.withNewChildren(Seq(total)).asInstanceOf[NamedExpression]
+          case col => col
+        }
+        a.copy(aggregateExpressions = measures, child = filtered)
       }
     }
   }

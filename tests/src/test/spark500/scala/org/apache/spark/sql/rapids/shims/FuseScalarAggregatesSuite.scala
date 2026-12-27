@@ -69,7 +69,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("SELECT DISTINCT v FROM " + unionRanges + " ORDER BY v")
       check(extrema + unionRanges.replace("v IS NULL", "k < 0").replace("k < 50", "k < 0")
         .replace("k > 25", "k < 0"))
-      check("SELECT count(*), min(k) FROM " + unionRanges, scans = 3)
+      check("SELECT count(*), min(k) FROM " + unionRanges)
+      check("SELECT v, count(*), count(k, v), count(DISTINCT k) FROM " + unionRanges +
+        " GROUP BY v ORDER BY v")
+      val repeatedBranches = """(SELECT v FROM fact WHERE k < 20
+        |UNION ALL SELECT v FROM fact WHERE k < 20
+        |UNION ALL SELECT v FROM fact WHERE k < 30) u""".stripMargin
+      check("SELECT count(*), count(v), max(v) FROM " + repeatedBranches)
+      check("SELECT count(*) FROM " + repeatedBranches)
+      check("SELECT count(*), count(v) FROM " + repeatedBranches.replace("k <", "k + 1 <"),
+        scans = 3)
+      check("SELECT count(*), count(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
+      check("SELECT count(*) FILTER (WHERE v < 3) FROM " + repeatedBranches, scans = 3)
       check("SELECT sum(k), max(v) FROM " + unionRanges, scans = 3)
       check(extrema + unionRanges.replaceFirst("SELECT k, v", "SELECT v, k"), scans = 3)
       check(extrema + unionRanges.replace("v < 5", "v % 4 < 2"), scans = 3)
