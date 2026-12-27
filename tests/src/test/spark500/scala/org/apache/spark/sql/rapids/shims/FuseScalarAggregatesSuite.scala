@@ -1330,8 +1330,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           |(VALUES (DATE '1969-12-31', DATE '2000-02-29')) t(lo, hi)
           |ON lo <= k AND k < hi ORDER BY k, g""".stripMargin)
       }
-      localKeys(s"SELECT * FROM ids JOIN $localIntervals ON k BETWEEN lo AND hi",
-        eliminated = false)
+      // Null bounds cannot match. The three remaining intervals fit the expansion.
+      localKeys(s"SELECT * FROM ids JOIN $localIntervals ON k BETWEEN lo AND hi ORDER BY k, g, lo")
       // Adjacent half-open ranges can share an endpoint. Restore the payload
       // from the original build row, including nulls, after sorting the bounds.
       val bands = "(VALUES (1L, 3L, 7), (-2L, 0L, 5), (0L, 1L, NULL)) t(lo, hi, label)"
@@ -1354,6 +1354,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val fiveBands = overlappingBands.replace(repeatedBand,
         List.fill(3)(repeatedBand).mkString(","))
       localKeys(fiveBands, eliminated = false)
+      localKeys(fiveBands.replace("LEFT JOIN", "JOIN"), eliminated = false)
       localKeys(labeledBands.replace("high", "é" * 16))
       localKeys(labeledBands.replace("high", "é" * 17), eliminated = false)
       localKeys(s"SELECT * FROM $bands RIGHT JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
@@ -1378,8 +1379,12 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(DATE '1969-12-31', DATE '1970-01-01')) t(lo, hi)
         |ON k BETWEEN lo AND hi ORDER BY k, g""".stripMargin)
       localKeys(s"SELECT * FROM $bands JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
-      localKeys(bandJoin.replace("k < hi", "k <= hi"), eliminated = false)
-      localKeys(bandJoin.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
+      // Inner joins retain duplicate matches but drop null and unmatched probes.
+      localKeys(bandJoin.replace("k < hi", "k <= hi") + ", lo")
+      localKeys(bandJoin.replace("(1L, 3L, 7)", "(0L, 1L, 7)") + ", label")
+      localKeys(s"SELECT * FROM $bandLabels JOIN ids ON hi >= k AND k >= lo ORDER BY k, g, lo")
+      localKeys(overlappingBands.replace("LEFT JOIN", "JOIN").replace(repeatedBand,
+        s"$repeatedBand, $repeatedBand"))
       localKeys(bandJoin.replace("(1L, 3L, 7)", "(3L, 1L, 7)"), eliminated = false)
       localKeys(bandJoin.replace("k < hi", "g < hi"), eliminated = false)
       localKeys("""SELECT * FROM dates JOIN (VALUES

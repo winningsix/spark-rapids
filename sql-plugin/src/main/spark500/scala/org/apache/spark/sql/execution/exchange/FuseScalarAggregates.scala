@@ -3369,6 +3369,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if (!membershipOnly) {
         val keys = comparisons.flatMap(lookupKey(_, input, build))
         keys match {
+          case Seq() if join.joinType == Inner =>
+            // Spark may fold inferred IS NOT NULL filters into the local table
+            // after this rule runs. Count only rows with usable bounds now.
+            val bounds = build.output.indices.filter(i =>
+              condition.references.contains(build.output(i)))
+            val (rows, masks) = build.data.zip(matches).filterNot { case (row, _) =>
+              bounds.exists(row.isNullAt)
+            }.unzip
+            localRangeLookup(join, build.copy(data = rows), input, buildLeft, masks)
           case Seq() => localRangeLookup(join, build, input, buildLeft, matches)
           case Seq((key, _)) if comparisons.size == 3 =>
             localRangeLookup(join, build, input, buildLeft, matches, Some(ordinals(key)))
@@ -3442,12 +3451,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end }) {
         join
       } else if (overlaps) {
-        // Bound replication to four small build rows plus one unmatched row.
+        // Bound replication to four small build rows plus an optional outer row.
         // Keep keyed joins on the hash path and avoid expanding wide probes.
-        if (join.joinType != Inner && keyIndex.isEmpty && !boxes && masks.size <= 4 &&
+        if (keyIndex.isEmpty && !boxes && masks.size <= 4 &&
             input.output.size <= 4 && input.output.forall(a =>
               compactNumericKey(a) || a.dataType == DateType)) {
-          expandOuterRanges(join, build, input, buildLeft, masks)
+          expandOverlappingRanges(join, build, input, buildLeft, masks)
         } else {
           join
         }
@@ -3477,9 +3486,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // Overlapping bands can produce several matches for one probe. Emit one
-  // candidate per build row, including duplicates, and a null-extended row
-  // only when none of the comparisons is true. UNKNOWN is not a match.
-  private def expandOuterRanges(
+  // candidate per build row, including duplicates. Only outer joins need a
+  // null-extended candidate when no comparison is true. UNKNOWN is not a match.
+  private def expandOverlappingRanges(
       join: Join,
       build: LocalRelation,
       input: LogicalPlan,
@@ -3499,10 +3508,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
       candidate(payload, hit)
     }
-    val missing = candidate(build.output.map(a => Literal.create(null, a.dataType)),
-      Not(hits.reduceLeft[Expression](Or)))
+    val rows = if (join.joinType == Inner) {
+      matches
+    } else {
+      matches :+ candidate(build.output.map(a => Literal.create(null, a.dataType)),
+        Not(hits.reduceLeft[Expression](Or)))
+    }
     val keep = AttributeReference("_keep", BooleanType, nullable = false)()
-    val expanded = Expand(matches :+ missing, join.output :+ keep, projected)
+    val expanded = Expand(rows, join.output :+ keep, projected)
     Project(join.output, Filter(keep, expanded))
   }
 
