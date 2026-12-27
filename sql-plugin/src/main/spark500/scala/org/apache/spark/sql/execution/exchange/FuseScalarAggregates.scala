@@ -3439,9 +3439,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else partitions.values.exists { sorted =>
         sorted.zip(sorted.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }
       }
-      if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end } ||
-          overlaps) {
+      if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end }) {
         join
+      } else if (overlaps) {
+        // Bound replication to four small build rows plus one unmatched row.
+        // Keep keyed joins on the hash path and avoid expanding wide probes.
+        if (join.joinType != Inner && keyIndex.isEmpty && !boxes && masks.size <= 4 &&
+            input.output.size <= 4 && input.output.forall(a =>
+              compactNumericKey(a) || a.dataType == DateType)) {
+          expandOuterRanges(join, build, input, buildLeft, masks)
+        } else {
+          join
+        }
       } else {
         // Only an unpartitioned inner join can identify a row from the upper
         // bound alone. Otherwise test the full mask, including the key.
@@ -3465,6 +3474,36 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         Project(if (buildLeft) columns ++ input.output else input.output ++ columns, child)
       }
     }
+  }
+
+  // Overlapping bands can produce several matches for one probe. Emit one
+  // candidate per build row, including duplicates, and a null-extended row
+  // only when none of the comparisons is true. UNKNOWN is not a match.
+  private def expandOuterRanges(
+      join: Join,
+      build: LocalRelation,
+      input: LogicalPlan,
+      buildLeft: Boolean,
+      masks: Seq[Expression]): LogicalPlan = {
+    val values = input.output.map(a => Alias(a, a.name)())
+    val flags = masks.map(m => Alias(Coalesce(Seq(m, Literal.FalseLiteral)), "_hit")())
+    val projected = Project(values ++ flags, input)
+    val probe = values.map(_.toAttribute)
+    def candidate(payload: Seq[Literal], keep: Expression): Seq[Expression] =
+      (if (buildLeft) payload ++ probe else probe ++ payload) :+ keep
+
+    val hits = flags.map(_.toAttribute)
+    val matches = build.data.zip(hits).map { case (row, hit) =>
+      val payload = build.output.zipWithIndex.map { case (a, i) =>
+        Literal.create(row.get(i, a.dataType), a.dataType)
+      }
+      candidate(payload, hit)
+    }
+    val missing = candidate(build.output.map(a => Literal.create(null, a.dataType)),
+      Not(hits.reduceLeft[Expression](Or)))
+    val keep = AttributeReference("_keep", BooleanType, nullable = false)()
+    val expanded = Expand(matches :+ missing, join.output :+ keep, projected)
+    Project(join.output, Filter(keep, expanded))
   }
 
   // Match whole tuples. Independent IN lists would admit combinations absent from the build.

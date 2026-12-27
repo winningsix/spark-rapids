@@ -1343,13 +1343,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val labeledBands = outerBands.replace(bands, bandLabels)
       localKeys(labeledBands)
       localKeys(s"SELECT * FROM $bandLabels JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
-      localKeys(labeledBands.replace("k < hi", "k <= hi"), eliminated = false)
+      // Shared endpoints and duplicate bands must emit every match. A null
+      // probe still gets exactly one null-extended row on either join side.
+      val overlappingBands = labeledBands.replace("k < hi", "k <= hi") + ", lo"
+      localKeys(overlappingBands)
+      localKeys(s"SELECT * FROM $bandLabels RIGHT JOIN ids ON hi >= k AND k >= lo " +
+        "ORDER BY k, g, lo")
+      localKeys(overlappingBands.replace("(-2L, 0L, '')", "(-2L, 0L, ''), (-2L, 0L, '')"))
+      val repeatedBand = "(0L, 1L, NULL)"
+      val fiveBands = overlappingBands.replace(repeatedBand,
+        List.fill(3)(repeatedBand).mkString(","))
+      localKeys(fiveBands, eliminated = false)
       localKeys(labeledBands.replace("high", "é" * 16))
       localKeys(labeledBands.replace("high", "é" * 17), eliminated = false)
       localKeys(s"SELECT * FROM $bands RIGHT JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
       localKeys(outerBands.replace("(1L, 3L, 7)", "(2L, 3L, 7)"))
-      localKeys(outerBands.replace("k < hi", "k <= hi"), eliminated = false)
-      localKeys(outerBands.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
+      localKeys(outerBands.replace("k < hi", "k <= hi") + ", lo")
+      localKeys(outerBands.replace("(1L, 3L, 7)", "(0L, 1L, 7)") + ", label")
       localKeys(outerBands.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
       // Adjacent cents near the Decimal64 limit are indistinguishable as doubles.
       val priceBands = """(VALUES (9999999999999999.98, 9999999999999999.99, 1.25),
