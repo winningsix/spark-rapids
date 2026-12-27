@@ -643,12 +643,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |WHERE k > 96 GROUP BY v""".stripMargin
       val balances = s"""SELECT * FROM ($balance) a LEFT JOIN ($weightedBounds) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+      val earlyRatio = """SELECT v, sum(k) FILTER (WHERE k < 10) /
+        |count(*) FILTER (WHERE k >= 10) s FROM fact WHERE k < 30 GROUP BY v""".stripMargin
+      val lateRatio = earlyRatio.replace("k < 30", "k > 96").replace("k < 10", "k > 97")
+        .replace("k >= 10", "k > 100")
+      val ratios = s"""SELECT * FROM ($earlyRatio) a LEFT JOIN ($lateRatio) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin
       val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         check(balances, scans = 2)
+        check(ratios.replace("k > 100", "k >= 0").replace("k >= 10", "k >= 0"), scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(balances)
+        check(ratios)
+        check(s"$earlyRatio UNION ALL $lateRatio ORDER BY v, s")
+        check(ratios.replace("sum(k)", "sum(DISTINCT k)"), scans = 2)
         check(balances.replace("max(k)", "max(if(k > 0, 9223372036854775807L, k))"))
         check(s"$balance UNION ALL $weightedBounds ORDER BY v, s")
         check(balances.replace("min(k)", "sum(DISTINCT k)"), scans = 2)

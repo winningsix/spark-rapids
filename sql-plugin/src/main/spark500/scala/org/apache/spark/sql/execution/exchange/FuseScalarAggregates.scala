@@ -31,7 +31,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectEx
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, IntegerType, IntegralType, LongType, StringType}
+import org.apache.spark.sql.types.{BooleanType, DateType, Decimal, DecimalType, DoubleType, IntegerType, IntegralType, LongType, StringType}
 
 /** Share one scan and one aggregation across differently filtered branches. */
 private[sql] object FuseScalarAggregates extends PredicateHelper {
@@ -420,6 +420,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         !a.isDistinct && supported(a)
       case _ => false
     }
+    // Keep division above both filtered totals. A zero denominator (including
+    // an empty filtered count) yields null in legacy mode but can throw in ANSI.
+    case d: Divide if d.dataType == DoubleType && d.evalContext.evalMode == EvalMode.LEGACY =>
+      d.children.forall {
+        case c: Cast if c.child.dataType.isInstanceOf[IntegralType] => groupedMeasure(c.child)
+        case _ => false
+      }
     // A missing group can still evaluate this expression before null extension.
     // Legacy integer arithmetic wraps, so it is safe to keep the operation
     // above the independently masked aggregates. Never move it inside a SUM.
@@ -444,6 +451,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def isCompound(col: Expression): Boolean = col match {
+    case Alias(d: Divide, _) if !d.right.isInstanceOf[Literal] => true
     case Alias(_: Least | _: Greatest, _) => true
     case Alias(_: Add | _: Subtract | _: Multiply | _: Coalesce | _: If | _: CaseWhen, _) => true
     case _ => false
