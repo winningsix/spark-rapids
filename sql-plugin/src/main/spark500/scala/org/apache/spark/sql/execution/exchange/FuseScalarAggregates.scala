@@ -342,7 +342,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case c: Cast if c.dataType.isInstanceOf[DecimalType] =>
       (c.child.dataType.isInstanceOf[IntegralType] || c.child.dataType.isInstanceOf[DecimalType]) &&
         Cast.canUpCast(c.child.dataType, c.dataType) && safeValue(c.child)
-    case op: BinaryArithmetic => exactDecimal(op, safeValue)
+    case op: BinaryArithmetic => safeArithmetic(op, safeValue)
     // Integral LEAST and GREATEST can cap measures without overflowing.
     // They skip nulls, so keep the branch filter outside the entire expression.
     case _: Least | _: Greatest if e.dataType.isInstanceOf[IntegralType] =>
@@ -356,12 +356,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
-  // A shared scan can evaluate a measure outside its original WHERE clause.
-  // Check every intermediate result before Spark caps its precision. Otherwise
-  // an extra row could trigger an ANSI overflow even if the final value fits.
-  private def exactDecimal(
+  // Sharing can evaluate an expression on another branch's rows or groups.
+  // Keep integer operations at their original width and on the same side of
+  // the aggregate. Legacy overflow wraps, while ANSI overflow can throw.
+  private def safeArithmetic(
       e: BinaryArithmetic,
       valid: Expression => Boolean): Boolean = e match {
+    case op @ (_: Add | _: Subtract | _: Multiply) if op.dataType.isInstanceOf[IntegralType] =>
+      op.evalContext.evalMode == EvalMode.LEGACY && op.children.forall(valid)
+    // Check each decimal intermediate before Spark caps its precision.
+    // An extra row could overflow even if the final value fits.
     case op @ (_: Add | _: Subtract | _: Multiply) =>
       val x = op.children.head
       val y = op.children.last
@@ -427,14 +431,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         case c: Cast if c.child.dataType.isInstanceOf[IntegralType] => groupedMeasure(c.child)
         case _ => false
       }
-    // A missing group can still evaluate this expression before null extension.
-    // Legacy integer arithmetic wraps, so it is safe to keep the operation
-    // above the independently masked aggregates. Never move it inside a SUM.
-    case op: BinaryArithmetic if op.dataType.isInstanceOf[IntegralType] &&
-        op.evalContext.evalMode == EvalMode.LEGACY &&
-        (op.isInstanceOf[Add] || op.isInstanceOf[Subtract] || op.isInstanceOf[Multiply]) =>
-      op.children.forall(groupedMeasure)
-    case op: BinaryArithmetic => exactDecimal(op, groupedMeasure)
+    case op: BinaryArithmetic => safeArithmetic(op, groupedMeasure)
     // Each alternative has its own FILTER. A literal default applies to
     // an existing group with no matching measures, never to a missing group.
     // LEAST and GREATEST also skip nulls. Compare the filtered results,

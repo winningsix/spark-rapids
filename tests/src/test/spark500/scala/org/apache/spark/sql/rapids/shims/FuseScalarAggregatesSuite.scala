@@ -649,13 +649,24 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("k >= 10", "k > 100")
       val ratios = s"""SELECT * FROM ($earlyRatio) a LEFT JOIN ($lateRatio) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+      // The first branch is safe in ANSI mode only because it excludes k > 1.
+      val productsByKey = """SELECT v, sum(k * (9223372036854775807L - v)) s
+        |FROM fact WHERE k <= 1 GROUP BY v""".stripMargin
+      val offsets = """SELECT v, sum((k + v) * k) FILTER (WHERE k > 93) s
+        |FROM fact WHERE k > 90 GROUP BY v""".stripMargin
+      val joinedProducts = s"""SELECT * FROM ($productsByKey) a LEFT JOIN ($offsets) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin
       val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
         check(balances, scans = 2)
+        check(joinedProducts, scans = 2)
         check(ratios.replace("k > 100", "k >= 0").replace("k >= 10", "k >= 0"), scans = 2)
         spark.conf.set("spark.sql.ansi.enabled", "false")
         check(balances)
+        check(joinedProducts)
+        check(s"$productsByKey UNION ALL $offsets ORDER BY v, s".replace("k <= 1", "k <= 8"))
+        check(joinedProducts.replace("k + v", "k DIV v"), scans = 2)
         check(ratios)
         check(s"$earlyRatio UNION ALL $lateRatio ORDER BY v, s")
         check(ratios.replace("sum(k)", "sum(DISTINCT k)"), scans = 2)
