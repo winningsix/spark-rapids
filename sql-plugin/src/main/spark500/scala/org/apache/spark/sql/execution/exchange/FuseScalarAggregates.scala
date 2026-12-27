@@ -3458,7 +3458,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else if (overlaps) {
         // Bound replication to four small build rows plus an optional outer row.
         // Keep keyed joins on the hash path and avoid expanding wide probes.
-        if (keyIndex.isEmpty && !boxes && masks.size <= 4 &&
+        // Each mask tests the entire build row, so a box produces one
+        // candidate even when both axes overlap other boxes.
+        if (keyIndex.isEmpty && masks.size <= 4 &&
             input.output.size <= 4 && input.output.forall(a =>
               compactNumericKey(a) || a.dataType == DateType)) {
           expandOverlappingRanges(join, build, input, buildLeft, masks)

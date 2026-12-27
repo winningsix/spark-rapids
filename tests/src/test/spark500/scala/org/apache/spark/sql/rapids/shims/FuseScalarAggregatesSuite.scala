@@ -1400,9 +1400,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM tuples LEFT JOIN $boxes $inBox")
       localKeys(s"SELECT * FROM $boxes RIGHT JOIN tuples $inBox")
       val touching = inBox.replace("x < x2", "x <= x2")
-      localKeys(s"SELECT * FROM tuples LEFT JOIN $boxes $touching", eliminated = false)
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $boxes $touching")
       val overlappingBoxes = boxes.replace("3, 6, 0, 6", "2, 6, 0, 4")
-      localKeys(s"SELECT * FROM tuples JOIN $overlappingBoxes $inBox", eliminated = false)
+      localKeys(s"SELECT * FROM tuples JOIN $overlappingBoxes $inBox")
+      localKeys(s"SELECT * FROM $overlappingBoxes JOIN tuples $inBox")
+      localKeys(s"SELECT * FROM $overlappingBoxes RIGHT JOIN tuples $inBox")
+      // Duplicate build rows both match (2, 3). A null probe still produces
+      // just one unmatched outer row. Five boxes exceed the expansion limit.
+      val box = "(2, 6, 0, 4, 9)"
+      val duplicate = overlappingBoxes.replace(box, s"$box, $box")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $duplicate $inBox")
+      val five = overlappingBoxes.replace(box, s"$box, $box, $box")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $five $inBox", eliminated = false)
       val tooMany = (0 to 6).map(i => s"($i, ${i + 1}, 0, 1, 1)").mkString(", ")
       localKeys(s"SELECT * FROM tuples JOIN (VALUES $tooMany) t(x1, x2, y1, y2, label) $inBox",
         eliminated = false)
