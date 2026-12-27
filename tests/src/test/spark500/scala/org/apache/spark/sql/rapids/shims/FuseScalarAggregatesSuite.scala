@@ -24,6 +24,7 @@ import java.nio.file.Files
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Cast, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
@@ -1070,6 +1071,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(lookupRanges.replace("LEFT SEMI", "LEFT ANTI"), scans = 6)
       check(lookupRanges.replace("LEFT SEMI", "LEFT OUTER"), scans = 6)
       check(lookupRanges.replace("k < 60", "k < 0"), scans = 6)
+      val pointRanges = scalarRanges.replace("max(k)", "v").replace("k < 60", "k = 59")
+        .replace("min(k)", "v").replace("k > 30", "k = 29")
+      check(pointRanges, scans = 5)
+      check(pointRanges.replace("k = 59", "k = 60"), scans = 5) // null value
+      check(pointRanges.replace("k = 59", "k = 101"), scans = 5) // no match
+      check(pointRanges.replace("SELECT v FROM", "SELECT v + 1 FROM"), scans = 4)
+      for (fuse <- Seq(false, true)) {
+        enabled = fuse
+        val error = intercept[SparkException] {
+          spark.sql(pointRanges.replace("k = 59", "k >= 59")).collect()
+        }
+        assert(error.getCondition == "SCALAR_SUBQUERY_TOO_MANY_ROWS")
+      }
       val rangesByKey = """SELECT g, min(y) lo, max(y) FILTER (WHERE x = 2) hi, count(*) n
         |FROM tuples GROUP BY g HAVING count(*) > 1""".stripMargin
       val buyerStats = """SELECT g, count(DISTINCT x) n, max(y) hi, min(x) lo

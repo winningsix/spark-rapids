@@ -186,14 +186,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     remaining.reduceLeftOption(And).map(Filter(_, dimension.base)).getOrElse(dimension.base)
   }
 
-  // A deterministic, uncorrelated global aggregate supplies one bound for
-  // every row. Keep the scalar in the branch mask as well as the combined
+  // Keep each uncorrelated scalar in the branch mask as well as the combined
   // scan predicate so overlapping ranges still count independently.
   private def threshold(e: Expression): Boolean = e match {
     case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
         s.deterministic && s.plan.output.size == 1 =>
       s.plan match {
         case a: Aggregate => a.groupingExpressions.isEmpty
+        // For a filtered column lookup, retain the ScalarSubquery itself.
+        // Spark returns null for no match and rejects multiple matches.
+        case Project(Seq(_: Attribute), Filter(cond, relation: LogicalRelation)) =>
+          safe(cond) && input(relation).isDefined
         case _ => false
       }
     // Spark can combine several bounds into one struct-valued subquery.
