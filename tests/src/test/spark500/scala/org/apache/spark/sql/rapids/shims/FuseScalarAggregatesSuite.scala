@@ -1412,6 +1412,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM tuples LEFT JOIN $duplicate $inBox")
       val five = overlappingBoxes.replace(box, s"$box, $box, $box")
       localKeys(s"SELECT * FROM tuples LEFT JOIN $five $inBox", eliminated = false)
+      // A probe matching both arms counts once per build row, including duplicates.
+      // A null bound in the first arm does not rule out a match in the second.
+      val eitherAxis = "ON (x1 <= x AND x < x2) OR (y1 <= y AND y < y2) ORDER BY g, x, y, label"
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $duplicate $eitherAxis")
+      localKeys(s"SELECT * FROM $duplicate RIGHT JOIN tuples $eitherAxis")
+      localKeys(s"SELECT * FROM tuples JOIN $overlappingBoxes $eitherAxis")
+      val unknown = boxes.replace("0, 3, 0, 4", "NULL, 3, 0, 4")
+      localKeys(s"SELECT * FROM $unknown JOIN tuples $eitherAxis")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $five $eitherAxis", eliminated = false)
       val tooMany = (0 to 6).map(i => s"($i, ${i + 1}, 0, 1, 1)").mkString(", ")
       localKeys(s"SELECT * FROM tuples JOIN (VALUES $tooMany) t(x1, x2, y1, y2, label) $inBox",
         eliminated = false)

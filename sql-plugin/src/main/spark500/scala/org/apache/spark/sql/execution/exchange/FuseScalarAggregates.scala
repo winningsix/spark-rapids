@@ -3347,14 +3347,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       case _ => false
     }
-    // A two-axis membership test needs four bounds. Count leaves independently
+    // A two-axis test needs four bounds. Count leaves independently
     // of association, but substitute into the original tree to preserve AND/OR.
     val maxTerms = 4
     def leaves(e: Expression, depth: Int): Seq[Expression] = e match {
       case _: And | _: Or if depth > 0 => e.children.flatMap(leaves(_, depth - 1))
       case _ => Seq(e)
     }
-    val comparisons = if (membershipOnly) {
+    val alternatives = condition.isInstanceOf[Or]
+    val comparisons = if (membershipOnly || alternatives) {
       leaves(condition, maxTerms - 1)
     } else {
       splitConjunctivePredicates(condition)
@@ -3371,7 +3372,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             Literal.create(row.get(ordinals(a), a.dataType), a.dataType)
         }
       }
-      if (!membershipOnly) {
+      if (alternatives && !membershipOnly) {
+        // Both arms may match the same row. Expand once per build row, never per arm.
+        // Keep null bounds because the other arm can still evaluate to true.
+        if (smallRangeBuild(build, maxColumns = 5)) {
+          expandOverlappingRanges(join, build, input, buildLeft, matches)
+        } else {
+          join
+        }
+      } else if (!membershipOnly) {
         val keys = comparisons.flatMap(lookupKey(_, input, build))
         keys match {
           case Seq() if join.joinType == Inner =>
@@ -3402,6 +3411,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  private def smallRangeBuild(build: LocalRelation, maxColumns: Int): Boolean = {
+    // A label is only projected, never compared. Bound the bytes each match
+    // can replicate per probe row without truncating multibyte strings.
+    val maxLabelBytes = 32
+    build.output.size <= maxColumns &&
+      build.output.zipWithIndex.forall { case (a, i) =>
+        compactNumericKey(a) || a.dataType == DateType ||
+          (a.dataType == StringType && build.data.forall { row =>
+            row.isNullAt(i) || row.getUTF8String(i).numBytes() <= maxLabelBytes
+          })
+      }
+  }
+
   // A projection can replace the join only when each probe matches
   // at most one row. Check for overlap before removing any duplicate masks.
   private def localRangeLookup(
@@ -3418,16 +3440,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }.flatten.distinct
     // Allow two bounds per axis and one payload column.
     val boxes = probes.size == 2 && keyIndex.isEmpty && terms.size == 4
-    // A label is only projected, never compared. Bound the bytes a CASE arm
-    // can replicate per probe row without truncating multibyte strings.
-    val maxLabelBytes = 32
-    val supported = build.output.size <= (if (boxes) 5 else 3) &&
-      build.output.zipWithIndex.forall { case (a, i) =>
-        compactNumericKey(a) || a.dataType == DateType ||
-          (a.dataType == StringType && build.data.forall { row =>
-            row.isNullAt(i) || row.getUTF8String(i).numBytes() <= maxLabelBytes
-          })
-      }
+    val supported = smallRangeBuild(build, if (boxes) 5 else 3)
     if (!supported || (!boxes && (probes.size != 1 || terms.size > 3))) {
       join
     } else {
@@ -3456,13 +3469,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end }) {
         join
       } else if (overlaps) {
-        // Bound replication to four small build rows plus an optional outer row.
-        // Keep keyed joins on the hash path and avoid expanding wide probes.
-        // Each mask tests the entire build row, so a box produces one
-        // candidate even when both axes overlap other boxes.
-        if (keyIndex.isEmpty && masks.size <= 4 &&
-            input.output.size <= 4 && input.output.forall(a =>
-              compactNumericKey(a) || a.dataType == DateType)) {
+        // Keep keyed joins on the hash path.
+        if (keyIndex.isEmpty) {
           expandOverlappingRanges(join, build, input, buildLeft, masks)
         } else {
           join
@@ -3501,29 +3509,35 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       input: LogicalPlan,
       buildLeft: Boolean,
       masks: Seq[Expression]): LogicalPlan = {
-    val values = input.output.map(a => Alias(a, a.name)())
-    val flags = masks.map(m => Alias(Coalesce(Seq(m, Literal.FalseLiteral)), "_hit")())
-    val projected = Project(values ++ flags, input)
-    val probe = values.map(_.toAttribute)
-    def candidate(payload: Seq[Literal], keep: Expression): Seq[Expression] =
-      (if (buildLeft) payload ++ probe else probe ++ payload) :+ keep
-
-    val hits = flags.map(_.toAttribute)
-    val matches = build.data.zip(hits).map { case (row, hit) =>
-      val payload = build.output.zipWithIndex.map { case (a, i) =>
-        Literal.create(row.get(i, a.dataType), a.dataType)
-      }
-      candidate(payload, hit)
-    }
-    val rows = if (join.joinType == Inner) {
-      matches
+    // Bound replication to four narrow build rows plus an optional outer row.
+    if (masks.isEmpty || masks.size > 4 || input.output.size > 4 ||
+        !input.output.forall(a => compactNumericKey(a) || a.dataType == DateType)) {
+      join
     } else {
-      matches :+ candidate(build.output.map(a => Literal.create(null, a.dataType)),
-        Not(hits.reduceLeft[Expression](Or)))
+      val values = input.output.map(a => Alias(a, a.name)())
+      val flags = masks.map(m => Alias(Coalesce(Seq(m, Literal.FalseLiteral)), "_hit")())
+      val projected = Project(values ++ flags, input)
+      val probe = values.map(_.toAttribute)
+      def candidate(payload: Seq[Literal], keep: Expression): Seq[Expression] =
+        (if (buildLeft) payload ++ probe else probe ++ payload) :+ keep
+
+      val hits = flags.map(_.toAttribute)
+      val matches = build.data.zip(hits).map { case (row, hit) =>
+        val payload = build.output.zipWithIndex.map { case (a, i) =>
+          Literal.create(row.get(i, a.dataType), a.dataType)
+        }
+        candidate(payload, hit)
+      }
+      val rows = if (join.joinType == Inner) {
+        matches
+      } else {
+        matches :+ candidate(build.output.map(a => Literal.create(null, a.dataType)),
+          Not(hits.reduceLeft[Expression](Or)))
+      }
+      val keep = AttributeReference("_keep", BooleanType, nullable = false)()
+      val expanded = Expand(rows, join.output :+ keep, projected)
+      Project(join.output, Filter(keep, expanded))
     }
-    val keep = AttributeReference("_keep", BooleanType, nullable = false)()
-    val expanded = Expand(rows, join.output :+ keep, projected)
-    Project(join.output, Filter(keep, expanded))
   }
 
   // Match whole tuples. Independent IN lists would admit combinations absent from the build.
@@ -3644,7 +3658,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         } else {
           localComparisons(join, build, input, buildLeft, condition)
         }
-      case Some(condition: Or) if !projectBuild =>
+      case Some(condition: Or) =>
         localComparisons(join, build, input, buildLeft, condition)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
