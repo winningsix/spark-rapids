@@ -3732,12 +3732,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // the keys. Reuse each single comparison's null handling. An anti join
         // keeps a probe only if every arm independently keeps it.
         val arms = splitDisjunctivePredicates(condition)
-        val maxArms = 4
-        if (arms.size > maxArms || !arms.forall(_.isInstanceOf[BinaryComparison])) {
+        // Count both bounds against the comparison budget. Within a range
+        // the endpoints must come from one row, even if another arm matches.
+        val maxTerms = 4
+        if (arms.size > maxTerms || arms.size + arms.count(_.isInstanceOf[And]) > maxTerms) {
           join
         } else {
-          val filters = arms.map { arm =>
-            localMembership(join.copy(condition = Some(arm)), build)
+          val filters = arms.map {
+            case And(a, b) => localBandMembership(join, build, Seq(a, b))
+            case arm: BinaryComparison => localMembership(join.copy(condition = Some(arm)), build)
+            case _ => join
           }.collect { case Filter(keep, _) => keep }
           if (filters.size != arms.size) {
             join

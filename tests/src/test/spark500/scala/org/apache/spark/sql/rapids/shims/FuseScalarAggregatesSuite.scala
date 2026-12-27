@@ -1212,6 +1212,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(rangeQuery(localBands, "lo <= k AND k <= hi"))
         localKeys(rangeQuery(localBands, "hi > k AND k > lo"))
         localKeys(rangeQuery(localBands, "k >= lo AND k < hi"))
+        localKeys(rangeQuery(localBands, "(lo <= k AND k < hi) OR k <=> lo"))
+        localKeys(rangeQuery(separate, "(lo <= k AND k <= hi) OR k = hi"), eliminated = false)
         localKeys(rangeQuery(separate, "k >= lo AND k <= hi"), eliminated = false)
         localKeys(rangeQuery(localBands, "k > lo AND k > hi"), eliminated = false)
       }
@@ -1230,6 +1232,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(alternatives(257, "k = x OR g = y"), eliminated = false)
         localKeys(alternatives(9, "k = x OR g + 1 = y"), eliminated = false)
         localKeys(alternatives(9, "k = x OR (g > y AND k < x)"), eliminated = false)
+
+        // Keep gaps between bands. A null endpoint disables only its own arm.
+        val bands = Seq("(NULL, 4L, 1, 2)", "(1L, 2L, NULL, 3)", "(4L, 6L, 3, 4)") ++
+          Seq.fill(6)("(-1L, 0L, 5, 4)")
+        val either = s"SELECT * FROM ids LEFT $kind JOIN (VALUES ${bands.mkString(", ")}) " +
+          "t(lo, hi, a, b) ON (lo <= k AND hi > k) OR (g >= a AND g < b)"
+        localKeys(either + " ORDER BY k, g")
+        localKeys(either + " OR k = hi ORDER BY k, g", eliminated = false)
+        localKeys(either.replace("g < b", "g > b") + " ORDER BY k, g", eliminated = false)
       }
 
       // Preserve both key columns and their order when either input is local.
