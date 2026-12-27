@@ -149,13 +149,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Keep the complete build join in the canonical source. Branch filters may
   // reference either side, so compute membership on joined rows before folding
   // duplicate keys. Require an equijoin at each step to avoid a cross product.
-  private def lookupBuild(base: LogicalPlan): Boolean = base match {
+  private def lookupBuild(
+      base: LogicalPlan,
+      allowLeftOuter: Boolean = false): Boolean = base match {
     case _: LogicalRelation => true
     // input has already checked the nested equality and its build side.
-    case Join(l, _, LeftSemi | LeftAnti, _, _) => lookupBuild(l)
+    case Join(l, _, LeftSemi | LeftAnti, _, _) => lookupBuild(l, allowLeftOuter)
+    // Only union masks run on the complete tuple after null extension. Keep
+    // each optional lookup in place, even below a required join. input has
+    // already checked its dimension and retained its filters and ON condition.
+    case Join(l, _, LeftOuter, _, _) if allowLeftOuter => lookupBuild(l, allowLeftOuter)
     case Join(l, r, Inner, Some(cond), JoinHint.NONE) =>
       splitConjunctivePredicates(cond).forall(lookupKey(_, l, r).isDefined) &&
-        lookupBuild(l) && lookupBuild(r)
+        lookupBuild(l, allowLeftOuter) && lookupBuild(r, allowLeftOuter)
     case _ => false
   }
 
@@ -2066,14 +2072,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Evaluate masks on the complete joined tuple so duplicate keys retain
       // their multiplicity. For semi and anti joins input keeps the entire
       // membership test inside the plan compared by sameResult.
-      def shareable(base: LogicalPlan): Boolean = base match {
-        // Follow the preserved side through consecutive dimension lookups.
-        // input keeps every ON condition and build filter in the shared plan,
-        // so masks see the final multiplicity and all null-extended columns.
-        case Join(left, _, LeftOuter, _, _) => shareable(left)
-        case other => lookupBuild(other)
-      }
-      Option.when(inputs.size == union.children.size && inputs.forall(i => shareable(i.base)) &&
+      Option.when(inputs.size == union.children.size &&
+          inputs.forall(i => lookupBuild(i.base, allowLeftOuter = true)) &&
           scans.tail.forall(_.sameResult(scans.head))) {
         val base = inputs.head.base
         val predicates = inputs.map { in =>
