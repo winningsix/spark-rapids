@@ -1082,6 +1082,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         scans = 2)
       check(membershipRanges.replaceFirst("g < 3", "g < 2"), scans = 4)
       check(membershipRanges.replace("v IN", "v NOT IN"), scans = 4)
+      // Duplicate build pairs must not multiply rows. A null component cannot
+      // match, and swapping only one branch's probe keys changes membership.
+      val pairRanges = """SELECT l.g, l.n, r.n FROM
+        |(SELECT g, count(*) n FROM tuples WHERE (x, y) IN (SELECT x, y FROM tuples WHERE g < 3)
+        | AND x < 5 GROUP BY g) l JOIN
+        |(SELECT g, count(*) n FROM tuples WHERE (x, y) IN (SELECT x, y FROM tuples WHERE g < 3)
+        | AND y > 2 GROUP BY g) r ON l.g <=> r.g ORDER BY l.g""".stripMargin
+      check(pairRanges, scans = 2)
+      check(pairRanges.replaceFirst("x, y", "y, x"), scans = 4)
+      check(pairRanges.replaceFirst("SELECT x, y", "SELECT y, x"), scans = 4)
+      check(pairRanges.replace("(x, y)", "(x + 1, y)"), scans = 4)
       val roundedThreshold = periodThresholds.replace("max(k) > (SELECT min(k)",
         "max(price) > CAST((SELECT avg(price)").replace("k >= 32)", "k >= 32) AS DECIMAL(7,2))")
       val thresholdAnsi = spark.conf.get("spark.sql.ansi.enabled")

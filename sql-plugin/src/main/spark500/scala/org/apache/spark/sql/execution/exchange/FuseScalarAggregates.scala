@@ -227,11 +227,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case Filter(cond, child) if safe(cond) || (allowThresholds && safeWithThreshold(cond)) =>
       input(child, allowThresholds).map(i => i.copy(predicate = And(i.predicate, cond)))
     // Before predicate subquery rewriting, IN is still a filter. Keep the
-    // complete lookup on the scan so sameResult must match both its key and
-    // subquery. Only the remaining conjuncts may become branch masks.
+    // complete lookup on the scan so sameResult must match the ordered probe
+    // tuple and subquery. Splitting the keys could match different build rows.
     case Filter(cond, relation: LogicalRelation) if allowThresholds =>
       val (lookups, filters) = splitConjunctivePredicates(cond).partition {
-        case InSubquery(Seq(_: Attribute), q) =>
+        case InSubquery(keys, q) if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) =>
           !q.isCorrelated && q.joinCond.isEmpty && q.deterministic &&
             q.hint.forall(_.strategy.contains(BROADCAST))
         case _ => false
