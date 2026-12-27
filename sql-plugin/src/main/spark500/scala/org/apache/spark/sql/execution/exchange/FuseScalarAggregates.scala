@@ -3428,7 +3428,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       condition: And): LogicalPlan = {
     // Each row adds two comparisons and a disjunction to the scan predicate.
     val maxPairs = 8
-    if (build.output.size != 2 || build.data.sizeIs > maxPairs) {
+    // Allow one payload column so the projection adds at most maxPairs branches.
+    if (build.output.size > 3 || build.data.sizeIs > maxPairs) {
       join
     } else {
       val keys = condition.children.flatMap { term =>
@@ -3438,31 +3439,43 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             key.exprId -> (probe, term.isInstanceOf[EqualNullSafe])
         }
       }.toMap
-      if (!build.output.forall(a => keys.contains(a.exprId)) || keys.size != 2) {
+      val keyIndices = build.output.indices.filter(i => keys.contains(build.output(i).exprId))
+      if (keyIndices.size != 2 || keys.size != 2 || !build.output.forall { a =>
+          a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
+        }) {
         join
       } else {
-        val ordered = build.output.map(a => keys(a.exprId))
+        def keyAt(i: Int): (Attribute, Boolean) = keys(build.output(i).exprId)
         // A null in an ordinary equality can never match. For all remaining
         // rows use two-valued tests so NOT also retains unmatched null probes.
-        val pairs = build.data.filter { row =>
-          ordered.indices.forall(i => ordered(i)._2 || !row.isNullAt(i))
-        }.map { row =>
-          ordered.indices.map { i =>
-            val probe = ordered(i)._1
+        val rows = build.data.filter { row =>
+          keyIndices.forall(i => keyAt(i)._2 || !row.isNullAt(i))
+        }
+        val pairs = rows.map { row =>
+          val tests = keyIndices.map { i =>
+            val probe = keyAt(i)._1
             val value = Literal.create(row.get(i, probe.dataType), probe.dataType)
             EqualNullSafe(probe, value)
           }
+          And(tests.head, tests.last)
         }
         val unique = pairs.distinct
         if (unique.isEmpty || (join.joinType == Inner && unique.size != pairs.size)) {
           join
         } else {
-          val matches = unique.map(p => And(p.head, p.last)).reduceLeft[Expression](Or)
+          val matches = unique.reduceLeft[Expression](Or)
           val filtered = Filter(if (join.joinType == LeftAnti) Not(matches) else matches, input)
           if (join.joinType == Inner) {
-            val columns = build.output.zip(ordered).map { case (key, (probe, _)) =>
-              Alias(probe, key.name)(exprId = key.exprId, qualifier = key.qualifier,
-                explicitMetadata = Some(key.metadata))
+            val columns = build.output.zipWithIndex.map { case (attr, i) =>
+              val value = keys.get(attr.exprId) match {
+                case Some((probe, _)) => probe
+                // Use the same row mask for the value as for membership.
+                case None => CaseWhen(pairs.zip(rows).map { case (mask, row) =>
+                  mask -> Literal.create(row.get(i, attr.dataType), attr.dataType)
+                })
+              }
+              Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
+                explicitMetadata = Some(attr.metadata))
             }
             Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
           } else {

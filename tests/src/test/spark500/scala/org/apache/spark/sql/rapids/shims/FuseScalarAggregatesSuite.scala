@@ -1245,12 +1245,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       // Composite membership must reject cross-pairs and retain null probes
       // in anti joins unless both comparisons match the same build row.
       val localKeyPairs = s"(VALUES (1, ${Long.MaxValue}L), (2, 0L), (NULL, 0L), (1, NULL)) t(y, x)"
+      val labeledPairs = s"""(VALUES (1, 7, ${Long.MaxValue}L), (1, NULL, NULL),
+        |(NULL, 8, 0L), (2, 9, 0L)) t(y, label, x)""".stripMargin
       for (first <- Seq("=", "<=>"); second <- Seq("=", "<=>")) {
         val on = s"ON k $first x AND y $second g ORDER BY k, g"
         val query = s"SELECT * FROM ids JOIN $localKeyPairs $on"
         localKeys(query)
         localKeys(s"SELECT * FROM $localKeyPairs JOIN ids $on")
         localKeys(query.replace("(2, 0L)", "(NULL, 0L)"), eliminated = second == "=")
+        val labeled = s"SELECT * FROM ids JOIN $labeledPairs $on"
+        localKeys(labeled)
+        localKeys(s"SELECT * FROM $labeledPairs JOIN ids $on")
+        // Payload differences cannot make duplicate keys unique.
+        localKeys(labeled.replace("(2, 9, 0L)", "(NULL, 9, 0L)"), eliminated = second == "=")
+        localKeys(labeled.replace("(2, 9, 0L)", s"(1, 9, ${Long.MaxValue}L)"),
+          eliminated = false)
         for (kind <- Seq("SEMI", "ANTI")) {
           localKeys(s"SELECT * FROM ids LEFT $kind JOIN $localKeyPairs $on")
         }
