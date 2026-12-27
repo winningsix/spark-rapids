@@ -1179,8 +1179,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY k, g""".stripMargin)
       val lookupJoin = "SELECT k, g FROM ids LEFT SEMI JOIN (VALUES (0L), (1L)) t(x) ON k = x"
       localKeys(lookupJoin + " AND g > x ORDER BY k, g", eliminated = false)
-      localKeys(lookupJoin.replace("LEFT SEMI", "LEFT OUTER") + " ORDER BY k, g",
-        eliminated = false)
+      localKeys(lookupJoin.replace("LEFT SEMI", "LEFT OUTER") + " ORDER BY k, g")
       val oversized = (0 to 256).map(i => s"(${i}L)").mkString(", ")
       localKeys(lookupJoin.replace("(0L), (1L)", oversized) + " ORDER BY k, g", eliminated = false)
 
@@ -1204,6 +1203,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(s"SELECT * FROM $payload JOIN ids ON x $op k ORDER BY k, g, y")
         localKeys(query.replace("1L", "0L"), eliminated = false)
         localKeys(query.replace("1L", "NULL"), eliminated = op == "=")
+        val outer = query.replace("ids JOIN", "ids LEFT JOIN")
+        localKeys(outer)
+        localKeys(s"SELECT * FROM $payload RIGHT JOIN ids ON x $op k ORDER BY k, g, y")
+        localKeys(outer.replace("1L", "0L"), eliminated = false)
+        localKeys(outer.replace("1L", "NULL"), eliminated = op == "=")
+        localKeys(outer.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
+        localKeys(s"SELECT * FROM ids LEFT JOIN $uniqueLocalKeys ON k $op x ORDER BY k, g")
       }
       localKeys("""SELECT * FROM dates JOIN (VALUES (DATE '1969-12-31', DATE '2000-02-29'),
         |(DATE '2000-02-29', NULL)) t(x, y) ON k = x ORDER BY k, g""".stripMargin)

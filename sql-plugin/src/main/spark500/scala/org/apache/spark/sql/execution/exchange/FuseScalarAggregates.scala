@@ -3484,18 +3484,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val maxLocalRows = 256
     // A payload adds a linear CASE expression evaluated on surviving probes.
     val maxPayloadRows = 8
+    val outer = join.joinType == LeftOuter || join.joinType == RightOuter
+    val projectBuild = outer || join.joinType == Inner
     def supported(a: Attribute): Boolean =
       a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     join.condition match {
       case Some(pair: And) if
-          !pair.left.isInstanceOf[EqualTo] && !pair.left.isInstanceOf[EqualNullSafe] =>
+          outer || (!pair.left.isInstanceOf[EqualTo] && !pair.left.isInstanceOf[EqualNullSafe]) =>
         localRanges(join, build, input, buildLeft, pair)
       case Some(pair: And) => localPairs(join, build, input, buildLeft, pair)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
           (key, probe) <- lookupKey(eq, input, build)
           if probe.dataType == key.dataType && supported(key)
-          if join.joinType != Inner || build.output.size == 1 ||
+          if !projectBuild || build.output.size == 1 ||
             (build.output.size == 2 && build.data.sizeIs <= maxPayloadRows &&
               build.output.forall(supported))
           index = build.output.indexWhere(_.exprId == key.exprId)
@@ -3506,21 +3508,25 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           if values.nonEmpty
           nulls = build.data.size - nonNull.size
           matchNull = eq.isInstanceOf[EqualNullSafe] && nulls > 0
-          // Inner joins must preserve multiplicity. Ordinary equality never
+          // A projection cannot multiply rows. Ordinary equality never
           // matches null rows, so repeated nulls are harmless in that case.
-          if join.joinType != Inner ||
+          if !projectBuild ||
             (values.size == nonNull.size && (!matchNull || nulls == 1))
         } yield {
           val anti = join.joinType == LeftAnti
           val in = InSet(probe, values)
           val test = if (anti) Not(in) else in
-          val filtered = Filter(if (anti != matchNull) Or(IsNull(probe), test) else test, input)
-          if (join.joinType == Inner) {
-            // The filter guarantees one matching row. Recover the key from the
-            // probe and any payload from that row, retaining both output IDs.
+          val child = if (outer) {
+            input
+          } else {
+            Filter(if (anti != matchNull) Or(IsNull(probe), test) else test, input)
+          }
+          if (projectBuild) {
             val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
               val value = if (ordinal == index) {
-                probe
+                // An unmatched outer probe has a null build key. A null-safe
+                // match on null also yields null here, but can carry a payload.
+                if (outer) If(in, probe, Literal.create(null, key.dataType)) else probe
               } else {
                 val branches = build.data.iterator.filter(row => matchNull || !row.isNullAt(index))
                   .map { row =>
@@ -3533,9 +3539,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
                 explicitMetadata = Some(attr.metadata))
             }
-            Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
+            Project(if (buildLeft) columns ++ input.output else input.output ++ columns, child)
           } else {
-            filtered
+            child
           }
         }
         result.getOrElse(join)
@@ -3561,23 +3567,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def fuse(plan: LogicalPlan): LogicalPlan = plan match {
-    case j @ Join(input, build: LocalRelation, LeftOuter, Some(cond: And), JoinHint.NONE)
-        if j.resolved && !j.isStreaming =>
-      localRanges(j, build, input, buildLeft = false, cond)
-    case j @ Join(build: LocalRelation, input, RightOuter, Some(cond: And), JoinHint.NONE)
-        if j.resolved && !j.isStreaming =>
-      localRanges(j, build, input, buildLeft = true, cond)
-    case j @ Join(_, Filter(filter, build: LocalRelation), Inner | LeftSemi | LeftAnti,
+    case j @ Join(_, Filter(filter, build: LocalRelation), Inner | LeftOuter | LeftSemi | LeftAnti,
         Some(cond), JoinHint.NONE) if j.resolved && !j.isStreaming &&
           impliedNullChecks(filter, build, cond) =>
       localMembership(j, build)
-    case j @ Join(_, build: LocalRelation, Inner | LeftSemi | LeftAnti, _, JoinHint.NONE)
+    case j @ Join(_, build: LocalRelation, Inner | LeftOuter | LeftSemi | LeftAnti, _,
+        JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
       localMembership(j, build)
-    case j @ Join(Filter(filter, build: LocalRelation), _, Inner, Some(cond), JoinHint.NONE)
+    case j @ Join(Filter(filter, build: LocalRelation), _, Inner | RightOuter, Some(cond),
+        JoinHint.NONE)
         if j.resolved && !j.isStreaming && impliedNullChecks(filter, build, cond) =>
       localMembership(j, build, buildLeft = true)
-    case j @ Join(build: LocalRelation, _, Inner, _, JoinHint.NONE)
+    case j @ Join(build: LocalRelation, _, Inner | RightOuter, _, JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
       localMembership(j, build, buildLeft = true)
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
