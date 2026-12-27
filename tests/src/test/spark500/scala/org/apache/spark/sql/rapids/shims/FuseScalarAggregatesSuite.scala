@@ -118,6 +118,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         checkPairs(pairs.replaceFirst("a.v, b.k", "a.v, a.k"), scans = 4)
         checkPairs(pairs.replace("JOIN", "LEFT JOIN").replace("AND b.k > 30", "")
           .replace("AND b.k < 80", ""), scans = 4)
+        // The third table contributes duplicate matches and a branch filter
+        // on a column that is absent from the union output.
+        val triples = pairs.replace("WHERE", "JOIN fact c ON b.v = c.v WHERE")
+          .replace("a.k < 60", "c.k < 40 AND a.k < 60")
+          .replace("a.k > 20", "c.k > 10 AND a.k > 20")
+        checkPairs(triples, scans = 3)
+        checkPairs(triples.replace(".v = ", ".v <=> "), scans = 3)
+        checkPairs(triples.replaceFirst("b.v = c.v", "a.k = c.k"), scans = 6)
+        checkPairs(triples.replaceFirst("a.v = b.v", "a.k = b.k"), scans = 6)
+        // A membership test can filter a probe but must never multiply it.
+        // Different build filters cannot be replaced by a single lookup.
+        Seq("LEFT SEMI", "LEFT ANTI").foreach { kind =>
+          val lookup = pairs.replace("WHERE",
+            s"$kind JOIN (SELECT v FROM fact WHERE k < 5) c ON b.v <=> c.v WHERE")
+          checkPairs(lookup, scans = 3)
+          checkPairs(lookup.replaceFirst("k < 5", "k < 2"), scans = 6)
+        }
         // Widen the input before multiplying, even when every branch matches.
         val limits = dir.resolve("limits").toString
         spark.range(2).selectExpr("id k", "2147483647 i", "9223372036854775807L n")

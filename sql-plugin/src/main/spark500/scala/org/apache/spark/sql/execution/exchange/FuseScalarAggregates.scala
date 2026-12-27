@@ -2063,16 +2063,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       val scans = union.children.zip(inputs).map { case (child, in) =>
         Project(child.output, in.base)
       }
-      // For an inner equijoin each matching pair contributes once per true
-      // branch predicate. Keep both sides in the shared input so duplicate
-      // keys and filters on either side are evaluated on the same pair.
-      def shareable(in: Input): Boolean = in.base match {
-        case _: LogicalRelation => true
-        case Join(l: LogicalRelation, r: LogicalRelation, Inner, Some(cond), JoinHint.NONE) =>
-          splitConjunctivePredicates(cond).forall(lookupKey(_, l, r).isDefined)
-        case _ => false
-      }
-      Option.when(inputs.size == union.children.size && inputs.forall(shareable) &&
+      // Evaluate masks on the complete joined tuple so duplicate keys retain
+      // their multiplicity. For semi and anti joins input keeps the entire
+      // membership test inside the plan compared by sameResult.
+      Option.when(inputs.size == union.children.size && inputs.forall(i => lookupBuild(i.base)) &&
           scans.tail.forall(_.sameResult(scans.head))) {
         val base = inputs.head.base
         val predicates = inputs.map { in =>
