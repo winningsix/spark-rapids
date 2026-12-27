@@ -346,6 +346,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case c: Cast if c.dataType.isInstanceOf[DecimalType] =>
       (c.child.dataType.isInstanceOf[IntegralType] || c.child.dataType.isInstanceOf[DecimalType]) &&
         Cast.canUpCast(c.child.dataType, c.dataType) && safeValue(c.child)
+    // Fixed-width buckets can be evaluated on every branch's rows. A positive
+    // divisor rules out both division by zero and Long.MinValue DIV -1 overflow.
+    case d: IntegralDivide if d.left.dataType == LongType => d.right match {
+      case Literal(width: Long, LongType) if width > 0 => safeValue(d.left)
+      case _ => false
+    }
     case op: BinaryArithmetic => safeArithmetic(op, safeValue)
     // Integral LEAST and GREATEST can cap measures without overflowing.
     // They skip nulls, so keep the branch filter outside the entire expression.
