@@ -3404,9 +3404,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }.flatten.distinct
     // Allow two bounds per axis and one payload column.
     val boxes = probes.size == 2 && keyIndex.isEmpty && terms.size == 4
-    val supported = build.output.size <= (if (boxes) 5 else 3) && build.output.forall { a =>
-      compactNumericKey(a) || a.dataType == DateType
-    }
+    // A label is only projected, never compared. Bound the bytes a CASE arm
+    // can replicate per probe row without truncating multibyte strings.
+    val maxLabelBytes = 32
+    val supported = build.output.size <= (if (boxes) 5 else 3) &&
+      build.output.zipWithIndex.forall { case (a, i) =>
+        compactNumericKey(a) || a.dataType == DateType ||
+          (a.dataType == StringType && build.data.forall { row =>
+            row.isNullAt(i) || row.getUTF8String(i).numBytes() <= maxLabelBytes
+          })
+      }
     if (!supported || (!boxes && (probes.size != 1 || terms.size > 3))) {
       join
     } else {
