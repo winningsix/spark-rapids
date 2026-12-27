@@ -3333,6 +3333,68 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     Filter(keep, join.left)
   }
 
+  // Existence over integral bands depends only on their union. Compare inclusive
+  // endpoints in BigInt so strict bounds cannot wrap, but emit the original
+  // typed comparisons using the rows that supplied the two outer endpoints.
+  private def localBandMembership(
+      join: Join,
+      build: LocalRelation,
+      terms: Seq[Expression]): LogicalPlan = {
+    val bounds = terms.flatMap(term => lookupBound(term, join).map(_ -> term))
+    val probes = AttributeSet(terms.flatMap(_.references)).intersect(join.left.outputSet)
+    val (low, high) = bounds.partition(_._1.minimum)
+    if (probes.size != 1 || low.size != 1 || high.size != 1) {
+      join
+    } else {
+      val ordinals = AttributeMap(build.output.zipWithIndex)
+      def endpoint(pair: (Bound, Expression), step: Int): Int => Option[BigInt] = {
+        val (bound, term) = pair
+        val index = ordinals(bound.column)
+        val offset = term match {
+          case _: LessThan | _: GreaterThan => step
+          case _ => 0
+        }
+        i => {
+          val row = build.data(i)
+          Option.unless(row.isNullAt(index)) {
+            BigInt(row.get(index, bound.column.dataType).asInstanceOf[Number].longValue()) + offset
+          }
+        }
+      }
+      val lower = endpoint(low.head, 1)
+      val upper = endpoint(high.head, -1)
+      case class Band(start: BigInt, end: BigInt, first: Int, last: Int)
+      val bands = build.data.indices.flatMap { i =>
+        for (a <- lower(i); b <- upper(i) if a <= b) yield Band(a, b, i, i)
+      }.sortBy(_.start)
+      val merged = bands.foldLeft(List.empty[Band]) {
+        case (prev :: tail, next) if next.start <= prev.end + 1 =>
+          val union = if (next.end <= prev.end) prev else {
+            prev.copy(end = next.end, last = next.last)
+          }
+          union :: tail
+        case (acc, next) => next :: acc
+      }
+      def comparison(pair: (Bound, Expression), i: Int): Expression = {
+        val (bound, term) = pair
+        term.transformUp {
+          case a: Attribute if a.semanticEquals(bound.column) =>
+            Literal.create(build.data(i).get(ordinals(a), a.dataType), a.dataType)
+        }
+      }
+      // Keep the same scan predicate budget as localComparisons.
+      val maxBands = 8
+      if (merged.size > maxBands) {
+        join
+      } else {
+        val masks = merged.map[Expression] { band =>
+          And(comparison(low.head, band.first), comparison(high.head, band.last))
+        }
+        filterMembership(join, masks.reduceLeftOption(Or).getOrElse(Literal.FalseLiteral))
+      }
+    }
+  }
+
   // For semi and anti joins one witness suffices. Substitute the entire build
   // row at once so a key and its bounds cannot match different rows.
   private def localComparisons(
@@ -3656,6 +3718,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               localComparisons(join, build.copy(data = rows), input, buildLeft, condition)
             case _ => join
           }
+        } else if (!projectBuild && keys.isEmpty && bounds.size == 2 &&
+            build.data.sizeIs > 8 && build.data.sizeIs <= maxLocalRows) {
+          localBandMembership(join, build, bounds)
         } else if (keys.size >= 2 && bounds.isEmpty) {
           localTuples(join, build, input, buildLeft, keys)
         } else {

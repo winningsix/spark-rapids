@@ -1200,6 +1200,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM ids JOIN $thresholds ON k < x ORDER BY k, g, x",
         eliminated = false)
 
+      // Overlap, adjacency, duplicates and unusable bounds must preserve gaps.
+      val localBands = "(-4L, -2L), (-3L, 0L), (-2L, -1L), (0L, 0L), (2L, 4L), " +
+        "(2L, 4L), (NULL, 8L), (1L, NULL), (5L, 4L), " +
+        s"(${Long.MinValue}L, ${Long.MinValue}L), (${Long.MaxValue}L, ${Long.MaxValue}L)"
+      val separate = (0 to 8).map(i => s"(${3 * i}L, ${3 * i + 1}L)").mkString(", ")
+      for (kind <- Seq("SEMI", "ANTI")) {
+        def rangeQuery(rows: String, predicate: String): String =
+          s"SELECT * FROM ids LEFT $kind JOIN (VALUES $rows) t(lo, hi) " +
+            s"ON $predicate ORDER BY k, g"
+        localKeys(rangeQuery(localBands, "lo <= k AND k <= hi"))
+        localKeys(rangeQuery(localBands, "hi > k AND k > lo"))
+        localKeys(rangeQuery(localBands, "k >= lo AND k < hi"))
+        localKeys(rangeQuery(separate, "k >= lo AND k <= hi"), eliminated = false)
+        localKeys(rangeQuery(localBands, "k > lo AND k > hi"), eliminated = false)
+      }
+
       // Preserve both key columns and their order when either input is local.
       val uniqueLocalKeys = "(VALUES (0L), (1L), (NULL)) t(x)"
       for (op <- Seq("=", "<=>")) {
@@ -1455,9 +1471,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         membership(overlappingBoxes, axes + " AND g > y1", eliminated = false)
         membership(s"(VALUES $tooMany) t(x1, x2, y1, y2, label)", axes, eliminated = false)
       }
-      val manyRanges = (0 to 8).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
-      localKeys(s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $manyRanges) t(lo, hi) " +
-        "ON k BETWEEN lo AND hi ORDER BY k, g", eliminated = false)
+      // Overlapping ranges collapse to a single predicate, up to the local build limit.
+      def overlappingRanges(count: Int): String = {
+        val rows = (0 until count).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
+        s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $rows) t(lo, hi) " +
+          "ON k BETWEEN lo AND hi ORDER BY k, g"
+      }
+      localKeys(overlappingRanges(9))
+      localKeys(overlappingRanges(256))
+      localKeys(overlappingRanges(257), eliminated = false)
 
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.
