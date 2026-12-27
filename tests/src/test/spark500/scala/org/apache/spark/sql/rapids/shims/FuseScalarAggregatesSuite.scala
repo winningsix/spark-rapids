@@ -1216,6 +1216,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM ids JOIN (VALUES $oversized) t(x) ON k = x ORDER BY k, g",
         eliminated = false)
 
+      // Composite membership must reject cross-pairs and retain null probes
+      // in anti joins unless both comparisons match the same build row.
+      val localKeyPairs = s"(VALUES (1, ${Long.MaxValue}L), (2, 0L), (NULL, 0L), (1, NULL)) t(y, x)"
+      for (first <- Seq("=", "<=>"); second <- Seq("=", "<=>")) {
+        val on = s"ON k $first x AND y $second g ORDER BY k, g"
+        val query = s"SELECT * FROM ids JOIN $localKeyPairs $on"
+        localKeys(query)
+        localKeys(s"SELECT * FROM $localKeyPairs JOIN ids $on")
+        localKeys(query.replace("(2, 0L)", "(NULL, 0L)"), eliminated = second == "=")
+        for (kind <- Seq("SEMI", "ANTI")) {
+          localKeys(s"SELECT * FROM ids LEFT $kind JOIN $localKeyPairs $on")
+        }
+      }
+      localKeys(s"SELECT * FROM ids JOIN $localKeyPairs ON k = x AND g > y", eliminated = false)
+      localKeys(s"SELECT * FROM ids JOIN (VALUES $oversizedPayload) t(x, y) " +
+        "ON k <=> x AND g <=> y", eliminated = false)
+
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.
       def pair(k: String, g: String): String =
