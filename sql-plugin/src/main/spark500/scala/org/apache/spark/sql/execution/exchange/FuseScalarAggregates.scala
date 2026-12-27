@@ -3350,7 +3350,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             Literal.create(row.get(ordinals(a), a.dataType), a.dataType)
         }
       }
-      if (join.joinType == Inner) {
+      if (join.joinType != LeftSemi && join.joinType != LeftAnti) {
         localRangeLookup(join, build, input, buildLeft, matches)
       } else {
         matches.distinct.reduceLeftOption(Or).map { predicate =>
@@ -3366,7 +3366,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // An inner join can return the build columns only when each probe matches
+  // A projection can replace the join only when each probe matches
   // at most one row. Check for overlap before removing any duplicate masks.
   private def localRangeLookup(
       join: Join,
@@ -3395,20 +3395,26 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           ranges.zip(ranges.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }) {
         join
       } else {
-        val filtered = Filter(masks.reduceLeft(Or), input)
-        // The filter excludes gaps. The first satisfied upper bound identifies
-        // the matching row, even when the build rows were supplied out of order.
+        // Inner joins filter out gaps first, so an upper bound suffices. Outer
+        // joins must retain every probe and return null for gaps and null keys.
+        val outer = join.joinType != Inner
+        val child = if (outer) input else Filter(masks.reduceLeft(Or), input)
         val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
           val branches = ranges.map { case (r, i) =>
-            r.test -> Literal.create(build.data(i).get(ordinal, attr.dataType), attr.dataType)
+            val test = if (outer) r.mask else r.test
+            test -> Literal.create(build.data(i).get(ordinal, attr.dataType), attr.dataType)
           }
-          val value = if (branches.size == 1) branches.head._2 else {
+          val value = if (outer) {
+            CaseWhen(branches)
+          } else if (branches.size == 1) {
+            branches.head._2
+          } else {
             CaseWhen(branches.init, Some(branches.last._2))
           }
           Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
             explicitMetadata = Some(attr.metadata))
         }
-        Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
+        Project(if (buildLeft) columns ++ input.output else input.output ++ columns, child)
       }
     }
   }
@@ -3555,6 +3561,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def fuse(plan: LogicalPlan): LogicalPlan = plan match {
+    case j @ Join(input, build: LocalRelation, LeftOuter, Some(cond: And), JoinHint.NONE)
+        if j.resolved && !j.isStreaming =>
+      localRanges(j, build, input, buildLeft = false, cond)
+    case j @ Join(build: LocalRelation, input, RightOuter, Some(cond: And), JoinHint.NONE)
+        if j.resolved && !j.isStreaming =>
+      localRanges(j, build, input, buildLeft = true, cond)
     case j @ Join(_, Filter(filter, build: LocalRelation), Inner | LeftSemi | LeftAnti,
         Some(cond), JoinHint.NONE) if j.resolved && !j.isStreaming &&
           impliedNullChecks(filter, build, cond) =>

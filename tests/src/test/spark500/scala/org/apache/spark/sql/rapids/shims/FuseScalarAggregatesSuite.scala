@@ -1253,6 +1253,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val bands = "(VALUES (1L, 3L, 7), (-2L, 0L, 5), (0L, 1L, NULL)) t(lo, hi, label)"
       val bandJoin = s"SELECT * FROM ids JOIN $bands ON lo <= k AND k < hi ORDER BY k, g"
       localKeys(bandJoin)
+      val outerBands = bandJoin.replace("ids JOIN", "ids LEFT JOIN")
+      localKeys(outerBands)
+      localKeys(s"SELECT * FROM $bands RIGHT JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
+      localKeys(outerBands.replace("(1L, 3L, 7)", "(2L, 3L, 7)"))
+      localKeys(outerBands.replace("k < hi", "k <= hi"), eliminated = false)
+      localKeys(outerBands.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
+      localKeys(outerBands.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
+      localKeys("""SELECT * FROM dates LEFT JOIN (VALUES
+        |(DATE '1969-12-31', DATE '1970-01-01')) t(lo, hi)
+        |ON k BETWEEN lo AND hi ORDER BY k, g""".stripMargin)
       localKeys(s"SELECT * FROM $bands JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
       localKeys(bandJoin.replace("k < hi", "k <= hi"), eliminated = false)
       localKeys(bandJoin.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
