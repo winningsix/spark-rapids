@@ -1183,6 +1183,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val oversized = (0 to 256).map(i => s"(${i}L)").mkString(", ")
       localKeys(lookupJoin.replace("(0L), (1L)", oversized) + " ORDER BY k, g", eliminated = false)
 
+      // A one-sided comparison only needs the most permissive threshold.
+      val thresholds = "(VALUES (1L), (NULL), (0L), (1L)) t(x)"
+      for (kind <- Seq("SEMI", "ANTI")) {
+        val query = s"SELECT * FROM ids LEFT $kind JOIN $thresholds ON "
+        for (op <- Seq("<", "<=", ">", ">=")) {
+          localKeys(query + s"k $op x ORDER BY k, g")
+          localKeys(query + s"x $op k ORDER BY k, g")
+        }
+        // No witness exists. Spark can skip the probe entirely for the semi join.
+        check(query.replace(thresholds, "(VALUES (CAST(NULL AS BIGINT))) t(x)") +
+          "k > x ORDER BY k, g", scans = if (kind == "SEMI") 0 else 1)
+        localKeys(query.replace(thresholds, s"(VALUES $oversized) t(x)") +
+          "k > x ORDER BY k, g", eliminated = false)
+      }
+      localKeys(s"SELECT * FROM ids JOIN $thresholds ON k < x ORDER BY k, g, x",
+        eliminated = false)
+
       // Preserve both key columns and their order when either input is local.
       val uniqueLocalKeys = "(VALUES (0L), (1L), (NULL)) t(x)"
       for (op <- Seq("=", "<=>")) {

@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownP
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CAST, SCALAR_SUBQUERY}
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -3322,6 +3323,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case other => fuse(other)
   }
 
+  // UNKNOWN is not a match. Anti joins must keep such probes.
+  private def filterMembership(join: Join, predicate: Expression): Filter = {
+    val keep = if (join.joinType == LeftAnti) {
+      Not(EqualNullSafe(predicate, Literal.TrueLiteral))
+    } else {
+      predicate
+    }
+    Filter(keep, join.left)
+  }
+
   // For semi and anti joins one witness suffices. Substitute the entire build
   // row at once so a key and its bounds cannot match different rows.
   private def localComparisons(
@@ -3398,15 +3409,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case _ => join
         }
       } else {
-        matches.distinct.reduceLeftOption(Or).map { predicate =>
-          // UNKNOWN is not a match. Anti joins must keep such probes.
-          val keep = if (join.joinType == LeftAnti) {
-            Not(EqualNullSafe(predicate, Literal.TrueLiteral))
-          } else {
-            predicate
-          }
-          Filter(keep, join.left)
-        }.getOrElse(join)
+        matches.distinct.reduceLeftOption(Or).map(filterMembership(join, _)).getOrElse(join)
       }
     }
   }
@@ -3660,6 +3663,25 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       case Some(condition: Or) =>
         localComparisons(join, build, input, buildLeft, condition)
+      case Some(condition @ (_: LessThan | _: LessThanOrEqual |
+          _: GreaterThan | _: GreaterThanOrEqual))
+          if !projectBuild && build.data.sizeIs <= maxLocalRows =>
+        // A single inequality needs only the most permissive non-null bound.
+        // Keep the original operand order and strictness for the scan predicate.
+        lookupBound(condition, join).map { bound =>
+          val key = bound.column
+          val index = build.output.indexWhere(_.exprId == key.exprId)
+          val values = build.data.iterator.filterNot(_.isNullAt(index))
+            .map(_.get(index, key.dataType))
+          val ordering = TypeUtils.getInterpretedOrdering(key.dataType)
+          val limit = if (bound.minimum) values.minOption(ordering) else values.maxOption(ordering)
+          val matches = limit.map { value =>
+            condition.transformUp {
+              case a: Attribute if a.semanticEquals(key) => Literal.create(value, key.dataType)
+            }
+          }.getOrElse(Literal.FalseLiteral)
+          filterMembership(join, matches)
+        }.getOrElse(join)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
           (key, probe) <- lookupKey(eq, input, build)
