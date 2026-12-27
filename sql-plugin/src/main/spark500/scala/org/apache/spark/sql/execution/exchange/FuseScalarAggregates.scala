@@ -3429,20 +3429,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // Keep each pair together. Two independent IN lists would also admit cross-pairs.
-  private def localPairs(
+  // Match whole tuples. Independent IN lists would admit combinations absent from the build.
+  private def localTuples(
       join: Join,
       build: LocalRelation,
       input: LogicalPlan,
       buildLeft: Boolean,
-      condition: And): LogicalPlan = {
-    // Each row adds two comparisons and a disjunction to the scan predicate.
-    val maxPairs = 8
-    // Allow one payload column so the projection adds at most maxPairs branches.
-    if (build.output.size > 3 || build.data.sizeIs > maxPairs) {
+      terms: Seq[Expression]): LogicalPlan = {
+    // Bound both the scan predicate and the CASE for an optional payload.
+    val maxRows = 8
+    val maxComparisons = 24
+    if (build.output.size > terms.size + 1 ||
+        build.data.sizeIs > math.min(maxRows, maxComparisons / terms.size)) {
       join
     } else {
-      val keys = condition.children.flatMap { term =>
+      val keys = terms.flatMap { term =>
         lookupKey(term, input, build).collect {
           case (key, probe) if key.dataType == probe.dataType &&
               (key.dataType.isInstanceOf[IntegralType] || key.dataType == DateType) =>
@@ -3450,7 +3451,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       }.toMap
       val keyIndices = build.output.indices.filter(i => keys.contains(build.output(i).exprId))
-      if (keyIndices.size != 2 || keys.size != 2 || !build.output.forall { a =>
+      if (keyIndices.size != terms.size || keys.size != terms.size || !build.output.forall { a =>
           a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
         }) {
         join
@@ -3461,16 +3462,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val rows = build.data.filter { row =>
           keyIndices.forall(i => keyAt(i)._2 || !row.isNullAt(i))
         }
-        val pairs = rows.map { row =>
+        val masks = rows.map { row =>
           val tests = keyIndices.map { i =>
             val probe = keyAt(i)._1
             val value = Literal.create(row.get(i, probe.dataType), probe.dataType)
             EqualNullSafe(probe, value)
           }
-          And(tests.head, tests.last)
+          tests.reduceLeft[Expression](And)
         }
-        val unique = pairs.distinct
-        if (unique.isEmpty || (join.joinType == Inner && unique.size != pairs.size)) {
+        val unique = masks.distinct
+        if (unique.isEmpty || (join.joinType == Inner && unique.size != masks.size)) {
           join
         } else {
           val matches = unique.reduceLeft[Expression](Or)
@@ -3480,7 +3481,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               val value = keys.get(attr.exprId) match {
                 case Some((probe, _)) => probe
                 // Use the same row mask for the value as for membership.
-                case None => CaseWhen(pairs.zip(rows).map { case (mask, row) =>
+                case None => CaseWhen(masks.zip(rows).map { case (mask, row) =>
                   mask -> Literal.create(row.get(i, attr.dataType), attr.dataType)
                 })
               }
@@ -3532,8 +3533,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case p: Project => Filter(bounds.reduceLeft(And), p)
             case _ => join
           }
-        } else if (!outer && keys.size == 2 && bounds.isEmpty) {
-          localPairs(join, build, input, buildLeft, condition)
+        } else if (!outer && keys.size >= 2 && bounds.isEmpty) {
+          localTuples(join, build, input, buildLeft, keys)
         } else {
           localComparisons(join, build, input, buildLeft, condition)
         }

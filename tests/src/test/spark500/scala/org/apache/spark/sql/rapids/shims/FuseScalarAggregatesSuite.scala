@@ -1264,6 +1264,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           localKeys(s"SELECT * FROM ids LEFT $kind JOIN $localKeyPairs $on")
         }
       }
+      // The last key distinguishes rows with identical prefixes, including
+      // null-safe matches. Only duplicate complete keys prevent projection.
+      val localTriples = "(VALUES (1, 2, 3, 7), (1, 2, NULL, 8), (2, 2, 3, NULL)) t(a, b, c, v)"
+      val onTriple = "ON x = b AND (c <=> y AND g = a) ORDER BY g, x, y"
+      localKeys(s"SELECT * FROM tuples JOIN $localTriples $onTriple")
+      localKeys(s"SELECT * FROM $localTriples JOIN tuples $onTriple")
+      val duplicateKey = localTriples.replace("NULL, 8", "3, 8")
+      localKeys(s"SELECT * FROM tuples JOIN $duplicateKey $onTriple, v",
+        eliminated = false)
+      for (kind <- Seq("SEMI", "ANTI")) {
+        localKeys(s"SELECT * FROM tuples LEFT $kind JOIN $duplicateKey $onTriple")
+      }
       // The duplicate 0L key has a null bound and cannot match.
       val boundedLocalPairs = s"SELECT * FROM ids JOIN $localKeyPairs ON k = x AND g > y"
       localKeys(boundedLocalPairs)
