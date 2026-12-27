@@ -3320,6 +3320,46 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case other => fuse(other)
   }
 
+  // A semi join needs one witness, even for overlapping intervals. Substitute
+  // both bounds from the same row so disjoint intervals keep their gaps.
+  private def localRanges(
+      join: Join,
+      build: LocalRelation,
+      condition: And): LogicalPlan = {
+    // Bound the number of comparisons in the disjunction sent to the scan.
+    val maxRanges = 8
+    def supported(term: Expression): Boolean = term match {
+      case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual =>
+        term.children match {
+          case Seq(x: Attribute, y: Attribute) if x.dataType == y.dataType &&
+              (x.dataType.isInstanceOf[IntegralType] || x.dataType == DateType) =>
+            lookupKey(EqualTo(x, y), join.left, build).isDefined
+          case _ => false
+        }
+      case _ => false
+    }
+    if (build.data.sizeIs > maxRanges || !condition.children.forall(supported)) {
+      join
+    } else {
+      val ordinals = AttributeMap(build.output.zipWithIndex)
+      val matches = build.data.map { row =>
+        condition.transformUp {
+          case a: Attribute if ordinals.contains(a) =>
+            Literal.create(row.get(ordinals(a), a.dataType), a.dataType)
+        }
+      }.distinct.reduceLeftOption(Or)
+      matches.map { predicate =>
+        // UNKNOWN is not a match. Anti joins must keep such probes.
+        val keep = if (join.joinType == LeftAnti) {
+          Not(EqualNullSafe(predicate, Literal.TrueLiteral))
+        } else {
+          predicate
+        }
+        Filter(keep, join.left)
+      }.getOrElse(join)
+    }
+  }
+
   // Keep each pair together. Two independent IN lists would also admit cross-pairs.
   private def localPairs(
       join: Join,
@@ -3388,6 +3428,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     def supported(a: Attribute): Boolean =
       a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     join.condition match {
+      case Some(pair: And) if (join.joinType == LeftSemi || join.joinType == LeftAnti) &&
+          !pair.left.isInstanceOf[EqualTo] && !pair.left.isInstanceOf[EqualNullSafe] =>
+        localRanges(join, build, pair)
       case Some(pair: And) => localPairs(join, build, input, buildLeft, pair)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
@@ -3442,15 +3485,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   // Spark may infer non-null filters before folding a local relation. Ignore
-  // only checks already implied by ordinary equality on the same build key.
+  // only checks already implied by a null-rejecting comparison on that key.
   private def impliedNullChecks(
       filter: Expression,
       build: LocalRelation,
       condition: Expression): Boolean = {
-    val equalities = splitConjunctivePredicates(condition).collect { case eq: EqualTo => eq }
+    val comparisons = splitConjunctivePredicates(condition).collect {
+      case c @ (_: EqualTo | _: LessThan | _: LessThanOrEqual |
+          _: GreaterThan | _: GreaterThanOrEqual) => c
+    }
     splitConjunctivePredicates(filter).forall {
       case IsNotNull(a: Attribute) =>
-        build.outputSet.contains(a) && equalities.exists(_.children.contains(a))
+        build.outputSet.contains(a) && comparisons.exists(_.children.contains(a))
       case _ => false
     }
   }

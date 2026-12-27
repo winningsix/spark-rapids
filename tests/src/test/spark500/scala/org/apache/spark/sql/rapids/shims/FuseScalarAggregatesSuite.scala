@@ -1233,6 +1233,25 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM ids JOIN (VALUES $oversizedPayload) t(x, y) " +
         "ON k <=> x AND g <=> y", eliminated = false)
 
+      // Overlap and duplicate intervals never multiply a semi join result.
+      // A missing bound cannot match, even when the other comparison is true.
+      val localIntervals =
+        "(VALUES (-2L, 0L), (0L, 1L), (0L, 1L), (4L, NULL), (NULL, 8L)) t(lo, hi)"
+      for (kind <- Seq("SEMI", "ANTI")) {
+        val query = s"SELECT * FROM ids LEFT $kind JOIN $localIntervals ON "
+        localKeys(query + "k BETWEEN lo AND hi ORDER BY k, g")
+        localKeys(query + "lo < k AND hi > k ORDER BY k, g")
+        localKeys(query + "k >= lo AND k < hi AND g > lo ORDER BY k, g", eliminated = false)
+        localKeys(s"""SELECT * FROM dates LEFT $kind JOIN
+          |(VALUES (DATE '1969-12-31', DATE '2000-02-29')) t(lo, hi)
+          |ON lo <= k AND k < hi ORDER BY k, g""".stripMargin)
+      }
+      localKeys(s"SELECT * FROM ids JOIN $localIntervals ON k BETWEEN lo AND hi",
+        eliminated = false)
+      val manyRanges = (0 to 8).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
+      localKeys(s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $manyRanges) t(lo, hi) " +
+        "ON k BETWEEN lo AND hi ORDER BY k, g", eliminated = false)
+
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.
       def pair(k: String, g: String): String =
