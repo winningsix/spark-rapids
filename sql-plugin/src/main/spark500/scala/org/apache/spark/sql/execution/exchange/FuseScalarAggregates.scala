@@ -3320,18 +3320,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case other => fuse(other)
   }
 
-  // A semi join needs one witness, even for overlapping intervals. Substitute
-  // both bounds from the same row so disjoint intervals keep their gaps.
-  private def localRanges(
+  // For semi and anti joins one witness suffices. Substitute the entire build
+  // row at once so a key and its bounds cannot match different rows.
+  private def localComparisons(
       join: Join,
       build: LocalRelation,
       input: LogicalPlan,
       buildLeft: Boolean,
-      condition: And): LogicalPlan = {
-    // Bound the number of comparisons in the disjunction sent to the scan.
-    val maxRanges = 8
+      condition: Expression): LogicalPlan = {
+    val membershipOnly = join.joinType == LeftSemi || join.joinType == LeftAnti
+    // Bound scan predicates to eight rows of up to three comparisons each
+    // (for example, a key and two endpoints).
+    val maxRows = 8
+    val maxComparisons = 3
     def supported(term: Expression): Boolean = term match {
-      case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual =>
+      case _: EqualTo | _: EqualNullSafe if !membershipOnly => false
+      case _: EqualTo | _: EqualNullSafe | _: LessThan | _: LessThanOrEqual |
+          _: GreaterThan | _: GreaterThanOrEqual =>
         term.children match {
           case Seq(x: Attribute, y: Attribute) if x.dataType == y.dataType &&
               (x.dataType.isInstanceOf[IntegralType] || x.dataType == DateType) =>
@@ -3340,7 +3345,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       case _ => false
     }
-    if (build.data.sizeIs > maxRanges || !condition.children.forall(supported)) {
+    val comparisons = condition.children.flatMap {
+      case e @ (_: And | _: Or) if membershipOnly => e.children
+      case e => Seq(e)
+    }
+    if (build.data.sizeIs > maxRows || comparisons.size > maxComparisons ||
+        !comparisons.forall(supported)) {
       join
     } else {
       val ordinals = AttributeMap(build.output.zipWithIndex)
@@ -3350,7 +3360,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             Literal.create(row.get(ordinals(a), a.dataType), a.dataType)
         }
       }
-      if (join.joinType != LeftSemi && join.joinType != LeftAnti) {
+      if (!membershipOnly) {
         localRangeLookup(join, build, input, buildLeft, matches)
       } else {
         matches.distinct.reduceLeftOption(Or).map { predicate =>
@@ -3525,8 +3535,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         } else if (!outer && keys.size == 2 && bounds.isEmpty) {
           localPairs(join, build, input, buildLeft, condition)
         } else {
-          localRanges(join, build, input, buildLeft, condition)
+          localComparisons(join, build, input, buildLeft, condition)
         }
+      case Some(condition: Or) if !projectBuild =>
+        localComparisons(join, build, input, buildLeft, condition)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
           (key, probe) <- lookupKey(eq, input, build)
@@ -3601,6 +3613,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def fuse(plan: LogicalPlan): LogicalPlan = plan match {
+    // Column pruning can leave a projection above inferred null checks until
+    // Spark folds the local relation. Membership needs only the original keys.
+    case j @ Join(left, Project(cols, child @ (_: LocalRelation | Filter(_, _: LocalRelation))),
+        LeftSemi | LeftAnti, Some(cond), JoinHint.NONE)
+        if j.resolved && !j.isStreaming && cols.forall(_.isInstanceOf[Attribute]) &&
+          left.outputSet.intersect(child.outputSet).isEmpty =>
+      child match {
+        case Filter(filter, build: LocalRelation) if impliedNullChecks(filter, build, cond) =>
+          localMembership(j, build)
+        case build: LocalRelation => localMembership(j, build)
+        case _ => j
+      }
     case j @ Join(_, Filter(filter, build: LocalRelation), Inner | LeftOuter | LeftSemi | LeftAnti,
         Some(cond), JoinHint.NONE) if j.resolved && !j.isStreaming &&
           impliedNullChecks(filter, build, cond) =>

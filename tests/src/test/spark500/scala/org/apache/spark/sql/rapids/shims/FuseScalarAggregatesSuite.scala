@@ -1271,6 +1271,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(s"SELECT * FROM ids JOIN (VALUES $oversizedPayload) t(x, y) " +
         "ON k <=> x AND g <=> y", eliminated = false)
 
+      // A key and both bounds must match the same row. UNKNOWN must keep an anti probe.
+      val keyedBands = s"""(VALUES (0, 1, ${Long.MaxValue}L), (2, 4, ${Long.MaxValue}L),
+         |(1, 3, NULL), (NULL, 2, 0L)) t(lo, hi, x)""".stripMargin
+      for (kind <- Seq("SEMI", "ANTI"); op <- Seq("=", "<=>")) {
+        val query = s"SELECT * FROM ids LEFT $kind JOIN $keyedBands ON "
+        localKeys(query + s"k $op x AND g >= lo ORDER BY k, g")
+        localKeys(query + s"x $op k AND lo <= g AND g < hi ORDER BY k, g")
+        localKeys(query + s"k $op x OR (lo <= g AND g < hi) ORDER BY k, g")
+        localKeys(query + s"k $op x AND lo <= g AND g < hi AND g <> lo ORDER BY k, g",
+          eliminated = false)
+      }
+
       // Overlap and duplicate intervals never multiply a semi join result.
       // A missing bound cannot match, even when the other comparison is true.
       val localIntervals =
