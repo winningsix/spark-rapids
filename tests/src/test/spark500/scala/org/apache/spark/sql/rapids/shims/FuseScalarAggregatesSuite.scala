@@ -27,7 +27,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Cast, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Join, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, LogicalPlan, Union}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.FuseScalarAggregates
 import org.apache.spark.sql.types.DecimalType
@@ -1126,6 +1126,39 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(groupedText)
       check(countedText)
       checkNumericKeys(groupedText, countedText)
+
+      // Literal lookups must round-trip through the complete binary encoding.
+      def lookup(predicate: String, rewritten: Boolean = true, table: String = "ids"): Unit = {
+        val query = s"SELECT k, g FROM $table WHERE $predicate ORDER BY k, g"
+        check(query)
+        val filters = spark.sql(query).queryExecution.optimizedPlan.collect {
+          case f: Filter => f.condition
+        }
+        assert(filters.nonEmpty && filters.exists(_.exists(_.isInstanceOf[Cast])) != rewritten,
+          filters)
+      }
+      val id = formatted("k")
+      lookup(s"$id = 'id-${Long.MaxValue}-v1'")
+      lookup(s"'id-${Long.MinValue}-v1' <=> $id")
+      lookup(s"$id IN ('id-0-v1', 'id-${Long.MaxValue}-v1', NULL)")
+      lookup("cast(g AS string) NOT IN ('1', '2')")
+      lookup("concat('π', cast(g AS string)) = 'π-1'")
+      lookup(s"$id IN ('id-00-v1', 'id-0-v1')", rewritten = false)
+      lookup(s"$id = 'id-0-v2'", rewritten = false)
+      lookup("cast(g AS string) = '2147483648'", rewritten = false)
+      lookup("cast(g AS string) = '+1'", rewritten = false)
+      lookup("cast(g AS string) < '2'", rewritten = false)
+
+      val dates = dir.resolve("dates").toString
+      spark.sql("""SELECT * FROM VALUES (DATE '1969-12-31', 1), (DATE '2000-02-29', 2),
+        |(DATE '2000-03-01', 3), (NULL, 4) AS t(k, g)""".stripMargin).write.parquet(dates)
+      spark.read.parquet(dates).createOrReplaceTempView("dates")
+      val day = "cast(k AS string)"
+      lookup(s"$day IN ('1969-12-31', '2000-02-29', NULL)", table = "dates")
+      lookup(s"$day = '2000-2-29'", rewritten = false, table = "dates")
+      lookup(s"$day = '2001-02-29'", rewritten = false, table = "dates")
+      lookup("cast(cast(k AS timestamp) AS string) = '2000-02-29 00:00:00'",
+        rewritten = false, table = "dates")
 
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.

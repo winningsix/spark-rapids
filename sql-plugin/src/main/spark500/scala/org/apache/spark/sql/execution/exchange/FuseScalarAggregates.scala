@@ -3133,6 +3133,61 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def withKeyAttribute(key: Expression, attr: Attribute): Expression =
     key.transformDown { case _: Attribute => attr }
 
+  // Decode constant lookup values once so Parquet can filter the source column.
+  // Parsing alone would also accept padding, leading zeros and a plus sign.
+  // Re-encode with the original expression and require exact binary equality.
+  private def decodeKey(key: Expression, attr: Attribute, value: Literal): Option[Literal] = {
+    if (value.value == null) {
+      Some(Literal.create(null, attr.dataType))
+    } else {
+      val (prefix, suffix) = key match {
+        case Concat(parts) =>
+          val (before, rest) = parts.span(_.isInstanceOf[Literal])
+          def length(xs: Seq[Expression]): Int = xs.map(_.eval().toString.length).sum
+          (length(before), length(rest.tail))
+        case _ => (0, 0)
+      }
+      val text = value.value.toString
+      val end = text.length - suffix
+      if (prefix >= end) None else {
+        val field = Literal(text.substring(prefix, end))
+        val parsed = Cast(field, attr.dataType, evalMode = EvalMode.TRY).eval()
+        Option(parsed).map(Literal.create(_, attr.dataType)).filter { number =>
+          key.transformDown { case _: Attribute => number }.eval() == value.value
+        }
+      }
+    }
+  }
+
+  private def narrowFilterKeys(condition: Expression): Expression = {
+    // Calendar dates have a canonical spelling. Timestamp strings can
+    // represent multiple instants when the local clock moves back.
+    def source(key: Expression): Option[Attribute] = key match {
+      case Cast(a: Attribute, StringType, _, _) if a.dataType == DateType => Some(a)
+      case _ if key.dataType == StringType => keyAttribute(key)
+      case _ => None
+    }
+
+    def lookup(key: Expression, values: Seq[Expression]): Option[(Attribute, Seq[Literal])] =
+      for {
+        attr <- source(key)
+        literals = values.collect { case v: Literal => v }
+        if literals.size == values.size
+        decoded = literals.flatMap(decodeKey(key, attr, _))
+        if decoded.size == values.size
+      } yield (attr, decoded)
+
+    condition.transformDownWithPruning(_.containsPattern(CAST)) {
+      case eq @ (_: EqualTo | _: EqualNullSafe) =>
+        val Seq(left, right) = eq.children
+        lookup(left, Seq(right)).orElse(lookup(right, Seq(left))).map {
+          case (attr, values) => eq.withNewChildren(Seq(attr, values.head))
+        }.getOrElse(eq)
+      case in @ In(key, values) =>
+        lookup(key, values).map { case (attr, nums) => In(attr, nums) }.getOrElse(in)
+    }
+  }
+
   // A separator outside the signed integer alphabet makes field boundaries
   // unambiguous. Without one, (1, 23) and (12, 3) both encode as "123".
   private def compositeEquality(left: Concat, right: Concat): Option[Expression] = {
@@ -3242,6 +3297,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case f @ Filter(cond, _) if cond.containsPattern(CAST) && f.resolved && !f.isStreaming =>
+      val narrow = narrowFilterKeys(cond)
+      fuse(if (narrow eq cond) f else f.copy(condition = narrow))
     case j @ Join(_, _, _, Some(cond), _) if cond.containsPattern(CAST) &&
         j.resolved && !j.isStreaming =>
       val narrow = narrowJoinKeys(cond)
