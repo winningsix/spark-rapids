@@ -72,6 +72,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("SELECT count(*), min(k) FROM " + unionRanges)
       check("SELECT v, count(*), count(k, v), count(DISTINCT k) FROM " + unionRanges +
         " GROUP BY v ORDER BY v")
+      // Disjoint filters admit each input row once, even when the range
+      // key is absent from the projection and projected values repeat.
+      val periods = """SELECT v, sum(price), min(price), count(*) FROM (
+        |SELECT v, price FROM fact WHERE k < 20
+        |UNION ALL SELECT v, price FROM fact WHERE k >= 20 AND k < 40
+        |UNION ALL SELECT v, price FROM fact WHERE k >= 60) u GROUP BY v ORDER BY v""".stripMargin
+      check(periods)
+      check(periods.replace("k < 20", "k <= 20"), scans = 3)
+      check(periods.replace("k >= 60", "k < 20"), scans = 3)
+      check(periods.replace("k >= 60", "v >= 60"), scans = 3)
+      check(periods.replace("k < 20", "v IN (1, 4, NULL)")
+        .replace("k >= 20 AND k < 40", "v IN (2, 5)").replace("k >= 60", "v = 3"))
       val repeatedBranches = """(SELECT v FROM fact WHERE k < 20
         |UNION ALL SELECT v FROM fact WHERE k < 20
         |UNION ALL SELECT v FROM fact WHERE k < 30) u""".stripMargin

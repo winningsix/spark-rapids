@@ -628,15 +628,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
-  // A filtered DISTINCT alongside ordinary measures normally expands every row
-  // into two groups and maintains one set of buffers per predicate. For disjoint
-  // ranges or lists, aggregate by group ID and pivot just the resulting totals.
-  private def rangeTotals(
-      filters: Seq[Expression],
-      columns: Seq[NamedExpression],
-      filtered: LogicalPlan,
-      grouping: Seq[Attribute] = Nil): Option[Aggregate] = {
-    val masks = filters.distinct
+  private def disjointGroups(
+      masks: Seq[Expression]): Option[Seq[(Expression, Expression)]] = {
     val keys = masks.flatMap(splitConjunctivePredicates).collect {
       case c: BinaryComparison if c.right.isInstanceOf[Literal] => c.left
     }.collect {
@@ -648,9 +641,20 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         rs.zip(rs.tail).forall { case (left, right) => left.end < right.lower }
     }
     // Prefer a single separating test when possible.
-    val groups = ranges.map(_.map(r => r.mask -> r.test)).orElse(disjointLists(masks))
+    ranges.map(_.map(r => r.mask -> r.test)).orElse(disjointLists(masks))
       .orElse(Option.when(disjointBoxes(intervals))(masks.map(m => m -> m)))
-    groups.flatMap { ordered =>
+  }
+
+  // A filtered DISTINCT alongside ordinary measures normally expands every row
+  // into two groups and maintains one set of buffers per predicate. For disjoint
+  // ranges or lists, aggregate by group ID and pivot just the resulting totals.
+  private def rangeTotals(
+      filters: Seq[Expression],
+      columns: Seq[NamedExpression],
+      filtered: LogicalPlan,
+      grouping: Seq[Attribute] = Nil): Option[Aggregate] = {
+    val masks = filters.distinct
+    disjointGroups(masks).flatMap { ordered =>
       // Reuse only measures requested in every group. Keep casts and decimal
       // average scaling above the pivot, including on empty input.
       val measures = columns.flatMap(_.collect { case a: AggregateExpression => a })
@@ -2059,8 +2063,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case Alias(AggregateExpression(_: Count | _: Sum, _, false, _, _), _) => true
       case _ => false
     }
-    if (!a.groupingExpressions.forall(key) || !a.aggregateExpressions.forall(supported) ||
-        weighted * union.children.size > maxMeasures) {
+    val canWeight = weighted * union.children.size <= maxMeasures &&
+      a.aggregateExpressions.forall(supported)
+    def directMeasure(e: NamedExpression): Boolean = e match {
+      case Alias(value, _) => groupedMeasure(value)
+      case _ => key(e)
+    }
+    if (!a.groupingExpressions.forall(key) ||
+        !(canWeight || a.aggregateExpressions.forall(directMeasure))) {
       None
     } else {
       // Check the projection as well as the relation. UNION aligns by position,
@@ -2085,6 +2095,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val mapping = AttributeMap(in.base.output.zip(base.output))
           in.predicate.transformUp { case attr: Attribute => mapping(attr) }
         }
+        // Prove exclusivity on the full sequence. Deduplicating masks first
+        // would lose rows when two branches have the same bounds.
+        (predicates, disjointGroups(predicates).isDefined)
+      }.filter { case (_, disjoint) => disjoint || canWeight }.map { case (predicates, disjoint) =>
+        val base = inputs.head.base
         val filtered = BooleanSimplification(Filter(predicates.distinct.reduceLeft(Or), base))
         // Each true predicate contributes one copy, including repeated branches.
         // IF treats an unknown predicate as a miss, just like the branch filter.
@@ -2095,7 +2110,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         // Keep every branch mask for ordinary counts, even repeated predicates.
         // COUNT handles null arguments and returns zero for empty input. Apply
         // its filters directly to the scan so they can use non-projected keys.
-        val measures = a.aggregateExpressions.map {
+        // Disjoint branches contribute exactly one copy per selected tuple.
+        // Keep the original aggregates, including decimal sums, intact.
+        val measures = if (disjoint) a.aggregateExpressions else a.aggregateExpressions.map {
           case col @ Alias(agg @ AggregateExpression(s: Sum, _, _, _, _), _) =>
             // Widen before multiplication. A null summand stays null, so SUM
             // still returns null for empty input and all-null groups.
