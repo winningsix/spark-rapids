@@ -1081,7 +1081,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(membershipRanges.replace("SELECT x FROM", "SELECT /*+ BROADCAST(tuples) */ x FROM"),
         scans = 2)
       check(membershipRanges.replaceFirst("g < 3", "g < 2"), scans = 4)
-      check(membershipRanges.replace("v IN", "v NOT IN"), scans = 4)
+      // A null build key excludes every probe. With no build rows even
+      // the null group survives. A nonempty, null-free build excludes it.
+      val excludedRanges = membershipRanges.replace("v IN", "v NOT IN")
+      check(excludedRanges, scans = 2)
+      check(excludedRanges.replace("g < 3", "g < 0"), scans = 2)
+      check(excludedRanges.replace("g < 3", "g < 3 AND x IS NOT NULL"), scans = 2)
+      check(excludedRanges.replaceFirst("g < 3", "g < 0"), scans = 4)
+      check(excludedRanges.replaceFirst("NOT IN", "IN"), scans = 4)
       // Duplicate build pairs must not multiply rows. A null component cannot
       // match, and swapping only one branch's probe keys changes membership.
       val pairRanges = """SELECT l.g, l.n, r.n FROM
@@ -1090,6 +1097,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |(SELECT g, count(*) n FROM tuples WHERE (x, y) IN (SELECT x, y FROM tuples WHERE g < 3)
         | AND y > 2 GROUP BY g) r ON l.g <=> r.g ORDER BY l.g""".stripMargin
       check(pairRanges, scans = 2)
+      check(pairRanges.replace(") IN", ") NOT IN"), scans = 2)
+      check(pairRanges.replaceFirst(" IN", " NOT IN"), scans = 4)
       check(pairRanges.replaceFirst("x, y", "y, x"), scans = 4)
       check(pairRanges.replaceFirst("SELECT x, y", "SELECT y, x"), scans = 4)
       check(pairRanges.replace("(x, y)", "(x + 1, y)"), scans = 4)

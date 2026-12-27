@@ -216,6 +216,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => safe(e)
   }
 
+  // Keep NOT IN intact so Spark can apply its null-aware anti join. In
+  // particular, a null single key passes NOT IN only for an empty build.
+  private def commonLookup(e: Expression): Boolean = e match {
+    case Not(in: InSubquery) => commonLookup(in)
+    case InSubquery(keys, q) if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) =>
+      !q.isCorrelated && q.joinCond.isEmpty && q.deterministic &&
+        q.hint.forall(_.strategy.contains(BROADCAST))
+    case _ => false
+  }
+
   private def input(
       plan: LogicalPlan,
       allowThresholds: Boolean = false): Option[Input] = plan match {
@@ -226,16 +236,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       input(child, allowThresholds)
     case Filter(cond, child) if safe(cond) || (allowThresholds && safeWithThreshold(cond)) =>
       input(child, allowThresholds).map(i => i.copy(predicate = And(i.predicate, cond)))
-    // Before predicate subquery rewriting, IN is still a filter. Keep the
-    // complete lookup on the scan so sameResult must match the ordered probe
-    // tuple and subquery. Splitting the keys could match different build rows.
+    // Keep the complete lookup on the scan so sameResult must match its
+    // polarity, ordered probe tuple and subquery across all branches.
     case Filter(cond, relation: LogicalRelation) if allowThresholds =>
-      val (lookups, filters) = splitConjunctivePredicates(cond).partition {
-        case InSubquery(keys, q) if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) =>
-          !q.isCorrelated && q.joinCond.isEmpty && q.deterministic &&
-            q.hint.forall(_.strategy.contains(BROADCAST))
-        case _ => false
-      }
+      val (lookups, filters) = splitConjunctivePredicates(cond).partition(commonLookup)
       for {
         lookup <- lookups.reduceLeftOption(And)
         if filters.forall(safeWithThreshold) && input(relation).isDefined
