@@ -1160,6 +1160,30 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       lookup("cast(cast(k AS timestamp) AS string) = '2000-02-29 00:00:00'",
         rewritten = false, table = "dates")
 
+      // Only existence matters for semi and anti joins. Duplicate build keys
+      // must not multiply probe rows, and null matching depends on the operator.
+      def localKeys(sql: String, eliminated: Boolean = true): Unit = {
+        check(sql)
+        val plan = spark.sql(sql).queryExecution.optimizedPlan
+        assert(plan.exists(_.isInstanceOf[Join]) != eliminated, plan)
+      }
+      for (kind <- Seq("SEMI", "ANTI"); op <- Seq("=", "<=>")) {
+        val query = s"SELECT k, g FROM ids LEFT $kind JOIN " +
+          s"(VALUES (0L), (0L), (${Long.MaxValue}L), (NULL)) t(x) ON x $op k ORDER BY k, g"
+        localKeys(query)
+        localKeys(query.replace(", (NULL)", ""))
+        localKeys(query.replace("0L", "1L").replace(s"${Long.MaxValue}L", "2L"))
+      }
+      localKeys("""SELECT k, g FROM dates LEFT SEMI JOIN
+        |(VALUES (DATE '1969-12-31'), (DATE '2000-02-29')) t(x) ON k = x
+        |ORDER BY k, g""".stripMargin)
+      val lookupJoin = "SELECT k, g FROM ids LEFT SEMI JOIN (VALUES (0L), (1L)) t(x) ON k = x"
+      localKeys(lookupJoin + " AND g > x ORDER BY k, g", eliminated = false)
+      localKeys(lookupJoin.replace("LEFT SEMI", "LEFT OUTER") + " ORDER BY k, g",
+        eliminated = false)
+      val oversized = (0 to 256).map(i => s"(${i}L)").mkString(", ")
+      localKeys(lookupJoin.replace("(0L), (1L)", oversized) + " ORDER BY k, g", eliminated = false)
+
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.
       def pair(k: String, g: String): String =
