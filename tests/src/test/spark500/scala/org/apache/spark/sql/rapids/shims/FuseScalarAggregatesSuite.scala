@@ -144,6 +144,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         checkPairs(mixed.replace("a.v = c.v", "b.v <=> c.v"), scans = 3)
         checkPairs(mixed.replaceFirst("b.k < 5", "b.k < 3"), scans = 6)
         checkPairs(mixed.replaceFirst("a.v = c.v", "a.v = c.k"), scans = 6)
+        // Both branches compute the same group and measure after null extension.
+        // The masks still need a.k even though neither branch projects it.
+        val computed = mixed.replace("a.v, b.k",
+          "coalesce(b.v, -1L) AS v, greatest(b.k, a.v) AS k")
+        checkPairs(computed, scans = 3)
+        checkPairs(computed.replaceFirst("-1L", "-2L"), scans = 6)
+        checkPairs(computed.replaceFirst("b.k, a.v", "a.k, a.v"), scans = 6)
+        checkPairs(computed.replace("a.v) AS k", "a.v) + 1 AS k"), scans = 6)
         // The third table contributes duplicate matches and a branch filter
         // on a column that is absent from the union output.
         val triples = pairs.replace("WHERE", "JOIN fact c ON b.v = c.v WHERE")

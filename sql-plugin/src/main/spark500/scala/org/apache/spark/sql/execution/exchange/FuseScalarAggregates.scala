@@ -2063,12 +2063,17 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         weighted * union.children.size > maxMeasures) {
       None
     } else {
-      val inputs = union.children.flatMap(input)
       // Check the projection as well as the relation. UNION aligns by position,
       // and the same table can supply different columns with identical types.
-      val scans = union.children.zip(inputs).map { case (child, in) =>
-        Project(child.output, in.base)
-      }
+      val (inputs, scans) = union.children.flatMap {
+        case Project(cols, child) if cols.forall {
+          case _: Attribute => true
+          case Alias(value, _) => value.dataType.isInstanceOf[IntegralType] && safe(value)
+          case _ => false
+        } =>
+          input(child).map(in => in -> Project(cols, in.base))
+        case child => input(child).map(in => in -> Project(child.output, in.base))
+      }.unzip
       // Evaluate masks on the complete joined tuple so duplicate keys retain
       // their multiplicity. For semi and anti joins input keeps the entire
       // membership test inside the plan compared by sameResult.
@@ -2111,7 +2116,11 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             col.withNewChildren(Seq(total)).asInstanceOf[NamedExpression]
           case col => col
         }
-        a.copy(aggregateExpressions = measures, child = filtered)
+        // Compute common aliases once after filtering. Keep the original
+        // columns available for masks on keys absent from the union output.
+        val aliases = scans.head.projectList.collect { case col: Alias => col }
+        val shared = if (aliases.isEmpty) filtered else Project(base.output ++ aliases, filtered)
+        a.copy(aggregateExpressions = measures, child = shared)
       }
     }
   }
