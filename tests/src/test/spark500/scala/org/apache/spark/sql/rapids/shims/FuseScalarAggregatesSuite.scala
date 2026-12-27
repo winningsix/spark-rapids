@@ -1211,6 +1211,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(outer.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
         localKeys(s"SELECT * FROM ids LEFT JOIN $uniqueLocalKeys ON k $op x ORDER BY k, g")
       }
+      // Two payloads share the same budget of eight conditional branches.
+      val localLabels = "(VALUES (1, 0L, 7), (2, 1L, NULL), (3, NULL, 9), (4, 2L, 8)) t(y, x, z)"
+      val labelJoin = s"SELECT * FROM ids JOIN $localLabels ON k <=> x ORDER BY k, g, y"
+      localKeys(labelJoin)
+      localKeys(labelJoin.replace("1L, NULL", "0L, NULL"), eliminated = false)
+      localKeys(labelJoin.replace("(4, 2L, 8)", "(4, 2L, 8), (5, 3L, 9)"), eliminated = false)
+      localKeys(s"SELECT * FROM $localLabels RIGHT JOIN ids ON k = x ORDER BY k, g, y")
       localKeys("""SELECT * FROM dates JOIN (VALUES (DATE '1969-12-31', DATE '2000-02-29'),
         |(DATE '2000-02-29', NULL)) t(x, y) ON k = x ORDER BY k, g""".stripMargin)
       val lookupPayload = "SELECT * FROM ids JOIN (VALUES (0L, 1), (1L, 2)) t(x, y)" +

@@ -3482,8 +3482,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val input = if (buildLeft) join.right else join.left
     // Bound planning work and the size of the predicate sent to each scan.
     val maxLocalRows = 256
-    // A payload adds a linear CASE expression evaluated on surviving probes.
-    val maxPayloadRows = 8
+    // Bound the total number of CASE branches across all payload columns.
+    val maxPayloadBranches = 8
     val outer = join.joinType == LeftOuter || join.joinType == RightOuter
     val projectBuild = outer || join.joinType == Inner
     def supported(a: Attribute): Boolean =
@@ -3498,7 +3498,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           (key, probe) <- lookupKey(eq, input, build)
           if probe.dataType == key.dataType && supported(key)
           if !projectBuild || build.output.size == 1 ||
-            (build.output.size == 2 && build.data.sizeIs <= maxPayloadRows &&
+            (build.data.sizeIs <= maxPayloadBranches / (build.output.size - 1) &&
               build.output.forall(supported))
           index = build.output.indexWhere(_.exprId == key.exprId)
           if index >= 0
