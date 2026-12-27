@@ -1508,9 +1508,12 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
              |GROUP BY ROLLUP(cat,small,medium,wide,label,code))) WHERE r <= 100""".stripMargin)
         table("mixed", """SELECT k, small, medium, wide, label,
           |IF(k = 2L, concat(code, 'x'), code) code FROM dims""".stripMargin)
-        // Verify a bounded dictionary, a unique lookup and three fallback cases.
-        val dimensions = Seq("bounded", "uniqueLabels", "sameLabel", "sameId", "largeId")
+        // Repeated labels span multiple dictionary slices. Check the global limit
+        // both at capacity and with one extra label.
+        val dimensions = Seq("bounded", "overBound", "uniqueLabels", "sameLabel", "sameId",
+          "largeId")
         dimensions.foreach { name =>
+          val rows = if (name == "bounded" || name == "overBound") 65537 else 2048
           val key = name match {
             case "uniqueLabels" =>
               "CASE id WHEN 2046 THEN -2147483648L WHEN 2047 THEN 2147483647L ELSE id END"
@@ -1520,13 +1523,14 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           }
           val value = name match {
             case "bounded" => "id % 1024"
+            case "overBound" => "IF(id = 65536, 1024L, id % 1024)"
             case "sameLabel" => "IF(id = 2047, 2L, id)"
             case _ => "id"
           }
           table(name, s"""SELECT $key k, 1L small, 2L medium, 3L wide,
             |CASE WHEN id < 2 THEN NULL WHEN $value = 3 THEN ''
             |ELSE concat('桃', cast($value AS STRING)) END label,
-            |'headABCtail' code FROM range(2048)""".stripMargin)
+            |'headABCtail' code FROM range($rows)""".stripMargin)
         }
         val reference = dimensions.map(name => query(name).collect().toList.sortBy(_.toString))
         val cpu = query()

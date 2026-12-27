@@ -7319,20 +7319,38 @@ object RapidsPipelinedExchangeUtils {
         case _ => None
       }
       batch.filter(_.dataLen <= maxBroadcastBytes).flatMap { data =>
-        val keys = mutable.HashSet.empty[UTF8String]
-        val complete = com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
-          val col = cb.column(index)
-          (0 until cb.numRows()).forall { i =>
-            col.isNullAt(i) || {
-              val value = broadcastString(col, i)
-              if (value.numBytes() > maxValueBytes) {
-                false
-              } else {
-                if (!keys.contains(value)) keys.add(value.copy())
-                keys.size <= maxKeys
+        // Split large columns into bounded, independent scans. Each worker owns its host
+        // view so even a failed scan cannot leave another worker reading released memory.
+        val rowsPerSlice = 32768
+        val slices = math.max(1, (data.numRows + rowsPerSlice - 1) / rowsPerSlice)
+        val parts = Array.fill(slices)(mutable.HashSet.empty[UTF8String])
+        def scan(slice: Int): Boolean = {
+          val keys = parts(slice)
+          com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
+            val col = cb.column(index)
+            val end = math.min(cb.numRows(), (slice + 1) * rowsPerSlice)
+            (slice * rowsPerSlice until end).forall { i =>
+              col.isNullAt(i) || {
+                val value = broadcastString(col, i)
+                if (value.numBytes() > maxValueBytes) {
+                  false
+                } else {
+                  if (!keys.contains(value)) keys.add(value.copy())
+                  keys.size <= maxKeys
+                }
               }
             }
           }
+        }
+        val valid = if (slices == 1) scan(0) else {
+          java.util.stream.IntStream.range(0, slices).parallel().allMatch(i => scan(i))
+        }
+        // Only the union proves the cardinality bound. Build one common codebook so
+        // equal labels in different slices always receive the same grouping key.
+        val keys = parts.head
+        val complete = valid && parts.iterator.drop(1).forall { part =>
+          keys ++= part
+          keys.size <= maxKeys
         }
         if (!complete || keys.isEmpty) {
           None
