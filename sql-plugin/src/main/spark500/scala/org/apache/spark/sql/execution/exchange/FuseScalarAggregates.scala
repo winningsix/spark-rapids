@@ -211,6 +211,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   private def safeWithThreshold(e: Expression): Boolean = e match {
     case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
+    // Keep each disjunction intact in the branch mask. Overlapping alternatives
+    // contribute a row once, and a null scalar need not reject the other arm.
+    case Or(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
     case c: BinaryComparison =>
       c.children.forall(arg => safe(arg) || threshold(arg))
     case _ => safe(e)
