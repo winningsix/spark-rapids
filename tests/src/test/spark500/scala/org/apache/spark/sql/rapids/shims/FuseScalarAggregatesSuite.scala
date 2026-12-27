@@ -1211,6 +1211,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(outer.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
         localKeys(s"SELECT * FROM ids LEFT JOIN $uniqueLocalKeys ON k $op x ORDER BY k, g")
       }
+      // Test the bound on the matched row, including a null-safe match on NULL.
+      val limits = s"(VALUES (0, ${Long.MaxValue}L), (NULL, 0L), (1, NULL)) t(y, x)"
+      for (op <- Seq("=", "<=>")) {
+        val bounded = s"SELECT * FROM ids JOIN $limits ON k $op x AND g >= y ORDER BY k, g, y"
+        localKeys(bounded)
+        localKeys(s"SELECT * FROM $limits JOIN ids ON y < g AND x $op k ORDER BY k, g, y")
+        localKeys(bounded.replace("(NULL, 0L)", "(NULL, NULL)"))
+        localKeys(bounded.replace("(NULL, 0L)", "(0, NULL)"), eliminated = op == "=")
+        localKeys(bounded.replace("ids JOIN", "ids LEFT JOIN"), eliminated = false)
+        localKeys(bounded.replace("(NULL, 0L)", s"(1, ${Long.MaxValue}L)"), eliminated = false)
+      }
+      localKeys("""SELECT * FROM ids JOIN (VALUES (0, 2, NULL), (-1, 1, 0L)) t(lo, hi, x)
+        |ON g >= lo AND k <=> x AND hi > g ORDER BY k, g""".stripMargin)
       // Two payloads share the same budget of eight conditional branches.
       val localLabels = "(VALUES (1, 0L, 7), (2, 1L, NULL), (3, NULL, 9), (4, 2L, 8)) t(y, x, z)"
       val labelJoin = s"SELECT * FROM ids JOIN $localLabels ON k <=> x ORDER BY k, g, y"
@@ -1242,7 +1255,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           localKeys(s"SELECT * FROM ids LEFT $kind JOIN $localKeyPairs $on")
         }
       }
-      localKeys(s"SELECT * FROM ids JOIN $localKeyPairs ON k = x AND g > y", eliminated = false)
+      // The duplicate 0L key has a null bound and cannot match.
+      val boundedLocalPairs = s"SELECT * FROM ids JOIN $localKeyPairs ON k = x AND g > y"
+      localKeys(boundedLocalPairs)
+      localKeys(boundedLocalPairs.replace("(NULL, 0L)", "(1, 0L)"), eliminated = false)
       localKeys(s"SELECT * FROM ids JOIN (VALUES $oversizedPayload) t(x, y) " +
         "ON k <=> x AND g <=> y", eliminated = false)
 

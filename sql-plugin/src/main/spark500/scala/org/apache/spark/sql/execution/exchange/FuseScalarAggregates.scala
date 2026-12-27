@@ -3489,10 +3489,31 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     def supported(a: Attribute): Boolean =
       a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     join.condition match {
-      case Some(pair: And) if
-          outer || (!pair.left.isInstanceOf[EqualTo] && !pair.left.isInstanceOf[EqualNullSafe]) =>
-        localRanges(join, build, input, buildLeft, pair)
-      case Some(pair: And) => localPairs(join, build, input, buildLeft, pair)
+      case Some(condition: And) =>
+        // A unique key selects at most one build row. Test its bounds after
+        // projecting that row so the key filter can still reach the scan.
+        val (keys, bounds) = splitConjunctivePredicates(condition).partition {
+          case _: EqualTo | _: EqualNullSafe => true
+          case _ => false
+        }
+        if (join.joinType == Inner && build.data.sizeIs <= maxLocalRows &&
+            keys.size == 1 && bounds.nonEmpty &&
+            bounds.forall(term => lookupBound(term, join).isDefined)) {
+          // Null bounds never match, even with null-safe key equality. Exclude
+          // these rows before checking uniqueness, as Spark's inferred filters do.
+          val required = AttributeSet(bounds.flatMap(_.references))
+          val indices = build.output.indices.filter(i => required.contains(build.output(i)))
+          val rows = build.data.filterNot(row => indices.exists(row.isNullAt))
+          val lookup = join.copy(condition = Some(keys.head))
+          localMembership(lookup, build.copy(data = rows), buildLeft) match {
+            case p: Project => Filter(bounds.reduceLeft(And), p)
+            case _ => join
+          }
+        } else if (!outer && keys.size == 2 && bounds.isEmpty) {
+          localPairs(join, build, input, buildLeft, condition)
+        } else {
+          localRanges(join, build, input, buildLeft, condition)
+        }
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
           (key, probe) <- lookupKey(eq, input, build)
