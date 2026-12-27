@@ -219,7 +219,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   private def safeWithThreshold(e: Expression): Boolean = e match {
     // Inner joins infer a null check on the computed key below its projection.
-    case IsNotNull(key) if key.dataType.isInstanceOf[IntegralType] && safeValue(key) => true
+    case IsNotNull(key) if shareableKeyType(key) && safeValue(key) => true
+    // Spark can simplify IS NOT NULL on a CASE key to a boolean CASE.
+    case c: CaseWhen if c.dataType == BooleanType => safeValue(c)
     case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
     // Keep each disjunction intact in the branch mask. Overlapping alternatives
     // contribute a row once, and a null scalar need not reject the other arm.
@@ -1540,13 +1542,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => false
   }
 
+  // A shared group must reproduce each branch's key exactly. Fixed-scale decimals
+  // have one representation per value. Collated strings can have several spellings.
+  private def shareableKeyType(key: Expression): Boolean =
+    compactNumericKey(key) || key.dataType == StringType
+
   // Spark projects computed grouping keys below the aggregate. Keep the aliases
   // on the shared input so sameResult compares their expressions as well as the
   // scan. Retain all original columns for branch predicates and measure alignment.
   private def groupedSource(plan: LogicalPlan): Option[Input] = plan match {
     case Project(cols, child) if cols.exists(_.isInstanceOf[Alias]) =>
       val aliases = cols.collect {
-        case a: Alias if a.dataType.isInstanceOf[IntegralType] && safeValue(a.child) => a
+        case a: Alias if shareableKeyType(a) && safeValue(a.child) => a
       }
       for {
         source <- input(child, allowThresholds = true)
@@ -1560,9 +1567,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def branch(plan: LogicalPlan): Option[Branch] = plan match {
     case a: Aggregate if a.groupingExpressions.nonEmpty && a.hint.isEmpty =>
       val keys = a.groupingExpressions.collect {
-        // One shared key must reproduce each branch's original value. With a
-        // non-binary collation, equal groups can have different spellings.
-        case k: Attribute if compactNumericKey(k) || k.dataType == StringType => k
+        case k: Attribute if shareableKeyType(k) => k
       }
       // Join predicates refer to output IDs. Match each projected key to its
       // input position even when SELECT aliases it or interleaves measures.

@@ -72,6 +72,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         .replace("3L) b", "7L) b"), scans = 2)
       check(keyBuckets.replace("coalesce(v, -1L) & 3L", "v & 3L")
         .replace("a.bucket = b.bucket", "a.bucket <=> b.bucket"))
+      val bucketLabels = keyBuckets.replace("coalesce(v, -1L) & 3L",
+        "CASE WHEN v < 3 THEN 'low' WHEN v >= 3 THEN 'high' END")
+      check(bucketLabels.replace("LEFT JOIN", "JOIN"))
+      check(bucketLabels.replace("a.bucket = b.bucket", "a.bucket <=> b.bucket"))
+      check(bucketLabels.replace("'high' END bucket, sum", "'other' END bucket, sum")
+        .replace("'high' END) b", "'other' END) b"), scans = 2)
+      check(bucketLabels.replace("'low'", "collate('low', 'UTF8_LCASE')"), scans = 2)
+      check(keyBuckets.replace("coalesce(v, -1L) & 3L", "price * 0.01"))
+      check(keyBuckets.replace("coalesce(v, -1L) & 3L",
+        "price * CAST(0.01 AS DECIMAL(15,2))"), scans = 2)
       val unionRanges = """(SELECT k, v FROM fact WHERE k < 50 OR v IS NULL
         |UNION ALL SELECT k, v FROM fact WHERE k > 25 AND v < 5
         |UNION ALL SELECT k, v FROM fact WHERE v IS NULL) u""".stripMargin
