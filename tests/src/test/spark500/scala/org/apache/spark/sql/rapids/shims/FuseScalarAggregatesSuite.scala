@@ -1062,6 +1062,14 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(scalarRanges.replace("max(k)", "named_struct('lo', min(k), 'hi', max(k))")
         .replace("k < 60)", "k < 60).hi"), scans = 5)
       check(scalarRanges.replace("k <=", "k + 1 <="), scans = 4)
+      // Probe ranges can share a lookup even when duplicate build keys
+      // multiply outer rows or a null probe survives an anti join.
+      val lookupRanges = scalarRanges.replace("FROM fact\n",
+        "FROM fact f LEFT SEMI JOIN (SELECT v AS key FROM fact WHERE v < 4) d ON f.v = d.key\n")
+      check(lookupRanges, scans = 6)
+      check(lookupRanges.replace("LEFT SEMI", "LEFT ANTI"), scans = 6)
+      check(lookupRanges.replace("LEFT SEMI", "LEFT OUTER"), scans = 6)
+      check(lookupRanges.replace("k < 60", "k < 0"), scans = 6)
       val rangesByKey = """SELECT g, min(y) lo, max(y) FILTER (WHERE x = 2) hi, count(*) n
         |FROM tuples GROUP BY g HAVING count(*) > 1""".stripMargin
       val buyerStats = """SELECT g, count(DISTINCT x) n, max(y) hi, min(x) lo

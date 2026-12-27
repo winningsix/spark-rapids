@@ -228,7 +228,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           splitConjunctivePredicates(cond).forall(lookupKey(_, left, right).isDefined)
         } =>
       for {
-        l <- input(left)
+        // Scalar bounds on the probe commute with membership. Keep the build
+        // filters intact since they determine whether a match exists.
+        l <- input(left, allowThresholds)
         r <- input(right)
         if lookupBuild(r.base) && l.base.outputSet.intersect(r.base.outputSet).isEmpty
       } yield Input(j.copy(left = l.base), l.predicate)
@@ -239,7 +241,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case j @ Join(left, right, LeftOuter, Some(cond), JoinHint.NONE) if safe(cond) =>
       val keys = splitConjunctivePredicates(cond).flatMap(lookupKey(_, left, right))
       for {
-        l <- if (keys.nonEmpty) input(left) else None
+        l <- if (keys.nonEmpty) input(left, allowThresholds) else None
         r <- input(right)
         if r.base.isInstanceOf[LogicalRelation]
         if l.base.outputSet.intersect(r.base.outputSet).isEmpty
