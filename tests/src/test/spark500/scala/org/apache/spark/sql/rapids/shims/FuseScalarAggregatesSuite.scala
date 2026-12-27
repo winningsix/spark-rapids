@@ -1071,6 +1071,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(lookupRanges.replace("LEFT SEMI", "LEFT ANTI"), scans = 6)
       check(lookupRanges.replace("LEFT SEMI", "LEFT OUTER"), scans = 6)
       check(lookupRanges.replace("k < 60", "k < 0"), scans = 6)
+      // Share the complete membership test, including duplicate and null keys.
+      val membershipRanges = """SELECT l.v, l.n, r.n FROM
+        |(SELECT v, count(*) n FROM fact WHERE v IN (SELECT x FROM tuples WHERE g < 3)
+        | AND k < 60 GROUP BY v) l JOIN
+        |(SELECT v, count(*) n FROM fact WHERE v IN (SELECT x FROM tuples WHERE g < 3)
+        | AND k > 30 GROUP BY v) r ON l.v <=> r.v ORDER BY l.v""".stripMargin
+      check(membershipRanges, scans = 2)
+      check(membershipRanges.replace("SELECT x FROM", "SELECT /*+ BROADCAST(tuples) */ x FROM"),
+        scans = 2)
+      check(membershipRanges.replaceFirst("g < 3", "g < 2"), scans = 4)
+      check(membershipRanges.replace("v IN", "v NOT IN"), scans = 4)
+      val roundedThreshold = periodThresholds.replace("max(k) > (SELECT min(k)",
+        "max(price) > CAST((SELECT avg(price)").replace("k >= 32)", "k >= 32) AS DECIMAL(7,2))")
+      val thresholdAnsi = spark.conf.get("spark.sql.ansi.enabled")
+      try {
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(roundedThreshold, scans = 3)
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(roundedThreshold, scans = 4)
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", thresholdAnsi)
+      }
       val pointRanges = scalarRanges.replace("max(k)", "v").replace("k < 60", "k = 59")
         .replace("min(k)", "v").replace("k > 30", "k = 29")
       check(pointRanges, scans = 5)

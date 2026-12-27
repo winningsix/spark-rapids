@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, BROADCAST, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CAST, SCALAR_SUBQUERY}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SparkPlan}
@@ -202,7 +202,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Spark can combine several bounds into one struct-valued subquery.
     case GetStructField(s: ScalarSubquery, _, _) => threshold(s)
     case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
-        Cast.canUpCast(c.child.dataType, c.dataType) => threshold(c.child)
+        (Cast.canUpCast(c.child.dataType, c.dataType) ||
+          (c.evalMode == EvalMode.LEGACY && c.child.dataType.isInstanceOf[DecimalType])) =>
+      // Retain scale reduction on the scalar, including legacy null on overflow.
+      threshold(c.child)
     case _ => false
   }
 
@@ -223,6 +226,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       input(child, allowThresholds)
     case Filter(cond, child) if safe(cond) || (allowThresholds && safeWithThreshold(cond)) =>
       input(child, allowThresholds).map(i => i.copy(predicate = And(i.predicate, cond)))
+    // Before predicate subquery rewriting, IN is still a filter. Keep the
+    // complete lookup on the scan so sameResult must match both its key and
+    // subquery. Only the remaining conjuncts may become branch masks.
+    case Filter(cond, relation: LogicalRelation) if allowThresholds =>
+      val (lookups, filters) = splitConjunctivePredicates(cond).partition {
+        case InSubquery(Seq(_: Attribute), q) =>
+          !q.isCorrelated && q.joinCond.isEmpty && q.deterministic &&
+            q.hint.forall(_.strategy.contains(BROADCAST))
+        case _ => false
+      }
+      for {
+        lookup <- lookups.reduceLeftOption(And)
+        if filters.forall(safeWithThreshold) && input(relation).isDefined
+      } yield Input(Filter(lookup, relation), filters.reduceLeftOption(And)
+        .getOrElse(Literal.TrueLiteral))
     // A semi or anti join exposes only the probe columns. Keep the entire lookup
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
@@ -1441,6 +1459,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // columns from one side. merge checks sameResult before aligning the masks.
   private def groupedInput(base: LogicalPlan): Boolean = base match {
     case _: LogicalRelation => true
+    case Filter(_, _: LogicalRelation) => true // input retained the membership subquery
     // input already verified the lookup and its connecting equality.
     case Join(l, _, LeftSemi | LeftAnti, _, _) => groupedInput(l)
     // input verified the connecting equality and the filtered Parquet dimension.
