@@ -216,11 +216,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case _ => safe(e)
   }
 
+  // Keep null defaults and lossless key widening inside the lookup. Comparing
+  // the whole filter ensures that branches agree on the default as well.
+  private def lookupProbe(key: Expression): Boolean = key match {
+    case _: Attribute => true
+    case Coalesce(Seq(value, _: Literal)) => lookupProbe(value)
+    case c: Cast if c.child.dataType.isInstanceOf[IntegralType] &&
+        c.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType) =>
+      lookupProbe(c.child)
+    case _ => false
+  }
+
   // Keep NOT IN intact so Spark can apply its null-aware anti join. In
   // particular, a null single key passes NOT IN only for an empty build.
   private def commonLookup(e: Expression): Boolean = e match {
     case Not(in: InSubquery) => commonLookup(in)
-    case InSubquery(keys, q) if keys.nonEmpty && keys.forall(_.isInstanceOf[Attribute]) =>
+    case InSubquery(keys, q) if keys.nonEmpty && keys.forall(lookupProbe) =>
       !q.isCorrelated && q.joinCond.isEmpty && q.deterministic &&
         q.hint.forall(_.strategy.contains(BROADCAST))
     case _ => false

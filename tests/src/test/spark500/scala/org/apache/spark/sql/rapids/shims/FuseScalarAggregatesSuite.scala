@@ -1089,6 +1089,10 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(excludedRanges.replace("g < 3", "g < 3 AND x IS NOT NULL"), scans = 2)
       check(excludedRanges.replaceFirst("g < 3", "g < 0"), scans = 4)
       check(excludedRanges.replaceFirst("NOT IN", "IN"), scans = 4)
+      val defaulted = membershipRanges.replace("v IN", "coalesce(v, 2) IN")
+      check(defaulted, scans = 2)
+      check(defaulted.replaceFirst("v, 2", "v, 4"), scans = 4)
+      check(defaulted.replace(") IN", ") NOT IN"), scans = 2)
       // Duplicate build pairs must not multiply rows. A null component cannot
       // match, and swapping only one branch's probe keys changes membership.
       val pairRanges = """SELECT l.g, l.n, r.n FROM
@@ -1101,6 +1105,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pairRanges.replaceFirst(" IN", " NOT IN"), scans = 4)
       check(pairRanges.replaceFirst("x, y", "y, x"), scans = 4)
       check(pairRanges.replaceFirst("SELECT x, y", "SELECT y, x"), scans = 4)
+      check(pairRanges.replace("(x, y)", "(cast(x as bigint), coalesce(y, 3))"), scans = 2)
+      check(pairRanges.replace("(x, y)", "(cast(x as smallint), y)"), scans = 4)
       check(pairRanges.replace("(x, y)", "(x + 1, y)"), scans = 4)
       val roundedThreshold = periodThresholds.replace("max(k) > (SELECT min(k)",
         "max(price) > CAST((SELECT avg(price)").replace("k >= 32)", "k >= 32) AS DECIMAL(7,2))")
