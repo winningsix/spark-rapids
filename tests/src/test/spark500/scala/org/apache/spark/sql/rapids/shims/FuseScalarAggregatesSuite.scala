@@ -1248,6 +1248,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       }
       localKeys(s"SELECT * FROM ids JOIN $localIntervals ON k BETWEEN lo AND hi",
         eliminated = false)
+      // Adjacent half-open ranges can share an endpoint. Restore the payload
+      // from the original build row, including nulls, after sorting the bounds.
+      val bands = "(VALUES (1L, 3L, 7), (-2L, 0L, 5), (0L, 1L, NULL)) t(lo, hi, label)"
+      val bandJoin = s"SELECT * FROM ids JOIN $bands ON lo <= k AND k < hi ORDER BY k, g"
+      localKeys(bandJoin)
+      localKeys(s"SELECT * FROM $bands JOIN ids ON hi > k AND k >= lo ORDER BY k, g")
+      localKeys(bandJoin.replace("k < hi", "k <= hi"), eliminated = false)
+      localKeys(bandJoin.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
+      localKeys(bandJoin.replace("(1L, 3L, 7)", "(3L, 1L, 7)"), eliminated = false)
+      localKeys(bandJoin.replace("k < hi", "g < hi"), eliminated = false)
+      localKeys("""SELECT * FROM dates JOIN (VALUES
+        |(DATE '1969-12-31', DATE '1970-01-01'), (DATE '2000-02-29', DATE '2000-03-01'))
+        |t(lo, hi) ON k BETWEEN lo AND hi ORDER BY k, g""".stripMargin)
       val manyRanges = (0 to 8).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
       localKeys(s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $manyRanges) t(lo, hi) " +
         "ON k BETWEEN lo AND hi ORDER BY k, g", eliminated = false)

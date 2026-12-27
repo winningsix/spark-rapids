@@ -3325,6 +3325,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def localRanges(
       join: Join,
       build: LocalRelation,
+      input: LogicalPlan,
+      buildLeft: Boolean,
       condition: And): LogicalPlan = {
     // Bound the number of comparisons in the disjunction sent to the scan.
     val maxRanges = 8
@@ -3333,7 +3335,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         term.children match {
           case Seq(x: Attribute, y: Attribute) if x.dataType == y.dataType &&
               (x.dataType.isInstanceOf[IntegralType] || x.dataType == DateType) =>
-            lookupKey(EqualTo(x, y), join.left, build).isDefined
+            lookupKey(EqualTo(x, y), input, build).isDefined
           case _ => false
         }
       case _ => false
@@ -3347,16 +3349,67 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           case a: Attribute if ordinals.contains(a) =>
             Literal.create(row.get(ordinals(a), a.dataType), a.dataType)
         }
-      }.distinct.reduceLeftOption(Or)
-      matches.map { predicate =>
-        // UNKNOWN is not a match. Anti joins must keep such probes.
-        val keep = if (join.joinType == LeftAnti) {
-          Not(EqualNullSafe(predicate, Literal.TrueLiteral))
-        } else {
-          predicate
+      }
+      if (join.joinType == Inner) {
+        localRangeLookup(join, build, input, buildLeft, matches)
+      } else {
+        matches.distinct.reduceLeftOption(Or).map { predicate =>
+          // UNKNOWN is not a match. Anti joins must keep such probes.
+          val keep = if (join.joinType == LeftAnti) {
+            Not(EqualNullSafe(predicate, Literal.TrueLiteral))
+          } else {
+            predicate
+          }
+          Filter(keep, join.left)
+        }.getOrElse(join)
+      }
+    }
+  }
+
+  // An inner join can return the build columns only when each probe matches
+  // at most one row. Check for overlap before removing any duplicate masks.
+  private def localRangeLookup(
+      join: Join,
+      build: LocalRelation,
+      input: LogicalPlan,
+      buildLeft: Boolean,
+      masks: Seq[Expression]): LogicalPlan = {
+    // Limit the projection to two bounds and at most one payload column.
+    val supported = build.output.size <= 3 && build.output.forall { a =>
+      a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
+    }
+    val probes = masks.headOption.toSeq.flatMap(_.references)
+    if (!supported || probes.size != 1) {
+      join
+    } else {
+      val ranges = masks.zipWithIndex.flatMap { case (mask, i) =>
+        val oriented = mask.transformUp {
+          case LessThan(l: Literal, a: Attribute) => GreaterThan(a, l)
+          case LessThanOrEqual(l: Literal, a: Attribute) => GreaterThanOrEqual(a, l)
+          case GreaterThan(l: Literal, a: Attribute) => LessThan(a, l)
+          case GreaterThanOrEqual(l: Literal, a: Attribute) => LessThanOrEqual(a, l)
         }
-        Filter(keep, join.left)
-      }.getOrElse(join)
+        interval(probes.head, oriented).map(_ -> i)
+      }.sortBy(_._1.lower)
+      if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end } ||
+          ranges.zip(ranges.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }) {
+        join
+      } else {
+        val filtered = Filter(masks.reduceLeft(Or), input)
+        // The filter excludes gaps. The first satisfied upper bound identifies
+        // the matching row, even when the build rows were supplied out of order.
+        val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
+          val branches = ranges.map { case (r, i) =>
+            r.test -> Literal.create(build.data(i).get(ordinal, attr.dataType), attr.dataType)
+          }
+          val value = if (branches.size == 1) branches.head._2 else {
+            CaseWhen(branches.init, Some(branches.last._2))
+          }
+          Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
+            explicitMetadata = Some(attr.metadata))
+        }
+        Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
+      }
     }
   }
 
@@ -3428,9 +3481,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     def supported(a: Attribute): Boolean =
       a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     join.condition match {
-      case Some(pair: And) if (join.joinType == LeftSemi || join.joinType == LeftAnti) &&
+      case Some(pair: And) if
           !pair.left.isInstanceOf[EqualTo] && !pair.left.isInstanceOf[EqualNullSafe] =>
-        localRanges(join, build, pair)
+        localRanges(join, build, input, buildLeft, pair)
       case Some(pair: And) => localPairs(join, build, input, buildLeft, pair)
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
         val result = for {
