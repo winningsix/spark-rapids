@@ -1256,6 +1256,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         val labeled = s"SELECT * FROM ids JOIN $labeledPairs $on"
         localKeys(labeled)
         localKeys(s"SELECT * FROM $labeledPairs JOIN ids $on")
+        // A partial match must null out both build keys as well as the label.
+        val outer = s"SELECT * FROM ids LEFT JOIN $labeledPairs $on"
+        localKeys(outer)
+        localKeys(s"SELECT * FROM $labeledPairs RIGHT JOIN ids $on")
+        localKeys(outer.replace("(2, 9, 0L)", "(NULL, 9, 0L)"), eliminated = second == "=")
+        localKeys(outer.replace("(2, 9, 0L)", s"(1, 9, ${Long.MaxValue}L)"),
+          eliminated = false)
         // Payload differences cannot make duplicate keys unique.
         localKeys(labeled.replace("(2, 9, 0L)", "(NULL, 9, 0L)"), eliminated = second == "=")
         localKeys(labeled.replace("(2, 9, 0L)", s"(1, 9, ${Long.MaxValue}L)"),
@@ -1269,6 +1276,7 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val localTriples = "(VALUES (1, 2, 3, 7), (1, 2, NULL, 8), (2, 2, 3, NULL)) t(a, b, c, v)"
       val onTriple = "ON x = b AND (c <=> y AND g = a) ORDER BY g, x, y"
       localKeys(s"SELECT * FROM tuples JOIN $localTriples $onTriple")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $localTriples $onTriple")
       localKeys(s"SELECT * FROM $localTriples JOIN tuples $onTriple")
       val duplicateKey = localTriples.replace("NULL, 8", "3, 8")
       localKeys(s"SELECT * FROM tuples JOIN $duplicateKey $onTriple, v",

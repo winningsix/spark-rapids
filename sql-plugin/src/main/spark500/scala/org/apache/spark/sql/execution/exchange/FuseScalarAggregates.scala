@@ -3490,14 +3490,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           tests.reduceLeft[Expression](And)
         }
         val unique = masks.distinct
-        if (unique.isEmpty || (join.joinType == Inner && unique.size != masks.size)) {
+        val outer = join.joinType == LeftOuter || join.joinType == RightOuter
+        val projectBuild = outer || join.joinType == Inner
+        if (unique.isEmpty || (projectBuild && unique.size != masks.size)) {
           join
         } else {
           val matches = unique.reduceLeft[Expression](Or)
-          val filtered = Filter(if (join.joinType == LeftAnti) Not(matches) else matches, input)
-          if (join.joinType == Inner) {
+          val child = if (outer) input else {
+            Filter(if (join.joinType == LeftAnti) Not(matches) else matches, input)
+          }
+          if (projectBuild) {
             val columns = build.output.zipWithIndex.map { case (attr, i) =>
               val value = keys.get(attr.exprId) match {
+                // Even a matching component must be null on an unmatched tuple.
+                case Some((probe, _)) if outer =>
+                  If(matches, probe, Literal.create(null, attr.dataType))
                 case Some((probe, _)) => probe
                 // Use the same row mask for the value as for membership.
                 case None => CaseWhen(masks.zip(rows).map { case (mask, row) =>
@@ -3507,9 +3514,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
                 explicitMetadata = Some(attr.metadata))
             }
-            Project(if (buildLeft) columns ++ input.output else input.output ++ columns, filtered)
+            Project(if (buildLeft) columns ++ input.output else input.output ++ columns, child)
           } else {
-            filtered
+            child
           }
         }
       }
@@ -3554,7 +3561,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               localComparisons(join, build.copy(data = rows), input, buildLeft, condition)
             case _ => join
           }
-        } else if (!outer && keys.size >= 2 && bounds.isEmpty) {
+        } else if (keys.size >= 2 && bounds.isEmpty) {
           localTuples(join, build, input, buildLeft, keys)
         } else {
           localComparisons(join, build, input, buildLeft, condition)
