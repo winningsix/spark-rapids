@@ -3133,9 +3133,47 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def withKeyAttribute(key: Expression, attr: Attribute): Expression =
     key.transformDown { case _: Attribute => attr }
 
+  // A separator outside the signed integer alphabet makes field boundaries
+  // unambiguous. Without one, (1, 23) and (12, 3) both encode as "123".
+  private def compositeEquality(left: Concat, right: Concat): Option[Expression] = {
+    val parts = left.children.zip(right.children)
+    val fields = parts.zipWithIndex.collect {
+      case ((Cast(a: Attribute, StringType, _, _), Cast(b: Attribute, StringType, _, _)), i)
+          if a.dataType.isInstanceOf[IntegralType] && a.dataType == b.dataType =>
+        (EqualTo(a, b), i)
+    }
+    val literals = parts.count {
+      case (a @ Literal(value, StringType), b) => value != null && a == b
+      case _ => false
+    }
+    // Limit the shuffle to two numeric columns. Wider tuples can increase
+    // peak memory pressure when replacing a single string key.
+    fields match {
+      case Seq((a, start), (b, end)) if literals + 2 == parts.size &&
+          left.children.slice(start + 1, end).exists {
+            case Literal(value, _) => value.toString.exists(c => c != '-' && !c.isDigit)
+            case _ => false
+          } =>
+        Some(And(a, b))
+      case _ => None
+    }
+  }
+
+  // A null field makes CONCAT null. Component comparisons have the same
+  // matching rows, but can yield false instead of null. Split only ordinary
+  // equality at the top level of a join predicate, never under NOT or <=>.
+  private def narrowJoinKeys(condition: Expression): Expression = condition match {
+    case and: And => and.mapChildren(narrowJoinKeys)
+    case eq @ EqualTo(left: Concat, right: Concat)
+        if left.dataType == StringType && right.dataType == StringType &&
+          left.children.size == right.children.size =>
+      compositeEquality(left, right).getOrElse(narrowSingleKeys(eq))
+    case other => narrowSingleKeys(other)
+  }
+
   // Compare the entire encoding, including literal values and their positions.
   // Preserve the original equality operator for null-safe joins.
-  private def narrowJoinKeys(condition: Expression): Expression =
+  private def narrowSingleKeys(condition: Expression): Expression =
     condition.transformDownWithPruning(_.containsPattern(CAST)) {
       case eq @ (_: EqualTo | _: EqualNullSafe) =>
         val Seq(left, right) = eq.children

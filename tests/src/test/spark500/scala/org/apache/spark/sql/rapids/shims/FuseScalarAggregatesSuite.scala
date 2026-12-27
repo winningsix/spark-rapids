@@ -1127,6 +1127,31 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(countedText)
       checkNumericKeys(groupedText, countedText)
 
+      // A delimiter separates the signed fields. Any null makes the entire
+      // key null, so null-safe equality must still match different null tuples.
+      def pair(k: String, g: String): String =
+        s"concat(cast($k AS string), '/', cast($g AS string))"
+      val pairJoin = s"SELECT a.k, b.k, a.g, b.g FROM ids a LEFT JOIN ids b " +
+        s"ON ${pair("a.k", "a.g")} = ${pair("b.k", "b.g")} ORDER BY 1, 2, 3, 4"
+      check(pairJoin, 2)
+      assert(joinCasts(pairJoin) == 0)
+      val nullSafe = pairJoin.replace(" = ", " <=> ")
+      check(nullSafe, 2)
+      assert(joinCasts(nullSafe) == 4)
+      assert(joinCasts(pairJoin.replace("'/'", "'0'")) == 4)
+      assert(joinCasts(pairJoin.replaceFirst("'/'", "'|'")) == 4)
+      val negated = pairJoin.replace("ON ", "ON NOT (").replace(" ORDER BY", ") ORDER BY")
+      check(negated, 2)
+      assert(joinCasts(negated) == 4)
+      assert(joinCasts(pairJoin.replace("b.k AS", "b.g AS")) == 4)
+      val tripleJoin = pairJoin.replace("a.g AS", "a.g AS string), '/', cast(a.k AS")
+        .replace("b.g AS", "b.g AS string), '/', cast(b.k AS")
+      check(tripleJoin, 2)
+      assert(joinCasts(tripleJoin) == 6)
+      val extra = pairJoin.replace(" ORDER BY", " AND a.k = b.k ORDER BY")
+      check(extra, 2)
+      assert(joinCasts(extra) == 0)
+
       val priceSums = """SELECT count(*), sum(DISTINCT price),
         |sum(DISTINCT CASE WHEN x BETWEEN 2 AND 3 THEN price END),
         |sum(DISTINCT price) FILTER (WHERE x BETWEEN 3 AND 4),
