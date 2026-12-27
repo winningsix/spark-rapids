@@ -3334,7 +3334,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     val maxRows = 8
     val maxComparisons = 3
     def supported(term: Expression): Boolean = term match {
-      case _: EqualTo | _: EqualNullSafe if !membershipOnly => false
       case _: EqualTo | _: EqualNullSafe | _: LessThan | _: LessThanOrEqual |
           _: GreaterThan | _: GreaterThanOrEqual =>
         term.children match {
@@ -3345,7 +3344,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       case _ => false
     }
-    val comparisons = condition.children.flatMap {
+    val comparisons = if (!membershipOnly) {
+      splitConjunctivePredicates(condition)
+    } else condition.children.flatMap {
       case e @ (_: And | _: Or) if membershipOnly => e.children
       case e => Seq(e)
     }
@@ -3361,7 +3362,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       }
       if (!membershipOnly) {
-        localRangeLookup(join, build, input, buildLeft, matches)
+        val keys = comparisons.flatMap(lookupKey(_, input, build))
+        keys match {
+          case Seq() => localRangeLookup(join, build, input, buildLeft, matches)
+          case Seq((key, _)) if comparisons.size == 3 =>
+            localRangeLookup(join, build, input, buildLeft, matches, Some(ordinals(key)))
+          case _ => join
+        }
       } else {
         matches.distinct.reduceLeftOption(Or).map { predicate =>
           // UNKNOWN is not a match. Anti joins must keep such probes.
@@ -3383,12 +3390,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       build: LocalRelation,
       input: LogicalPlan,
       buildLeft: Boolean,
-      masks: Seq[Expression]): LogicalPlan = {
-    // Limit the projection to two bounds and at most one payload column.
+      masks: Seq[Expression],
+      keyIndex: Option[Int] = None): LogicalPlan = {
+    // Two bounds and either a partition key or a payload column.
     val supported = build.output.size <= 3 && build.output.forall { a =>
       a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
     }
-    val probes = masks.headOption.toSeq.flatMap(_.references)
+    val probes = masks.headOption.toSeq.flatMap(splitConjunctivePredicates).collect {
+      case c @ (_: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual) =>
+        c.references
+    }.flatten.distinct
     if (!supported || probes.size != 1) {
       join
     } else {
@@ -3401,17 +3412,25 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
         interval(probes.head, oriented).map(_ -> i)
       }.sortBy(_._1.lower)
+      // Equal ranges on different keys cannot multiply a probe. Keep nulls in
+      // one partition so null-safe equality gets the same overlap check.
+      val partitions = ranges.groupBy { case (_, i) =>
+        keyIndex.map(k => build.data(i).get(k, build.output(k).dataType))
+      }
+      val overlaps = partitions.values.exists { sorted =>
+        sorted.zip(sorted.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }
+      }
       if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end } ||
-          ranges.zip(ranges.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }) {
+          overlaps) {
         join
       } else {
-        // Inner joins filter out gaps first, so an upper bound suffices. Outer
-        // joins must retain every probe and return null for gaps and null keys.
+        // Only an unpartitioned inner join can identify a row from the upper
+        // bound alone. Otherwise test the full mask, including the key.
         val outer = join.joinType != Inner
         val child = if (outer) input else Filter(masks.reduceLeft(Or), input)
         val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
           val branches = ranges.map { case (r, i) =>
-            val test = if (outer) r.mask else r.test
+            val test = if (outer || keyIndex.isDefined) r.mask else r.test
             test -> Literal.create(build.data(i).get(ordinal, attr.dataType), attr.dataType)
           }
           val value = if (outer) {
@@ -3531,6 +3550,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           val lookup = join.copy(condition = Some(keys.head))
           localMembership(lookup, build.copy(data = rows), buildLeft) match {
             case p: Project => Filter(bounds.reduceLeft(And), p)
+            case _ if bounds.size == 2 =>
+              localComparisons(join, build.copy(data = rows), input, buildLeft, condition)
             case _ => join
           }
         } else if (!outer && keys.size >= 2 && bounds.isEmpty) {

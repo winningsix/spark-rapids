@@ -1295,6 +1295,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
           eliminated = false)
       }
 
+      // Bands may overlap across keys, but never within a matching key.
+      val rates = "(VALUES (0L, 2, 4), (0L, 0, 2), (1L, 0, 4), (NULL, 1, 2)) t(x, lo, hi)"
+      for (op <- Seq("=", "<=>")) {
+        val on = s"ON lo <= g AND x $op k AND g < hi ORDER BY k, g, lo"
+        val query = s"SELECT * FROM ids JOIN $rates $on"
+        localKeys(query)
+        localKeys(s"SELECT * FROM $rates JOIN ids $on")
+        localKeys(s"SELECT * FROM ids LEFT JOIN $rates $on")
+        localKeys(s"SELECT * FROM $rates RIGHT JOIN ids $on")
+        localKeys(query.replace("g < hi", "g <= hi"), eliminated = false)
+        localKeys(query.replace("(0L, 2, 4)", "(NULL, 0, 4)").replace("x = k", "x <=> k"),
+          eliminated = false)
+      }
+
       // Overlap and duplicate intervals never multiply a semi join result.
       // A missing bound cannot match, even when the other comparison is true.
       val localIntervals =
