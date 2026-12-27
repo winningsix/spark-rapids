@@ -3322,30 +3322,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
 
   // Small VALUES relations already contain the complete build side. A membership
   // filter avoids a broadcast and lets Parquet reject row groups before decoding.
-  private def localMembership(join: Join, build: LocalRelation): LogicalPlan = {
+  private def localMembership(
+      join: Join,
+      build: LocalRelation,
+      buildLeft: Boolean = false): LogicalPlan = {
+    val input = if (buildLeft) join.right else join.left
     // Bound planning work and the size of the predicate sent to each scan.
     val maxLocalRows = 256
     join.condition match {
       case Some(eq @ (_: EqualTo | _: EqualNullSafe)) if build.data.sizeIs <= maxLocalRows =>
-        val keys = eq.children.collect { case a: Attribute => a }
         val result = for {
-          probe <- keys.find(join.left.outputSet.contains)
-          key <- keys.find(build.outputSet.contains)
+          (key, probe) <- lookupKey(eq, input, build)
           if probe.dataType == key.dataType &&
             (key.dataType.isInstanceOf[IntegralType] || key.dataType == DateType)
           index = build.output.indexWhere(_.exprId == key.exprId)
           if index >= 0
-          values = build.data.iterator.filterNot(_.isNullAt(index))
-            .map(_.get(index, key.dataType)).toSet
+          nonNull = build.data.iterator.filterNot(_.isNullAt(index))
+            .map(_.get(index, key.dataType)).toSeq
+          values = nonNull.toSet
           if values.nonEmpty
+          nulls = build.data.size - nonNull.size
+          matchNull = eq.isInstanceOf[EqualNullSafe] && nulls > 0
+          // Inner joins must preserve multiplicity. Ordinary equality never
+          // matches null rows, so repeated nulls are harmless in that case.
+          if join.joinType != Inner || (build.output.size == 1 &&
+            values.size == nonNull.size && (!matchNull || nulls == 1))
         } yield {
-          // A null probe survives an ordinary anti join, even when the build
-          // contains null. Only null-safe equality can match those two nulls.
-          val matchNull = eq.isInstanceOf[EqualNullSafe] && build.data.exists(_.isNullAt(index))
-          val semi = join.joinType == LeftSemi
+          val anti = join.joinType == LeftAnti
           val in = InSet(probe, values)
-          val test = if (semi) in else Not(in)
-          Filter(if (semi == matchNull) Or(IsNull(probe), test) else test, join.left)
+          val test = if (anti) Not(in) else in
+          val filtered = Filter(if (anti != matchNull) Or(IsNull(probe), test) else test, input)
+          if (join.joinType == Inner) {
+            // Every surviving probe supplies the matching key. Keep the build
+            // attribute's identity and position for consumers above the join.
+            val copied = Alias(probe, key.name)(exprId = key.exprId, qualifier = key.qualifier,
+              explicitMetadata = Some(key.metadata))
+            Project(if (buildLeft) copied +: input.output else input.output :+ copied, filtered)
+          } else {
+            filtered
+          }
         }
         result.getOrElse(join)
       case _ => join
@@ -3355,13 +3370,21 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def fuse(plan: LogicalPlan): LogicalPlan = plan match {
     // Spark may infer a non-null filter before it folds the local relation.
     // Only ordinary equality already rejects nulls on the same build key.
-    case j @ Join(_, Filter(IsNotNull(a: Attribute), build: LocalRelation), LeftSemi | LeftAnti,
+    case j @ Join(_, Filter(IsNotNull(a: Attribute), build: LocalRelation),
+        Inner | LeftSemi | LeftAnti,
         Some(eq: EqualTo), JoinHint.NONE) if j.resolved && !j.isStreaming &&
           build.outputSet.contains(a) && eq.children.contains(a) =>
       localMembership(j, build)
-    case j @ Join(_, build: LocalRelation, LeftSemi | LeftAnti, _, JoinHint.NONE)
+    case j @ Join(_, build: LocalRelation, Inner | LeftSemi | LeftAnti, _, JoinHint.NONE)
         if j.resolved && !j.isStreaming =>
       localMembership(j, build)
+    case j @ Join(Filter(IsNotNull(a: Attribute), build: LocalRelation), _, Inner,
+        Some(eq: EqualTo), JoinHint.NONE) if j.resolved && !j.isStreaming &&
+          build.outputSet.contains(a) && eq.children.contains(a) =>
+      localMembership(j, build, buildLeft = true)
+    case j @ Join(build: LocalRelation, _, Inner, _, JoinHint.NONE)
+        if j.resolved && !j.isStreaming =>
+      localMembership(j, build, buildLeft = true)
     case a: Aggregate if a.hint.isEmpty && a.aggregateExpressions.size <= maxMeasures &&
         a.aggregateExpressions.exists {
           case Alias(AggregateExpression(c @ (_: Count | _: Sum | _: Average),

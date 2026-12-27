@@ -1184,6 +1184,24 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val oversized = (0 to 256).map(i => s"(${i}L)").mkString(", ")
       localKeys(lookupJoin.replace("(0L), (1L)", oversized) + " ORDER BY k, g", eliminated = false)
 
+      // Preserve both key columns and their order when either input is local.
+      val uniqueLocalKeys = "(VALUES (0L), (1L), (NULL)) t(x)"
+      for (op <- Seq("=", "<=>")) {
+        val inner = s"SELECT * FROM ids JOIN $uniqueLocalKeys ON k $op x ORDER BY k, g"
+        localKeys(inner)
+        localKeys(s"SELECT * FROM $uniqueLocalKeys JOIN ids ON x $op k ORDER BY k, g")
+        localKeys(inner.replace("(1L)", "(0L)"), eliminated = false)
+        localKeys(inner.replace("(1L)", "(NULL)"), eliminated = op == "=")
+        localKeys(inner.replace("ORDER BY", "AND g > x ORDER BY"), eliminated = false)
+      }
+      localKeys("""SELECT k, x, g FROM dates JOIN
+        |(VALUES (DATE '1969-12-31'), (DATE '2000-02-29')) t(x) ON x = k
+        |ORDER BY k, g""".stripMargin)
+      localKeys("""SELECT * FROM ids JOIN (VALUES (0L, 1), (1L, 2)) t(x, y)
+        |ON k = x ORDER BY k, g""".stripMargin, eliminated = false)
+      localKeys(s"SELECT * FROM ids JOIN (VALUES $oversized) t(x) ON k = x ORDER BY k, g",
+        eliminated = false)
+
       // A delimiter separates the signed fields. Any null makes the entire
       // key null, so null-safe equality must still match different null tuples.
       def pair(k: String, g: String): String =
