@@ -201,6 +201,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       }
     // Spark can combine several bounds into one struct-valued subquery.
     case GetStructField(s: ScalarSubquery, _, _) => threshold(s)
+    // A missing lookup or empty aggregate can still select rows. Keep the
+    // default in each branch mask and require a non-throwing fallback.
+    case Coalesce(Seq(bound, _: Literal)) => threshold(bound)
     case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
         (Cast.canUpCast(c.child.dataType, c.dataType) ||
           (c.evalMode == EvalMode.LEGACY && c.child.dataType.isInstanceOf[DecimalType])) =>

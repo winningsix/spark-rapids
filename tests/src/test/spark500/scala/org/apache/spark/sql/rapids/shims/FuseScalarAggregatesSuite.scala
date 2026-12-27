@@ -1130,6 +1130,12 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(pointRanges.replace("k = 59", "k = 60"), scans = 5) // null value
       check(pointRanges.replace("k = 59", "k = 101"), scans = 5) // no match
       check(pointRanges.replace("SELECT v FROM", "SELECT v + 1 FROM"), scans = 4)
+      val defaultBound = pointRanges.replace("k <= (SELECT", "k <= coalesce((SELECT")
+        .replace("k = 59)", "k = 59), 45)")
+      check(defaultBound, scans = 5)
+      check(defaultBound.replace("k = 59", "k = 60"), scans = 5)
+      check(defaultBound.replace("k = 59", "k = 101"), scans = 5)
+      check(defaultBound.replace(", 45)", ", k + 1)"), scans = 4)
       for (fuse <- Seq(false, true)) {
         enabled = fuse
         val error = intercept[SparkException] {
