@@ -2026,6 +2026,45 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Overlapping UNION ALL branches can admit a row more than once. A group key,
+  // an extremum or a distinct count only needs to see that row once. Require
+  // direct integral columns so neither grouping nor a measure can observe a
+  // different representative or evaluate a volatile expression fewer times.
+  private def mergeUnionScan(a: Aggregate, union: Union): Option[Aggregate] = {
+    def key(e: Expression): Boolean =
+      e.isInstanceOf[Attribute] && e.dataType.isInstanceOf[IntegralType]
+
+    def insensitive(e: NamedExpression): Boolean = e match {
+      case Alias(AggregateExpression(f @ (_: Min | _: Max | _: BitAndAgg | _: BitOrAgg),
+          Complete, _, None, _), _) => f.children.forall(key)
+      case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
+        keys.forall(key)
+      case _ => key(e)
+    }
+
+    if (!a.groupingExpressions.forall(key) || !a.aggregateExpressions.forall(insensitive)) {
+      None
+    } else {
+      val inputs = union.children.flatMap(input)
+      // Check the projection as well as the relation. UNION aligns by position,
+      // and the same table can supply different columns with identical types.
+      val scans = union.children.zip(inputs).map { case (child, in) =>
+        Project(child.output, in.base)
+      }
+      Option.when(inputs.size == union.children.size &&
+          inputs.forall(_.base.isInstanceOf[LogicalRelation]) &&
+          scans.tail.forall(_.sameResult(scans.head))) {
+        val base = inputs.head.base
+        val predicates = inputs.map { in =>
+          val mapping = AttributeMap(in.base.output.zip(base.output))
+          in.predicate.transformUp { case attr: Attribute => mapping(attr) }
+        }
+        val filtered = BooleanSimplification(Filter(predicates.distinct.reduceLeft(Or), base))
+        a.copy(child = scans.head.copy(child = filtered))
+      }
+    }
+  }
+
   private def mergeUnion(union: Union): Option[LogicalPlan] = {
     // A grand total emits one row even on empty input. Never batch it with
     // grouped summaries, or let an unrelated child prevent sharing on either side.
@@ -3883,6 +3922,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Prefer sharing the membership scan before rewriting conditional
       // distinct measures into a separate grouping.
       membershipTotal(a).orElse(filteredTotals(a)).getOrElse(a)
+    case a @ Aggregate(_, _, u: Union, None) if !u.byName && !u.allowMissingCol &&
+        u.children.size >= 2 && u.children.size <= maxMeasures && a.resolved &&
+        !a.isStreaming =>
+      mergeUnionScan(a, u).getOrElse(a)
     case a: Aggregate if a.groupingExpressions.isEmpty && a.hint.isEmpty &&
         a.aggregateExpressions.size < maxMeasures && a.resolved && !a.isStreaming =>
       membershipTotal(a).getOrElse(a)

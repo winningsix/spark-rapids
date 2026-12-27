@@ -59,6 +59,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      val unionRanges = """(SELECT k, v FROM fact WHERE k < 50 OR v IS NULL
+        |UNION ALL SELECT k, v FROM fact WHERE k > 25 AND v < 5
+        |UNION ALL SELECT k, v FROM fact WHERE v IS NULL) u""".stripMargin
+      val extrema = "SELECT count(DISTINCT k), min(v), max(v) FROM "
+      check(extrema + unionRanges)
+      check("SELECT v, min(k), bit_or(k), bit_and(k) FROM " + unionRanges +
+        " GROUP BY v ORDER BY v")
+      check("SELECT DISTINCT v FROM " + unionRanges + " ORDER BY v")
+      check(extrema + unionRanges.replace("v IS NULL", "k < 0").replace("k < 50", "k < 0")
+        .replace("k > 25", "k < 0"))
+      check("SELECT count(*), min(k) FROM " + unionRanges, scans = 3)
+      check("SELECT sum(k), max(v) FROM " + unionRanges, scans = 3)
+      check(extrema + unionRanges.replaceFirst("SELECT k, v", "SELECT v, k"), scans = 3)
+      check(extrema + unionRanges.replace("v < 5", "v % 4 < 2"), scans = 3)
+
       // An exact widening preserves distinct tuples, including null exclusion.
       val widePrice = "cast(price as decimal(38,18))"
       val distinctPrice = s"SELECT count(DISTINCT $widePrice) FROM fact"
