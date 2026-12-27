@@ -103,6 +103,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check("SELECT sum(v) FILTER (WHERE v < 3) FROM " + repeatedBranches)
         check("SELECT v, sum(k) FILTER (WHERE v < 3), count(*) FILTER (WHERE v > 4) FROM " +
           unionRanges + " GROUP BY v ORDER BY v")
+        // Duplicate build keys produce several pairs per probe, and each
+        // pair can satisfy both branches. Keep the two filters correlated.
+        val pairs = """SELECT a.v, b.k FROM fact a JOIN fact b ON a.v = b.v
+          |WHERE a.k < 60 AND b.k > 30 UNION ALL
+          |SELECT a.v, b.k FROM fact a JOIN fact b ON a.v = b.v
+          |WHERE a.k > 20 AND b.k < 80""".stripMargin
+        val totals = "SELECT v, count(*), sum(k), min(k) FROM "
+        def checkPairs(sql: String, scans: Int): Unit =
+          check(totals + s"($sql) u GROUP BY v ORDER BY v", scans)
+        checkPairs(pairs, scans = 2)
+        checkPairs(pairs.replace("a.v = b.v", "a.v <=> b.v"), scans = 2)
+        checkPairs(pairs.replaceFirst("a.v = b.v", "a.v = b.k"), scans = 4)
+        checkPairs(pairs.replaceFirst("a.v, b.k", "a.v, a.k"), scans = 4)
+        checkPairs(pairs.replace("JOIN", "LEFT JOIN").replace("AND b.k > 30", "")
+          .replace("AND b.k < 80", ""), scans = 4)
         // Widen the input before multiplying, even when every branch matches.
         val limits = dir.resolve("limits").toString
         spark.range(2).selectExpr("id k", "2147483647 i", "9223372036854775807L n")
