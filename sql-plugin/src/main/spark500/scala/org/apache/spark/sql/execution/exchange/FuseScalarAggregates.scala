@@ -420,6 +420,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         !a.isDistinct && supported(a)
       case _ => false
     }
+    // A missing group can still evaluate this expression before null extension.
+    // Legacy integer arithmetic wraps, so it is safe to keep the operation
+    // above the independently masked aggregates. Never move it inside a SUM.
+    case op: BinaryArithmetic if op.dataType.isInstanceOf[IntegralType] &&
+        op.evalContext.evalMode == EvalMode.LEGACY &&
+        (op.isInstanceOf[Add] || op.isInstanceOf[Subtract] || op.isInstanceOf[Multiply]) =>
+      op.children.forall(groupedMeasure)
     case op: BinaryArithmetic => exactDecimal(op, groupedMeasure)
     // Each alternative has its own FILTER. A literal default applies to
     // an existing group with no matching measures, never to a missing group.

@@ -628,6 +628,23 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM ($spread) a LEFT JOIN ($bounds) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
       check(s"$spread UNION ALL $spread ORDER BY v, s")
+      val balance = spread.replace("sum(price)", "sum(k)")
+      val weightedBounds = """SELECT v, (max(k) + min(k)) * count(*) s FROM fact
+        |WHERE k > 96 GROUP BY v""".stripMargin
+      val balances = s"""SELECT * FROM ($balance) a LEFT JOIN ($weightedBounds) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin
+      val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
+      try {
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(balances, scans = 2)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check(balances)
+        check(balances.replace("max(k)", "max(if(k > 0, 9223372036854775807L, k))"))
+        check(s"$balance UNION ALL $weightedBounds ORDER BY v, s")
+        check(balances.replace("min(k)", "sum(DISTINCT k)"), scans = 2)
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", balanceAnsi)
+      }
       // Two aggregates plus the group count fit ten branches per scan.
       check(Seq.fill(11)(spread).mkString(" UNION ALL ") + " ORDER BY v, s", scans = 2)
       // Preserve independent filters at every depth, including empty operands.
