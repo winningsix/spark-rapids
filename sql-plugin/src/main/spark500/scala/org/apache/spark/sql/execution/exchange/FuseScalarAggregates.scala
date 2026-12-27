@@ -23,7 +23,7 @@ package org.apache.spark.sql.execution.exchange
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, BitAndAgg, BitOrAgg, BitXorAgg, Complete, Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, QueryPlan, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, BROADCAST, Expand, Filter, Join, JoinHint, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, Window, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CAST, SCALAR_SUBQUERY}
 import org.apache.spark.sql.catalyst.util.TypeUtils
@@ -1569,7 +1569,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       for {
         source <- input(child, allowThresholds = true)
         if aliases.size + cols.count(_.isInstanceOf[Attribute]) == cols.size
-        projected = Project(source.base.output ++ aliases, source.base)
+        // GROUP BY order can differ across branches. Order computed keys by
+        // their input-relative expressions before assigning ordinals. A hash
+        // tie can only miss fusion since shareInputs still checks sameResult.
+        ordered = aliases.sortBy { a =>
+          QueryPlan.normalizeExpressions(a.child, source.base.output).semanticHash()
+        }
+        projected = Project(source.base.output ++ ordered, source.base)
         if projected.outputSet.size == projected.output.size && projected.resolved
       } yield source.copy(base = projected)
     case _ => input(plan, allowThresholds = true)
