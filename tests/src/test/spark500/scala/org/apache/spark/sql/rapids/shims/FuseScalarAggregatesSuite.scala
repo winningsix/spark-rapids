@@ -1063,6 +1063,21 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(scalarRanges.replace("max(k)", "named_struct('lo', min(k), 'hi', max(k))")
         .replace("k < 60)", "k < 60).hi"), scans = 5)
       check(scalarRanges.replace("k <=", "k + 1 <="), scans = 4)
+      // Comparing INT with BIGINT widens the scalar or the probe. A narrowing
+      // cast or arithmetic underneath the widening cast can still throw.
+      val wideBound = scalarRanges.replace("max(k) FROM fact WHERE k < 60",
+        "max(x) FROM tuples WHERE g = 1")
+      check(wideBound, scans = 5)
+      check(wideBound.replace("g = 1)", "g = 0)"), scans = 5)
+      val wideProbe = """SELECT l.g, l.n, r.n FROM
+        |(SELECT g, count(*) n FROM tuples
+        | WHERE x <= (SELECT max(k) FROM fact WHERE k < 5) GROUP BY g) l JOIN
+        |(SELECT g, count(*) n FROM tuples
+        | WHERE x >= (SELECT min(k) FROM fact WHERE k > 1) GROUP BY g) r
+        |ON l.g <=> r.g ORDER BY l.g""".stripMargin
+      check(wideProbe, scans = 5)
+      check(wideProbe.replace("x <=", "x + 1 <="), scans = 4)
+      check(scalarRanges.replace("k <=", "cast(k as int) <="), scans = 4)
       val scalarAlternatives = scalarRanges.replace("WHERE k <=", "WHERE v IS NULL OR k <=")
         .replace("WHERE k >=", "WHERE k < 50 OR k >=")
       check(scalarAlternatives, scans = 5)

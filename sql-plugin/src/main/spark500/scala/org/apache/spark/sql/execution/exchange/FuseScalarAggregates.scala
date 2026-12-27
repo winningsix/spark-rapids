@@ -186,6 +186,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     remaining.reduceLeftOption(And).map(Filter(_, dimension.base)).getOrElse(dimension.base)
   }
 
+  private def widensIntegral(c: Cast): Boolean =
+    c.child.dataType.isInstanceOf[IntegralType] && c.dataType.isInstanceOf[IntegralType] &&
+      Cast.canUpCast(c.child.dataType, c.dataType)
+
   // Keep each uncorrelated scalar in the branch mask as well as the combined
   // scan predicate so overlapping ranges still count independently.
   private def threshold(e: Expression): Boolean = e match {
@@ -204,6 +208,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // A missing lookup or empty aggregate can still select rows. Keep the
     // default in each branch mask and require a non-throwing fallback.
     case Coalesce(Seq(bound, _: Literal)) => threshold(bound)
+    case c: Cast if widensIntegral(c) => threshold(c.child)
     case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
         (Cast.canUpCast(c.child.dataType, c.dataType) ||
           (c.evalMode == EvalMode.LEGACY && c.child.dataType.isInstanceOf[DecimalType])) =>
@@ -218,7 +223,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // contribute a row once, and a null scalar need not reject the other arm.
     case Or(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
     case c: BinaryComparison =>
-      c.children.forall(arg => safe(arg) || threshold(arg))
+      // Spark may widen either operand to compare different integral widths.
+      // Keep the cast in the mask and check the expression beneath it.
+      c.children.forall {
+        case cast: Cast if widensIntegral(cast) => safe(cast.child) || threshold(cast.child)
+        case arg => safe(arg) || threshold(arg)
+      }
     case _ => safe(e)
   }
 
@@ -227,9 +237,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def lookupProbe(key: Expression): Boolean = key match {
     case _: Attribute => true
     case Coalesce(Seq(value, _: Literal)) => lookupProbe(value)
-    case c: Cast if c.child.dataType.isInstanceOf[IntegralType] &&
-        c.dataType.isInstanceOf[IntegralType] && Cast.canUpCast(c.child.dataType, c.dataType) =>
-      lookupProbe(c.child)
+    case c: Cast if widensIntegral(c) => lookupProbe(c.child)
     case _ => false
   }
 
