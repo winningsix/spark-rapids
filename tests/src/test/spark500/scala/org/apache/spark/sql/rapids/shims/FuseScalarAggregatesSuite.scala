@@ -93,6 +93,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         "a.hour = b.band AND a.band <=> b.hour"), scans = 2)
       check(periodsByBucket.replace("v & 3L band, k", "v & 7L band, k")
         .replace("BY v & 3L, k", "BY v & 7L, k"), scans = 2)
+      val filteredBuckets = periodsByBucket.replace("k < 90", "(v & 1L) = 0L")
+        .replace("k > 15", "1L < (k DIV 20L)")
+      check(filteredBuckets)
+      check(filteredBuckets.replace("LEFT JOIN", "JOIN"))
+      check(filteredBuckets.replace("(v & 1L)", "(coalesce(v, 0L) & 1L)"))
+      check(filteredBuckets.replace("1L < (k DIV 20L)", "k > 0 AND (100L DIV k) > 1L"),
+        scans = 2)
+      check(filteredBuckets.replace("1L < (k DIV 20L)",
+        "k > 0 AND ((100L DIV k) & 1L) = 0L"), scans = 2)
       val bucketLookups = """SELECT a.bucket, a.n, b.s FROM
         |(SELECT v & 3L bucket, count(*) n FROM fact f LEFT SEMI JOIN
         | (SELECT v FROM fact WHERE k < 5) d ON f.v <=> d.v

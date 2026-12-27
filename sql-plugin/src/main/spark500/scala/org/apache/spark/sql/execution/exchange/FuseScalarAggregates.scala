@@ -231,6 +231,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Keep the cast in the mask and check the expression beneath it.
       c.children.forall {
         case cast: Cast if widensIntegral(cast) => safe(cast.child) || threshold(cast.child)
+        // Keep computed integer comparisons in the branch mask. Another
+        // branch may admit rows excluded by a guard on the original scan.
+        case op: BinaryArithmetic if op.dataType.isInstanceOf[IntegralType] => safeValue(op)
         case arg => safe(arg) || threshold(arg)
       }
     case _ => safe(e)
