@@ -1216,6 +1216,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         localKeys(rangeQuery(localBands, "k > lo AND k > hi"), eliminated = false)
       }
 
+      // Disjunction permits independent witnesses, including a null-safe
+      // match on one key when the other comparison is unknown.
+      for (kind <- Seq("SEMI", "ANTI")) {
+        def alternatives(n: Int, predicate: String): String = {
+          val rows = Seq("(NULL, 2)", "(0L, NULL)") ++ Seq.fill(n - 2)("(3L, 4)")
+          s"SELECT * FROM ids LEFT $kind JOIN (VALUES ${rows.mkString(", ")}) t(x, y) " +
+            s"ON $predicate ORDER BY k, g"
+        }
+        localKeys(alternatives(9, "x = k OR g = y"))
+        localKeys(alternatives(256, "k <=> x OR y <=> g"))
+        localKeys(alternatives(9, "x < k OR g = y OR y < g"))
+        localKeys(alternatives(257, "k = x OR g = y"), eliminated = false)
+        localKeys(alternatives(9, "k = x OR g + 1 = y"), eliminated = false)
+        localKeys(alternatives(9, "k = x OR (g > y AND k < x)"), eliminated = false)
+      }
+
       // Preserve both key columns and their order when either input is local.
       val uniqueLocalKeys = "(VALUES (0L), (1L), (NULL)) t(x)"
       for (op <- Seq("=", "<=>")) {

@@ -3726,6 +3726,27 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         } else {
           localComparisons(join, build, input, buildLeft, condition)
         }
+      case Some(condition: Or) if !projectBuild && build.data.sizeIs > 8 &&
+          build.data.sizeIs <= maxLocalRows =>
+        // A witness for any disjunct suffices, even when different rows supply
+        // the keys. Reuse each single comparison's null handling. An anti join
+        // keeps a probe only if every arm independently keeps it.
+        val arms = splitDisjunctivePredicates(condition)
+        val maxArms = 4
+        if (arms.size > maxArms || !arms.forall(_.isInstanceOf[BinaryComparison])) {
+          join
+        } else {
+          val filters = arms.map { arm =>
+            localMembership(join.copy(condition = Some(arm)), build)
+          }.collect { case Filter(keep, _) => keep }
+          if (filters.size != arms.size) {
+            join
+          } else {
+            val keep = if (join.joinType == LeftAnti) filters.reduceLeft(And)
+              else filters.reduceLeft(Or)
+            Filter(keep, input)
+          }
+        }
       case Some(condition: Or) =>
         localComparisons(join, build, input, buildLeft, condition)
       case Some(condition @ (_: LessThan | _: LessThanOrEqual |
