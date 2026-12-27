@@ -3334,12 +3334,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Bound the expanded predicate to 24 comparisons and at most eight rows.
     val maxRows = 8
     val maxComparisons = 24
+    // Equal decimal types have the same scale. The interval proof uses their
+    // exact unscaled longs, while the generated comparisons retain the scale.
     def supported(term: Expression): Boolean = term match {
       case _: EqualTo | _: EqualNullSafe | _: LessThan | _: LessThanOrEqual |
           _: GreaterThan | _: GreaterThanOrEqual =>
         term.children match {
           case Seq(x: Attribute, y: Attribute) if x.dataType == y.dataType &&
-              (x.dataType.isInstanceOf[IntegralType] || x.dataType == DateType) =>
+              (compactNumericKey(x) || x.dataType == DateType) =>
             lookupKey(EqualTo(x, y), input, build).isDefined
           case _ => false
         }
@@ -3403,7 +3405,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Allow two bounds per axis and one payload column.
     val boxes = probes.size == 2 && keyIndex.isEmpty && terms.size == 4
     val supported = build.output.size <= (if (boxes) 5 else 3) && build.output.forall { a =>
-      a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
+      compactNumericKey(a) || a.dataType == DateType
     }
     if (!supported || (!boxes && (probes.size != 1 || terms.size > 3))) {
       join

@@ -1344,6 +1344,19 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys(outerBands.replace("k < hi", "k <= hi"), eliminated = false)
       localKeys(outerBands.replace("(1L, 3L, 7)", "(0L, 1L, 7)"), eliminated = false)
       localKeys(outerBands.replace("LEFT JOIN", "FULL JOIN"), eliminated = false)
+      // Adjacent cents near the Decimal64 limit are indistinguishable as doubles.
+      val priceBands = """(VALUES (9999999999999999.98, 9999999999999999.99, 1.25),
+        |(-0.01, 9999999999999999.98, NULL)) t(lo, hi, fee)""".stripMargin
+      val priceJoin = s"SELECT * FROM amounts LEFT JOIN $priceBands " +
+        "ON lo <= price AND price < hi ORDER BY g, x, price, lo"
+      localKeys(priceJoin)
+      localKeys(priceJoin.replace("LEFT JOIN", "JOIN"))
+      localKeys(priceJoin.replace("price < hi", "price <= hi"), eliminated = false)
+      localKeys(priceJoin.replace("price", "wide"), eliminated = false)
+      for (kind <- Seq("SEMI", "ANTI")) {
+        localKeys(s"SELECT * FROM amounts LEFT $kind JOIN $priceBands " +
+          "ON price BETWEEN lo AND hi ORDER BY g, x, price")
+      }
       localKeys("""SELECT * FROM dates LEFT JOIN (VALUES
         |(DATE '1969-12-31', DATE '1970-01-01')) t(lo, hi)
         |ON k BETWEEN lo AND hi ORDER BY k, g""".stripMargin)
