@@ -80,7 +80,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check("SELECT count(*), count(v) FROM " + repeatedBranches.replace("k <", "k + 1 <"),
         scans = 3)
       check("SELECT count(*), count(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
-      check("SELECT count(*) FILTER (WHERE v < 3) FROM " + repeatedBranches, scans = 3)
+      check("SELECT count(*) FILTER (WHERE v < 3) FROM " + repeatedBranches)
+      val filteredCounts = "SELECT count(*) FILTER (WHERE v IS NULL), " +
+        "count(k, v) FILTER (WHERE k > 30), min(k) FILTER (WHERE v < 3), " +
+        "bit_or(k) FILTER (WHERE v IS NOT NULL), count(*) FROM "
+      check(filteredCounts + unionRanges)
+      check(filteredCounts + unionRanges + " GROUP BY v ORDER BY v")
+      check("SELECT count(*) FILTER (WHERE v < 3) FROM " +
+        repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
+      check("SELECT count(*) FILTER (WHERE v % 2 = 0) FROM " + repeatedBranches, scans = 3)
       val unionAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
@@ -92,7 +100,9 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         check("SELECT sum(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
         check("SELECT sum(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "v IS NULL"))
         check("SELECT sum(DISTINCT v) FROM " + repeatedBranches, scans = 3)
-        check("SELECT sum(v) FILTER (WHERE v < 3) FROM " + repeatedBranches, scans = 3)
+        check("SELECT sum(v) FILTER (WHERE v < 3) FROM " + repeatedBranches)
+        check("SELECT v, sum(k) FILTER (WHERE v < 3), count(*) FILTER (WHERE v > 4) FROM " +
+          unionRanges + " GROUP BY v ORDER BY v")
         // Widen the input before multiplying, even when every branch matches.
         val limits = dir.resolve("limits").toString
         spark.range(2).selectExpr("id k", "2147483647 i", "9223372036854775807L n")

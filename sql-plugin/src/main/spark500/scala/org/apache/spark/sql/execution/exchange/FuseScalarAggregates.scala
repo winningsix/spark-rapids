@@ -2035,13 +2035,15 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       e.isInstanceOf[Attribute] && e.dataType.isInstanceOf[IntegralType]
 
     def supported(e: NamedExpression): Boolean = e match {
+      // A shared row can replace several evaluations of the aggregate filter.
+      case Alias(AggregateExpression(_, _, _, Some(cond), _), _) if !safe(cond) => false
       // Only wrapping integral addition is invariant under regrouping.
-      case Alias(AggregateExpression(s: Sum, Complete, false, None, _), _) =>
+      case Alias(AggregateExpression(s: Sum, Complete, false, _, _), _) =>
         key(s.child) && s.evalContext.evalMode == EvalMode.LEGACY
-      case Alias(AggregateExpression(Count(args), Complete, false, None, _), _) =>
+      case Alias(AggregateExpression(Count(args), Complete, false, _, _), _) =>
         args.forall(arg => key(arg) || arg.isInstanceOf[Literal])
       case Alias(AggregateExpression(f @ (_: Min | _: Max | _: BitAndAgg | _: BitOrAgg),
-          Complete, _, None, _), _) => f.children.forall(key)
+          Complete, _, _, _), _) => f.children.forall(key)
       case Alias(AggregateExpression(Count(keys), Complete, true, None, _), _) =>
         keys.forall(key)
       case _ => key(e)
@@ -2086,10 +2088,13 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             val value = Multiply(Cast(s.child, LongType), multiplicity, s.evalContext)
             val total = agg.copy(aggregateFunction = s.copy(child = value))
             col.withNewChildren(Seq(total)).asInstanceOf[NamedExpression]
-          case col @ Alias(AggregateExpression(Count(args), _, false, _, _), _) =>
+          case col @ Alias(AggregateExpression(Count(args), _, false, filter, _), _) =>
             // Each filter needs a fresh Count with its own partial buffer attribute.
+            // Apply the measure filter inside each branch, never to the shared
+            // scan, so groups with no qualifying rows still return zero.
             val parts = predicates.map { predicate =>
-              Count(args).toAggregateExpression(isDistinct = false, filter = Some(predicate))
+              val keep = filter.fold(predicate)(And(predicate, _))
+              Count(args).toAggregateExpression(isDistinct = false, filter = Some(keep))
             }
             val total = parts.reduceLeft[Expression] { (left, right) =>
               Add(left, right, NumericEvalContext(EvalMode.LEGACY))
