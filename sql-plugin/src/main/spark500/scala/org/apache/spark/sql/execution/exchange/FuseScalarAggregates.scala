@@ -430,6 +430,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     case op: BinaryArithmetic => exactDecimal(op, groupedMeasure)
     // Each alternative has its own FILTER. A literal default applies to
     // an existing group with no matching measures, never to a missing group.
+    // LEAST and GREATEST also skip nulls. Compare the filtered results,
+    // even when only one operand received rows in this group.
+    case _: Least | _: Greatest if e.dataType.isInstanceOf[IntegralType] =>
+      e.children.forall(groupedValue)
     case Coalesce(values) => values.forall(groupedValue)
     case If(cond, yes, no) => groupedCondition(cond) && groupedValue(yes) && groupedValue(no)
     case CaseWhen(branches, otherwise) =>
@@ -440,6 +444,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def isCompound(col: Expression): Boolean = col match {
+    case Alias(_: Least | _: Greatest, _) => true
     case Alias(_: Add | _: Subtract | _: Multiply | _: Coalesce | _: If | _: CaseWhen, _) => true
     case _ => false
   }

@@ -628,6 +628,16 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(s"""SELECT * FROM ($spread) a LEFT JOIN ($bounds) b
         |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
       check(s"$spread UNION ALL $spread ORDER BY v, s")
+      val peaks = """SELECT v, greatest(sum(k) FILTER (WHERE k < 3),
+        |sum(k) FILTER (WHERE k >= 10)) s FROM fact WHERE k < 30 GROUP BY v""".stripMargin
+      val floors = """SELECT v, least(max(k) FILTER (WHERE k < 90),
+        |min(k) FILTER (WHERE k > 98), 100L) s FROM fact WHERE k > 96 GROUP BY v""".stripMargin
+      // The literal is a fallback for an existing group, never for an absent side.
+      check(s"""SELECT * FROM ($peaks) a LEFT JOIN ($floors) b
+        |ON a.v <=> b.v ORDER BY a.v""".stripMargin)
+      check(s"$peaks UNION ALL $floors ORDER BY v, s")
+      check(s"$peaks UNION ALL $floors ORDER BY v, s"
+        .replace("sum(k)", "sum(DISTINCT k)"), scans = 2)
       val balance = spread.replace("sum(price)", "sum(k)")
       val weightedBounds = """SELECT v, (max(k) + min(k)) * count(*) s FROM fact
         |WHERE k > 96 GROUP BY v""".stripMargin
