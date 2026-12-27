@@ -1406,6 +1406,20 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val tooMany = (0 to 6).map(i => s"($i, ${i + 1}, 0, 1, 1)").mkString(", ")
       localKeys(s"SELECT * FROM tuples JOIN (VALUES $tooMany) t(x1, x2, y1, y2, label) $inBox",
         eliminated = false)
+      // Membership checks the entire box per build row, even for overlapping
+      // boxes. An unknown bound cannot disqualify an otherwise unmatched anti row.
+      for (kind <- Seq("SEMI", "ANTI")) {
+        def membership(boxes: String, predicate: String, eliminated: Boolean = true): Unit = {
+          localKeys(s"SELECT * FROM tuples LEFT $kind JOIN $boxes ON $predicate ORDER BY g, x, y",
+            eliminated)
+        }
+        val axes = "x >= x1 AND x < x2 AND y >= y1 AND y < y2"
+        membership(overlappingBoxes, axes)
+        membership(overlappingBoxes.replace("2, 6, 0, 4", "2, 6, NULL, 4"), axes)
+        membership(overlappingBoxes, "(x >= x1 AND x < x2) OR (y >= y1 AND y < y2)")
+        membership(overlappingBoxes, axes + " AND g > y1", eliminated = false)
+        membership(s"(VALUES $tooMany) t(x1, x2, y1, y2, label)", axes, eliminated = false)
+      }
       val manyRanges = (0 to 8).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
       localKeys(s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $manyRanges) t(lo, hi) " +
         "ON k BETWEEN lo AND hi ORDER BY k, g", eliminated = false)

@@ -3347,13 +3347,18 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         }
       case _ => false
     }
-    val comparisons = if (!membershipOnly) {
-      splitConjunctivePredicates(condition)
-    } else condition.children.flatMap {
-      case e @ (_: And | _: Or) if membershipOnly => e.children
-      case e => Seq(e)
+    // A two-axis membership test needs four bounds. Count leaves independently
+    // of association, but substitute into the original tree to preserve AND/OR.
+    val maxTerms = 4
+    def leaves(e: Expression, depth: Int): Seq[Expression] = e match {
+      case _: And | _: Or if depth > 0 => e.children.flatMap(leaves(_, depth - 1))
+      case _ => Seq(e)
     }
-    val maxTerms = if (membershipOnly) 3 else 4
+    val comparisons = if (membershipOnly) {
+      leaves(condition, maxTerms - 1)
+    } else {
+      splitConjunctivePredicates(condition)
+    }
     if (build.data.sizeIs > maxRows || comparisons.size > maxTerms ||
         build.data.size * comparisons.size > maxComparisons ||
         !comparisons.forall(supported)) {
