@@ -2066,7 +2066,14 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // Evaluate masks on the complete joined tuple so duplicate keys retain
       // their multiplicity. For semi and anti joins input keeps the entire
       // membership test inside the plan compared by sameResult.
-      Option.when(inputs.size == union.children.size && inputs.forall(i => lookupBuild(i.base)) &&
+      def shareable(in: Input): Boolean = in.base match {
+        // For a left join, input keeps the ON condition and build filters
+        // inside the shared plan. Apply branch masks after null extension,
+        // so an unmatched probe can still contribute to multiple branches.
+        case Join(left, _, LeftOuter, _, _) => lookupBuild(left)
+        case other => lookupBuild(other)
+      }
+      Option.when(inputs.size == union.children.size && inputs.forall(shareable) &&
           scans.tail.forall(_.sameResult(scans.head))) {
         val base = inputs.head.base
         val predicates = inputs.map { in =>

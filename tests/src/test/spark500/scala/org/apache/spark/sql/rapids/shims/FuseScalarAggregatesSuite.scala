@@ -116,8 +116,17 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         checkPairs(pairs.replace("a.v = b.v", "a.v <=> b.v"), scans = 2)
         checkPairs(pairs.replaceFirst("a.v = b.v", "a.v = b.k"), scans = 4)
         checkPairs(pairs.replaceFirst("a.v, b.k", "a.v, a.k"), scans = 4)
-        checkPairs(pairs.replace("JOIN", "LEFT JOIN").replace("AND b.k > 30", "")
-          .replace("AND b.k < 80", ""), scans = 4)
+        val outer = pairs.replace("JOIN", "LEFT JOIN").replace("AND b.k > 30", "")
+          .replace("AND b.k < 80", "")
+        checkPairs(outer, scans = 2)
+        checkPairs(outer.replace("a.v = b.v", "a.v <=> b.v"), scans = 2)
+        // A build filter can turn a match into a null-extended row. Share
+        // it only when both branches enforce the same restriction.
+        val limited = outer.replace("ON a.v = b.v", "ON a.v = b.v AND b.k < 5")
+        checkPairs(limited, scans = 2)
+        checkPairs(limited.replaceFirst("b.k < 5", "b.k < 3"), scans = 4)
+        checkPairs(outer.replaceFirst("a.v = b.v", "a.k = b.k"), scans = 4)
+        checkPairs(outer.replace("WHERE", "WHERE b.k IS NULL AND"), scans = 2)
         // The third table contributes duplicate matches and a branch filter
         // on a column that is absent from the union output.
         val triples = pairs.replace("WHERE", "JOIN fact c ON b.v = c.v WHERE")
