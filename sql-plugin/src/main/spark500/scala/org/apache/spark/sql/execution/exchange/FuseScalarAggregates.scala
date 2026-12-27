@@ -1640,6 +1640,29 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else None
     }
 
+    // A deterministic, uncorrelated global aggregate supplies one threshold
+    // for every group. Keep it in HAVING above the merged aggregate. Restrict
+    // this to inner joins so null extension cannot duplicate the subquery
+    // across the optional side's projected columns.
+    def threshold(e: Expression): Boolean = e match {
+      case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
+          s.deterministic && s.plan.output.size == 1 =>
+        s.plan match {
+          case a: Aggregate => a.groupingExpressions.isEmpty
+          case _ => false
+        }
+      case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
+          Cast.canUpCast(c.child.dataType, c.dataType) => threshold(c.child)
+      case _ => false
+    }
+
+    def safeHaving(e: Expression): Boolean = e match {
+      case And(l, r) => safeHaving(l) && safeHaving(r)
+      case c: BinaryComparison if root.joinType == Inner =>
+        c.children.forall(arg => safe(arg) || threshold(arg))
+      case _ => safe(e)
+    }
+
     // DISTINCT keys need only the row count to distinguish an absent group.
     val minWidth = 1
     def collect(node: LogicalPlan, budget: Int): Option[Joined] = node match {
@@ -1666,7 +1689,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               (kind != FullOuter || ls.branches.size == 1)))
           result <- combine(kind, condition, ls, rs)
         } yield result
-      case Filter(cond, a: Aggregate) if safe(cond) =>
+      case Filter(cond, a: Aggregate) if safeHaving(cond) =>
         collect(a, budget).map { leaf =>
           Joined(Seq(leaf.branches.head.copy(having = Some(cond))), Set.empty)
         }

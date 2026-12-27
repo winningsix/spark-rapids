@@ -1038,6 +1038,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         |ORDER BY l.g, r.g, l.n, r.n""".stripMargin)
       check(s"""SELECT * FROM ($buyers) l JOIN ($buyers) r ON l.g <=> r.g
         |ORDER BY l.g""".stripMargin)
+      // Test each threshold on its own summary, including hidden measures,
+      // a group missing from one period and an empty (null) scalar result.
+      val periodThresholds = """SELECT l.v, l.n, r.n FROM
+        |(SELECT v, count(*) n FROM fact WHERE k < 40 GROUP BY v
+        | HAVING max(k) > (SELECT min(k) FROM fact WHERE k >= 32)) l JOIN
+        |(SELECT v, count(*) n FROM fact WHERE k > 90 GROUP BY v
+        | HAVING min(k) < (SELECT max(k) FROM fact WHERE k <= 96)) r
+        |ON l.v <=> r.v ORDER BY l.v""".stripMargin
+      check(periodThresholds, scans = 3)
+      check(periodThresholds.replace("k >= 32", "k >= 100"), scans = 3)
+      check(periodThresholds.replace("l JOIN", "l LEFT JOIN"), scans = 4)
+      check(periodThresholds.replace("max(k) >", "100 DIV max(k) >"), scans = 4)
       val rangesByKey = """SELECT g, min(y) lo, max(y) FILTER (WHERE x = 2) hi, count(*) n
         |FROM tuples GROUP BY g HAVING count(*) > 1""".stripMargin
       val buyerStats = """SELECT g, count(DISTINCT x) n, max(y) hi, min(x) lo
