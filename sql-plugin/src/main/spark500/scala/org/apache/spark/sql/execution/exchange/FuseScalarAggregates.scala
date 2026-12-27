@@ -343,6 +343,10 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       (c.child.dataType.isInstanceOf[IntegralType] || c.child.dataType.isInstanceOf[DecimalType]) &&
         Cast.canUpCast(c.child.dataType, c.dataType) && safeValue(c.child)
     case op: BinaryArithmetic => exactDecimal(op, safeValue)
+    // Integral LEAST and GREATEST can cap measures without overflowing.
+    // They skip nulls, so keep the branch filter outside the entire expression.
+    case _: Least | _: Greatest if e.dataType.isInstanceOf[IntegralType] =>
+      e.children.forall(safeValue)
     // A fallback can become reachable on a row selected only by another branch.
     case Coalesce(values) => values.forall(safeValue)
     case If(cond, yes, no) => safe(cond) && safeValue(yes) && safeValue(no)

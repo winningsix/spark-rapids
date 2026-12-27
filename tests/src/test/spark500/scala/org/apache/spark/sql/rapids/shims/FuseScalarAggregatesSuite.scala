@@ -1063,6 +1063,15 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(scalarRanges.replace("max(k)", "named_struct('lo', min(k), 'hi', max(k))")
         .replace("k < 60)", "k < 60).hi"), scans = 5)
       check(scalarRanges.replace("k <=", "k + 1 <="), scans = 4)
+      // A null v selects the literal cap. Rows outside a branch must not
+      // contribute that cap, even when the other branch admits them.
+      val capped = """SELECT l.v, l.n, r.n FROM
+        |(SELECT v, sum(greatest(1L, least(v, 4L))) n FROM fact
+        | WHERE k < 60 GROUP BY v) l JOIN
+        |(SELECT v, sum(least(k, v)) n FROM fact
+        | WHERE k > 30 GROUP BY v) r ON l.v <=> r.v ORDER BY l.v""".stripMargin
+      check(capped)
+      check(capped.replace("least(k, v)", "least(100 DIV k, v)"), scans = 2)
       // Comparing INT with BIGINT widens the scalar or the probe. A narrowing
       // cast or arithmetic underneath the widening cast can still throw.
       val wideBound = scalarRanges.replace("max(k) FROM fact WHERE k < 60",
