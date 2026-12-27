@@ -60,6 +60,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         assert(FuseScalarAggregates(plan).fastEquals(plan))
         assert(df.collect().toList == expected)
       }
+      val keyBuckets = """SELECT a.bucket, a.n, b.s FROM
+        |(SELECT coalesce(v, -1L) & 3L bucket, count(*) n FROM fact
+        | WHERE k < 50 GROUP BY coalesce(v, -1L) & 3L) a LEFT JOIN
+        |(SELECT coalesce(v, -1L) & 3L bucket, sum(k) s FROM fact
+        | WHERE k > 95 GROUP BY coalesce(v, -1L) & 3L) b
+        |ON a.bucket = b.bucket ORDER BY a.bucket""".stripMargin
+      check(keyBuckets)
+      check(keyBuckets.replace("LEFT JOIN", "JOIN").replace("coalesce(v, -1L) & 3L", "v & 3L"))
+      check(keyBuckets.replace("3L bucket, sum", "7L bucket, sum")
+        .replace("3L) b", "7L) b"), scans = 2)
+      check(keyBuckets.replace("coalesce(v, -1L) & 3L", "v & 3L")
+        .replace("a.bucket = b.bucket", "a.bucket <=> b.bucket"))
       val unionRanges = """(SELECT k, v FROM fact WHERE k < 50 OR v IS NULL
         |UNION ALL SELECT k, v FROM fact WHERE k > 25 AND v < 5
         |UNION ALL SELECT k, v FROM fact WHERE v IS NULL) u""".stripMargin
@@ -668,6 +680,8 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       val balanceAnsi = spark.conf.get("spark.sql.ansi.enabled")
       try {
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        check(keyBuckets.replace("coalesce(v, -1L) & 3L", "100L % k")
+          .replace("k < 50", "k > 0"), scans = 2)
         check(masked)
         check(masked.replace("k & 7L", "(100L % k) & 7L"), scans = 2)
         check("""SELECT (SELECT max(k) FILTER (WHERE k < 3) |

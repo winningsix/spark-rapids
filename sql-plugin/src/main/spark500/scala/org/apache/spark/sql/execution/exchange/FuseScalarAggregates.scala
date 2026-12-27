@@ -218,6 +218,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def safeWithThreshold(e: Expression): Boolean = e match {
+    // Inner joins infer a null check on the computed key below its projection.
+    case IsNotNull(key) if key.dataType.isInstanceOf[IntegralType] && safeValue(key) => true
     case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
     // Keep each disjunction intact in the branch mask. Overlapping alternatives
     // contribute a row once, and a null scalar need not reject the other arm.
@@ -483,6 +485,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def shareInputs(bases: Seq[LogicalPlan]): Option[(LogicalPlan, Seq[Expression])] = {
     if (bases.tail.forall(_.sameResult(bases.head))) {
       Some(bases.head -> bases.map(_ => Literal.TrueLiteral))
+    } else if (bases.exists(_.isInstanceOf[Project])) {
+      // A computed key must match by expression, not just by output position.
+      None
     } else {
       shareLookups(bases).orElse(shareJoinedProbes(bases))
     }
@@ -1178,7 +1183,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (aggs.length < 2 || aggs.length != branches.length || wideScalar) {
       None
     } else {
-      val inputs = aggs.flatMap(a => input(a.child, allowThresholds = summaryKeys.isDefined))
+      val inputs = aggs.flatMap { a =>
+        if (summaryKeys.isDefined) groupedSource(a.child) else input(a.child)
+      }
       val outputs = aggs.flatMap(_.output)
       val shared = if (inputs.size != aggs.size ||
           outputs.map(_.exprId).distinct.size != outputs.size) {
@@ -1518,6 +1525,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   // Use its full output for key positions, even when a branch projects away
   // columns from one side. merge checks sameResult before aligning the masks.
   private def groupedInput(base: LogicalPlan): Boolean = base match {
+    case Project(_, child) => groupedInput(child)
     case _: LogicalRelation => true
     case Filter(_, _: LogicalRelation) => true // input retained the membership subquery
     // input already verified the lookup and its connecting equality.
@@ -1530,6 +1538,23 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       // in the shared join so null pairs match only under null-safe equality.
       splitConjunctivePredicates(cond).exists(lookupKey(_, l, r).isDefined)
     case _ => false
+  }
+
+  // Spark projects computed grouping keys below the aggregate. Keep the aliases
+  // on the shared input so sameResult compares their expressions as well as the
+  // scan. Retain all original columns for branch predicates and measure alignment.
+  private def groupedSource(plan: LogicalPlan): Option[Input] = plan match {
+    case Project(cols, child) if cols.exists(_.isInstanceOf[Alias]) =>
+      val aliases = cols.collect {
+        case a: Alias if a.dataType.isInstanceOf[IntegralType] && safeValue(a.child) => a
+      }
+      for {
+        source <- input(child, allowThresholds = true)
+        if aliases.size + cols.count(_.isInstanceOf[Attribute]) == cols.size
+        projected = Project(source.base.output ++ aliases, source.base)
+        if projected.outputSet.size == projected.output.size && projected.resolved
+      } yield source.copy(base = projected)
+    case _ => input(plan, allowThresholds = true)
   }
 
   private def branch(plan: LogicalPlan): Option[Branch] = plan match {
@@ -1552,7 +1577,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case Alias(value, _) => groupedMeasure(value)
             case _ => false
           }) {
-        input(a.child, allowThresholds = true).collect {
+        groupedSource(a.child).collect {
           case Input(base, _) if groupedInput(base) =>
             val ordinals = inputs.map(k => base.output.indexWhere(_.semanticEquals(k)))
             val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
