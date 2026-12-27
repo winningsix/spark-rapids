@@ -494,8 +494,19 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (bases.tail.forall(_.sameResult(bases.head))) {
       Some(bases.head -> bases.map(_ => Literal.TrueLiteral))
     } else if (bases.exists(_.isInstanceOf[Project])) {
-      // A computed key must match by expression, not just by output position.
-      None
+      // Compare computed keys independently of the membership tests below them.
+      // The shared child keeps the first branch's attributes and adds the lookup
+      // masks and bounds needed to distinguish rows from different branches.
+      val projects = bases.collect { case p: Project => p }
+      val shapes = projects.map(p => p.copy(child = LocalRelation(p.child.output)))
+      for {
+        first <- projects.headOption
+        if projects.size == bases.size && shapes.tail.forall(_.sameResult(shapes.head))
+        (child, masks) <- shareInputs(projects.map(_.child))
+        extra = child.output.filterNot(first.child.outputSet.contains)
+        shared = Project(first.projectList ++ extra, child)
+        if shared.resolved && masks.forall(_.references.subsetOf(shared.outputSet))
+      } yield shared -> masks
     } else {
       shareLookups(bases).orElse(shareJoinedProbes(bases))
     }
