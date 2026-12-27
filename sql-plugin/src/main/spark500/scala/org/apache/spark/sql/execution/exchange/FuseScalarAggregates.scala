@@ -605,6 +605,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     }
   }
 
+  // Each pair of branches must be separated on at least one key. For example,
+  // price bands can overlap if the quantity bands for that pair are disjoint.
+  // In that case use the complete mask to identify the matching row.
+  private def disjointBoxes(intervals: Seq[Seq[Option[Interval]]]): Boolean = {
+    intervals.size > 1 && intervals.head.indices.forall { i =>
+      (0 until i).forall { j =>
+        intervals.exists { bounds =>
+          (bounds(i), bounds(j)) match {
+            case (Some(a), Some(b)) => a.end < b.lower || b.end < a.lower
+            case _ => false
+          }
+        }
+      }
+    }
+  }
+
   // A filtered DISTINCT alongside ordinary measures normally expands every row
   // into two groups and maintains one set of buffers per predicate. For disjoint
   // ranges or lists, aggregate by group ID and pivot just the resulting totals.
@@ -624,23 +640,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       rs.size == masks.size && rs.forall(r => r.lower <= r.end) &&
         rs.zip(rs.tail).forall { case (left, right) => left.end < right.lower }
     }
-    // Each pair of branches must be separated on at least one key. For example,
-    // price bands can overlap if the quantity bands for that pair are disjoint.
-    // No single comparison identifies a branch in this case. Test the complete
-    // masks on the rows admitted by their disjunction, in original branch order.
-    def disjointBoxes: Boolean = intervals.size > 1 && masks.indices.forall { i =>
-      (0 until i).forall { j =>
-        intervals.exists { bounds =>
-          (bounds(i), bounds(j)) match {
-            case (Some(a), Some(b)) => a.end < b.lower || b.end < a.lower
-            case _ => false
-          }
-        }
-      }
-    }
     // Prefer a single separating test when possible.
     val groups = ranges.map(_.map(r => r.mask -> r.test)).orElse(disjointLists(masks))
-      .orElse(Option.when(disjointBoxes)(masks.map(m => m -> m)))
+      .orElse(Option.when(disjointBoxes(intervals))(masks.map(m => m -> m)))
     groups.flatMap { ordered =>
       // Reuse only measures requested in every group. Keep casts and decimal
       // average scaling above the pivot, including on empty input.
@@ -3329,10 +3331,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       buildLeft: Boolean,
       condition: Expression): LogicalPlan = {
     val membershipOnly = join.joinType == LeftSemi || join.joinType == LeftAnti
-    // Bound scan predicates to eight rows of up to three comparisons each
-    // (for example, a key and two endpoints).
+    // Bound the expanded predicate to 24 comparisons and at most eight rows.
     val maxRows = 8
-    val maxComparisons = 3
+    val maxComparisons = 24
     def supported(term: Expression): Boolean = term match {
       case _: EqualTo | _: EqualNullSafe | _: LessThan | _: LessThanOrEqual |
           _: GreaterThan | _: GreaterThanOrEqual =>
@@ -3350,7 +3351,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case e @ (_: And | _: Or) if membershipOnly => e.children
       case e => Seq(e)
     }
-    if (build.data.sizeIs > maxRows || comparisons.size > maxComparisons ||
+    val maxTerms = if (membershipOnly) 3 else 4
+    if (build.data.sizeIs > maxRows || comparisons.size > maxTerms ||
+        build.data.size * comparisons.size > maxComparisons ||
         !comparisons.forall(supported)) {
       join
     } else {
@@ -3392,32 +3395,39 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       buildLeft: Boolean,
       masks: Seq[Expression],
       keyIndex: Option[Int] = None): LogicalPlan = {
-    // Two bounds and either a partition key or a payload column.
-    val supported = build.output.size <= 3 && build.output.forall { a =>
-      a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
-    }
-    val probes = masks.headOption.toSeq.flatMap(splitConjunctivePredicates).collect {
+    val terms = masks.headOption.toSeq.flatMap(splitConjunctivePredicates)
+    val probes = terms.collect {
       case c @ (_: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual) =>
         c.references
     }.flatten.distinct
-    if (!supported || probes.size != 1) {
+    // Allow two bounds per axis and one payload column.
+    val boxes = probes.size == 2 && keyIndex.isEmpty && terms.size == 4
+    val supported = build.output.size <= (if (boxes) 5 else 3) && build.output.forall { a =>
+      a.dataType.isInstanceOf[IntegralType] || a.dataType == DateType
+    }
+    if (!supported || (!boxes && (probes.size != 1 || terms.size > 3))) {
       join
     } else {
-      val ranges = masks.zipWithIndex.flatMap { case (mask, i) =>
-        val oriented = mask.transformUp {
+      val oriented = masks.map { mask =>
+        mask.transformUp {
           case LessThan(l: Literal, a: Attribute) => GreaterThan(a, l)
           case LessThanOrEqual(l: Literal, a: Attribute) => GreaterThanOrEqual(a, l)
           case GreaterThan(l: Literal, a: Attribute) => LessThan(a, l)
           case GreaterThanOrEqual(l: Literal, a: Attribute) => LessThanOrEqual(a, l)
         }
-        interval(probes.head, oriented).map(_ -> i)
+      }
+      val ranges = oriented.zipWithIndex.flatMap { case (mask, i) =>
+        interval(probes.head, mask).map(_ -> i)
       }.sortBy(_._1.lower)
       // Equal ranges on different keys cannot multiply a probe. Keep nulls in
       // one partition so null-safe equality gets the same overlap check.
       val partitions = ranges.groupBy { case (_, i) =>
         keyIndex.map(k => build.data(i).get(k, build.output(k).dataType))
       }
-      val overlaps = partitions.values.exists { sorted =>
+      val overlaps = if (boxes) {
+        // Neighbours in one ordering do not suffice for rectangles.
+        !disjointBoxes(probes.map(key => oriented.map(interval(key, _))))
+      } else partitions.values.exists { sorted =>
         sorted.zip(sorted.tail).exists { case ((a, _), (b, _)) => a.end >= b.lower }
       }
       if (ranges.size != masks.size || ranges.exists { case (r, _) => r.lower > r.end } ||
@@ -3430,7 +3440,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
         val child = if (outer) input else Filter(masks.reduceLeft(Or), input)
         val columns = build.output.zipWithIndex.map { case (attr, ordinal) =>
           val branches = ranges.map { case (r, i) =>
-            val test = if (outer || keyIndex.isDefined) r.mask else r.test
+            val test = if (outer || keyIndex.isDefined || boxes) r.mask else r.test
             test -> Literal.create(build.data(i).get(ordinal, attr.dataType), attr.dataType)
           }
           val value = if (outer) {

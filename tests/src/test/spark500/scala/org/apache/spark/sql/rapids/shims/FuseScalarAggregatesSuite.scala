@@ -1355,6 +1355,22 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       localKeys("""SELECT * FROM dates JOIN (VALUES
         |(DATE '1969-12-31', DATE '1970-01-01'), (DATE '2000-02-29', DATE '2000-03-01'))
         |t(lo, hi) ON k BETWEEN lo AND hi ORDER BY k, g""".stripMargin)
+      // No single axis separates all pairs. The first and last boxes
+      // overlap when the shared endpoint becomes inclusive.
+      val boxes = """(VALUES (0, 3, 0, 4, 7), (0, 3, 4, 6, NULL),
+        |(3, 6, 0, 6, 9)) t(x1, x2, y1, y2, label)""".stripMargin
+      val inBox = "ON x1 <= x AND x < x2 AND y >= y1 AND y2 > y ORDER BY g, x, y, label"
+      localKeys(s"SELECT * FROM tuples JOIN $boxes $inBox")
+      localKeys(s"SELECT * FROM $boxes JOIN tuples $inBox")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $boxes $inBox")
+      localKeys(s"SELECT * FROM $boxes RIGHT JOIN tuples $inBox")
+      val touching = inBox.replace("x < x2", "x <= x2")
+      localKeys(s"SELECT * FROM tuples LEFT JOIN $boxes $touching", eliminated = false)
+      val overlappingBoxes = boxes.replace("3, 6, 0, 6", "2, 6, 0, 4")
+      localKeys(s"SELECT * FROM tuples JOIN $overlappingBoxes $inBox", eliminated = false)
+      val tooMany = (0 to 6).map(i => s"($i, ${i + 1}, 0, 1, 1)").mkString(", ")
+      localKeys(s"SELECT * FROM tuples JOIN (VALUES $tooMany) t(x1, x2, y1, y2, label) $inBox",
+        eliminated = false)
       val manyRanges = (0 to 8).map(i => s"(${i}L, ${i + 1}L)").mkString(", ")
       localKeys(s"SELECT * FROM ids LEFT SEMI JOIN (VALUES $manyRanges) t(lo, hi) " +
         "ON k BETWEEN lo AND hi ORDER BY k, g", eliminated = false)
