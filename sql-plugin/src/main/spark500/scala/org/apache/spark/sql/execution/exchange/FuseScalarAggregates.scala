@@ -2035,6 +2035,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       e.isInstanceOf[Attribute] && e.dataType.isInstanceOf[IntegralType]
 
     def supported(e: NamedExpression): Boolean = e match {
+      // Only wrapping integral addition is invariant under regrouping.
+      case Alias(AggregateExpression(s: Sum, Complete, false, None, _), _) =>
+        key(s.child) && s.evalContext.evalMode == EvalMode.LEGACY
       case Alias(AggregateExpression(Count(args), Complete, false, None, _), _) =>
         args.forall(arg => key(arg) || arg.isInstanceOf[Literal])
       case Alias(AggregateExpression(f @ (_: Min | _: Max | _: BitAndAgg | _: BitOrAgg),
@@ -2044,12 +2047,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       case _ => key(e)
     }
 
-    val counts = a.aggregateExpressions.count {
-      case Alias(AggregateExpression(_: Count, _, false, _, _), _) => true
+    val weighted = a.aggregateExpressions.count {
+      case Alias(AggregateExpression(_: Count | _: Sum, _, false, _, _), _) => true
       case _ => false
     }
     if (!a.groupingExpressions.forall(key) || !a.aggregateExpressions.forall(supported) ||
-        counts * union.children.size > maxMeasures) {
+        weighted * union.children.size > maxMeasures) {
       None
     } else {
       val inputs = union.children.flatMap(input)
@@ -2067,10 +2070,22 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
           in.predicate.transformUp { case attr: Attribute => mapping(attr) }
         }
         val filtered = BooleanSimplification(Filter(predicates.distinct.reduceLeft(Or), base))
+        // Each true predicate contributes one copy, including repeated branches.
+        // IF treats an unknown predicate as a miss, just like the branch filter.
+        lazy val multiplicity = predicates.map[Expression] { predicate =>
+          If(predicate, Literal(1L), Literal(0L))
+        }.reduceLeft((x, y) => Add(x, y, NumericEvalContext(EvalMode.LEGACY)))
+
         // Keep every branch mask for ordinary counts, even repeated predicates.
         // COUNT handles null arguments and returns zero for empty input. Apply
         // its filters directly to the scan so they can use non-projected keys.
         val measures = a.aggregateExpressions.map {
+          case col @ Alias(agg @ AggregateExpression(s: Sum, _, _, _, _), _) =>
+            // Widen before multiplication. A null summand stays null, so SUM
+            // still returns null for empty input and all-null groups.
+            val value = Multiply(Cast(s.child, LongType), multiplicity, s.evalContext)
+            val total = agg.copy(aggregateFunction = s.copy(child = value))
+            col.withNewChildren(Seq(total)).asInstanceOf[NamedExpression]
           case col @ Alias(AggregateExpression(Count(args), _, false, _, _), _) =>
             // Each filter needs a fresh Count with its own partial buffer attribute.
             val parts = predicates.map { predicate =>

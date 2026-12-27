@@ -81,7 +81,28 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
         scans = 3)
       check("SELECT count(*), count(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
       check("SELECT count(*) FILTER (WHERE v < 3) FROM " + repeatedBranches, scans = 3)
-      check("SELECT sum(k), max(v) FROM " + unionRanges, scans = 3)
+      val unionAnsi = spark.conf.get("spark.sql.ansi.enabled")
+      try {
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        check("SELECT sum(k), max(v) FROM " + unionRanges, scans = 3)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        check("SELECT sum(k), sum(v), count(*), max(v) FROM " + unionRanges)
+        check("SELECT v, sum(k), sum(v) FROM " + unionRanges + " GROUP BY v ORDER BY v")
+        check("SELECT sum(v) FROM " + repeatedBranches)
+        check("SELECT sum(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "k < 0"))
+        check("SELECT sum(v) FROM " + repeatedBranches.replaceAll("k < [0-9]+", "v IS NULL"))
+        check("SELECT sum(DISTINCT v) FROM " + repeatedBranches, scans = 3)
+        check("SELECT sum(v) FILTER (WHERE v < 3) FROM " + repeatedBranches, scans = 3)
+        // Widen the input before multiplying, even when every branch matches.
+        val limits = dir.resolve("limits").toString
+        spark.range(2).selectExpr("id k", "2147483647 i", "9223372036854775807L n")
+          .write.parquet(limits)
+        spark.read.parquet(limits).createOrReplaceTempView("limits")
+        check("""SELECT sum(i), sum(n) FROM (SELECT i, n FROM limits WHERE k >= 0
+          |UNION ALL SELECT i, n FROM limits WHERE k < 2) u""".stripMargin)
+      } finally {
+        spark.conf.set("spark.sql.ansi.enabled", unionAnsi)
+      }
       check(extrema + unionRanges.replaceFirst("SELECT k, v", "SELECT v, k"), scans = 3)
       check(extrema + unionRanges.replace("v < 5", "v % 4 < 2"), scans = 3)
 
