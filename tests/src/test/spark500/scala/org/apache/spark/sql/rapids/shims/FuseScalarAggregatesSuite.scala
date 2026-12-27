@@ -1050,6 +1050,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(periodThresholds.replace("k >= 32", "k >= 100"), scans = 3)
       check(periodThresholds.replace("l JOIN", "l LEFT JOIN"), scans = 4)
       check(periodThresholds.replace("max(k) >", "100 DIV max(k) >"), scans = 4)
+      val scalarRanges = """SELECT l.v, l.n, r.n FROM
+        |(SELECT v, count(*) n FROM fact
+        | WHERE k <= (SELECT max(k) FROM fact WHERE k < 60) GROUP BY v) l JOIN
+        |(SELECT v, count(*) n FROM fact
+        | WHERE k >= (SELECT min(k) FROM fact WHERE k > 30) GROUP BY v) r
+        |ON l.v <=> r.v ORDER BY l.v""".stripMargin
+      // Each bound occurs in the scan predicate and its own branch mask.
+      check(scalarRanges, scans = 5)
+      check(scalarRanges.replace("k < 60", "k < 0"), scans = 5)
+      check(scalarRanges.replace("max(k)", "named_struct('lo', min(k), 'hi', max(k))")
+        .replace("k < 60)", "k < 60).hi"), scans = 5)
+      check(scalarRanges.replace("k <=", "k + 1 <="), scans = 4)
       val rangesByKey = """SELECT g, min(y) lo, max(y) FILTER (WHERE x = 2) hi, count(*) n
         |FROM tuples GROUP BY g HAVING count(*) > 1""".stripMargin
       val buyerStats = """SELECT g, count(DISTINCT x) n, max(y) hi, min(x) lo

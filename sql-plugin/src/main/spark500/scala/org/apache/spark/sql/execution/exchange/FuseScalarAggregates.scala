@@ -186,13 +186,40 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     remaining.reduceLeftOption(And).map(Filter(_, dimension.base)).getOrElse(dimension.base)
   }
 
-  private def input(plan: LogicalPlan): Option[Input] = plan match {
+  // A deterministic, uncorrelated global aggregate supplies one bound for
+  // every row. Keep the scalar in the branch mask as well as the combined
+  // scan predicate so overlapping ranges still count independently.
+  private def threshold(e: Expression): Boolean = e match {
+    case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
+        s.deterministic && s.plan.output.size == 1 =>
+      s.plan match {
+        case a: Aggregate => a.groupingExpressions.isEmpty
+        case _ => false
+      }
+    // Spark can combine several bounds into one struct-valued subquery.
+    case GetStructField(s: ScalarSubquery, _, _) => threshold(s)
+    case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
+        Cast.canUpCast(c.child.dataType, c.dataType) => threshold(c.child)
+    case _ => false
+  }
+
+  private def safeWithThreshold(e: Expression): Boolean = e match {
+    case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
+    case c: BinaryComparison =>
+      c.children.forall(arg => safe(arg) || threshold(arg))
+    case _ => safe(e)
+  }
+
+  private def input(
+      plan: LogicalPlan,
+      allowThresholds: Boolean = false): Option[Input] = plan match {
     case l: LogicalRelation if l.relation.isInstanceOf[HadoopFsRelation] &&
         l.relation.asInstanceOf[HadoopFsRelation].fileFormat.isInstanceOf[ParquetFileFormat] =>
       Some(Input(l, Literal.TrueLiteral))
-    case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) => input(child)
-    case Filter(cond, child) if safe(cond) =>
-      input(child).map(i => i.copy(predicate = And(i.predicate, cond)))
+    case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) =>
+      input(child, allowThresholds)
+    case Filter(cond, child) if safe(cond) || (allowThresholds && safeWithThreshold(cond)) =>
+      input(child, allowThresholds).map(i => i.copy(predicate = And(i.predicate, cond)))
     // A semi or anti join exposes only the probe columns. Keep the entire lookup
     // (including its filters) in the plan compared by sameResult. Only the
     // probe predicates can become branch masks after the membership test.
@@ -219,8 +246,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } yield Input(j.copy(left = l.base, right = outerDimension(keys, l, r)), l.predicate)
     case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) if safe(cond) =>
       for {
-        l <- input(left)
-        r <- input(right)
+        l <- input(left, allowThresholds)
+        r <- input(right, allowThresholds)
         if l.base.outputSet.intersect(r.base.outputSet).isEmpty
       } yield {
         val joined = j.copy(left = l.base, right = r.base)
@@ -1068,7 +1095,7 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     if (aggs.length < 2 || aggs.length != branches.length || wideScalar) {
       None
     } else {
-      val inputs = aggs.flatMap(a => input(a.child))
+      val inputs = aggs.flatMap(a => input(a.child, allowThresholds = summaryKeys.isDefined))
       val outputs = aggs.flatMap(_.output)
       val shared = if (inputs.size != aggs.size ||
           outputs.map(_.exprId).distinct.size != outputs.size) {
@@ -1441,11 +1468,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
             case Alias(value, _) => groupedMeasure(value)
             case _ => false
           }) {
-        input(a.child).collect { case Input(base, _) if groupedInput(base) =>
-          val ordinals = inputs.map(k => base.output.indexWhere(_.semanticEquals(k)))
-          val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
-          Branch(projected.map(_.toAttribute), ordinals, a.copy(groupingExpressions = Nil,
-            aggregateExpressions = cols :+ count), base)
+        input(a.child, allowThresholds = true).collect {
+          case Input(base, _) if groupedInput(base) =>
+            val ordinals = inputs.map(k => base.output.indexWhere(_.semanticEquals(k)))
+            val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "_group_rows")()
+            Branch(projected.map(_.toAttribute), ordinals, a.copy(groupingExpressions = Nil,
+              aggregateExpressions = cols :+ count), base)
         }
       } else None
     case _ => None
@@ -1640,29 +1668,6 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       } else None
     }
 
-    // A deterministic, uncorrelated global aggregate supplies one threshold
-    // for every group. Keep it in HAVING above the merged aggregate. Restrict
-    // this to inner joins so null extension cannot duplicate the subquery
-    // across the optional side's projected columns.
-    def threshold(e: Expression): Boolean = e match {
-      case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
-          s.deterministic && s.plan.output.size == 1 =>
-        s.plan match {
-          case a: Aggregate => a.groupingExpressions.isEmpty
-          case _ => false
-        }
-      case c: Cast if c.dataType.isInstanceOf[DecimalType] &&
-          Cast.canUpCast(c.child.dataType, c.dataType) => threshold(c.child)
-      case _ => false
-    }
-
-    def safeHaving(e: Expression): Boolean = e match {
-      case And(l, r) => safeHaving(l) && safeHaving(r)
-      case c: BinaryComparison if root.joinType == Inner =>
-        c.children.forall(arg => safe(arg) || threshold(arg))
-      case _ => safe(e)
-    }
-
     // DISTINCT keys need only the row count to distinguish an absent group.
     val minWidth = 1
     def collect(node: LogicalPlan, budget: Int): Option[Joined] = node match {
@@ -1689,7 +1694,8 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
               (kind != FullOuter || ls.branches.size == 1)))
           result <- combine(kind, condition, ls, rs)
         } yield result
-      case Filter(cond, a: Aggregate) if safeHaving(cond) =>
+      case Filter(cond, a: Aggregate) if root.joinType == Inner && safeWithThreshold(cond) ||
+          root.joinType != Inner && safe(cond) =>
         collect(a, budget).map { leaf =>
           Joined(Seq(leaf.branches.head.copy(having = Some(cond))), Set.empty)
         }
@@ -4051,9 +4057,16 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
       mergeTotals(j)
     case p @ Project(cols, child) if cols.exists(_.containsPattern(SCALAR_SUBQUERY)) &&
         cols.forall(_.deterministic) =>
+      // Branch masks can reuse a bound from the scan predicate. Turning
+      // only the projected copy into a cross join would compute it twice.
+      val bounds = if (child.containsPattern(SCALAR_SUBQUERY)) {
+        child.collect { case Filter(cond, _) =>
+          cond.collect { case s: ScalarSubquery => s.exprId }
+        }.flatten.toSet
+      } else Set.empty[ExprId]
       val subs = cols.flatMap(_.collect {
         case s: ScalarSubquery if !s.isCorrelated && s.joinCond.isEmpty && s.hint.isEmpty &&
-            s.plan.output.size == 1 => s
+            s.plan.output.size == 1 && !bounds.contains(s.exprId) => s
       }).distinctBy(_.exprId)
       // An unrelated scalar (or an unsupported aggregate) must not prevent
       // sharing other scans. Group by the same canonical input used by sameResult.
