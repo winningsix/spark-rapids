@@ -1014,7 +1014,7 @@ case class GpuBroadcastExchangeExec(
       Option[(GpuShuffleExchangeExec, Option[MapOutputStatistics])] =
     driverlessStage.filter(_.isAdmitted).map(stage => (stage.shuffle, stage.mapStatistics))
 
-  private[execution] def admittedDriverlessShuffle: Option[GpuShuffleExchangeExec] =
+  private[sql] def admittedDriverlessShuffle: Option[GpuShuffleExchangeExec] =
     admittedDriverlessBuild.map(_._1)
 
   override protected def prepareDriverlessBuild(): Option[Broadcast[Any]] = {

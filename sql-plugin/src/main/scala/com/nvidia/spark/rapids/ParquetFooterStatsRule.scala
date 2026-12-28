@@ -379,14 +379,8 @@ object ParquetFooterStatsRule extends Logging {
                     val allPresent = maxDef == 0 ||
                       (maxDef == 1 &&
                         dph.getDefinition_level_encoding ==
-                          org.apache.parquet.format.Encoding.RLE && {
-                          val run = new ByteArrayOutputStream(8)
-                          BytesUtils.writeUnsignedVarInt(pRows << 1, run)
-                          run.write(1)
-                          in.remaining() >= 4 + run.size() &&
-                            in.getInt() == run.size() &&
-                            run.toByteArray.forall(b => in.get() == b)
-                        })
+                          org.apache.parquet.format.Encoding.RLE &&
+                        checkAllPresentRleHeader(in, pRows))
                     if (!allPresent) return None
                     slices += ((in.slice().order(ByteOrder.BIG_ENDIAN), pRows))
                     sumRows += pRows.toLong
@@ -399,6 +393,154 @@ object ParquetFooterStatsRule extends Logging {
               }
             } catch {
               case NonFatal(_) => None
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def checkAllPresentRleHeader(in: ByteBuffer, pRows: Int): Boolean = {
+    if (in.remaining() < 6) {
+      false
+    } else {
+      val runLen = in.getInt()
+      var v = pRows << 1
+      var expectedBytes = 2
+      var tmp = v
+      while ((tmp & ~0x7f) != 0) {
+        expectedBytes += 1
+        tmp >>>= 7
+      }
+      if (runLen != expectedBytes || in.remaining() < runLen) {
+        false
+      } else {
+        var ok = true
+        while ((v & ~0x7f) != 0 && ok) {
+          if (in.get() != ((v & 0x7f) | 0x80).toByte) ok = false
+          v >>>= 7
+        }
+        if (ok && in.get() != (v & 0x7f).toByte) ok = false
+        if (ok && in.get() != 1.toByte) ok = false
+        ok
+      }
+    }
+  }
+
+  private def isHexAlphaWord(w: Long): Boolean = {
+    (w & 0x8080808080808080L) == 0L &&
+      ((w + 0x3f3f3f3f3f3f3f3fL) & 0x8080808080808080L) == 0x8080808080808080L &&
+      ((0xd0d0d0d0d0d0d0d0L - w) & 0x8080808080808080L) == 0x8080808080808080L
+  }
+
+  private def scanLocalSnappyPlainPages(
+      path: Path,
+      meta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
+      colName: String)(
+      consumePage: (Array[Byte], Int, Int, Int) => Boolean): Boolean = {
+    val uri = path.toUri
+    if (uri.getScheme != "file" || ByteOrder.nativeOrder() != ByteOrder.LITTLE_ENDIAN) {
+      false
+    } else {
+      val fullSchema = meta.getFileMetaData.getSchema
+      val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+        val pa = cd.getPath
+        pa.length == 1 && pa(0) == colName
+      }
+      colDescOpt.exists { colDesc =>
+        if (colDesc.getMaxRepetitionLevel != 0 ||
+            colDesc.getPrimitiveType.getPrimitiveTypeName != PrimitiveTypeName.BINARY) {
+          false
+        } else {
+          val maxDef = colDesc.getMaxDefinitionLevel
+          val blocks = meta.getBlocks.asScala
+          val chunkMetas = blocks.flatMap { blk =>
+            blk.getColumns.asScala.find { c =>
+              val pa = c.getPath.toArray
+              pa.length == 1 && pa(0) == colName
+            }.map(cm => (blk.getRowCount, cm))
+          }
+          if (chunkMetas.size != blocks.size || chunkMetas.isEmpty ||
+              !chunkMetas.forall { case (rgRows, cm) =>
+                !cm.hasDictionaryPage &&
+                  cm.getCodec == org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY &&
+                  cm.getFirstDataPageOffset > 0L &&
+                  cm.getTotalSize > 0L && cm.getTotalSize <= (1L << 28) &&
+                  cm.getValueCount == rgRows && rgRows > 0L
+              }) {
+            false
+          } else {
+            try {
+              Arm.withResource(java.nio.channels.FileChannel.open(
+                  java.nio.file.Paths.get(uri),
+                  java.nio.file.StandardOpenOption.READ)) { fc =>
+                var (compScratch, rawScratch) = snappyThreadScratch.get()
+                var rgIdx = 0
+                while (rgIdx < chunkMetas.size) {
+                  val (rgRows, cm) = chunkMetas(rgIdx)
+                  val cSize = cm.getTotalSize.toInt
+                  if (compScratch.length < cSize) {
+                    compScratch = new Array[Byte](math.max(cSize, compScratch.length * 2))
+                    snappyThreadScratch.set((compScratch, rawScratch))
+                  }
+                  val dst = ByteBuffer.wrap(compScratch, 0, cSize)
+                  var fPos = cm.getFirstDataPageOffset
+                  while (dst.hasRemaining) {
+                    val n = fc.read(dst, fPos)
+                    if (n <= 0) return false
+                    fPos += n
+                  }
+                  val bais = new java.io.ByteArrayInputStream(compScratch, 0, cSize)
+                  var sumRows = 0L
+                  while (bais.available() > 0) {
+                    val ph = org.apache.parquet.format.Util.readPageHeader(bais)
+                    if (ph.isSetCrc ||
+                        ph.getType != org.apache.parquet.format.PageType.DATA_PAGE) {
+                      return false
+                    }
+                    val dph = ph.getData_page_header
+                    if (dph == null ||
+                        dph.getEncoding != org.apache.parquet.format.Encoding.PLAIN ||
+                        dph.getNum_values <= 0) {
+                      return false
+                    }
+                    val compLen = ph.getCompressed_page_size
+                    val uncompLen = ph.getUncompressed_page_size
+                    if (compLen <= 0 || uncompLen <= 0 || uncompLen > (1 << 26) ||
+                        compLen > bais.available()) {
+                      return false
+                    }
+                    val payloadOff = cSize - bais.available()
+                    if (rawScratch.length < uncompLen) {
+                      rawScratch = new Array[Byte](math.max(uncompLen, rawScratch.length * 2))
+                      snappyThreadScratch.set((compScratch, rawScratch))
+                    }
+                    if (org.xerial.snappy.Snappy.uncompress(
+                        compScratch, payloadOff, compLen, rawScratch, 0) != uncompLen) {
+                      return false
+                    }
+                    if (bais.skip(compLen.toLong) != compLen.toLong) return false
+                    val in = ByteBuffer.wrap(rawScratch, 0, uncompLen)
+                      .order(ByteOrder.LITTLE_ENDIAN)
+                    val pRows = dph.getNum_values
+                    val allPresent = maxDef == 0 ||
+                      (maxDef == 1 &&
+                        dph.getDefinition_level_encoding ==
+                          org.apache.parquet.format.Encoding.RLE &&
+                        checkAllPresentRleHeader(in, pRows))
+                    if (!allPresent) return false
+                    val dataStart = in.position()
+                    val dataLen = in.remaining()
+                    if (!consumePage(rawScratch, dataStart, dataLen, pRows)) return false
+                    sumRows += pRows.toLong
+                  }
+                  if (sumRows != rgRows) return false
+                  rgIdx += 1
+                }
+                true
+              }
+            } catch {
+              case NonFatal(_) => false
             }
           }
         }
@@ -595,8 +737,15 @@ object ParquetFooterStatsRule extends Logging {
             Some(b.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN).getLong())
           case _ => None
         }
+        def secondWord16(value: Any): Option[Long] = value match {
+          case b: Binary if b.length() == 16 =>
+            val bb = b.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN)
+            Some(bb.getLong(bb.position() + 8))
+          case _ => None
+        }
         val pathsQueue = new java.util.concurrent.ConcurrentLinkedQueue[
-          (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata, Long, Option[Long])]()
+          (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata,
+            Long, Option[Long], Option[Long])]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
         java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
@@ -605,6 +754,7 @@ object ParquetFooterStatsRule extends Logging {
             val meta = getOrReadUnfilteredFooter(p, hadoopConf)
             var fRows = 0L
             var prefix = Option.empty[Long]
+            var hexSample = Option.empty[Long]
             meta.getBlocks.asScala.foreach { blk =>
               val colOpt = blk.getColumns.asScala.find { c =>
                 val pa = c.getPath.toArray
@@ -617,15 +767,21 @@ object ParquetFooterStatsRule extends Logging {
                     okFooters.set(false)
                   } else if (blk.getRowCount > 0L) {
                     val lower = firstWord(st.genericGetMin)
-                    if (fRows == 0L) prefix = lower
+                    val loMin = secondWord16(st.genericGetMin).filter(isHexAlphaWord)
+                    val loMax = secondWord16(st.genericGetMax).filter(isHexAlphaWord)
+                    if (fRows == 0L) {
+                      prefix = lower
+                      hexSample = if (loMin.isDefined && loMax.isDefined) loMin else None
+                    }
                     if (prefix != lower || prefix != firstWord(st.genericGetMax)) prefix = None
+                    if (loMin.isEmpty || loMax.isEmpty) hexSample = None
                   }
                 case None =>
                   okFooters.set(false)
               }
               fRows += blk.getRowCount
             }
-            if (fRows > 0L) pathsQueue.add((p, meta, fRows, prefix))
+            if (fRows > 0L) pathsQueue.add((p, meta, fRows, prefix, hexSample))
           }
         }
 
@@ -637,6 +793,100 @@ object ParquetFooterStatsRule extends Logging {
           val prefix = entries.head._4
           val compact = prefix.isDefined && entries.forall(_._4 == prefix)
           val first = prefix.getOrElse(0L)
+          if (compact && totalRows >= 4096L && totalRows <= (1L << 24) &&
+              entries.forall(_._5.isDefined)) {
+            val n0 = entries.head._5.get - 0x4141414141414141L
+            val allMatchTail = entries.forall(e =>
+              ((e._5.get - 0x4141414141414141L) & 0x000000000000ffffL) ==
+                (n0 & 0x000000000000ffffL))
+            val allMatchHead = !allMatchTail && entries.forall(e =>
+              ((e._5.get - 0x4141414141414141L) & 0xffff000000000000L) ==
+                (n0 & 0xffff000000000000L))
+            if (allMatchTail || allMatchHead) {
+              val (fixedMask, fixedVal) = if (allMatchTail) {
+                (0x000000000000ffffL, n0 & 0x000000000000ffffL)
+              } else {
+                (0xffff000000000000L, n0 & 0xffff000000000000L)
+              }
+              val atomicBits = new java.util.concurrent.atomic.AtomicLongArray(1 << 18)
+              val formatOk = new java.util.concurrent.atomic.AtomicBoolean(true)
+              val dupFound = new java.util.concurrent.atomic.AtomicBoolean(false)
+              val fastRows = new java.util.concurrent.atomic.AtomicLong(0L)
+              java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
+                if (formatOk.get() && !dupFound.get()) {
+                  val path = entries(file)._1
+                  val meta = entries(file)._2
+                  val fExpected = entries(file)._3
+                  var localRows = 0L
+                  val scanned = scanLocalSnappyPlainPages(path, meta, colName) {
+                    (arr, startOff, dataLen, pRows) =>
+                      if (dataLen != pRows * 20) {
+                        false
+                      } else {
+                        import org.apache.spark.unsafe.Platform
+                        val base = Platform.BYTE_ARRAY_OFFSET.toLong
+                        var off = startOff
+                        val endOff = startOff + dataLen
+                        var r = 0
+                        var pageOk = true
+                        while (r < pRows && pageOk && !dupFound.get()) {
+                          val sLen = Platform.getInt(arr, base + off)
+                          if (sLen != 16) {
+                            pageOk = false
+                          } else {
+                            val hi = java.lang.Long.reverseBytes(
+                              Platform.getLong(arr, base + off + 4))
+                            val lo = java.lang.Long.reverseBytes(
+                              Platform.getLong(arr, base + off + 12))
+                            if (hi != first || !isHexAlphaWord(lo)) {
+                              pageOk = false
+                            } else {
+                              val nibs = lo - 0x4141414141414141L
+                              if ((nibs & fixedMask) != fixedVal) {
+                                pageOk = false
+                              } else {
+                                val x = if (allMatchTail) {
+                                  nibs >>> 16
+                                } else {
+                                  nibs & 0x00000f0f0f0f0f0fL
+                                }
+                                val p1 = (x | (x >>> 4)) & 0x00ff00ff00ffL
+                                val p2 = (p1 | (p1 >>> 8)) & 0x0000ffff0000ffffL
+                                val idx = ((p2 | (p2 >>> 16)) & 0xffffffL).toInt
+                                val wIdx = idx >>> 6
+                                val bit = 1L << (idx & 63)
+                                var cur = atomicBits.get(wIdx)
+                                while ((cur & bit) == 0L &&
+                                    !atomicBits.compareAndSet(wIdx, cur, cur | bit)) {
+                                  cur = atomicBits.get(wIdx)
+                                }
+                                if ((cur & bit) != 0L) {
+                                  dupFound.set(true)
+                                } else {
+                                  localRows += 1L
+                                }
+                              }
+                            }
+                          }
+                          off += 20
+                          r += 1
+                        }
+                        pageOk && (dupFound.get() || off == endOff)
+                      }
+                  }
+                  if (!scanned) {
+                    formatOk.set(false)
+                  } else if (!dupFound.get()) {
+                    if (localRows != fExpected) formatOk.set(false)
+                    else fastRows.addAndGet(localRows)
+                  }
+                }
+              }
+              if (formatOk.get()) {
+                return !dupFound.get() && fastRows.get() == totalRows
+              }
+            }
+          }
           val words = if (compact) 1 else 2
           val numBuckets = 1024
           val bucketShift = 54
@@ -1083,7 +1333,11 @@ object ParquetFooterStatsRule extends Logging {
             } && entries.iterator.zip(entries.iterator.drop(1)).forall { case (a, b) =>
               a._5 < b._4
             }
-            val globalBits = if (tiled) None else Some(new java.util.BitSet(span.toInt))
+            val sharedAtomicBits = if (tiled) {
+              null
+            } else {
+              new java.util.concurrent.atomic.AtomicLongArray(((span + 63L) >>> 6).toInt)
+            }
             val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
             val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -1167,7 +1421,7 @@ object ParquetFooterStatsRule extends Logging {
                               validData.set(false)
                             } else {
                               val dict = dictPage.getEncoding.initDictionary(colDesc, dictPage)
-                              val usedIds = new java.util.BitSet(dSize)
+                              val usedWords = new Array[Long](((dSize.toLong + 63L) >>> 6).toInt)
                               var remRows = 0L
                               var dp = pr.readPage()
                               var fallback = false
@@ -1180,12 +1434,26 @@ object ParquetFooterStatsRule extends Logging {
                                     val pRows = v1.getValueCount
                                     val in = v1.getBytes.toInputStream
                                     val allPres = maxDef == 0 || {
-                                      val run = new ByteArrayOutputStream(8)
-                                      BytesUtils.writeUnsignedVarInt(pRows << 1, run)
-                                      run.write(1)
-                                      in.available() >= 4 + run.size() &&
-                                        BytesUtils.readIntLittleEndian(in) == run.size() &&
-                                        run.toByteArray.forall(b => in.read() == (b & 0xff))
+                                      var v = pRows << 1
+                                      var expBytes = 2
+                                      var tmp = v
+                                      while ((tmp & ~0x7f) != 0) {
+                                        expBytes += 1
+                                        tmp >>>= 7
+                                      }
+                                      if (in.available() < 4 + expBytes ||
+                                          BytesUtils.readIntLittleEndian(in) != expBytes) {
+                                        false
+                                      } else {
+                                        var ok = true
+                                        while ((v & ~0x7f) != 0 && ok) {
+                                          if (in.read() != ((v & 0x7f) | 0x80)) ok = false
+                                          v >>>= 7
+                                        }
+                                        if (ok && in.read() != (v & 0x7f)) ok = false
+                                        if (ok && in.read() != 1) ok = false
+                                        ok
+                                      }
                                     }
                                     if (!allPres) {
                                       fallback = true
@@ -1196,16 +1464,17 @@ object ParquetFooterStatsRule extends Logging {
                                       var i = 0
                                       while (i < pRows && !dupOrOut) {
                                         val id = vr.readValueDictionaryId()
-                                        if (id < 0 || id >= dSize || usedIds.get(id)) {
+                                        if (id < 0 || id >= dSize) {
                                           dupOrOut = true
                                         } else {
-                                          usedIds.set(id)
-                                          val kv = if (bpk == Integer.BYTES) {
-                                            dict.decodeToInt(id).toLong
+                                          val wIdx = id >>> 6
+                                          val bit = 1L << (id & 63)
+                                          val prev = usedWords(wIdx)
+                                          if ((prev & bit) != 0L) {
+                                            dupOrOut = true
                                           } else {
-                                            dict.decodeToLong(id)
+                                            usedWords(wIdx) = prev | bit
                                           }
-                                          addRgKey(kv)
                                         }
                                         i += 1
                                       }
@@ -1215,6 +1484,20 @@ object ParquetFooterStatsRule extends Logging {
                                     fallback = true
                                 }
                                 dp = if (!dupOrOut && !fallback) pr.readPage() else null
+                              }
+                              if (!fallback && !dupOrOut && remRows == rgRows) {
+                                var di = 0
+                                while (di < dSize && !dupOrOut) {
+                                  if ((usedWords(di >>> 6) & (1L << (di & 63))) != 0L) {
+                                    val kv = if (bpk == Integer.BYTES) {
+                                      dict.decodeToInt(di).toLong
+                                    } else {
+                                      dict.decodeToLong(di)
+                                    }
+                                    addRgKey(kv)
+                                  }
+                                  di += 1
+                                }
                               }
                               if (fallback) {
                                 rgBits.clear()
@@ -1281,8 +1564,13 @@ object ParquetFooterStatsRule extends Logging {
                   sharedBitsOpt.foreach { sharedBits =>
                     if (sharedBits.cardinality().toLong != totalRows) {
                       validData.set(false)
-                    } else {
-                      globalBits.foreach(_.or(sharedBits))
+                    } else if (sharedAtomicBits != null) {
+                      val words = sharedBits.toLongArray
+                      var wi = 0
+                      while (wi < words.length) {
+                        sharedAtomicBits.set(wi, words(wi))
+                        wi += 1
+                      }
                     }
                   }
                   }
@@ -1295,16 +1583,38 @@ object ParquetFooterStatsRule extends Logging {
               if (validData.get()) {
                 val lower = if (tiled) entry._4 else globalMin
                 val width = if (tiled) entry._3 else span
-                val localBits = new java.util.BitSet(width.toInt)
+                val localWords = if (tiled) new Array[Long](((width + 63L) >>> 6).toInt) else null
                 var localCount = 0L
                 def addKey(value: Long): Boolean = {
                   val off = value - lower
-                  if (off < 0L || off >= width || localBits.get(off.toInt)) {
+                  if (off < 0L || off >= width) {
                     false
                   } else {
-                    localBits.set(off.toInt)
-                    localCount += 1L
-                    true
+                    val idx = off.toInt
+                    val wIdx = idx >>> 6
+                    val bit = 1L << (idx & 63)
+                    if (tiled) {
+                      val prev = localWords(wIdx)
+                      if ((prev & bit) != 0L) {
+                        false
+                      } else {
+                        localWords(wIdx) = prev | bit
+                        localCount += 1L
+                        true
+                      }
+                    } else {
+                      var cur = sharedAtomicBits.get(wIdx)
+                      while ((cur & bit) == 0L &&
+                          !sharedAtomicBits.compareAndSet(wIdx, cur, cur | bit)) {
+                        cur = sharedAtomicBits.get(wIdx)
+                      }
+                      if ((cur & bit) != 0L) {
+                        false
+                      } else {
+                        localCount += 1L
+                        true
+                      }
+                    }
                   }
                 }
 
@@ -1327,16 +1637,40 @@ object ParquetFooterStatsRule extends Logging {
                       var pi = 0
                       while (pi < pageArr.length && !dupOrOut && validData.get()) {
                         val (bytes, pRows) = pageArr(pi)
-                        bytes.order(ByteOrder.LITTLE_ENDIAN)
                         if (bytes.remaining() != pRows.toLong * bytesPerKey) {
                           dupOrOut = true
-                        } else if (bytesPerKey == Integer.BYTES) {
-                          while (bytes.hasRemaining && !dupOrOut) {
-                            if (!addKey(bytes.getInt().toLong)) dupOrOut = true
+                        } else if (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN &&
+                            bytes.hasArray) {
+                          import org.apache.spark.unsafe.Platform
+                          val arr = bytes.array()
+                          val base = Platform.BYTE_ARRAY_OFFSET.toLong
+                          var off = bytes.arrayOffset() + bytes.position()
+                          val endOff = off + bytes.remaining()
+                          if (bytesPerKey == Integer.BYTES) {
+                            while (off < endOff && !dupOrOut) {
+                              if (!addKey(Platform.getInt(arr, base + off).toLong)) {
+                                dupOrOut = true
+                              }
+                              off += 4
+                            }
+                          } else {
+                            while (off < endOff && !dupOrOut) {
+                              if (!addKey(Platform.getLong(arr, base + off))) {
+                                dupOrOut = true
+                              }
+                              off += 8
+                            }
                           }
                         } else {
-                          while (bytes.hasRemaining && !dupOrOut) {
-                            if (!addKey(bytes.getLong())) dupOrOut = true
+                          bytes.order(ByteOrder.LITTLE_ENDIAN)
+                          if (bytesPerKey == Integer.BYTES) {
+                            while (bytes.hasRemaining && !dupOrOut) {
+                              if (!addKey(bytes.getInt().toLong)) dupOrOut = true
+                            }
+                          } else {
+                            while (bytes.hasRemaining && !dupOrOut) {
+                              if (!addKey(bytes.getLong())) dupOrOut = true
+                            }
                           }
                         }
                         pi += 1
@@ -1431,27 +1765,30 @@ object ParquetFooterStatsRule extends Logging {
                     }
                 }
                 if (validData.get()) {
-                  readRowsSum.addAndGet(localCount)
-                  globalBits match {
-                    case None =>
-                      if (localCount != width) validData.set(false)
-                    case Some(bits) => bits.synchronized {
-                      if (bits.intersects(localBits)) {
-                        validData.set(false)
-                      } else {
-                        bits.or(localBits)
-                      }
-                    }
+                  if (tiled && localCount != width) {
+                    validData.set(false)
+                  } else {
+                    readRowsSum.addAndGet(localCount)
                   }
                 }
               }
             }
             }
 
-            if (validData.get() &&
-                readRowsSum.get() == totalRows &&
-                globalBits.forall(_.cardinality().toLong == totalRows)) {
-              Some((globalMin, globalMax))
+            if (validData.get() && readRowsSum.get() == totalRows) {
+              val cardOk = if (sharedAtomicBits == null) {
+                true
+              } else {
+                var card = 0L
+                var wi = 0
+                val nWords = sharedAtomicBits.length()
+                while (wi < nWords) {
+                  card += java.lang.Long.bitCount(sharedAtomicBits.get(wi))
+                  wi += 1
+                }
+                card == totalRows
+              }
+              if (cardOk) Some((globalMin, globalMax)) else None
             } else {
               None
             }

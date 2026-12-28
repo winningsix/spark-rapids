@@ -682,11 +682,20 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
               Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
                 kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
               global = false, child = hAgg)
+            val aggAttr = aggAl.toAttribute
+            val expNode = org.apache.spark.sql.execution.ExpandExec(
+              Seq(Seq(kAttr, aggAttr)), Seq(kAttr, aggAttr), sort)
+            val topN = org.apache.spark.sql.execution.TakeOrderedAndProjectExec(
+              10,
+              Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
+                kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
+              Seq(kAttr, aggAttr),
+              expNode)
             val wConf = new RapidsConf(new org.apache.spark.sql.internal.SQLConf())
             val transOverrides = new GpuTransitionOverrides()
             var wIter = 0
             while (wIter < 24) {
-              val meta = GpuOverrides.wrapPlan(sort, wConf, None)
+              val meta = GpuOverrides.wrapPlan(topN, wConf, None)
               meta.tagForGpu()
               val _ = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
               wIter += 1
@@ -694,7 +703,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
             val _ = org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
               .applyPreOverridePlanRules(
                 org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
-                  .prepareAqeQueryStagePrep(sort))
+                  .prepareAqeQueryStagePrep(topN))
           } catch {
             case scala.util.control.NonFatal(_) =>
           }
@@ -889,21 +898,48 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
             parquet.PackedPages.warmupDevice()
             ExactReduction.kernel.foreach { k =>
               Arm.withResource(ai.rapids.cudf.DeviceMemoryBuffer.allocate(16384L)) { scr =>
-                Arm.withResource(ai.rapids.cudf.ColumnVector.fromDoubles(1.0)) { dcol =>
-                  val _ = k.reduceMasked(
-                    ai.rapids.cudf.Cuda.DEFAULT_STREAM.getStream,
-                    scr.getAddress, scr.getLength, 1, 0L,
-                    Array.emptyLongArray, Array.emptyLongArray,
-                    Array(dcol.getData.getAddress), Array(1.0),
-                    Array(0, 100, -3), Array(0, 3))
+                Arm.withResource(ai.rapids.cudf.ColumnVector.fromDoubles(1.0, 2.0)) { dcol =>
+                  Arm.withResource(ai.rapids.cudf.ColumnVector.fromInts(1, 2)) { icol =>
+                    val stream = ai.rapids.cudf.Cuda.DEFAULT_STREAM.getStream
+                    val bounds = Array(icol.getData.getAddress, 0L, 4L, 1L, 2L)
+                    k.filterRanges(stream, 2, bounds, scr.getAddress)
+                    k.filterPredicateTree(stream, 2, bounds, scr.getAddress)
+                    val _ = k.reduceMasked(
+                      stream,
+                      scr.getAddress, scr.getLength, 2, 0L,
+                      Array.emptyLongArray, Array.emptyLongArray,
+                      Array(dcol.getData.getAddress), Array(1.0),
+                      Array(0, 100, -3), Array(0, 3))
+                  }
                 }
               }
             }
-            Arm.withResource(ai.rapids.cudf.ColumnVector.fromInts(1)) { cv =>
+            Arm.withResource(ai.rapids.cudf.ColumnVector.fromInts(1, 2)) { cv =>
+              Arm.withResource(ai.rapids.cudf.ColumnVector.fromDoubles(1.0, 2.0)) { dv =>
+                Arm.withResource(dv.mul(dv)) { _ => }
+              }
               Arm.withResource(new ai.rapids.cudf.Table(cv)) { tbl =>
                 Arm.withResource(tbl.groupBy(0).aggregate(
                   ai.rapids.cudf.GroupByAggregation.sum().onColumn(0))) { _ => }
+                Arm.withResource(new ai.rapids.cudf.HashJoin(tbl, false)) { hj =>
+                  Arm.withResource(tbl.innerJoinGatherMaps(hj)) { _ => }
+                }
               }
+            }
+            if (pluginContext.executorID() != "driver") {
+              val fsWarmup = new Thread("rapids-exec-fs-warmup") {
+                override def run(): Unit = {
+                  try {
+                    val hConf = new org.apache.hadoop.conf.Configuration()
+                    val _ = org.apache.hadoop.fs.FileSystem.getLocal(hConf)
+                    val _ = ai.rapids.cudf.ParquetOptions.builder().build()
+                  } catch {
+                    case scala.util.control.NonFatal(_) =>
+                  }
+                }
+              }
+              fsWarmup.setDaemon(true)
+              fsWarmup.start()
             }
             ai.rapids.cudf.Cuda.DEFAULT_STREAM.sync()
           } catch {

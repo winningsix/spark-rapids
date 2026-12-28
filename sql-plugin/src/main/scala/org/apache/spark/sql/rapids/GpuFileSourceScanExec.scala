@@ -601,50 +601,96 @@ case class GpuFileSourceScanExec(
     val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
       val settings = fsRelation.sparkSession.sessionState.conf
       val openCostInBytes = settings.filesOpenCostInBytes
-      // The broadcast already runs in one task. Splitting for minimum parallelism
-      // here only repeats footer reads, often for splits with no row groups.
-      val maxSplitBytes = if (getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isDefined &&
-          !queryUsesInputFile && historyKey.isEmpty) {
-        settings.filesMaxPartitionBytes
-      } else {
-        lazy val listedBytes = dynamicallySelectedPartitions.iterator.map { partition =>
-          partition.files.iterator.map(_.getLen).sum
-        }.sum
-        val learned = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
-          listedBytes, FilePartition.maxSplitBytes(fsRelation.sparkSession,
-            dynamicallySelectedPartitions))
-        if (learned < settings.filesMaxPartitionBytes && historyKey.isEmpty &&
-            !queryUsesInputFile && !isPerFileReadEnabled &&
-            gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
-            fsRelation.partitionSchema.isEmpty &&
-            fsRelation.location.rootPaths.forall(_.toUri.getScheme == "file") &&
-            PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)) {
-          GpuFileSourceScanExec.localScanBudget(learned, listedBytes,
-            dynamicallySelectedPartitions.iterator.map(_.files.size).sum, openCostInBytes,
-            settings.filesMaxPartitionBytes)
-        } else {
-          learned
-        }
-      }
-      val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
-        maxSplitBytes)
-
-      // Wide projections can leave UCX consumers waiting on a few large scan tasks.
-      // Limit bin packing, not physical splits. Keep at least half the original
-      // budget so a tiny batch target does not force a task per small file.
+      val minPartNum = settings.filesMinPartitionNum.getOrElse(
+        fsRelation.sparkSession.sparkContext.defaultParallelism)
+      val canCacheUnpartitioned = fsRelation.partitionSchema.isEmpty &&
+        partitionFilters.isEmpty &&
+        optionalBucketSet.isEmpty &&
+        optionalNumCoalescedBuckets.isEmpty &&
+        requiredPartitionSchema.isEmpty &&
+        !queryUsesInputFile &&
+        historyKey.isEmpty &&
+        getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isEmpty &&
+        fsRelation.location.isInstanceOf[InMemoryFileIndex]
       val narrowRowBytes = 4 * java.lang.Long.BYTES
       val batchBytes = rapidsConf.gpuTargetBatchSizeBytes
-      val packBytes = if (maxSplitBytes > batchBytes && historyKey.isEmpty &&
-          !queryUsesInputFile && requiredSchema.defaultSize > narrowRowBytes &&
-          gpuFormat.isInstanceOf[GpuReadParquetFileFormat] &&
-          PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)) {
-        math.max(maxSplitBytes / 2, batchBytes)
+      val isWideUcxParquet = !queryUsesInputFile &&
+        requiredSchema.defaultSize > narrowRowBytes &&
+        gpuFormat.isInstanceOf[GpuReadParquetFileFormat] &&
+        PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)
+      val cachedOpt = if (canCacheUnpartitioned) {
+        val inMem = fsRelation.location.asInstanceOf[InMemoryFileIndex]
+        GpuFileSourceScanExec.lookupCachedUnpartitionedSplits(
+          inMem,
+          settings.filesMaxPartitionBytes,
+          minPartNum,
+          openCostInBytes,
+          if (isWideUcxParquet) batchBytes else -1L)
       } else {
-        maxSplitBytes
+        None
       }
-      logInfo(s"Planning scan with bin packing, max size: $packBytes bytes, " +
-        s"open cost is considered as scanning $openCostInBytes bytes.")
-      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, packBytes)
+      cachedOpt match {
+        case Some((cachedParts, cNumFiles, cFilesSize)) =>
+          driverMetrics("numFiles") = cNumFiles
+          driverMetrics("filesSize") = cFilesSize
+          driverMetrics("metadataTime") = 0L
+          cachedParts
+        case None =>
+          // The broadcast already runs in one task. Splitting for minimum parallelism
+          // here only repeats footer reads, often for splits with no row groups.
+          val maxSplitBytes =
+            if (getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isDefined &&
+                !queryUsesInputFile && historyKey.isEmpty) {
+              settings.filesMaxPartitionBytes
+            } else {
+              lazy val listedBytes = dynamicallySelectedPartitions.iterator.map { partition =>
+                partition.files.iterator.map(_.getLen).sum
+              }.sum
+              val learned = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
+                listedBytes, FilePartition.maxSplitBytes(fsRelation.sparkSession,
+                  dynamicallySelectedPartitions))
+              if (learned < settings.filesMaxPartitionBytes && historyKey.isEmpty &&
+                  !queryUsesInputFile && !isPerFileReadEnabled &&
+                  gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+                  fsRelation.partitionSchema.isEmpty &&
+                  fsRelation.location.rootPaths.forall(_.toUri.getScheme == "file") &&
+                  PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)) {
+                GpuFileSourceScanExec.localScanBudget(learned, listedBytes,
+                  dynamicallySelectedPartitions.iterator.map(_.files.size).sum, openCostInBytes,
+                  settings.filesMaxPartitionBytes)
+              } else {
+                learned
+              }
+            }
+          val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
+            maxSplitBytes)
+
+          // Wide projections can leave UCX consumers waiting on a few large scan tasks.
+          // Limit bin packing, not physical splits. Keep at least half the original
+          // budget so a tiny batch target does not force a task per small file.
+          val packBytes =
+            if (maxSplitBytes > batchBytes && historyKey.isEmpty && isWideUcxParquet) {
+              math.max(maxSplitBytes / 2, batchBytes)
+            } else {
+              maxSplitBytes
+            }
+          logInfo(s"Planning scan with bin packing, max size: $packBytes bytes, " +
+            s"open cost is considered as scanning $openCostInBytes bytes.")
+          val builtParts = FilePartitionShims.getFilePartitions(fsRelation, splitFiles, packBytes)
+          if (canCacheUnpartitioned) {
+            val inMem = fsRelation.location.asInstanceOf[InMemoryFileIndex]
+            GpuFileSourceScanExec.storeCachedUnpartitionedSplits(
+              inMem,
+              settings.filesMaxPartitionBytes,
+              minPartNum,
+              openCostInBytes,
+              if (isWideUcxParquet) batchBytes else -1L,
+              builtParts,
+              driverMetrics.getOrElse("numFiles", 0L),
+              driverMetrics.getOrElse("filesSize", 0L))
+          }
+          builtParts
+      }
     }
     getFinalRDD(readFile, partitions)
   }
@@ -799,8 +845,56 @@ object GpuFileSourceScanExec {
   private var fastHadoopOverrides: Map[String, String] = _
   private var fastBroadcastHandle: Broadcast[SerializableConfiguration] = _
 
+  private case class SplitCacheKey(
+      maxPartBytes: Long,
+      minPartNum: Int,
+      openCost: Long,
+      wideBatchBytes: Long,
+      indexSizeBytes: Long)
+
+  private val unpartitionedSplitCache =
+    new java.util.WeakHashMap[InMemoryFileIndex,
+      java.util.HashMap[SplitCacheKey, (Seq[FilePartition], Long, Long)]]()
+
+  private def lookupCachedUnpartitionedSplits(
+      index: InMemoryFileIndex,
+      maxPartBytes: Long,
+      minPartNum: Int,
+      openCost: Long,
+      wideBatchBytes: Long): Option[(Seq[FilePartition], Long, Long)] = {
+    val key = SplitCacheKey(maxPartBytes, minPartNum, openCost, wideBatchBytes, index.sizeInBytes)
+    unpartitionedSplitCache.synchronized {
+      Option(unpartitionedSplitCache.get(index)).flatMap(m => Option(m.get(key)))
+    }
+  }
+
+  private def storeCachedUnpartitionedSplits(
+      index: InMemoryFileIndex,
+      maxPartBytes: Long,
+      minPartNum: Int,
+      openCost: Long,
+      wideBatchBytes: Long,
+      parts: Seq[FilePartition],
+      numFiles: Long,
+      filesSize: Long): Unit = {
+    val key = SplitCacheKey(maxPartBytes, minPartNum, openCost, wideBatchBytes, index.sizeInBytes)
+    unpartitionedSplitCache.synchronized {
+      var m = unpartitionedSplitCache.get(index)
+      if (m == null) {
+        m = new java.util.HashMap[SplitCacheKey, (Seq[FilePartition], Long, Long)](4)
+        unpartitionedSplitCache.put(index, m)
+      }
+      if (m.size() < 16) {
+        m.put(key, (parts, numFiles, filesSize))
+      }
+    }
+  }
+
   def clearReaderConfs(): Unit = readerConfs.synchronized {
     readerConfs.clear()
+    unpartitionedSplitCache.synchronized {
+      unpartitionedSplitCache.clear()
+    }
     owner.clear()
     fastHadoopOverrides = null
     fastBroadcastHandle = null
