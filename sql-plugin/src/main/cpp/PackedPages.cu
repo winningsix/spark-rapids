@@ -144,12 +144,18 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     return base + old;
   };
   auto arrays = reinterpret_cast<size_t*>(reserve(n * 4 * sizeof(size_t)));
+  auto device_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
+  auto bad = reinterpret_cast<int*>(reserve(sizeof(int)));
+  size_t const h2d_bytes = offset;
   auto actual = reinterpret_cast<size_t*>(reserve(n * sizeof(size_t)));
   auto status = reinterpret_cast<nvcompStatus_t*>(reserve(n * sizeof(nvcompStatus_t)));
-  auto bad = reinterpret_cast<int*>(reserve(sizeof(int)));
-  auto device_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
-  std::vector<size_t> buffers(4 * n);
-  std::vector<page> pages;
+  thread_local std::vector<uint8_t> h2d_stage;
+  if (h2d_stage.size() < h2d_bytes) h2d_stage.resize(h2d_bytes);
+  std::memset(h2d_stage.data(), 0, h2d_bytes);
+  auto* buffers = reinterpret_cast<size_t*>(h2d_stage.data());
+  auto* host_pages = reinterpret_cast<page*>(
+    h2d_stage.data() + (reinterpret_cast<uint8_t*>(device_pages) - base));
+  int page_count = 0;
   size_t largest = 0, total = 0;
   int blocks = 0;
   for (int i = 0; i < n; ++i) {
@@ -170,9 +176,9 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     }
     auto dict = a[6] < 0 ? nullptr : args.data() + a[6] * fields;
     if (dict && (dict[3] || dict[4] != a[4])) return false;
-    pages.push_back({ptr, reinterpret_cast<uint8_t*>(a[3]),
+    host_pages[page_count++] = {ptr, reinterpret_cast<uint8_t*>(a[3]),
       dict ? reinterpret_cast<uint8_t*>(buffers[3 * n + a[6]]) : nullptr,
-      dict ? int(dict[5]) : 0, int(a[4]), int(a[5]), int(a[2]), blocks});
+      dict ? int(dict[5]) : 0, int(a[4]), int(a[5]), int(a[2]), blocks};
     blocks += (a[5] + tile - 1) / tile;
   }
   auto opts = nvcompBatchedSnappyDecompressDefaultOpts;
@@ -185,11 +191,8 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(error));
     return false;
   };
-  if (!check(cudaMemcpyAsync(arrays, buffers.data(), buffers.size() * sizeof(size_t),
-                             cudaMemcpyHostToDevice, stream)) ||
-      !check(cudaMemcpyAsync(device_pages, pages.data(), pages.size() * sizeof(page),
-                             cudaMemcpyHostToDevice, stream)) ||
-      !check(cudaMemsetAsync(bad, 0, sizeof(int), stream))) return false;
+  if (!check(cudaMemcpyAsync(base, h2d_stage.data(), h2d_bytes,
+                             cudaMemcpyHostToDevice, stream))) return false;
   if (nvcompBatchedSnappyDecompressAsync(reinterpret_cast<void const**>(arrays), arrays + n,
       arrays + 2 * n, actual, n, base + offset, temp, reinterpret_cast<void**>(arrays + 3 * n),
       opts, status, stream) != nvcompSuccess) {
@@ -197,7 +200,7 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     return false;
   }
   validate<<<(n + 127) / 128, 128, 0, stream>>>(arrays + 2 * n, actual, status, n, bad);
-  unpack<<<blocks, 256, 0, stream>>>(device_pages, pages.size(), bad);
+  unpack<<<blocks, 256, 0, stream>>>(device_pages, page_count, bad);
   int failed = 1;
   return check(cudaGetLastError()) &&
     check(cudaMemcpyAsync(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost, stream)) &&

@@ -607,7 +607,7 @@ case class GpuFileSourceScanExec(
         partitionFilters.isEmpty &&
         optionalBucketSet.isEmpty &&
         optionalNumCoalescedBuckets.isEmpty &&
-        requiredPartitionSchema.isEmpty &&
+        requiredPartitionSchema.forall(_.isEmpty) &&
         !queryUsesInputFile &&
         historyKey.isEmpty &&
         getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isEmpty &&
@@ -846,15 +846,33 @@ object GpuFileSourceScanExec {
   private var fastBroadcastHandle: Broadcast[SerializableConfiguration] = _
 
   private case class SplitCacheKey(
+      rootPathsKey: String,
       maxPartBytes: Long,
       minPartNum: Int,
       openCost: Long,
       wideBatchBytes: Long,
-      indexSizeBytes: Long)
+      indexSizeBytes: Long,
+      fileCount: Int)
 
   private val unpartitionedSplitCache =
-    new java.util.WeakHashMap[InMemoryFileIndex,
-      java.util.HashMap[SplitCacheKey, (Seq[FilePartition], Long, Long)]]()
+    new java.util.concurrent.ConcurrentHashMap[SplitCacheKey, (Seq[FilePartition], Long, Long)]()
+
+  private def buildSplitCacheKey(
+      index: InMemoryFileIndex,
+      maxPartBytes: Long,
+      minPartNum: Int,
+      openCost: Long,
+      wideBatchBytes: Long): SplitCacheKey = {
+    val rootKey = index.rootPaths.map(_.toString).sorted.mkString("|")
+    SplitCacheKey(
+      rootKey,
+      maxPartBytes,
+      minPartNum,
+      openCost,
+      wideBatchBytes,
+      index.sizeInBytes,
+      index.allFiles().length)
+  }
 
   private def lookupCachedUnpartitionedSplits(
       index: InMemoryFileIndex,
@@ -862,9 +880,11 @@ object GpuFileSourceScanExec {
       minPartNum: Int,
       openCost: Long,
       wideBatchBytes: Long): Option[(Seq[FilePartition], Long, Long)] = {
-    val key = SplitCacheKey(maxPartBytes, minPartNum, openCost, wideBatchBytes, index.sizeInBytes)
-    unpartitionedSplitCache.synchronized {
-      Option(unpartitionedSplitCache.get(index)).flatMap(m => Option(m.get(key)))
+    if (index.rootPaths.isEmpty) {
+      None
+    } else {
+      val key = buildSplitCacheKey(index, maxPartBytes, minPartNum, openCost, wideBatchBytes)
+      Option(unpartitionedSplitCache.get(key))
     }
   }
 
@@ -877,24 +897,73 @@ object GpuFileSourceScanExec {
       parts: Seq[FilePartition],
       numFiles: Long,
       filesSize: Long): Unit = {
-    val key = SplitCacheKey(maxPartBytes, minPartNum, openCost, wideBatchBytes, index.sizeInBytes)
-    unpartitionedSplitCache.synchronized {
-      var m = unpartitionedSplitCache.get(index)
-      if (m == null) {
-        m = new java.util.HashMap[SplitCacheKey, (Seq[FilePartition], Long, Long)](4)
-        unpartitionedSplitCache.put(index, m)
-      }
-      if (m.size() < 16) {
-        m.put(key, (parts, numFiles, filesSize))
-      }
+    if (index.rootPaths.nonEmpty && unpartitionedSplitCache.size() < 512) {
+      val key = buildSplitCacheKey(index, maxPartBytes, minPartNum, openCost, wideBatchBytes)
+      unpartitionedSplitCache.putIfAbsent(key, (parts, numFiles, filesSize))
+    }
+  }
+
+  def prewarmUnpartitionedSplits(
+      session: SparkSession,
+      fsRelation: HadoopFsRelation): Unit = {
+    fsRelation.location match {
+      case inMem: InMemoryFileIndex
+          if fsRelation.partitionSchema.isEmpty && inMem.rootPaths.nonEmpty =>
+        val settings = session.sessionState.conf
+        val maxPartBytes = settings.filesMaxPartitionBytes
+        val openCostInBytes = settings.filesOpenCostInBytes
+        val minPartNum = settings.filesMinPartitionNum.getOrElse(
+          session.sparkContext.defaultParallelism)
+        val rapidsConf = new RapidsConf(settings)
+        val batchBytes = rapidsConf.gpuTargetBatchSizeBytes
+        val isUcx = PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)
+        val narrowHit = lookupCachedUnpartitionedSplits(
+          inMem, maxPartBytes, minPartNum, openCostInBytes, -1L).isDefined
+        val wideHit = !isUcx || lookupCachedUnpartitionedSplits(
+          inMem, maxPartBytes, minPartNum, openCostInBytes, batchBytes).isDefined
+        if (!narrowHit || !wideHit) {
+          val selected = inMem.listFiles(Nil, Nil).toArray
+          val listedBytes = selected.iterator.map(_.files.iterator.map(_.getLen).sum).sum
+          val numFiles = selected.iterator.map(_.files.size.toLong).sum
+          val baseMax = FilePartition.maxSplitBytes(session, selected)
+          val learned = ScanSplitHeuristic.learnedFileSplit(None, session, listedBytes, baseMax)
+          val maxSplitBytes =
+            if (learned < maxPartBytes &&
+                !rapidsConf.isParquetPerFileReadEnabled &&
+                inMem.rootPaths.forall(_.toUri.getScheme == "file") &&
+                isUcx) {
+              localScanBudget(learned, listedBytes, numFiles.toInt, openCostInBytes, maxPartBytes)
+            } else {
+              learned
+            }
+          val splitFiles = FilePartitionShims.splitFiles(selected, fsRelation, maxSplitBytes)
+          if (!narrowHit) {
+            val narrowParts = FilePartitionShims.getFilePartitions(
+              fsRelation, splitFiles, maxSplitBytes)
+            storeCachedUnpartitionedSplits(
+              inMem, maxPartBytes, minPartNum, openCostInBytes, -1L,
+              narrowParts, numFiles, listedBytes)
+          }
+          if (!wideHit) {
+            val widePackBytes = if (maxSplitBytes > batchBytes) {
+              math.max(maxSplitBytes / 2, batchBytes)
+            } else {
+              maxSplitBytes
+            }
+            val wideParts = FilePartitionShims.getFilePartitions(
+              fsRelation, splitFiles, widePackBytes)
+            storeCachedUnpartitionedSplits(
+              inMem, maxPartBytes, minPartNum, openCostInBytes, batchBytes,
+              wideParts, numFiles, listedBytes)
+          }
+        }
+      case _ =>
     }
   }
 
   def clearReaderConfs(): Unit = readerConfs.synchronized {
     readerConfs.clear()
-    unpartitionedSplitCache.synchronized {
-      unpartitionedSplitCache.clear()
-    }
+    unpartitionedSplitCache.clear()
     owner.clear()
     fastHadoopOverrides = null
     fastBroadcastHandle = null

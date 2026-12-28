@@ -93,4 +93,8 @@ object SparkShimImpl extends Spark420PlusShims {
     case _: GpuPipelinedShuffleResultExec | _: EmptyRelationExec => true
     case _ => super.skipAssertIsOnTheGpu(plan)
   }
+
+  override def warmupDriverOverrides(): Unit = {
+    RapidsPipelinedExchangeUtils.warmupDriverOverrides()
+  }
 }

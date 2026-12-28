@@ -64,9 +64,13 @@ case class ParquetFooterStatsRule(session: SparkSession)
   import ParquetFooterStatsRule._
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!session.sessionState.conf.cboEnabled || plan.isStreaming) {
+    if (plan.isStreaming) {
+      plan
+    } else if (!session.sessionState.conf.cboEnabled) {
+      prewarmPlanRelationsAsync(session, plan)
       plan
     } else {
+      prewarmInnerRelationsAsync(session, plan)
       enrichPlan(plan, None)
     }
   }
@@ -147,7 +151,20 @@ object ParquetFooterStatsRule extends Logging {
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
   private val disjointColCache =
     new ConcurrentHashMap[(String, String, DataType), java.lang.Boolean]()
+  private val inFlightStats =
+    new ConcurrentHashMap[String,
+      java.util.concurrent.CompletableFuture[Option[CatalogStatistics]]]()
+  private val inFlightDenseUnique =
+    new ConcurrentHashMap[(String, String),
+      java.util.concurrent.CompletableFuture[Option[(Long, Long)]]]()
+  private val inFlightGenUnique =
+    new ConcurrentHashMap[(String, String),
+      java.util.concurrent.CompletableFuture[java.lang.Boolean]]()
+  private val prewarmSubmittedRoots =
+    new ConcurrentHashMap[String, java.lang.Boolean]()
   private val MAX_DENSE_PK_ROWS: Long = 32000000L
+  private val MAX_EAGER_PREWARM_STATS_BYTES: Long = 1024L * 1024L * 1024L
+  private val MAX_EAGER_PREWARM_PK_ROWS: Long = 15000000L
   private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
 
   def clearCaches(): Unit = {
@@ -158,6 +175,10 @@ object ParquetFooterStatsRule extends Logging {
     verifiedUniqueColCache.clear()
     nonUniqueSampleCols.clear()
     disjointColCache.clear()
+    inFlightStats.clear()
+    inFlightDenseUnique.clear()
+    inFlightGenUnique.clear()
+    prewarmSubmittedRoots.clear()
   }
 
   def lookupOrComputeDisjoint(
@@ -231,6 +252,15 @@ object ParquetFooterStatsRule extends Logging {
     val _ = org.xerial.snappy.Snappy.maxCompressedLength(16)
   }
 
+  private def isPureDictionaryChunk(
+      cm: org.apache.parquet.hadoop.metadata.ColumnChunkMetaData): Boolean = {
+    cm != null && cm.hasDictionaryPage &&
+      !cm.getEncodings.contains(Encoding.PLAIN) &&
+      !cm.getEncodings.contains(Encoding.DELTA_BINARY_PACKED) &&
+      !cm.getEncodings.contains(Encoding.DELTA_BYTE_ARRAY) &&
+      !cm.getEncodings.contains(Encoding.DELTA_LENGTH_BYTE_ARRAY)
+  }
+
   private def hasInsufficientFirstRgDict(
       path: Path,
       meta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
@@ -246,7 +276,7 @@ object ParquetFooterStatsRule extends Logging {
           val pa = c.getPath.toArray
           pa.length == 1 && pa(0) == colName
         }.exists { cm =>
-          if (!cm.hasDictionaryPage || cm.getDictionaryPageOffset <= 0L ||
+          if (!isPureDictionaryChunk(cm) || cm.getDictionaryPageOffset <= 0L ||
               cm.getDictionaryPageOffset >= cm.getFirstDataPageOffset) {
             false
           } else {
@@ -270,6 +300,224 @@ object ParquetFooterStatsRule extends Logging {
       }
     } catch {
       case NonFatal(_) => false
+    }
+  }
+
+  private def canScanLocalSnappyIntegralFile(
+      path: Path,
+      meta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
+      colName: String): Boolean = {
+    val uri = path.toUri
+    if (uri.getScheme != "file" || ByteOrder.nativeOrder() != ByteOrder.LITTLE_ENDIAN) {
+      false
+    } else {
+      val fullSchema = meta.getFileMetaData.getSchema
+      fullSchema.getColumns.asScala.find { cd =>
+        val pa = cd.getPath
+        pa.length == 1 && pa(0) == colName
+      }.exists { colDesc =>
+        val pt = colDesc.getPrimitiveType.getPrimitiveTypeName
+        val bpkOk = pt == PrimitiveTypeName.INT32 || pt == PrimitiveTypeName.INT64
+        val blocks = meta.getBlocks.asScala
+        bpkOk && colDesc.getMaxRepetitionLevel == 0 && blocks.nonEmpty && blocks.forall { blk =>
+          val rgRows = blk.getRowCount
+          blk.getColumns.asScala.find { c =>
+            val pa = c.getPath.toArray
+            pa.length == 1 && pa(0) == colName
+          }.exists { cm =>
+            cm.getCodec == org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY &&
+              cm.getStartingPos > 0L &&
+              cm.getTotalSize > 0L && cm.getTotalSize <= (1L << 28) &&
+              cm.getValueCount == rgRows && rgRows > 0L
+          }
+        }
+      }
+    }
+  }
+
+  private def scanLocalSnappyIntegralFile(
+      path: Path,
+      meta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
+      colName: String,
+      addKey: Long => Boolean): Option[Boolean] = {
+    if (!canScanLocalSnappyIntegralFile(path, meta, colName)) {
+      None
+    } else {
+      val fullSchema = meta.getFileMetaData.getSchema
+      val colDesc = fullSchema.getColumns.asScala.find { cd =>
+        val pa = cd.getPath
+        pa.length == 1 && pa(0) == colName
+      }.get
+      val maxDef = colDesc.getMaxDefinitionLevel
+      val bpk = if (colDesc.getPrimitiveType.getPrimitiveTypeName == PrimitiveTypeName.INT32) {
+        Integer.BYTES
+      } else {
+        java.lang.Long.BYTES
+      }
+      val blocks = meta.getBlocks.asScala
+      try {
+        Arm.withResource(java.nio.channels.FileChannel.open(
+            java.nio.file.Paths.get(path.toUri),
+            java.nio.file.StandardOpenOption.READ)) { fc =>
+          import org.apache.spark.unsafe.Platform
+          val baseOff = Platform.BYTE_ARRAY_OFFSET.toLong
+          var (compScratch, rawScratch) = snappyThreadScratch.get()
+          var blkIdx = 0
+          while (blkIdx < blocks.size) {
+            val blk = blocks(blkIdx)
+            val rgRows = blk.getRowCount
+            val cm = blk.getColumns.asScala.find { c =>
+              val pa = c.getPath.toArray
+              pa.length == 1 && pa(0) == colName
+            }.get
+            val cSize = cm.getTotalSize.toInt
+            if (compScratch.length < cSize) {
+              compScratch = new Array[Byte](math.max(cSize, compScratch.length * 2))
+              snappyThreadScratch.set((compScratch, rawScratch))
+            }
+            val dst = ByteBuffer.wrap(compScratch, 0, cSize)
+            var fPos = cm.getStartingPos
+            while (dst.hasRemaining) {
+              val n = fc.read(dst, fPos)
+              if (n <= 0) return None
+              fPos += n
+            }
+            val bais = new java.io.ByteArrayInputStream(compScratch, 0, cSize)
+            var dictRaw: Array[Byte] = null
+            var dSize = 0
+            if (cm.hasDictionaryPage) {
+              if (bais.available() <= 0) return None
+              val dph0 = org.apache.parquet.format.Util.readPageHeader(bais)
+              if (dph0.isSetCrc ||
+                  dph0.getType != org.apache.parquet.format.PageType.DICTIONARY_PAGE) {
+                return None
+              }
+              val dictHdr = dph0.getDictionary_page_header
+              if (dictHdr == null ||
+                  (dictHdr.getEncoding != org.apache.parquet.format.Encoding.PLAIN &&
+                    dictHdr.getEncoding != org.apache.parquet.format.Encoding.PLAIN_DICTIONARY)) {
+                return None
+              }
+              dSize = dictHdr.getNum_values
+              if (dSize <= 0) return None
+              if (dSize.toLong < rgRows && isPureDictionaryChunk(cm)) {
+                return Some(false)
+              }
+              val dComp = dph0.getCompressed_page_size
+              val dUncomp = dph0.getUncompressed_page_size
+              if (dComp <= 0 || dUncomp != dSize.toLong * bpk || dComp > bais.available()) {
+                return None
+              }
+              val dOff = cSize - bais.available()
+              dictRaw = new Array[Byte](dUncomp)
+              if (org.xerial.snappy.Snappy.uncompress(
+                  compScratch, dOff, dComp, dictRaw, 0) != dUncomp) {
+                return None
+              }
+              if (bais.skip(dComp.toLong) != dComp.toLong) return None
+            }
+            var sumRows = 0L
+            while (bais.available() > 0) {
+              val ph = org.apache.parquet.format.Util.readPageHeader(bais)
+              if (ph.isSetCrc ||
+                  ph.getType != org.apache.parquet.format.PageType.DATA_PAGE) {
+                return None
+              }
+              val dph = ph.getData_page_header
+              if (dph == null || dph.getNum_values <= 0) return None
+              val compLen = ph.getCompressed_page_size
+              val uncompLen = ph.getUncompressed_page_size
+              if (compLen <= 0 || uncompLen <= 0 || uncompLen > (1 << 26) ||
+                  compLen > bais.available()) {
+                return None
+              }
+              val payloadOff = cSize - bais.available()
+              if (rawScratch.length < uncompLen) {
+                rawScratch = new Array[Byte](math.max(uncompLen, rawScratch.length * 2))
+                snappyThreadScratch.set((compScratch, rawScratch))
+              }
+              if (org.xerial.snappy.Snappy.uncompress(
+                  compScratch, payloadOff, compLen, rawScratch, 0) != uncompLen) {
+                return None
+              }
+              if (bais.skip(compLen.toLong) != compLen.toLong) return None
+              val in = ByteBuffer.wrap(rawScratch, 0, uncompLen).order(ByteOrder.LITTLE_ENDIAN)
+              val pRows = dph.getNum_values
+              val allPresent = maxDef == 0 ||
+                (maxDef == 1 &&
+                  dph.getDefinition_level_encoding == org.apache.parquet.format.Encoding.RLE &&
+                  checkAllPresentRleHeader(in, pRows))
+              if (!allPresent) return None
+              val enc = dph.getEncoding
+              if (enc == org.apache.parquet.format.Encoding.PLAIN) {
+                if (in.remaining() != pRows.toLong * bpk) return None
+                var off = in.position()
+                val endOff = off + in.remaining()
+                if (bpk == Integer.BYTES) {
+                  while (off < endOff) {
+                    if (!addKey(Platform.getInt(rawScratch, baseOff + off).toLong)) {
+                      return Some(false)
+                    }
+                    off += 4
+                  }
+                } else {
+                  while (off < endOff) {
+                    if (!addKey(Platform.getLong(rawScratch, baseOff + off))) {
+                      return Some(false)
+                    }
+                    off += 8
+                  }
+                }
+              } else if ((enc == org.apache.parquet.format.Encoding.RLE_DICTIONARY ||
+                  enc == org.apache.parquet.format.Encoding.PLAIN_DICTIONARY) && dictRaw != null) {
+                if (!in.hasRemaining) return None
+                val bitWidth = in.get() & 0xff
+                if (bitWidth > 32) return None
+                if (bitWidth == 0) {
+                  if (pRows > 1) return Some(false)
+                  val kv0 = if (bpk == Integer.BYTES) {
+                    Platform.getInt(dictRaw, baseOff).toLong
+                  } else {
+                    Platform.getLong(dictRaw, baseOff)
+                  }
+                  if (!addKey(kv0)) return Some(false)
+                } else {
+                  val dec = new org.apache.parquet.column.values.rle
+                    .RunLengthBitPackingHybridDecoder(
+                      bitWidth,
+                      new java.io.ByteArrayInputStream(rawScratch, in.position(), in.remaining()))
+                  var i = 0
+                  if (bpk == Integer.BYTES) {
+                    while (i < pRows) {
+                      val id = dec.readInt()
+                      if (id < 0 || id >= dSize) return None
+                      val kv = Platform.getInt(dictRaw, baseOff + (id.toLong << 2)).toLong
+                      if (!addKey(kv)) return Some(false)
+                      i += 1
+                    }
+                  } else {
+                    while (i < pRows) {
+                      val id = dec.readInt()
+                      if (id < 0 || id >= dSize) return None
+                      val kv = Platform.getLong(dictRaw, baseOff + (id.toLong << 3))
+                      if (!addKey(kv)) return Some(false)
+                      i += 1
+                    }
+                  }
+                }
+              } else {
+                return None
+              }
+              sumRows += pRows.toLong
+            }
+            if (sumRows != rgRows) return None
+            blkIdx += 1
+          }
+          Some(true)
+        }
+      } catch {
+        case NonFatal(_) => None
+      }
     }
   }
 
@@ -587,9 +835,25 @@ object ParquetFooterStatsRule extends Logging {
           if (cached != null) {
             cached.booleanValue()
           } else {
-            val ok = verifyFixedAsciiStringUnique(fs, colName)
-            verifiedUniqueColCache.putIfAbsent(cacheKey, java.lang.Boolean.valueOf(ok))
-            ok
+            val fut = new java.util.concurrent.CompletableFuture[java.lang.Boolean]()
+            val prev = inFlightGenUnique.putIfAbsent(cacheKey, fut)
+            if (prev != null) {
+              prev.join().booleanValue()
+            } else {
+              try {
+                val ok = verifyFixedAsciiStringUnique(fs, colName)
+                val boxed = java.lang.Boolean.valueOf(ok)
+                verifiedUniqueColCache.putIfAbsent(cacheKey, boxed)
+                fut.complete(boxed)
+                ok
+              } catch {
+                case t: Throwable =>
+                  fut.completeExceptionally(t)
+                  throw t
+              } finally {
+                inFlightGenUnique.remove(cacheKey, fut)
+              }
+            }
           }
         }
       }
@@ -1065,12 +1329,21 @@ object ParquetFooterStatsRule extends Logging {
                           fullSchema.getName, fullSchema.getType(idx))
                         reader.setRequestedSchema(projSchema)
                         val maxDef = colDesc.getMaxDefinitionLevel
+                        var rgOrd = 0
                         var pages = reader.readNextRowGroup()
                         while (pages != null && validData.get()) {
                           val rgRows = pages.getRowCount
+                          val blkCm = if (rgOrd < meta.getBlocks.size()) {
+                            meta.getBlocks.get(rgOrd).getColumns.asScala.find { c =>
+                              val pa = c.getPath.toArray
+                              pa.length == 1 && pa(0) == colName
+                            }.orNull
+                          } else null
+                          rgOrd += 1
                           val pr = new KeyPages(pages.getPageReader(colDesc))
                           val dict = pr.readDictionaryPage()
-                          if (dict != null && dict.getDictionarySize < rgRows) {
+                          if (dict != null && dict.getDictionarySize < rgRows &&
+                              isPureDictionaryChunk(blkCm)) {
                             validData.set(false)
                           } else {
                             var bad = false
@@ -1236,9 +1509,24 @@ object ParquetFooterStatsRule extends Logging {
       if (cached != null) {
         cached
       } else {
-        val computed = verifyDenseUniqueParquetRange(fs, colName)
-        denseUniqueRangeCache.putIfAbsent(cacheKey, computed)
-        computed
+        val fut = new java.util.concurrent.CompletableFuture[Option[(Long, Long)]]()
+        val prev = inFlightDenseUnique.putIfAbsent(cacheKey, fut)
+        if (prev != null) {
+          prev.join()
+        } else {
+          try {
+            val computed = verifyDenseUniqueParquetRange(fs, colName)
+            denseUniqueRangeCache.putIfAbsent(cacheKey, computed)
+            fut.complete(computed)
+            computed
+          } catch {
+            case t: Throwable =>
+              fut.completeExceptionally(t)
+              throw t
+          } finally {
+            inFlightDenseUnique.remove(cacheKey, fut)
+          }
+        }
       }
     }
   }
@@ -1343,7 +1631,7 @@ object ParquetFooterStatsRule extends Logging {
 
             val readers = new ParquetKeyReaderFactory
             if (entries.length == 1 && entries(0)._2.getBlocks.size() > 1 &&
-                readLocalSnappyPlainFile(entries(0)._1, entries(0)._2, colName).isEmpty) {
+                !canScanLocalSnappyIntegralFile(entries(0)._1, entries(0)._2, colName)) {
               val (path, meta, _, _, _) = entries(0)
               val numRgs = meta.getBlocks.size()
               val fullSchema = meta.getFileMetaData.getSchema
@@ -1416,15 +1704,19 @@ object ParquetFooterStatsRule extends Logging {
                           }
                           if (dictPage != null && bpk != 0 && colDesc.getMaxRepetitionLevel == 0) {
                             val dSize = dictPage.getDictionarySize
-                            if (dSize.toLong < rgRows) {
+                            val blkCm = meta.getBlocks.get(rgIdx).getColumns.asScala.find { c =>
+                              val pa = c.getPath.toArray
+                              pa.length == 1 && pa(0) == colName
+                            }.orNull
+                            if (dSize.toLong < rgRows && isPureDictionaryChunk(blkCm)) {
                               dupOrOut = true
                               validData.set(false)
                             } else {
                               val dict = dictPage.getEncoding.initDictionary(colDesc, dictPage)
                               val usedWords = new Array[Long](((dSize.toLong + 63L) >>> 6).toInt)
                               var remRows = 0L
-                              var dp = pr.readPage()
-                              var fallback = false
+                              var dp = if (dSize.toLong < rgRows) null else pr.readPage()
+                              var fallback = dSize.toLong < rgRows
                               while (dp != null && !dupOrOut && !fallback) {
                                 dp match {
                                   case v1: DataPageV1
@@ -1618,17 +1910,21 @@ object ParquetFooterStatsRule extends Logging {
                   }
                 }
 
-                val fastOpt = readLocalSnappyPlainFile(path, meta, colName).flatMap {
-                  case (colDesc, rgPages) =>
-                    val bpk = colDesc.getPrimitiveType.getPrimitiveTypeName match {
-                      case PrimitiveTypeName.INT32 => Integer.BYTES
-                      case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
-                      case _ => 0
+                scanLocalSnappyIntegralFile(path, meta, colName, addKey) match {
+                  case Some(ok) =>
+                    if (!ok) validData.set(false)
+                  case None =>
+                    val fastOpt = readLocalSnappyPlainFile(path, meta, colName).flatMap {
+                      case (colDesc, rgPages) =>
+                        val bpk = colDesc.getPrimitiveType.getPrimitiveTypeName match {
+                          case PrimitiveTypeName.INT32 => Integer.BYTES
+                          case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
+                          case _ => 0
+                        }
+                        if (bpk == 0) None else Some((bpk, rgPages))
                     }
-                    if (bpk == 0) None else Some((bpk, rgPages))
-                }
 
-                fastOpt match {
+                    fastOpt match {
                   case Some((bytesPerKey, rgPages)) =>
                     var dupOrOut = false
                     var rgi = 0
@@ -1764,6 +2060,7 @@ object ParquetFooterStatsRule extends Logging {
                     }
                     }
                 }
+                }
                 if (validData.get()) {
                   if (tiled && localCount != width) {
                     validData.set(false)
@@ -1856,6 +2153,10 @@ object ParquetFooterStatsRule extends Logging {
     var sampleDistinct: Int = 0
   }
 
+  def lookupParquetRowCount(fs: HadoopFsRelation): Option[BigInt] = {
+    getOrComputeStats(fs.sparkSession, fs).flatMap(_.rowCount)
+  }
+
   private def getOrComputeStats(
       session: SparkSession,
       fs: HadoopFsRelation): Option[CatalogStatistics] = {
@@ -1867,15 +2168,25 @@ object ParquetFooterStatsRule extends Logging {
       if (cached != null) {
         Some(cached)
       } else {
-        try {
-          val hadoopConf = session.sessionState.newHadoopConfWithOptions(fs.options)
-          val computed = computeStatsFromParquet(hadoopConf, fs)
-          computed.foreach(s => statsCache.putIfAbsent(rootKey, s))
-          computed
-        } catch {
-          case NonFatal(e) =>
-            logWarning(s"Failed to derive Parquet footer stats for $rootKey", e)
-            None
+        val fut = new java.util.concurrent.CompletableFuture[Option[CatalogStatistics]]()
+        val prev = inFlightStats.putIfAbsent(rootKey, fut)
+        if (prev != null) {
+          prev.join()
+        } else {
+          try {
+            val hadoopConf = session.sessionState.newHadoopConfWithOptions(fs.options)
+            val computed = computeStatsFromParquet(hadoopConf, fs)
+            computed.foreach(s => statsCache.putIfAbsent(rootKey, s))
+            fut.complete(computed)
+            computed
+          } catch {
+            case NonFatal(e) =>
+              logWarning(s"Failed to derive Parquet footer stats for $rootKey", e)
+              fut.complete(None)
+              None
+          } finally {
+            inFlightStats.remove(rootKey, fut)
+          }
         }
       }
     }
@@ -1987,10 +2298,141 @@ object ParquetFooterStatsRule extends Logging {
         }
 
         val estBytes = (totalRows * BigInt(rowWidthSum)).max(BigInt(fs.location.sizeInBytes))
-        Some(CatalogStatistics(
+        val resultStats = CatalogStatistics(
           sizeInBytes = estBytes,
           rowCount = Some(totalRows),
-          colStats = colStatsMap.toMap))
+          colStats = colStatsMap.toMap)
+        if (rootKeyForSample.nonEmpty) {
+          statsCache.putIfAbsent(rootKeyForSample, resultStats)
+        }
+        maybePrewarmSessionAndKeysAsync(fs, rootKeyForSample, totalRowsLong, fieldsByName)
+        Some(resultStats)
+      }
+    }
+  }
+
+  private val prewarmExecutor = java.util.concurrent.Executors.newFixedThreadPool(
+    8,
+    new java.util.concurrent.ThreadFactory {
+      private val seq = new java.util.concurrent.atomic.AtomicInteger(0)
+      override def newThread(r: Runnable): Thread = {
+        val t = new Thread(r, s"rapids-driver-meta-prewarm-${seq.getAndIncrement()}")
+        t.setDaemon(true)
+        t
+      }
+    })
+
+  private def prewarmInnerRelationsAsync(session: SparkSession, plan: LogicalPlan): Unit = {
+    if (session != null && !session.sparkContext.isLocal) {
+      plan.innerChildren.foreach {
+        case lp: LogicalPlan => prewarmPlanRelationsAsync(session, lp)
+        case _ =>
+      }
+    }
+  }
+
+  private def prewarmPlanRelationsAsync(session: SparkSession, plan: LogicalPlan): Unit = {
+    if (session != null && !session.sparkContext.isLocal) {
+      def visit(lp: LogicalPlan): Unit = {
+        lp match {
+          case lr: LogicalRelation if lr.resolved =>
+            lr.relation match {
+              case fs: HadoopFsRelation
+                  if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                     fs.partitionSchema.isEmpty =>
+                val rk = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+                if (rk.nonEmpty &&
+                    prewarmSubmittedRoots.putIfAbsent(rk, java.lang.Boolean.TRUE) == null) {
+                  prewarmExecutor.submit(new Runnable {
+                    override def run(): Unit = {
+                      try {
+                        org.apache.spark.sql.rapids.GpuFileSourceScanExec
+                          .prewarmUnpartitionedSplits(session, fs)
+                        if (fs.location.sizeInBytes <= MAX_EAGER_PREWARM_STATS_BYTES) {
+                          val _ = getOrComputeStats(session, fs)
+                        }
+                      } catch {
+                        case NonFatal(_) =>
+                      }
+                    }
+                  })
+                }
+              case _ =>
+            }
+          case _ =>
+        }
+        lp.children.foreach(visit)
+        lp.innerChildren.foreach {
+          case innerLp: LogicalPlan => visit(innerLp)
+          case _ =>
+        }
+        if (lp.containsPattern(PLAN_EXPRESSION)) {
+          lp.expressions.foreach(_.foreach {
+            case sub: SubqueryExpression if sub.plan.resolved => visit(sub.plan)
+            case _ =>
+          })
+        }
+      }
+      visit(plan)
+    }
+  }
+
+  private def maybePrewarmSessionAndKeysAsync(
+      fs: HadoopFsRelation,
+      rootKey: String,
+      totalRowsLong: Long,
+      fieldsByName: Map[String, ColAcc]): Unit = {
+    val session = fs.sparkSession
+    if (session != null && !session.sparkContext.isLocal) {
+      if (rootKey.nonEmpty && fs.partitionSchema.isEmpty) {
+        prewarmExecutor.submit(new Runnable {
+          override def run(): Unit = {
+            try {
+              org.apache.spark.sql.rapids.GpuFileSourceScanExec
+                .prewarmUnpartitionedSplits(session, fs)
+            } catch {
+              case NonFatal(_) =>
+            }
+          }
+        })
+      }
+      if (rootKey.nonEmpty && fs.partitionSchema.isEmpty &&
+          totalRowsLong > 0L && totalRowsLong <= MAX_EAGER_PREWARM_PK_ROWS) {
+        fieldsByName.foreach { case (colName, acc) =>
+          if (acc.nulls == 0L && (acc.sampleTotal <= 1 || acc.sampleDistinct == acc.sampleTotal)) {
+            val dt = acc.field.dataType
+            val isDenseIntCand = (dt == IntegerType || dt == LongType) &&
+              acc.hasMinMax && acc.maxLong >= acc.minLong && {
+                val sp = acc.maxLong - acc.minLong + 1L
+                sp >= totalRowsLong && sp <= MAX_DENSE_PK_ROWS && sp <= totalRowsLong * 4L
+              }
+            val isStringKeyCand = dt == StringType &&
+              totalRowsLong <= MAX_STRING_UNIQUE_ROWS &&
+              (colName.endsWith("_id") || colName.endsWith("id"))
+            if (isDenseIntCand && !denseUniqueRangeCache.containsKey((rootKey, colName))) {
+              prewarmExecutor.submit(new Runnable {
+                override def run(): Unit = {
+                  try {
+                    val _ = lookupVerifiedDenseUniqueRange(fs, colName)
+                  } catch {
+                    case NonFatal(_) =>
+                  }
+                }
+              })
+            } else if (isStringKeyCand &&
+                !verifiedUniqueColCache.containsKey((rootKey, colName))) {
+              prewarmExecutor.submit(new Runnable {
+                override def run(): Unit = {
+                  try {
+                    val _ = lookupVerifiedUniqueColumn(fs, colName)
+                  } catch {
+                    case NonFatal(_) =>
+                  }
+                }
+              })
+            }
+          }
+        }
       }
     }
   }
@@ -2634,11 +3076,67 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
       plan
     } else {
       val unionCollapsed = EliminateBijectionKeyJoinSpineRule.collapseSingleBranchUnions(plan)
-      val fdPruned = PruneFunctionallyDependentGroupingKeysRule(unionCollapsed)
+      val distinctElided = elideIdempotentDistinctOnVerifiedUniqueKey(unionCollapsed)
+      val fdPruned = PruneFunctionallyDependentGroupingKeysRule(distinctElided)
       val bijSimplified = EliminateBijectionKeyJoinSpineRule(fdPruned)
       val constPruned = PruneFunctionallyDependentGroupingKeysRule(bijSimplified)
       val pushed = optimizeTree(constPruned)
       EliminateVerifiedDensePKJoinRule(pushed)
+    }
+  }
+
+  private def elideIdempotentDistinctOnVerifiedUniqueKey(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExprId}
+    import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Project}
+
+    def traceUniqueBaseKey(p: LogicalPlan, targetId: ExprId): Boolean = p match {
+      case lr: LogicalRelation =>
+        lr.output.find(_.exprId == targetId).exists { rawAttr =>
+          lr.relation match {
+            case fs: HadoopFsRelation
+                if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                   fs.partitionSchema.isEmpty &&
+                   fs.location.sizeInBytes > 0L =>
+              ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, rawAttr.name).isDefined
+            case _ => false
+          }
+        }
+      case Filter(cond, ch) if cond.deterministic =>
+        traceUniqueBaseKey(ch, targetId)
+      case SubqueryAlias(_, ch) =>
+        traceUniqueBaseKey(ch, targetId)
+      case Project(projList, ch) =>
+        val mappedOpt = projList.find(_.exprId == targetId).flatMap {
+          case a: Attribute => Some(a.exprId)
+          case Alias(a: Attribute, _) => Some(a.exprId)
+          case _ => None
+        }
+        mappedOpt.exists(traceUniqueBaseKey(ch, _))
+      case _ => false
+    }
+
+    val rewritten = plan.transformUp {
+      case agg: Aggregate
+          if agg.groupingExpressions.length == 1 &&
+             agg.aggregateExpressions.length == 1 &&
+             agg.groupingExpressions.head.isInstanceOf[Attribute] =>
+        val k = agg.groupingExpressions.head.asInstanceOf[Attribute]
+        val out = agg.aggregateExpressions.head
+        val sameKey = out match {
+          case a: Attribute => a.exprId == k.exprId
+          case Alias(a: Attribute, _) => a.exprId == k.exprId
+          case _ => false
+        }
+        if (sameKey && traceUniqueBaseKey(agg.child, k.exprId)) {
+          Project(Seq(out), agg.child)
+        } else {
+          agg
+        }
+    }
+    rewritten.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression if sub.plan.resolved =>
+        val np = elideIdempotentDistinctOnVerifiedUniqueKey(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
     }
   }
 }

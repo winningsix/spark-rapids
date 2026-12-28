@@ -644,66 +644,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
               "WITH c AS (SELECT k, SUM(v) AS s FROM t WHERE d <= 10 GROUP BY k) " +
               "SELECT c.k, AVG(c.s), COUNT(1) FROM c WHERE c.s > (SELECT AVG(s) FROM c) " +
               "GROUP BY c.k ORDER BY c.k LIMIT 10")
-            val kAl = org.apache.spark.sql.catalyst.expressions.Alias(
-              org.apache.spark.sql.catalyst.expressions.Literal("A"), "k")()
-            val vAl = org.apache.spark.sql.catalyst.expressions.Alias(
-              org.apache.spark.sql.catalyst.expressions.Literal(1.0), "v")()
-            val dAl = org.apache.spark.sql.catalyst.expressions.Alias(
-              org.apache.spark.sql.catalyst.expressions.Literal(
-                1, org.apache.spark.sql.types.DateType), "d")()
-            val scan = org.apache.spark.sql.execution.ProjectExec(
-              Seq(kAl, vAl, dAl), org.apache.spark.sql.execution.OneRowRelationExec())
-            val kAttr = kAl.toAttribute
-            val vAttr = vAl.toAttribute
-            val dAttr = dAl.toAttribute
-            val filt = org.apache.spark.sql.execution.FilterExec(
-              org.apache.spark.sql.catalyst.expressions.LessThanOrEqual(
-                dAttr, org.apache.spark.sql.catalyst.expressions.Literal(10,
-                  org.apache.spark.sql.types.DateType)),
-              scan)
-            val proj = org.apache.spark.sql.execution.ProjectExec(Seq(kAttr, vAttr), filt)
-            val exch = org.apache.spark.sql.execution.exchange.ShuffleExchangeExec(
-              org.apache.spark.sql.catalyst.plans.physical.HashPartitioning(Seq(kAttr), 4),
-              proj)
-            val bcast = org.apache.spark.sql.execution.exchange.BroadcastExchangeExec(
-              org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode(Seq(kAttr)),
-              proj)
-            val bhj = org.apache.spark.sql.execution.joins.BroadcastHashJoinExec(
-              Seq(kAttr), Seq(kAttr), org.apache.spark.sql.catalyst.plans.Inner,
-              org.apache.spark.sql.catalyst.optimizer.BuildRight, None, exch, bcast)
-            val sumFn = org.apache.spark.sql.catalyst.expressions.aggregate.Sum(vAttr)
-            val aggExp = org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression(
-              sumFn, org.apache.spark.sql.catalyst.expressions.aggregate.Partial, false)
-            val aggAl = org.apache.spark.sql.catalyst.expressions.Alias(aggExp, "sv")()
-            val hAgg = org.apache.spark.sql.execution.aggregate.HashAggregateExec(
-              None, false, None, Seq(kAttr), Seq(aggExp),
-              sumFn.aggBufferAttributes, 0, Seq(kAttr, aggAl), bhj)
-            val sort = org.apache.spark.sql.execution.SortExec(
-              Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
-                kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
-              global = false, child = hAgg)
-            val aggAttr = aggAl.toAttribute
-            val expNode = org.apache.spark.sql.execution.ExpandExec(
-              Seq(Seq(kAttr, aggAttr)), Seq(kAttr, aggAttr), sort)
-            val topN = org.apache.spark.sql.execution.TakeOrderedAndProjectExec(
-              10,
-              Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
-                kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
-              Seq(kAttr, aggAttr),
-              expNode)
-            val wConf = new RapidsConf(new org.apache.spark.sql.internal.SQLConf())
-            val transOverrides = new GpuTransitionOverrides()
-            var wIter = 0
-            while (wIter < 24) {
-              val meta = GpuOverrides.wrapPlan(topN, wConf, None)
-              meta.tagForGpu()
-              val _ = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
-              wIter += 1
-            }
-            val _ = org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
-              .applyPreOverridePlanRules(
-                org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
-                  .prepareAqeQueryStagePrep(topN))
+            com.nvidia.spark.rapids.shims.SparkShimImpl.warmupDriverOverrides()
           } catch {
             case scala.util.control.NonFatal(_) =>
           }
@@ -927,19 +868,79 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
               }
             }
             if (pluginContext.executorID() != "driver") {
-              val fsWarmup = new Thread("rapids-exec-fs-warmup") {
-                override def run(): Unit = {
-                  try {
-                    val hConf = new org.apache.hadoop.conf.Configuration()
-                    val _ = org.apache.hadoop.fs.FileSystem.getLocal(hConf)
-                    val _ = ai.rapids.cudf.ParquetOptions.builder().build()
-                  } catch {
-                    case scala.util.control.NonFatal(_) =>
+              GpuDeviceManager.initializeKvikio(conf)
+              val _ = Class.forName(
+                "com.nvidia.spark.rapids.parquet.GpuParquetMultiFilePartitionReaderFactory")
+              val _ = Class.forName(
+                "com.nvidia.spark.rapids.parquet.HybridScanMultithreadedParquetPartitionReader")
+              Arm.withResource(ai.rapids.cudf.ColumnVector.fromLongs(1L, 2L)) { lcol =>
+                Arm.withResource(ai.rapids.cudf.ColumnVector.fromStrings("a", "b")) { scol =>
+                  Arm.withResource(new ai.rapids.cudf.Table(lcol, scol)) { wTbl =>
+                    val tmpFile = java.nio.file.Files.createTempFile("rapids-pq-warm-", ".parquet")
+                    try {
+                      val pOpts = ai.rapids.cudf.ParquetWriterOptions.builder()
+                        .withCompressionType(ai.rapids.cudf.CompressionType.SNAPPY)
+                        .build()
+                      Arm.withResource(
+                        ai.rapids.cudf.Table.writeParquetChunked(pOpts, tmpFile.toFile)) {
+                        writer => writer.write(wTbl)
+                      }
+                      val rOpts = ai.rapids.cudf.ParquetOptions.builder().build()
+                      Arm.withResource(
+                        ai.rapids.cudf.Table.readParquet(rOpts, tmpFile.toFile)) { _ => }
+                      val rawBytes = java.nio.file.Files.readAllBytes(tmpFile)
+                      Arm.withResource(
+                        ai.rapids.cudf.HostMemoryBuffer.allocate(rawBytes.length, false)) {
+                        hmb =>
+                          hmb.setBytes(0L, rawBytes, 0, rawBytes.length)
+                          Arm.withResource(
+                            ai.rapids.cudf.Table.readParquet(rOpts, hmb, 0L, rawBytes.length)) {
+                            _ =>
+                          }
+                      }
+                      val hConf = new org.apache.hadoop.conf.Configuration()
+                      val _ = org.apache.hadoop.fs.FileSystem.getLocal(hConf)
+                      Arm.withResource(org.apache.parquet.hadoop.ParquetFileReader.open(
+                        org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(
+                          new org.apache.hadoop.fs.Path(tmpFile.toUri), hConf))) { _ => }
+                    } finally {
+                      java.nio.file.Files.deleteIfExists(tmpFile)
+                    }
+                    try {
+                      val hpMethod = Class.forName(
+                        "com.nvidia.spark.rapids.jni.NativePipelineOps")
+                        .getMethod("hashPartition",
+                          classOf[ai.rapids.cudf.Table],
+                          classOf[Array[Int]],
+                          classOf[Array[Int]])
+                      Arm.withResource(
+                        hpMethod.invoke(null, wTbl, Array(0), new Array[Int](5))
+                          .asInstanceOf[ai.rapids.cudf.ColumnVector]) { _ => }
+                    } catch {
+                      case _: ClassNotFoundException | _: NoSuchMethodException =>
+                    }
+                    Arm.withResource(wTbl.contiguousSplit(1)) { cts =>
+                      val origBuf = cts(0).getBuffer
+                      val origLen = origBuf.getLength
+                      origBuf.incRefCount()
+                      val lz4Comp = new ai.rapids.cudf.nvcomp.BatchedLZ4Compressor(65536L, 1L << 20)
+                      Arm.withResource(lz4Comp.compress(
+                        Array[ai.rapids.cudf.BaseDeviceMemoryBuffer](origBuf),
+                        ai.rapids.cudf.Cuda.DEFAULT_STREAM)) { compBufs =>
+                        compBufs(0).incRefCount()
+                        Arm.withResource(ai.rapids.cudf.DeviceMemoryBuffer.allocate(origLen)) {
+                          outBuf =>
+                            ai.rapids.cudf.nvcomp.BatchedLZ4Decompressor.decompressAsync(
+                              65536L,
+                              Array[ai.rapids.cudf.BaseDeviceMemoryBuffer](compBufs(0)),
+                              Array[ai.rapids.cudf.BaseDeviceMemoryBuffer](outBuf),
+                              ai.rapids.cudf.Cuda.DEFAULT_STREAM)
+                        }
+                      }
+                    }
                   }
                 }
               }
-              fsWarmup.setDaemon(true)
-              fsWarmup.start()
             }
             ai.rapids.cudf.Cuda.DEFAULT_STREAM.sync()
           } catch {

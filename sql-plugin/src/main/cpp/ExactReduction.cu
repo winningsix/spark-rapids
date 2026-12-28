@@ -40,13 +40,14 @@ struct term_program {
   int values;
 };
 
-__device__ inline double eval_term(term_program const& tp, int j, int row)
+__device__ inline double eval_term_cached(
+  term_program const& tp, double const* col_vals, int j)
 {
   int const start = tp.prog_off[j];
   int const end = tp.prog_off[j + 1];
   if (end == start + 1) {
     int const op0 = tp.prog[start];
-    if (op0 >= 0 && op0 < tp.num_cols) return tp.cols[op0][row];
+    if (op0 >= 0 && op0 < tp.num_cols) return col_vals[op0];
     return tp.consts[op0 - 100];
   }
   double st[4];
@@ -56,7 +57,7 @@ __device__ inline double eval_term(term_program const& tp, int j, int row)
     if (op >= 100) {
       st[sp++] = tp.consts[op - 100];
     } else if (op >= 0) {
-      st[sp++] = tp.cols[op][row];
+      st[sp++] = col_vals[op];
     } else if (op == -5) {
       st[sp - 1] = -st[sp - 1];
     } else {
@@ -68,6 +69,46 @@ __device__ inline double eval_term(term_program const& tp, int j, int row)
     }
   }
   return st[0];
+}
+
+__device__ inline int64_t reduce_signed30_peers(unsigned mask, int val, int peer_cnt)
+{
+#if __CUDA_ARCH__ >= 800
+  uint32_t const biased = static_cast<uint32_t>(val + (1 << 30));
+  uint32_t const lo = __reduce_add_sync(mask, biased & 0xffffu);
+  uint32_t const hi = __reduce_add_sync(mask, biased >> 16);
+  return static_cast<int64_t>((static_cast<uint64_t>(hi) << 16) + lo) -
+         (static_cast<int64_t>(peer_cnt) << 30);
+#else
+  int64_t acc = 0;
+  unsigned m = mask;
+  while (m != 0u) {
+    int const src = __ffs(m) - 1;
+    acc += static_cast<int64_t>(__shfl_sync(mask, val, src));
+    m &= m - 1u;
+  }
+  return acc;
+#endif
+}
+
+__device__ inline double reduce_double_peers(unsigned mask, double val)
+{
+  if (mask == 0xffffffffu) {
+    val += __shfl_down_sync(0xffffffffu, val, 16);
+    val += __shfl_down_sync(0xffffffffu, val, 8);
+    val += __shfl_down_sync(0xffffffffu, val, 4);
+    val += __shfl_down_sync(0xffffffffu, val, 2);
+    val += __shfl_down_sync(0xffffffffu, val, 1);
+    return val;
+  }
+  double sx = 0.0;
+  unsigned m = mask;
+  while (m != 0u) {
+    int const src = __ffs(m) - 1;
+    sx += __shfl_sync(mask, val, src);
+    m &= m - 1u;
+  }
+  return sx;
 }
 
 bool parse_term_program(
@@ -210,10 +251,15 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
       slot = __shfl_sync(peers, slot, leader);
       auto const slot_peers = __match_any_sync(__activemask(), slot);
       auto const s_leader = __ffs(slot_peers) - 1;
+      int const peer_cnt = __popc(slot_peers);
       int const row = static_cast<int>(i);
+      double col_vals[max_cols];
+      for (int c = 0; c < in.tp.num_cols; ++c) {
+        col_vals[c] = in.tp.cols[c][row];
+      }
       for (int j = 0; j < in.tp.values; ++j) {
         constexpr double radix = 1073741824.0;
-        auto const x = eval_term(in.tp, j, row);
+        auto const x = eval_term_cached(in.tp, col_vals, j);
         bool const bad_mag = !(fabs(x) < radix);
         int const high = bad_mag ? 0 : static_cast<int>(x);
         double const frac = bad_mag ? 0.0 : (x - high) * radix;
@@ -223,23 +269,16 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
         if (bad_mag || low != rem) {
           atomicExch(&out->retry, 1ULL);
         }
-        if (slot_peers == (1u << lane)) {
+        if (peer_cnt == 1) {
           if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
           if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
           if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
           sums[j][slot][warp_id] += x;
         } else {
-          word sh = 0, sm = 0, sl = 0;
-          double sx = 0.0;
-          unsigned m = slot_peers;
-          while (m != 0u) {
-            int const src = __ffs(m) - 1;
-            sh += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, high, src)));
-            sm += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, mid, src)));
-            sl += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, low, src)));
-            sx += __shfl_sync(slot_peers, x, src);
-            m &= m - 1u;
-          }
+          word const sh = static_cast<word>(reduce_signed30_peers(slot_peers, high, peer_cnt));
+          word const sm = static_cast<word>(reduce_signed30_peers(slot_peers, mid, peer_cnt));
+          word const sl = static_cast<word>(reduce_signed30_peers(slot_peers, low, peer_cnt));
+          double const sx = reduce_double_peers(slot_peers, x);
           if (lane == s_leader) {
             if (sh != 0) atomicAdd(&digits[j][0][slot], sh);
             if (sm != 0) atomicAdd(&digits[j][1][slot], sm);
@@ -498,9 +537,13 @@ __global__ void reduce_general(gen_inputs in, int rows, gen_result* out)
       int mid_arr[max_terms];
       int low_arr[max_terms];
       double x_arr[max_terms];
+      double col_vals[max_cols];
+      for (int c = 0; c < in.tp.num_cols; ++c) {
+        col_vals[c] = in.tp.cols[c][row];
+      }
       for (int j = 0; j < in.tp.values; ++j) {
         constexpr double radix = 1073741824.0;
-        double const x = eval_term(in.tp, j, row);
+        double const x = eval_term_cached(in.tp, col_vals, j);
         bool const ok_mag = fabs(x) < radix;
         int const high = ok_mag ? static_cast<int>(x) : 0;
         double const frac = ok_mag ? (x - high) * radix : 0.0;
@@ -533,21 +576,10 @@ __global__ void reduce_general(gen_inputs in, int rows, gen_result* out)
         int64_t sl = low_arr[j];
         double sx = x_arr[j];
         if (peer_cnt > 1) {
-          int64_t th = 0, tm = 0, tl = 0;
-          double tx = 0.0;
-          unsigned m = peers;
-          while (m != 0U) {
-            int const src = __ffs(m) - 1;
-            th += __shfl_sync(peers, sh, src);
-            tm += __shfl_sync(peers, sm, src);
-            tl += __shfl_sync(peers, sl, src);
-            tx += __shfl_sync(peers, sx, src);
-            m &= (m - 1U);
-          }
-          sh = th;
-          sm = tm;
-          sl = tl;
-          sx = tx;
+          sh = reduce_signed30_peers(peers, high_arr[j], peer_cnt);
+          sm = reduce_signed30_peers(peers, mid_arr[j], peer_cnt);
+          sl = reduce_signed30_peers(peers, low_arr[j], peer_cnt);
+          sx = reduce_double_peers(peers, sx);
         }
         if (lane == leader) {
           if (sh != 0) atomicAdd(&out->digits[j][0][slot], static_cast<word>(sh));

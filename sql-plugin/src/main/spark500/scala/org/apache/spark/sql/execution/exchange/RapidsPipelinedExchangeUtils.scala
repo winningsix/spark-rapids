@@ -219,7 +219,6 @@ object RapidsPipelinedExchangeUtils {
    * and dynamic `BroadcastHashJoin` conversion).
    */
   private val HEAVY_LOCAL_SORT_MIN_BYTES: BigInt = BigInt(2L * 1024L * 1024L * 1024L)
-  private val LARGE_RAW_FACT_SCAN_MIN_BYTES: Long = 256L * 1024L * 1024L
 
   private def tagExchangesForMaterialization(
       root: SparkPlan,
@@ -5583,9 +5582,28 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
     import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 
-    def completedShuffle(node: SparkPlan): Boolean = node match {
+    def completedShuffleSubtree(node: SparkPlan): Boolean = node match {
       case q: ShuffleQueryStageExec => q.isMaterialized
-      case r: AQEShuffleReadExec => completedShuffle(r.child)
+      case b: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec => b.isMaterialized
+      case ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
+      case r: AQEShuffleReadExec => completedShuffleSubtree(r.child)
+      case p: ProjectExec =>
+        p.projectList.forall(_.deterministic) && p.subqueries.isEmpty &&
+          completedShuffleSubtree(p.child)
+      case f: FilterExec =>
+        f.condition.deterministic && f.subqueries.isEmpty &&
+          completedShuffleSubtree(f.child)
+      case s: SortExec if !s.global =>
+        s.sortOrder.forall(_.deterministic) && completedShuffleSubtree(s.child)
+      case a: HashAggregateExec =>
+        !a.isStreaming && a.expressions.forall(_.deterministic) && a.subqueries.isEmpty &&
+          completedShuffleSubtree(a.child)
+      case bhj: org.apache.spark.sql.execution.joins.BroadcastHashJoinExec =>
+        bhj.expressions.forall(_.deterministic) && bhj.subqueries.isEmpty &&
+          completedShuffleSubtree(bhj.left) && completedShuffleSubtree(bhj.right)
+      case sj: org.apache.spark.sql.execution.joins.ShuffledJoin =>
+        sj.expressions.forall(_.deterministic) && sj.subqueries.isEmpty &&
+          completedShuffleSubtree(sj.left) && completedShuffleSubtree(sj.right)
       case _ => false
     }
 
@@ -5619,11 +5637,8 @@ object RapidsPipelinedExchangeUtils {
           // shuffle was already materialized. Keep that durable owner.
           case None if ex.logicalLink.exists(_.getTagValue(
               EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) &&
-              (ex.child match {
-                case a: HashAggregateExec => !a.isStreaming && completedShuffle(a.child) &&
-                  a.expressions.forall(_.deterministic) && a.subqueriesAll.isEmpty
-                case _ => false
-              }) =>
+              ex.child.exists(_.isInstanceOf[ShuffleQueryStageExec]) &&
+              completedShuffleSubtree(ex.child) =>
             ex.child
           case None =>
             ex
@@ -6149,11 +6164,79 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def collapseSmallBloomFilterSubqueries(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{BloomFilterAggregate, Final, Partial}
+    import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+    import org.apache.spark.sql.execution.CoalesceExec
+    import org.apache.spark.sql.execution.aggregate.ObjectHashAggregateExec
+
+    val maxBloomRows = BigInt(2000000L)
+    val maxNarrowBloomRows = BigInt(12000000L)
+    val maxBloomRawBytes = 32L * 1024L * 1024L
+    def isSmallBloomScan(fs: FileSourceScanExec): Boolean = {
+      val rowCap = if (fs.requiredSchema.length <= 2) maxNarrowBloomRows else maxBloomRows
+      fs.relation.fileFormat.isInstanceOf[ParquetFileFormat] &&
+        fs.relation.partitionSchema.isEmpty &&
+        (fs.relation.location.sizeInBytes <= maxBloomRawBytes ||
+          com.nvidia.spark.rapids.ParquetFooterStatsRule
+            .lookupParquetRowCount(fs.relation).exists(_ <= rowCap))
+    }
+    def canCoalesceBloomChild(p: SparkPlan): Boolean = {
+      val leaves = p.collectLeaves()
+      leaves.nonEmpty && !p.exists {
+        case _: ShuffleExchangeLike |
+             _: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec |
+             _: org.apache.spark.sql.execution.joins.ShuffledJoin => true
+        case _ => false
+      } && leaves.forall {
+        case fs: FileSourceScanExec => isSmallBloomScan(fs)
+        case _: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec |
+             _: BroadcastExchangeLike => true
+        case _ => false
+      }
+    }
+    plan match {
+      case aggFinal: ObjectHashAggregateExec
+          if !aggFinal.isStreaming &&
+             aggFinal.groupingExpressions.isEmpty &&
+             aggFinal.aggregateExpressions.nonEmpty &&
+             aggFinal.aggregateExpressions.forall(ae =>
+               ae.mode == Final && ae.filter.isEmpty && !ae.isDistinct &&
+                 ae.aggregateFunction.isInstanceOf[BloomFilterAggregate]) =>
+        aggFinal.child match {
+          case ShuffleExchangeExec(
+              SinglePartition, aggPart: ObjectHashAggregateExec, ENSURE_REQUIREMENTS, None, _)
+              if !aggPart.isStreaming &&
+                 aggPart.groupingExpressions.isEmpty &&
+                 aggPart.aggregateExpressions.length == aggFinal.aggregateExpressions.length &&
+                 aggPart.aggregateExpressions.forall(ae =>
+                   ae.mode == Partial && ae.filter.isEmpty && !ae.isDistinct &&
+                     ae.aggregateFunction.isInstanceOf[BloomFilterAggregate]) &&
+                 canCoalesceBloomChild(aggPart.child) =>
+            val clonedChild = aggPart.child.clone()
+            clonedChild.foreach {
+              case scan: FileSourceScanExec =>
+                scan.setTagValue(
+                  org.apache.spark.sql.rapids.GpuFileSourceScanExec.singleTaskBroadcast, ())
+              case _ =>
+            }
+            val coal = CoalesceExec(1, clonedChild)
+            val newPart = aggPart.withNewChildren(Seq(coal))
+            newPart.copyTagsFrom(aggPart)
+            val cand = aggFinal.withNewChildren(Seq(newPart))
+            cand.copyTagsFrom(aggFinal)
+            if (ValidateRequirements.validate(cand)) cand else plan
+          case _ => plan
+        }
+      case _ => plan
+    }
+  }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
     val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
-    val pruned = elideTinyScanBloomSubqueries(elidedAgg)
+    val pruned = collapseSmallBloomFilterSubqueries(elideTinyScanBloomSubqueries(elidedAgg))
     val cleaned = if (RapidsConf.COMPACT_SCAN_RANGES.get(pruned.conf)) {
       pruned.transformUp {
         case f @ FilterExec(condition, scan: FileSourceScanExec)
@@ -6173,7 +6256,8 @@ object RapidsPipelinedExchangeUtils {
     if (isUcxPipelinedEligible(cleaned, conf) &&
         org.apache.spark.SparkContext.getActive.exists(!_.isLocal)) {
       val groups = alignAntiJoinGroups(DisjointParquetAggregation(cleaned))
-      val stripped = stripTransientSortMergeJoinSortsForPipelining(compactJoinInputs(groups))
+      val stripped = collapseSmallGlobalSortExchange(
+        stripTransientSortMergeJoinSortsForPipelining(compactJoinInputs(groups)))
       val local = if (conf.coalesceShufflePartitionsEnabled &&
           conf.pipelinedShuffleFullPlanAQEEnabled) {
         coalesceLookupGroups(stripped)
@@ -6359,7 +6443,7 @@ object RapidsPipelinedExchangeUtils {
       }
     }
   }
-  private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(32L * 1024L * 1024L)
+  private val SMALL_GLOBAL_SORT_MAX_BYTES: BigInt = BigInt(128L * 1024L * 1024L)
   private val MAX_BCAST_DOMAIN_ROWS: Int = 262144
   private val MAX_RANGE_SPAN_FRACTION: BigDecimal = BigDecimal("0.85")
 
@@ -6499,7 +6583,14 @@ object RapidsPipelinedExchangeUtils {
             case _ =>
               allReady = false
           }
-          allReady && totalBytes <= SMALL_GLOBAL_SORT_MAX_BYTES
+          val hasFinalAgg = node.exists {
+            case agg: org.apache.spark.sql.execution.aggregate.BaseAggregateExec =>
+              agg.groupingExpressions.nonEmpty
+            case _: com.nvidia.spark.rapids.GpuHashAggregateExec => true
+            case _ => false
+          }
+          val effBytes = if (hasFinalAgg) (totalBytes * 35) / 100 else totalBytes
+          allReady && effBytes <= SMALL_GLOBAL_SORT_MAX_BYTES
         }
       }
     }
@@ -9347,8 +9438,6 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
-  private val MIN_WIDE_PIPELINED_EXCHANGE_BYTES: BigInt = BigInt(128L * 1024L * 1024L)
-
   private def isMaterializedQueryStage(node: SparkPlan): Boolean = node match {
     case sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec => sqs.isMaterialized
     case bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec => bqs.isMaterialized
@@ -9356,9 +9445,6 @@ object RapidsPipelinedExchangeUtils {
     case _ => false
   }
 
-  // A join of completed stages has no pending build statistics for AQE.
-  // Preserve a single streamed probe instead of waiting for a broadcast
-  // conversion that cannot happen in this result stage.
   private def joinedStages(node: SparkPlan): Boolean = node match {
     case j @ (_: com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec[_] |
               _: com.nvidia.spark.rapids.GpuShuffledHashJoinExec) =>
@@ -9407,17 +9493,6 @@ object RapidsPipelinedExchangeUtils {
       other.children.exists(hasIndeterminateAncestor)
   }
 
-  private def hasLargeRawFactLeaf(node: SparkPlan): Boolean = node match {
-    case _: org.apache.spark.sql.execution.adaptive.QueryStageExec |
-         _: BroadcastExchangeLike => false
-    case g: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
-      g.relation.location.sizeInBytes >= LARGE_RAW_FACT_SCAN_MIN_BYTES
-    case f: FileSourceScanExec =>
-      f.relation.location.sizeInBytes >= LARGE_RAW_FACT_SCAN_MIN_BYTES
-    case other =>
-      other.children.exists(hasLargeRawFactLeaf)
-  }
-
   private def collectDemotedKeysInTree(
       plan: SparkPlan,
       singleStageCap: Int,
@@ -9455,16 +9530,10 @@ object RapidsPipelinedExchangeUtils {
               demoted += g.pipelinedReuseKey
             } else if (g.pipelined &&
                 g.outputPartitioning.numPartitions >= 16 &&
-                !protectedReuseKeys.contains(g.pipelinedReuseKey)) {
-              val isRange = g.gpuOutputPartitioning
-                .isInstanceOf[com.nvidia.spark.rapids.shims.GpuRangePartitioning]
-              val isLeafSegment = gpuPipelinedFrontier(g.child).isEmpty
-              if (isRange ||
-                  (isLeafSegment &&
-                    !hasLargeRawFactLeaf(g.child) &&
-                    estimatedPlanBytes(g.child) < MIN_WIDE_PIPELINED_EXCHANGE_BYTES)) {
-                demoted += g.pipelinedReuseKey
-              }
+                !protectedReuseKeys.contains(g.pipelinedReuseKey) &&
+                g.gpuOutputPartitioning
+                  .isInstanceOf[com.nvidia.spark.rapids.shims.GpuRangePartitioning]) {
+              demoted += g.pipelinedReuseKey
             }
             demoteJoinBuildFrontiers(g.child)
           case shj: com.nvidia.spark.rapids.GpuShuffledHashJoinExec =>
@@ -9940,5 +10009,53 @@ object RapidsPipelinedExchangeUtils {
         }
       }
     }
+  }
+
+  def warmupDriverOverrides(): Unit = {
+    import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending,
+      LessThanOrEqual, Literal, SortOrder}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Partial, Sum}
+    import org.apache.spark.sql.catalyst.optimizer.BuildRight
+    import org.apache.spark.sql.catalyst.plans.Inner
+    import org.apache.spark.sql.execution.{ExpandExec, OneRowRelationExec,
+      SortExec, TakeOrderedAndProjectExec}
+    import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+    import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec,
+      HashedRelationBroadcastMode}
+    import org.apache.spark.sql.types.DateType
+    val kAl = Alias(Literal("A"), "k")()
+    val vAl = Alias(Literal(1.0), "v")()
+    val dAl = Alias(Literal(1, DateType), "d")()
+    val scan = ProjectExec(Seq(kAl, vAl, dAl), OneRowRelationExec())
+    val kAttr = kAl.toAttribute
+    val vAttr = vAl.toAttribute
+    val dAttr = dAl.toAttribute
+    val filt = FilterExec(LessThanOrEqual(dAttr, Literal(10, DateType)), scan)
+    val proj = ProjectExec(Seq(kAttr, vAttr), filt)
+    val exch = ShuffleExchangeExec(HashPartitioning(Seq(kAttr), 4), proj)
+    val bcast = BroadcastExchangeExec(HashedRelationBroadcastMode(Seq(kAttr)), proj)
+    val bhj = BroadcastHashJoinExec(
+      Seq(kAttr), Seq(kAttr), Inner, BuildRight, None, exch, bcast)
+    val sumFn = Sum(vAttr)
+    val aggExp = AggregateExpression(sumFn, Partial, isDistinct = false)
+    val aggAl = Alias(aggExp, "sv")()
+    val hAgg = HashAggregateExec(
+      None, isStreaming = false, None, Seq(kAttr), Seq(aggExp),
+      sumFn.aggBufferAttributes, 0, Seq(kAttr, aggAl), bhj)
+    val sort = SortExec(Seq(SortOrder(kAttr, Ascending)), global = false, child = hAgg)
+    val aggAttr = aggAl.toAttribute
+    val expNode = ExpandExec(Seq(Seq(kAttr, aggAttr)), Seq(kAttr, aggAttr), sort)
+    val topN = TakeOrderedAndProjectExec(
+      10, Seq(SortOrder(kAttr, Ascending)), Seq(kAttr, aggAttr), expNode)
+    val wConf = new RapidsConf(new SQLConf())
+    val transOverrides = new com.nvidia.spark.rapids.GpuTransitionOverrides()
+    var wIter = 0
+    while (wIter < 24) {
+      val meta = com.nvidia.spark.rapids.GpuOverrides.wrapPlan(topN, wConf, None)
+      meta.tagForGpu()
+      val _ = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
+      wIter += 1
+    }
+    val _ = applyPreOverridePlanRules(prepareAqeQueryStagePrep(topN))
   }
 }
