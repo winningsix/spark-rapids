@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids.parquet
 
 import java.io.{ByteArrayInputStream, IOException}
-import java.nio.ByteOrder
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, StandardCopyOption}
 
 import scala.collection.mutable.ArrayBuffer
@@ -35,13 +35,15 @@ private[parquet] class PackedPages {
       dictionary: Array[Byte]): Unit
   @native def expand(input: Long, size: Int, output: Long, count: Int,
       base: Int, entries: Int): Boolean
+  @native def expandRemap(input: Long, size: Int, output: Long, count: Int,
+      remap: Array[Byte]): Boolean
   @native def decode(stream: Long, scratch: Long, capacity: Long, input: Array[Long]): Boolean
 }
 
 /** A fast path for flat Snappy V1 chunks. The native decoder validates definition levels,
  * dictionary indexes and literal run lengths before any result can escape to Spark.
  */
-private[parquet] object PackedPages {
+private[rapids] object PackedPages {
   private lazy val kernel: Option[PackedPages] = try {
     Option(getClass.getResourceAsStream("/libpacked_pages_trusted.so")).map { in =>
       withResource(in) { source =>
@@ -57,6 +59,10 @@ private[parquet] object PackedPages {
     }
   } catch {
     case _: IOException | _: UnsatisfiedLinkError => None
+  }
+
+  private[rapids] def warmup(): Unit = {
+    val _ = kernel.isDefined
   }
 
   // The caller can release the host buffer immediately after open. Capture only
@@ -103,7 +109,9 @@ private[parquet] object PackedPages {
 
   private class Strings(rows: Int, ids: HostMemoryBuffer, offset: Long) {
     val values = ArrayBuffer.empty[Array[Byte]]
-    private var base = 0
+    private val indexByBytes = scala.collection.mutable.HashMap.empty[ByteBuffer, Int]
+    private var currentRemap: Array[Byte] = Array.emptyByteArray
+    private var contiguousBase: Int = -1
 
     def append(p: Page, chunk: HostMemoryBuffer, k: PackedPages,
         temp: HostMemoryBuffer): Unit = {
@@ -112,20 +120,37 @@ private[parquet] object PackedPages {
       val b = temp.asByteBuffer(0, p.size).order(ByteOrder.LITTLE_ENDIAN)
       require(Snappy.uncompress(raw, b) == p.size)
       if (p.row < 0) {
-        base = values.size
-        require(p.count <= 256 - base)
-        for (_ <- 0 until p.count) {
+        require(p.count > 0 && p.count <= 256)
+        val remap = new Array[Byte](p.count)
+        var idx = 0
+        while (idx < p.count) {
           val len = b.getInt()
           require(len >= 0 && len <= 64 && b.remaining() >= len)
           val value = new Array[Byte](len)
           b.get(value)
-          values += value
+          val globalId = indexByBytes.getOrElseUpdate(ByteBuffer.wrap(value), {
+            require(values.size < 256)
+            values += value
+            values.size - 1
+          })
+          remap(idx) = globalId.toByte
+          idx += 1
         }
         require(!b.hasRemaining)
+        currentRemap = remap
+        val b0 = remap(0) & 0xff
+        val isContig = (0 until p.count).forall(i => (remap(i) & 0xff) == b0 + i)
+        contiguousBase = if (isContig) b0 else -1
       } else {
-        require(p.dictionary >= 0 && p.row + p.count <= rows &&
+        require(p.dictionary >= 0 && currentRemap.nonEmpty && p.row + p.count <= rows)
+        val ok = if (contiguousBase >= 0) {
           k.expand(temp.getAddress, p.size, ids.getAddress + offset + p.row, p.count,
-            base, values.size - base))
+            contiguousBase, currentRemap.length)
+        } else {
+          k.expandRemap(temp.getAddress, p.size, ids.getAddress + offset + p.row, p.count,
+            currentRemap)
+        }
+        require(ok)
       }
     }
 
@@ -279,7 +304,7 @@ private[parquet] object PackedPages {
           }
           require(rows > 0 && pages.map(_.size.toLong).sum < Int.MaxValue &&
             types.forall(t => rows * t.getSizeInBytes <= Int.MaxValue))
-          require(rows * stringColumns.length <= (64L << 20))
+          require(rows * stringColumns.length <= (128L << 20))
           // A dictionary is addressed by page index. Rebase the index when dropping
           // the string pages from the batch sent to the device.
           val numeric = ArrayBuffer.empty[Page]
@@ -299,10 +324,10 @@ private[parquet] object PackedPages {
           } else {
             val strPages = pages.filter(p => types(p.column) == DType.STRING)
             require(strPages.forall(p => if (p.row < 0) p.count <= 256 else p.dictionary >= 0))
-            // Two general gathers can cost more than the fallback. Only try a pair
-            // when at least one dictionary averages one byte per entry (plus length).
+            // Allow two string columns when either has single-byte entries or low cardinality.
             require(stringColumns.length == 1 || stringColumns.exists { col =>
-              strPages.forall(p => p.column != col || p.row >= 0 || p.size == p.count * 5)
+              strPages.forall(p => p.column != col || p.row >= 0 ||
+                p.size == p.count * 5 || p.count <= 32)
             })
             closeOnExcept(HostMemoryBuffer.allocate(rows * stringColumns.length)) { ids =>
               val strings = stringColumns.zipWithIndex.map { case (col, i) =>

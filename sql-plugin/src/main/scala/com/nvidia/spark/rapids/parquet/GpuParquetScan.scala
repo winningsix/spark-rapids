@@ -54,8 +54,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
-import org.apache.parquet.filter2.predicate.FilterApi
+import org.apache.parquet.filter2.predicate.{FilterApi, SchemaCompatibilityValidator}
+import org.apache.parquet.filter2.statisticslevel.StatisticsFilter
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{CodecFactory, ParquetFileReader, ParquetInputFormat,
@@ -861,12 +861,16 @@ protected case class GpuParquetFileFilterHandler(
           conf.unset(encryptConf)
         }
       }
-      val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
-      val footer: ParquetMetadata = try {
+      val canCacheProjectedFooter = readDataSchema.nonEmpty &&
+        file.start == 0L && file.length > 0L && file.length == file.fileSize &&
+        filePath.toUri.getScheme == "file" &&
+        !GpuParquetFileFilterHandler.isDecryptionConfigured(conf)
+      def readFooterUncached(): Either[ParquetFileInfoWithBlockMeta, ParquetMetadata] = {
+        val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
         footerReader match {
           case reader
               if GpuParquetFileFilterHandler.useNativeFooterReader(reader, readDataSchema) =>
-            val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(inputFile, file,
+            val maybeEmptyOrFooter = withResource(readAndFilterFooter(inputFile, file,
               readDataSchema, filePath)) { tableFooter =>
                 if (tableFooter.getNumColumns <= 0) {
                   // Special case because java parquet reader does not like having 0 columns.
@@ -884,40 +888,60 @@ protected case class GpuParquetFileFilterHandler(
                   }
                   val schema = new MessageType("root")
                   // One offset per selected row group; the synthetic block merges them.
-                  return ParquetFileInfoWithBlockMeta(filePath, blocks, file.partitionValues,
+                  Left(ParquetFileInfoWithBlockMeta(filePath, blocks, file.partitionValues,
                     schema, readDataSchema, DateTimeRebaseLegacy, DateTimeRebaseLegacy,
-                    hasInt96Timestamps = false, mergedRowGroups = Some(offsets.length))
+                    hasInt96Timestamps = false, mergedRowGroups = Some(offsets.length)))
+                } else {
+                  Right((tableFooter.serializeThriftFile(), tableFooter.getRowIndexOffsets))
                 }
-
-                (tableFooter.serializeThriftFile(), tableFooter.getRowIndexOffsets)
             }
-            val footer = withResource(serialized) { serialized =>
-              NvtxRegistry.PARQUET_READ_FILTERED_FOOTER {
-                GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(serialized))
+            maybeEmptyOrFooter.map { case (serialized, rowIndexOffsets) =>
+              val parsed = withResource(serialized) { s =>
+                NvtxRegistry.PARQUET_READ_FILTERED_FOOTER {
+                  GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(s))
+                }
               }
+              val blks = parsed.getBlocks
+              require(blks.size() == rowIndexOffsets.length,
+                s"Row index offsets length (${rowIndexOffsets.length}) != " +
+                s"blocks count (${blks.size()}) for $filePath " +
+                s"[range=${file.start}:${file.length}]")
+              var i = 0
+              while (i < rowIndexOffsets.length) {
+                GpuParquetUtilsShims.setRowIndexOffset(blks.get(i), rowIndexOffsets(i))
+                i += 1
+              }
+              parsed
             }
-            // The filtered footer alone cannot recover file-global row indices.
-            // Apply the offsets computed before native range filtering so deletion
-            // vectors also work for splits that start after the first row group.
-            val blocks = footer.getBlocks
-            require(blocks.size() == rowIndexOffsets.length,
-              s"Row index offsets length (${rowIndexOffsets.length}) != " +
-              s"blocks count (${blocks.size()}) for $filePath " +
-              s"[range=${file.start}:${file.length}]")
-            var i = 0
-            while (i < rowIndexOffsets.length) {
-              GpuParquetUtilsShims.setRowIndexOffset(blocks.get(i), rowIndexOffsets(i))
-              i += 1
-            }
-            footer
           case _ =>
-            readAndSimpleFilterFooter(inputFile, file, filePath)
+            Right(readAndSimpleFilterFooter(inputFile, file, filePath))
+        }
+      }
+      val footerEither: Either[ParquetFileInfoWithBlockMeta, ParquetMetadata] = try {
+        if (canCacheProjectedFooter) {
+          var earlyLeft: Option[ParquetFileInfoWithBlockMeta] = None
+          val cached = DimensionCache.projectedFooter(
+              filePath, readDataSchema, isCaseSensitive) {
+            readFooterUncached() match {
+              case Right(pm) => pm
+              case Left(info) =>
+                earlyLeft = Some(info)
+                null
+            }
+          }
+          earlyLeft.toLeft(cached)
+        } else {
+          readFooterUncached()
         }
       } catch {
         case e if GpuParquetCrypto.isColumnarCryptoException(e) =>
           throw new RuntimeException("The GPU does not support reading encrypted Parquet " +
             "files. To read encrypted or columnar encrypted files, disable the GPU Parquet " +
             s"reader via ${RapidsConf.ENABLE_PARQUET_READ.key}.", e)
+      }
+      val footer: ParquetMetadata = footerEither match {
+        case Left(info) => return info
+        case Right(pm) => pm
       }
 
       val fileSchema = footer.getFileMetaData.getSchema
@@ -940,8 +964,11 @@ protected case class GpuParquetFileFilterHandler(
           // Avoid reopening the file and decoding dictionaries per row group.
           if (GpuParquetFileFilterHandler.canFilterFromFooter(conf, filters,
               GpuParquetFileFilterHandler.isSmallLocalFile(file))) {
-            RowGroupFilter.filterRowGroups(FilterCompat.get(pushedFilters.get),
-              footer.getBlocks, fileSchema)
+            val pred = pushedFilters.get
+            SchemaCompatibilityValidator.validate(pred, fileSchema)
+            footer.getBlocks.asScala.filterNot { blk =>
+              StatisticsFilter.canDrop(pred, blk.getColumns)
+            }.asJava
           } else {
             ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
             //noinspection ScalaDeprecation
@@ -964,7 +991,11 @@ protected case class GpuParquetFileFilterHandler(
           checkSchemaCompat(clippedSchema, readDataSchema,
             (t: Type, d: DataType) => throwTypeIncompatibleError(t, d, file.filePath.toString()),
             isCaseSensitive, readUseFieldId)
-          val clipped = GpuParquetUtils.clipScanBlocksInPlace(clippedSchema, blocks)
+          val clipped = if (canCacheProjectedFooter) {
+            GpuParquetUtils.clipBlocksToSchema(clippedSchema, blocks)
+          } else {
+            GpuParquetUtils.clipScanBlocksInPlace(clippedSchema, blocks)
+          }
           (clipped, clippedSchema)
         }
       val hasDateTimeInReadSchema = DataTypeUtils.hasDateOrTimestampType(readDataSchema)
@@ -1589,10 +1620,29 @@ case class GpuParquetMultiFilePartitionReaderFactory(
     poolConfBuilder: ThreadPoolConfBuilder,
     metrics: Map[String, GpuMetric],
     queryUsesInputFile: Boolean,
-    hybridScanAllowed: Boolean = false)
+    hybridScanAllowed: Boolean = false,
+    cacheDimensions: Boolean = false)
   extends AbstractGpuParquetMultiFilePartitionReaderFactory(sqlConf, broadcastedConf,
     dataSchema, readDataSchema, partitionSchema, filters, rapidsConf, poolConfBuilder,
     metrics, queryUsesInputFile, hybridScanAllowed) {
+
+  private val settings = if (cacheDimensions) {
+    sqlConf.getAllConfs.filter { case (key, _) =>
+      key.startsWith("spark.sql.") || key.startsWith("spark.cudf.sql.")
+    }
+  } else Map.empty[String, String]
+
+  override def buildBaseColumnarReaderForCoalescing(
+      files: Array[PartitionedFile],
+      conf: Configuration): PartitionReader[ColumnarBatch] = {
+    def read = super.buildBaseColumnarReaderForCoalescing(files, conf)
+    if (cacheDimensions && files.nonEmpty && files.length <= 128 &&
+        files.map(_.length).sum < DimensionCache.Limit && !ignoreMissingFiles &&
+        !ignoreCorruptFiles && !GpuParquetFileFilterHandler.isDecryptionConfigured(conf)) {
+      DimensionCache.reader(files, readDataSchema, filters, settings,
+        metrics.getOrElse(NUM_OUTPUT_BATCHES, NoopMetric))(read)
+    } else read
+  }
 
   override protected def createBaseMultiFileCloudReader(
       fileIO: RapidsFileIO,

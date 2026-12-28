@@ -192,6 +192,273 @@ Java_com_nvidia_spark_rapids_ExactReduction_reduce(
 }
 
 namespace {
+constexpr int gen_slots = 512;
+constexpr int gen_max_groups = 256;
+
+struct gen_inputs {
+  int kind[max_keys];
+  int64_t data1[max_keys];
+  int64_t data2[max_keys];
+  double const* terms[max_terms];
+  int keys;
+  int values;
+};
+
+struct gen_result {
+  word state[gen_slots];
+  word count[gen_slots];
+  word digits[max_terms][3][gen_slots];
+  double sums[max_terms][gen_slots];
+  uint32_t active_groups;
+  uint32_t retry;
+};
+
+__device__ inline uint64_t mix64(uint64_t k)
+{
+  k ^= k >> 33;
+  k *= 0xff51afd7ed558ccdULL;
+  k ^= k >> 33;
+  k *= 0xc4ceb9fe1a85ec53ULL;
+  return k ^ (k >> 33);
+}
+
+__device__ uint64_t hash_gen_row(gen_inputs const& in, int row)
+{
+  uint64_t h = 0x9e3779b97f4a7c15ULL;
+  for (int m = 0; m < in.keys; ++m) {
+    int const k = in.kind[m];
+    if (k == 1) {
+      int32_t const v = reinterpret_cast<int32_t const*>(in.data1[m])[row];
+      h = mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(v)));
+    } else if (k == 2) {
+      uint64_t const v = reinterpret_cast<uint64_t const*>(in.data1[m])[row];
+      h = mix64(h ^ v);
+    } else {
+      auto const* off = reinterpret_cast<int32_t const*>(in.data1[m]);
+      int const b = off[row];
+      int const len = off[row + 1] - b;
+      h = mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(len)));
+      if (len > 0 && in.data2[m] != 0) {
+        auto const* ch = reinterpret_cast<uint8_t const*>(in.data2[m]) + b;
+        int const limit = len < 24 ? len : 24;
+        uint64_t w = 0;
+        for (int p = 0; p < limit; ++p) {
+          w = (w << 8) | ch[p];
+          if ((p & 7) == 7) {
+            h = mix64(h ^ w);
+            w = 0;
+          }
+        }
+        if ((limit & 7) != 0) h = mix64(h ^ w);
+        if (len > 24) {
+          uint64_t tail = 0;
+          for (int p = len - 8; p < len; ++p) tail = (tail << 8) | ch[p];
+          h = mix64(h ^ tail);
+        }
+      }
+    }
+  }
+  return h;
+}
+
+__device__ bool equal_gen_rows(gen_inputs const& in, int r1, int r2)
+{
+  if (r1 == r2) return true;
+  for (int m = 0; m < in.keys; ++m) {
+    int const k = in.kind[m];
+    if (k == 1) {
+      auto const* p = reinterpret_cast<int32_t const*>(in.data1[m]);
+      if (p[r1] != p[r2]) return false;
+    } else if (k == 2) {
+      auto const* p = reinterpret_cast<int64_t const*>(in.data1[m]);
+      if (p[r1] != p[r2]) return false;
+    } else {
+      auto const* off = reinterpret_cast<int32_t const*>(in.data1[m]);
+      int const b1 = off[r1], len1 = off[r1 + 1] - b1;
+      int const b2 = off[r2], len2 = off[r2 + 1] - b2;
+      if (len1 != len2) return false;
+      if (len1 > 0) {
+        auto const* ch = reinterpret_cast<uint8_t const*>(in.data2[m]);
+        if (!ch) return false;
+        for (int p = 0; p < len1; ++p) {
+          if (ch[b1 + p] != ch[b2 + p]) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+__global__ void reduce_general(gen_inputs in, int rows, gen_result* out)
+{
+  __shared__ int block_exemplar[gen_slots];
+  for (int s = threadIdx.x; s < gen_slots; s += blockDim.x) {
+    block_exemplar[s] = -1;
+  }
+  __syncthreads();
+
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rows;
+       i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    if (*reinterpret_cast<uint32_t const volatile*>(&out->retry)) break;
+    int const row = static_cast<int>(i);
+    uint64_t const h = hash_gen_row(in, row);
+    unsigned slot = static_cast<unsigned>((h ^ (h >> 32)) & (gen_slots - 1));
+    bool matched = false;
+    for (int tries = 0; tries < gen_slots; ++tries) {
+      cuda::atomic_ref<int, cuda::thread_scope_block> local_ex(block_exemplar[slot]);
+      int ex = local_ex.load(cuda::memory_order_relaxed);
+      if (ex < 0) {
+        word const desired = 2ULL + static_cast<word>(static_cast<uint32_t>(row));
+        word const old = atomicCAS(&out->state[slot], 0ULL, desired);
+        if (old == 0ULL) {
+          if (atomicAdd(&out->active_groups, 1U) >= static_cast<uint32_t>(gen_max_groups)) {
+            atomicExch(&out->retry, 1U);
+            break;
+          }
+          ex = row;
+        } else {
+          ex = static_cast<int>(old - 2ULL);
+        }
+        local_ex.store(ex, cuda::memory_order_relaxed);
+      }
+      if (equal_gen_rows(in, row, ex)) {
+        matched = true;
+        break;
+      }
+      slot = (slot + 1U) & (gen_slots - 1U);
+    }
+    if (!matched) {
+      atomicExch(&out->retry, 1U);
+      break;
+    }
+
+    bool row_bad = false;
+    int high_arr[max_terms];
+    int mid_arr[max_terms];
+    int low_arr[max_terms];
+    double x_arr[max_terms];
+    for (int j = 0; j < in.values; ++j) {
+      constexpr double radix = 1073741824.0;
+      double const x = in.terms[j][row];
+      bool const ok_mag = fabs(x) < radix;
+      int const high = ok_mag ? static_cast<int>(x) : 0;
+      double const frac = ok_mag ? (x - high) * radix : 0.0;
+      int const mid = ok_mag ? static_cast<int>(frac) : 0;
+      double const rem = ok_mag ? (frac - mid) * radix : 0.0;
+      int const low = ok_mag ? static_cast<int>(rem) : 0;
+      if (!ok_mag || low != rem) row_bad = true;
+      high_arr[j] = high;
+      mid_arr[j] = mid;
+      low_arr[j] = low;
+      x_arr[j] = x;
+    }
+
+    unsigned const active = __activemask();
+    if (__any_sync(active, row_bad)) {
+      if (row_bad) atomicExch(&out->retry, 1U);
+      break;
+    }
+
+    unsigned const peers = __match_any_sync(active, slot);
+    int const leader = __ffs(peers) - 1;
+    int const lane = threadIdx.x & 31;
+    int const peer_cnt = __popc(peers);
+    if (lane == leader) {
+      atomicAdd(&out->count[slot], static_cast<word>(peer_cnt));
+    }
+    for (int j = 0; j < in.values; ++j) {
+      int64_t sh = high_arr[j];
+      int64_t sm = mid_arr[j];
+      int64_t sl = low_arr[j];
+      double sx = x_arr[j];
+      if (peer_cnt > 1) {
+        int64_t th = 0, tm = 0, tl = 0;
+        double tx = 0.0;
+        unsigned m = peers;
+        while (m != 0U) {
+          int const src = __ffs(m) - 1;
+          th += __shfl_sync(peers, sh, src);
+          tm += __shfl_sync(peers, sm, src);
+          tl += __shfl_sync(peers, sl, src);
+          tx += __shfl_sync(peers, sx, src);
+          m &= (m - 1U);
+        }
+        sh = th;
+        sm = tm;
+        sl = tl;
+        sx = tx;
+      }
+      if (lane == leader) {
+        if (sh != 0) atomicAdd(&out->digits[j][0][slot], static_cast<word>(sh));
+        if (sm != 0) atomicAdd(&out->digits[j][1][slot], static_cast<word>(sm));
+        if (sl != 0) atomicAdd(&out->digits[j][2][slot], static_cast<word>(sl));
+        atomicAdd(&out->sums[j][slot], sx);
+      }
+    }
+  }
+}
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduceGeneral(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
+  jintArray kinds, jlongArray data1, jlongArray data2, jlongArray terms)
+{
+  static_assert(sizeof(gen_result) <= 147456);
+  gen_inputs in{};
+  in.keys = env->GetArrayLength(kinds);
+  in.values = env->GetArrayLength(terms);
+  if (n <= 0 || capacity < static_cast<jlong>(sizeof(gen_result)) || in.keys <= 0 ||
+      in.keys > max_keys || in.values <= 0 || in.values > max_terms ||
+      env->GetArrayLength(data1) != in.keys || env->GetArrayLength(data2) != in.keys) {
+    return nullptr;
+  }
+  env->GetIntArrayRegion(kinds, 0, in.keys, in.kind);
+  env->GetLongArrayRegion(data1, 0, in.keys, reinterpret_cast<jlong*>(in.data1));
+  env->GetLongArrayRegion(data2, 0, in.keys, reinterpret_cast<jlong*>(in.data2));
+  jlong term_addrs[max_terms]{};
+  env->GetLongArrayRegion(terms, 0, in.values, term_addrs);
+  std::memcpy(in.terms, term_addrs, in.values * sizeof(jlong));
+  if (env->ExceptionCheck()) return nullptr;
+  for (int m = 0; m < in.keys; ++m) {
+    if ((in.kind[m] < 1 || in.kind[m] > 3) || in.data1[m] == 0) return nullptr;
+  }
+  auto* out = reinterpret_cast<gen_result*>(scratch);
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  auto check = [&](cudaError_t status) {
+    if (status == cudaSuccess) return true;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));
+    return false;
+  };
+  if (!check(cudaMemsetAsync(out, 0, sizeof(gen_result), stream))) return nullptr;
+  reduce_general<<<std::min(2048, 1 + (n - 1) / 256), 256, 0, stream>>>(in, n, out);
+  gen_result host;
+  if (!check(cudaGetLastError()) ||
+      !check(cudaMemcpyAsync(&host, out, sizeof(gen_result), cudaMemcpyDeviceToHost, stream)) ||
+      !check(cudaStreamSynchronize(stream)) || host.retry ||
+      host.active_groups > static_cast<uint32_t>(gen_max_groups)) {
+    return nullptr;
+  }
+  jlong packed[gen_max_groups * (2 + 4 * max_terms)];
+  int used = 0;
+  int groups_seen = 0;
+  for (int s = 0; s < gen_slots; ++s) {
+    if (host.count[s] == 0) continue;
+    if (groups_seen >= gen_max_groups || host.state[s] < 2ULL) return nullptr;
+    ++groups_seen;
+    packed[used++] = static_cast<jlong>(host.state[s] - 2ULL);
+    packed[used++] = static_cast<jlong>(host.count[s]);
+    for (int j = 0; j < in.values; ++j) {
+      for (int k = 0; k < 3; ++k) packed[used++] = static_cast<jlong>(host.digits[j][k][s]);
+      std::memcpy(&packed[used++], &host.sums[j][s], sizeof(double));
+    }
+  }
+  auto ret = env->NewLongArray(used);
+  if (ret != nullptr) env->SetLongArrayRegion(ret, 0, used, packed);
+  return ret;
+}
+
+namespace {
 struct segments {
   int count;
   int invalid;

@@ -50,6 +50,10 @@ object PipelinedShuffleShims {
     }
   }
 
+  def stopPipelinedShuffleManagerIfNeeded(): Unit = {
+    Option(SparkEnv.get).flatMap(e => Option(e.pipelinedShuffleManager)).foreach(_.stop())
+  }
+
   def isPipelinedShuffleManagerReady(): Boolean = {
     Option(SparkEnv.get).exists(e =>
       e.pipelinedShuffleManager != null &&

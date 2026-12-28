@@ -34,6 +34,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.lore.{GpuLoreDumpRDD, SimpleRDD}
 import com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_RDD_TAG
+import com.nvidia.spark.rapids.parquet.{DimensionCache, DimensionLru}
 import com.nvidia.spark.rapids.shims.{BroadcastExchangeShims, ShimBroadcastExchangeLike, ShimUnaryExecNode, SparkShimImpl}
 import com.nvidia.spark.rapids.spill.{SpillableBroadcastHostHandle, SpillFramework}
 
@@ -52,6 +53,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, Exchange}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -627,6 +629,18 @@ abstract class GpuBroadcastExchangeExecBase(
     }
 
     def buildStandardBroadcast(): Broadcast[Any] = {
+      val key = GpuBroadcastExchangeExecBase.dimensionKey(child, mode, conf)
+      key.flatMap(k => GpuBroadcastExchangeExecBase.dimensions.get(k)(identity))
+        .filter(_.handle.isValid).map { hit =>
+          numOutputBatches += 1
+          numOutputRows += hit.rows
+          dataSize += hit.bytes
+          hit.handle
+        }.getOrElse(collectAndBroadcast(key))
+    }
+
+    def collectAndBroadcast(
+        key: Option[GpuBroadcastExchangeExecBase.DimensionKey]): Broadcast[Any] = {
       val broadcastResult = {
         val collected =
           NvtxIdWithMetrics(NvtxRegistry.BROADCAST_COLLECT, collectTime) {
@@ -658,6 +672,15 @@ abstract class GpuBroadcastExchangeExecBase(
         NvtxIdWithMetrics(NvtxRegistry.BROADCAST, broadcastTime) {
           // Broadcast the relation
           sparkContext.broadcast(broadcastResult)
+      }
+      broadcastResult match {
+        case batch: SerializeConcatHostBuffersDeserializeBatch =>
+          key.foreach { k =>
+            GpuBroadcastExchangeExecBase.dimensions.put(k, batch.dataSize) {
+              GpuBroadcastExchangeExecBase.Dimension(broadcasted, batch.numRows, batch.dataSize)
+            }
+          }
+        case _ =>
       }
       broadcasted
     }
@@ -775,6 +798,55 @@ abstract class GpuBroadcastExchangeExecBase(
 }
 
 object GpuBroadcastExchangeExecBase {
+  private case class DimensionKey(files: List[DimensionCache.FileId], plan: SparkPlan,
+      mode: BroadcastMode, settings: Map[String, String])
+  private case class Dimension(handle: Broadcast[Any], rows: Int, bytes: Long)
+
+  // Spark owns the handle and its executor-local memoized GPU batch. Eviction drops
+  // our reference only, as a running join may still need to fetch this broadcast.
+  private val dimensions = new DimensionLru[DimensionKey, Dimension](
+    96, 4 * DimensionCache.Limit, _ => ())
+
+  def clearDimensions(): Unit = dimensions.clear()
+
+  private def safePureExpr(e: Expression): Boolean =
+    e.deterministic && !ExecSubqueryExpression.hasSubquery(e)
+
+  private def dimensionKey(child: SparkPlan, mode: BroadcastMode,
+      conf: SQLConf): Option[DimensionKey] = {
+    def source(plan: SparkPlan): Option[GpuFileSourceScanExec] = plan match {
+      case scan: GpuFileSourceScanExec if !scan.queryUsesInputFile && !scan.bucketedScan &&
+          DimensionCache.isSingleHostCluster(scan.relation.sparkSession.sparkContext) &&
+          scan.relation.fileFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+          scan.relation.partitionSchema.isEmpty && scan.partitionFilters.isEmpty &&
+          scan.dataFilters.forall(safePureExpr) =>
+        Some(scan)
+      case c: GpuCoalesceExec => source(c.child)
+      case b: GpuCoalesceBatches => source(b.child)
+      case p: GpuProjectExec if p.projectList.forall(safePureExpr) => source(p.child)
+      case f: GpuFilterExecBase if f.expressions.forall(safePureExpr) => source(f.child)
+      case _ => None
+    }
+    if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) None
+    else source(child).flatMap { scan =>
+      val sc = scan.relation.sparkSession.sparkContext
+      val files = scan.selectedPartitions.iterator.flatMap(_.files.iterator).take(129).toList
+      val totalLen = files.map(_.getLen).sum
+      val minLen = if (sc.isLocal) 1L else 8192L
+      if (files.nonEmpty && files.size <= 128 && totalLen >= minLen &&
+          totalLen < DimensionCache.Limit) {
+        val ids = files.flatMap(f => DimensionCache.identify(f.getPath))
+        if (ids.size == files.size && ids.zip(files).forall { case (id, f) =>
+            id.size == f.getLen }) {
+          val sqlSettings = conf.getAllConfs.filter { case (k, _) =>
+            k.startsWith("spark.sql.") || k.startsWith("spark.cudf.sql.")
+          }
+          Some(DimensionKey(ids, child.canonicalized, mode.canonicalized, sqlSettings))
+        } else None
+      } else None
+    }
+  }
+
   private[rapids] val broadcastExecutor =
     org.apache.spark.util.ThreadUtils.newDaemonCachedThreadPool("gpu-broadcast-exchange",
       SQLConf.get.getConf(StaticSQLConf.BROADCAST_EXCHANGE_MAX_THREAD_THRESHOLD))

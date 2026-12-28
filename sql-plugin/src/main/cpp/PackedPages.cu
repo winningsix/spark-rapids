@@ -282,6 +282,71 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_expand(
 }
 
 namespace {
+bool expand_ids_remap(uint8_t const* data, int size, uint8_t* out, int n,
+                      uint8_t const* remap, int entries)
+{
+  if (size < 7) return false;
+  auto len = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+             (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+  if (len < 2 || len > 6 || len + 5 > size || data[len + 3] != 1) return false;
+  unsigned defs = n * 2;
+  for (int i = 0; i < len - 1; ++i) {
+    if (data[4 + i] != ((defs & 127) | (i + 2 < len ? 128 : 0))) return false;
+    defs >>= 7;
+  }
+  int pos = 4 + len;
+  int bits = data[pos++];
+  if (defs || bits < 1 || bits > 8) return false;
+  unsigned mask = (1u << bits) - 1;
+  while (pos < size && n > 0) {
+    unsigned header = 0;
+    int shift = 0;
+    do {
+      if (pos >= size || shift >= 28) return false;
+      header |= unsigned(data[pos] & 127) << shift;
+      shift += 7;
+    } while (data[pos++] & 128);
+    int run = header >> 1;
+    if (!run) return false;
+    if (header & 1) {
+      if (run > (n + 7) / 8 || run * bits > size - pos) return false;
+      int take = std::min(n, run * 8);
+      for (int i = 0; i < take; ++i) {
+        int off = i * bits;
+        auto id = unsigned(data[pos + off / 8]);
+        if (off % 8 + bits > 8) id |= unsigned(data[pos + off / 8 + 1]) << 8;
+        id = (id >> (off % 8)) & mask;
+        if (id >= static_cast<unsigned>(entries)) return false;
+        *out++ = remap[id];
+      }
+      n -= take;
+      pos += run * bits;
+    } else {
+      if (run > n || pos >= size || data[pos] >= entries || data[pos] > mask) return false;
+      std::fill_n(out, run, remap[data[pos++]]);
+      out += run;
+      n -= run;
+    }
+  }
+  return pos == size && n == 0;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nvidia_spark_rapids_parquet_PackedPages_expandRemap(
+  JNIEnv* env, jobject, jlong input, jint size, jlong output, jint n, jbyteArray remap_arr)
+{
+  if (n <= 0 || n > (1 << 24) || remap_arr == nullptr) return false;
+  auto const entries = env->GetArrayLength(remap_arr);
+  if (entries <= 0 || entries > 256) return false;
+  uint8_t remap[256]{};
+  env->GetByteArrayRegion(remap_arr, 0, entries, reinterpret_cast<jbyte*>(remap));
+  if (env->ExceptionCheck()) return false;
+  return expand_ids_remap(reinterpret_cast<uint8_t const*>(input), size,
+                          reinterpret_cast<uint8_t*>(output), n, remap, entries);
+}
+
+namespace {
 struct byte_dictionary {
   uint8_t values[256];
 };

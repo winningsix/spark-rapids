@@ -40,6 +40,9 @@ private[rapids] class ExactReduction {
       output: Long, stride: Long): Int
   @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
       offsets: Array[Long], chars: Array[Long], terms: Array[Long]): Array[Long]
+  @native def reduceGeneral(stream: Long, scratch: Long, capacity: Long, n: Int,
+      kinds: Array[Int], data1: Array[Long], data2: Array[Long],
+      terms: Array[Long]): Array[Long]
 }
 
 private[rapids] object ExactReduction {
@@ -493,6 +496,11 @@ private[rapids] object ExactReduction {
       case _ => None
     }
 
+  private def supportedKeyType(dt: DataType): Boolean = dt match {
+    case StringType | IntegerType | DateType | LongType => true
+    case _ => false
+  }
+
   def plan(input: Seq[Attribute], keys: Seq[NamedExpression],
       aggs: Seq[GpuAggregateExpression], conf: SQLConf,
       metrics: Map[String, GpuMetric]): Option[ExactPlan] = {
@@ -504,11 +512,11 @@ private[rapids] object ExactReduction {
       measure(aggs).flatMap { e =>
         kernel.filter(_ => Cuda.getComputeCapabilityMajor >= 8).map { k =>
           val terms = GpuBindReferences.bindGpuReferencesTiered(keys :+ e, input, conf, metrics)
-          new ExactPlan(k, keys.size, terms, aggs.size)
+          new ExactPlan(k, keys.map(_.dataType).toArray, terms, aggs.size, runMode = true)
         }
       }
     } else if (keys.size > MaxKeys || !keys.forall(k =>
-        k.isInstanceOf[Attribute] && k.dataType == StringType) ||
+        k.isInstanceOf[Attribute] && supportedKeyType(k.dataType)) ||
         aggs.size < FieldsPerTerm || aggs.size > MaxTerms * FieldsPerTerm + 1 ||
         !aggs.forall(a => a.mode == Partial && !a.isDistinct && a.filter.isEmpty)) {
       None
@@ -523,7 +531,7 @@ private[rapids] object ExactReduction {
         kernel.map { k =>
           val terms = GpuBindReferences.bindGpuReferencesTiered(
             keys ++ xs.flatten, input, conf, metrics)
-          new ExactPlan(k, keys.size, terms, aggs.size)
+          new ExactPlan(k, keys.map(_.dataType).toArray, terms, aggs.size, runMode = false)
         }
       } else {
         None
@@ -534,9 +542,12 @@ private[rapids] object ExactReduction {
 
 // The fast path returns post-update buffers. Any null, unsupported dictionary key,
 // excessive cardinality or inexact digit takes the original cuDF path for this batch.
-private[rapids] class ExactPlan(kernel: ExactReduction, keys: Int,
-    terms: GpuTieredProject, nAgg: Int) {
+private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType],
+    terms: GpuTieredProject, nAgg: Int, runMode: Boolean) {
+  private val keys = keyTypes.length
   private val ScratchBytes = 16 * 1024L // bounded by the native result size assertion
+  private val GenScratchBytes = 144 * 1024L
+  private val generalFallbacks = new java.util.concurrent.atomic.AtomicInteger(0)
 
   // Each output column starts on a 256-byte boundary. Bound the speculative allocation
   // for high-cardinality input, where the existing retryable cuDF path is preferable.
@@ -575,42 +586,129 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keys: Int,
     }
   }
 
-  def compute(cb: ColumnarBatch): Option[SpillableColumnarBatch] = {
-    withResource(terms.project(cb)) { batch =>
-      val cols = GpuColumnVector.extractColumns(batch).map(_.getBase)
-      if (cols.exists(_.getNullCount != 0) || cols.take(keys).exists(_.getData == null)) {
-        None
-      } else if (keys == 1 && cols.head.getType == DType.INT64) {
-        sorted(cols, batch.numRows())
-      } else {
-        val data = withResource(DeviceMemoryBuffer.allocate(ScratchBytes)) { scratch =>
-          kernel.reduce(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, scratch.getLength,
-            batch.numRows(), cols.take(keys).map(_.getOffsets.getAddress),
-            cols.take(keys).map(_.getData.getAddress), cols.drop(keys).map(_.getData.getAddress))
+  private def buildAggColumns(
+      rows: Array[Array[Long]]): Array[SparkColumnVector] = {
+    (0 until nAgg).toArray.safeMap[SparkColumnVector] { index =>
+      val pos = 2 + index / ExactReduction.FieldsPerTerm * 4
+      index % ExactReduction.FieldsPerTerm match {
+        case 0 | 1 => GpuColumnVector.from(ColumnVector.fromLongs(
+          rows.map(_(1)): _*), LongType)
+        case 5 => GpuColumnVector.from(ColumnVector.fromDoubles(
+          rows.map(r => java.lang.Double.longBitsToDouble(r(pos + 3))): _*), DoubleType)
+        case d => GpuColumnVector.from(ColumnVector.fromLongs(
+          rows.map(_(pos + d - 2)): _*), LongType)
+      }
+    }
+  }
+
+  private def computeGeneral(
+      cols: Array[ColumnVector],
+      numRows: Int): Option[SpillableColumnarBatch] = {
+    if (keys <= 0 || numRows <= 0 || generalFallbacks.get() >= 2) {
+      None
+    } else {
+      val kinds = new Array[Int](keys)
+      val data1 = new Array[Long](keys)
+      val data2 = new Array[Long](keys)
+      var validCols = true
+      var ki = 0
+      while (ki < keys && validCols) {
+        val c = cols(ki)
+        keyTypes(ki) match {
+          case IntegerType | DateType
+              if c.getData != null && c.getType.getSizeInBytes == Integer.BYTES =>
+            kinds(ki) = 1
+            data1(ki) = c.getData.getAddress
+          case LongType
+              if c.getData != null && c.getType.getSizeInBytes == java.lang.Long.BYTES =>
+            kinds(ki) = 2
+            data1(ki) = c.getData.getAddress
+          case StringType
+              if c.getType == DType.STRING && c.getOffsets != null &&
+                 c.getOffsets.getLength == (numRows.toLong + 1L) * Integer.BYTES =>
+            kinds(ki) = 3
+            data1(ki) = c.getOffsets.getAddress
+            data2(ki) = Option(c.getData).fold(0L)(_.getAddress)
+          case _ =>
+            validCols = false
         }
-        Option(data).map { packed =>
-          // One key and count per group, then three digit sums and a binary64 sum per term.
-          val rows = packed.grouped(2 + 4 * (cols.length - keys)).toArray
-          val result = (0 until keys + nAgg).toArray.safeMap[SparkColumnVector] { i =>
-            if (i < keys) {
-              val shift = 8 * (keys - i - 1)
-              val names = rows.map(r => ((r(0) >>> shift) & 255).toChar.toString)
-              GpuColumnVector.from(ColumnVector.fromStrings(names: _*), StringType)
-            } else {
-              val index = i - keys
-              val pos = 2 + index / ExactReduction.FieldsPerTerm * 4
-              index % ExactReduction.FieldsPerTerm match {
-                case 0 | 1 => GpuColumnVector.from(ColumnVector.fromLongs(
-                  rows.map(_(1)): _*), LongType)
-                case 5 => GpuColumnVector.from(ColumnVector.fromDoubles(
-                  rows.map(r => java.lang.Double.longBitsToDouble(r(pos + 3))): _*), DoubleType)
-                case d => GpuColumnVector.from(ColumnVector.fromLongs(
-                  rows.map(_(pos + d - 2)): _*), LongType)
+        ki += 1
+      }
+      if (!validCols || cols.drop(keys).exists(_.getData == null)) {
+        None
+      } else {
+        val packed = withResource(DeviceMemoryBuffer.allocate(GenScratchBytes)) { scratch =>
+          kernel.reduceGeneral(
+            Cuda.DEFAULT_STREAM.getStream,
+            scratch.getAddress,
+            scratch.getLength,
+            numRows,
+            kinds,
+            data1,
+            data2,
+            cols.drop(keys).map(_.getData.getAddress))
+        }
+        if (packed == null) {
+          generalFallbacks.incrementAndGet()
+          None
+        } else {
+          val width = 2 + 4 * (cols.length - keys)
+          val rows = packed.grouped(width).toArray
+          val gatheredKeys = withResource(new ai.rapids.cudf.Table(cols.take(keys): _*)) { kt =>
+            withResource(ColumnVector.fromInts(rows.map(_(0).toInt): _*)) { gmap =>
+              withResource(kt.gather(gmap)) { gTbl =>
+                (0 until keys).toArray.safeMap[SparkColumnVector] { idx =>
+                  GpuColumnVector.from(gTbl.getColumn(idx).incRefCount(), keyTypes(idx))
+                }
               }
             }
           }
-          SpillableColumnarBatch(new ColumnarBatch(result, rows.length),
-            SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+          val outBatch = closeOnExcept(gatheredKeys) { kCols =>
+            val aCols = buildAggColumns(rows)
+            new ColumnarBatch(kCols ++ aCols, rows.length)
+          }
+          Some(SpillableColumnarBatch(outBatch, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
+        }
+      }
+    }
+  }
+
+  def compute(cb: ColumnarBatch): Option[SpillableColumnarBatch] = {
+    if (cb.numRows() <= 0) {
+      None
+    } else if (!runMode && keys > 0 && generalFallbacks.get() >= 2 &&
+        !keyTypes.forall(_ == StringType)) {
+      None
+    } else {
+      withResource(terms.project(cb)) { batch =>
+        val cols = GpuColumnVector.extractColumns(batch).map(_.getBase)
+        val n = batch.numRows()
+        if (cols.exists(_.getNullCount != 0) || cols.drop(keys).exists(_.getData == null)) {
+          None
+        } else if (runMode && keys == 1 && cols.head.getType == DType.INT64) {
+          sorted(cols, n)
+        } else if (keyTypes.forall(_ == StringType) &&
+            cols.take(keys).forall(c => c.getData != null && c.getData.getLength == n.toLong)) {
+          val data = withResource(DeviceMemoryBuffer.allocate(ScratchBytes)) { scratch =>
+            kernel.reduce(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, scratch.getLength,
+              n, cols.take(keys).map(_.getOffsets.getAddress),
+              cols.take(keys).map(_.getData.getAddress), cols.drop(keys).map(_.getData.getAddress))
+          }
+          Option(data).map { packed =>
+            // One key and count per group, then three digit sums and a binary64 sum per term.
+            val rows = packed.grouped(2 + 4 * (cols.length - keys)).toArray
+            val keyCols = (0 until keys).toArray.safeMap[SparkColumnVector] { i =>
+              val shift = 8 * (keys - i - 1)
+              val names = rows.map(r => ((r(0) >>> shift) & 255).toChar.toString)
+              GpuColumnVector.from(ColumnVector.fromStrings(names: _*), StringType)
+            }
+            val outBatch = closeOnExcept(keyCols) { kCols =>
+              new ColumnarBatch(kCols ++ buildAggColumns(rows), rows.length)
+            }
+            SpillableColumnarBatch(outBatch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+          }.orElse(computeGeneral(cols, n))
+        } else {
+          computeGeneral(cols, n)
         }
       }
     }

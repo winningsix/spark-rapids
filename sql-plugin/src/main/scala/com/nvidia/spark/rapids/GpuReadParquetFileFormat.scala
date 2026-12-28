@@ -111,7 +111,10 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       fileScan.allMetrics,
       fileScan.queryUsesInputFile,
       !isDeltaParquetSource &&
-        HybridScanPipeline.multiFileReaderTypeAllowsHybrid(fileScan.rapidsConf))
+        HybridScanPipeline.multiFileReaderTypeAllowsHybrid(fileScan.rapidsConf),
+      cacheDimensions = !isDeltaParquetSource && !fileScan.queryUsesInputFile &&
+        fileScan.relation.sparkSession.sparkContext.isLocal &&
+        fileScan.relation.partitionSchema.isEmpty && fileScan.requiredSchema.nonEmpty)
   }
 }
 

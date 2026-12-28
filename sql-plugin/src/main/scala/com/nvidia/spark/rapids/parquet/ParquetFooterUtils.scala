@@ -86,7 +86,9 @@ object ParquetFooterUtils {
   def readFooterBufferFromInputFile(
       inputFile: RapidsInputFile,
       filePath: Path): HostMemoryBuffer =
-    readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes)
+    DimensionCache.footer(filePath) {
+      readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes)
+    }
 
   private[rapids] def readFooterBufferFromInputFile(
       inputFile: RapidsInputFile,

@@ -1427,7 +1427,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             if (!registeredExecutor.get()) {
               attempts += 1
               try {
-                Thread.sleep(100L)
+                Thread.sleep(15L)
               } catch {
                 case _: InterruptedException => attempts = 600
               }

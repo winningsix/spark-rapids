@@ -711,4 +711,65 @@ class ExactReductionSuite extends AnyFunSuite {
     run(Array.fill(129)(4L), -1.5, 0)
     run(Array(1L, 1L), Double.NaN, 0)
   }
+
+  test("reduceGeneral handles multi-byte strings, integers, and group-count overflow fallback") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    val radix = 1L << 30
+    val nations = Array("UNITED STATES", "GERMANY", "SAUDI ARABIA", "INDONESIA", "")
+    val years = Array(1992, 1995, 1998)
+    val n = 65543
+    val k0 = Array.tabulate(n)(i => nations((i * 7) % nations.length))
+    val k1 = Array.tabulate(n)(i => years((i * 11) % years.length))
+    val v0 = Array.tabulate(n)(i => (i % 17) - 8.25)
+    withRetryNoSplit[Unit] {
+      withResource(ColumnVector.fromStrings(k0: _*)) { c0 =>
+        withResource(ColumnVector.fromInts(k1: _*)) { c1 =>
+          withResource(ColumnVector.fromDoubles(v0: _*)) { cv =>
+            withResource(DeviceMemoryBuffer.allocate(144 * 1024L)) { scratch =>
+              val packed = ExactReduction.kernel.get.reduceGeneral(
+                Cuda.DEFAULT_STREAM.getStream,
+                scratch.getAddress,
+                scratch.getLength,
+                n,
+                Array(3, 1),
+                Array(c0.getOffsets.getAddress, c1.getData.getAddress),
+                Array(Option(c0.getData).fold(0L)(_.getAddress), 0L),
+                Array(cv.getData.getAddress))
+              assert(packed != null)
+              val rows = packed.grouped(6).toList
+              assert(rows.size == nations.length * years.length)
+              val actual = rows.map { r =>
+                val ex = r(0).toInt
+                val scaled = (BigInt(r(2)) * radix + r(3)) * radix + r(4)
+                (k0(ex), k1(ex)) -> (r(1), scaled)
+              }.toMap
+              val scale60 = BigDecimal(BigInt(1) << 60)
+              val expected = (0 until n).groupBy(i => (k0(i), k1(i))).map { case (k, idxs) =>
+                val scaled = idxs.map(i => (BigDecimal(v0(i)) * scale60).toBigInt).sum
+                k -> (idxs.size.toLong, scaled)
+              }
+              assert(actual == expected)
+
+              // > 256 distinct groups must cleanly return null for fallback.
+              val highCard = Array.tabulate(300)(i => i)
+              withResource(ColumnVector.fromInts(highCard: _*)) { hc =>
+                withResource(ColumnVector.fromDoubles(Array.fill(300)(1.0): _*)) { hv =>
+                  val over = ExactReduction.kernel.get.reduceGeneral(
+                    Cuda.DEFAULT_STREAM.getStream,
+                    scratch.getAddress,
+                    scratch.getLength,
+                    300,
+                    Array(1),
+                    Array(hc.getData.getAddress),
+                    Array(0L),
+                    Array(hv.getData.getAddress))
+                  assert(over == null)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }

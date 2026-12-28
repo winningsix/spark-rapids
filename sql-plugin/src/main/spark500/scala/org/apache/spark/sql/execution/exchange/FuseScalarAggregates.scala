@@ -45,12 +45,12 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
     // Keep the predicate intact, including null elements, in the branch mask.
     case Not(child) => membership(child)
     case In(key, list) if list.nonEmpty && list.forall(_.isInstanceOf[Literal]) =>
-      Option.when(safeMembershipKey(key))(key)
-    case InSet(key, set) if set.nonEmpty => Option.when(safeMembershipKey(key))(key)
+      Option.when(safeIntegralValue(key))(key)
+    case InSet(key, set) if set.nonEmpty => Option.when(safeIntegralValue(key))(key)
     case _ => None
   }
 
-  private def safeMembershipKey(key: Expression): Boolean =
+  private def safeIntegralValue(key: Expression): Boolean =
     // A conditional or default can match even when its input is null. Validate
     // every arm for evaluation on other branches' rows, keeping the probe intact.
     key.dataType.isInstanceOf[IntegralType] && safeValue(key)
@@ -225,21 +225,28 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private def safeWithThreshold(e: Expression): Boolean = e match {
     // Inner joins infer a null check on the computed key below its projection.
     case IsNotNull(key) if shareableKey(key) => true
-    // Spark can simplify IS NOT NULL on a CASE key to a boolean CASE.
-    case c: CaseWhen if c.dataType == BooleanType => safeValue(c)
+    // Catalyst can push a comparison into IF or CASE. Check the resulting
+    // predicates in each arm without moving a conditional scalar subquery.
+    case If(cond, yes, no) if !e.containsPattern(SCALAR_SUBQUERY) =>
+      safe(cond) && safeWithThreshold(yes) && safeWithThreshold(no)
+    case c: CaseWhen if c.dataType == BooleanType && !c.containsPattern(SCALAR_SUBQUERY) =>
+      c.branches.forall { case (cond, value) => safe(cond) && safeWithThreshold(value) } &&
+        c.elseValue.forall(safeWithThreshold)
     case And(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
     // Keep each disjunction intact in the branch mask. Overlapping alternatives
     // contribute a row once, and a null scalar need not reject the other arm.
     case Or(l, r) => safeWithThreshold(l) && safeWithThreshold(r)
+    // For <> the negation stays outside the conditional after pushdown.
+    case Not(child @ (_: EqualTo | _: If | _: CaseWhen)) => safeWithThreshold(child)
     case c: BinaryComparison =>
-      // Spark may widen either operand to compare different integral widths.
-      // Keep the cast in the mask and check the expression beneath it.
-      c.children.forall {
-        case cast: Cast if widensIntegral(cast) => safe(cast.child) || threshold(cast.child)
-        // Keep computed integer comparisons in the branch mask. Another
-        // branch may admit rows excluded by a guard on the original scan.
-        case op: BinaryArithmetic if op.dataType.isInstanceOf[IntegralType] => safeValue(op)
-        case arg => safe(arg) || threshold(arg)
+      // Spark may widen either operand. Validate the entire value beneath
+      // the cast, preserving the cast and any null defaults in the mask.
+      c.children.forall { operand =>
+        val value = operand match {
+          case cast: Cast if widensIntegral(cast) => cast.child
+          case other => other
+        }
+        safe(value) || safeIntegralValue(value) || threshold(value)
       }
     case _ => safe(e)
   }

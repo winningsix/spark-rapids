@@ -98,13 +98,15 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
       chunkOffsets: Array[Long],
       chunkSizes: Array[Long],
       override val memBuffersAndSizes: Array[SingleHMBAndMeta],
-      override val bytesRead: Long)
+      override val bytesRead: Long,
+      prepacked: Option[PackedPages.Plan] = None)
     extends HybridResult {
     /** The single spillable buffer holding every column chunk. */
     def chunkBuffer: SpillableHostBuffer = memBuffersAndSizes.head.hmbs.head
 
     // SpillableHostBuffer.close is idempotent, so this stays idempotent like the base close.
     override def close(): Unit = {
+      prepacked.foreach(_.safeClose())
       footer.close()
       super.close()
     }
@@ -215,12 +217,15 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         val bytesRead = fileSystemBytesRead() - startingBytesRead
         planned match {
           case None => EmptyHybridFileResult(file, bytesRead)
-          case Some((fetched, numRows)) =>
-            withResource(fetched) { _ =>
-              if (isDone) {
-                EmptyHybridFileResult(file, bytesRead)
-              } else {
-                toSpillableResult(footer, fetched, numRows, bytesRead)
+          case Some((fetched, numRows, prepacked)) =>
+            closeOnExcept(prepacked) { _ =>
+              withResource(fetched) { _ =>
+                if (isDone) {
+                  prepacked.foreach(_.safeClose())
+                  EmptyHybridFileResult(file, bytesRead)
+                } else {
+                  toSpillableResult(footer, fetched, numRows, bytesRead, prepacked)
+                }
               }
             }
         }
@@ -244,7 +249,8 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
      */
     private def planAndFetchForPool(
         footer: HostMemoryBuffer,
-        metrics: Map[String, GpuMetric]): Option[(FetchedColumnChunks, Long)] = {
+        metrics: Map[String, GpuMetric])
+        : Option[(FetchedColumnChunks, Long, Option[PackedPages.Plan])] = {
       val filePipeline = new HybridScanPipeline(context.copy(execMetrics = metrics))
       val parsed = metrics(FILTER_TIME).ns {
         HybridScanPipeline.openReader(footer, parquetOptions,
@@ -256,7 +262,18 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
           withResource(split.source) { _ =>
             filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
               .map { fetched =>
-                closeOnExcept(fetched)(f => (f, reader.totalRowsInRowGroups(f.rowGroups)))
+                closeOnExcept(fetched) { f =>
+                  val rows = reader.totalRowsInRowGroups(f.rowGroups)
+                  val prepacked = reader match {
+                    case packed: PackedPages.Reader
+                        if !isDone && filePipeline.canPreplanPacked(ast.isDefined) &&
+                           f.deviceFetch.isEmpty =>
+                      PackedPages.plan(packed.metadata, context.readDataSchema, f,
+                        reader.allColumnChunksByteRanges(f.rowGroups))
+                    case _ => None
+                  }
+                  (f, rows, prepacked)
+                }
               }
           }
         }
@@ -273,7 +290,8 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         footer: HostMemoryBuffer,
         fetched: FetchedColumnChunks,
         numRows: Long,
-        bytesRead: Long): HybridFileResult = {
+        bytesRead: Long,
+        prepacked: Option[PackedPages.Plan]): HybridFileResult = {
       val buffer = fetched.backing.getOrElse(
         throw new IllegalStateException("the fetched chunks do not slice one buffer"))
       val chunkOffsets = fetched.hostChunks.map(_.getAddress - buffer.getAddress)
@@ -287,7 +305,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
           val bufferAndMeta =
             SingleHMBAndMeta(Array(spillBuffer), buffer.getLength, numRows, Seq.empty)
           HybridFileResult(file, spillFooter, fetched.rowGroups, chunkOffsets, chunkSizes,
-            Array(bufferAndMeta), bytesRead)
+            Array(bufferAndMeta), bytesRead, prepacked)
         }
       }
     }
@@ -296,27 +314,106 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   /** Decode a pool thread's result on the task thread. The result stays the caller's to close. */
   private def decodeResult(result: HybridFileResult): Option[Table] = {
     val spillBuffer = result.chunkBuffer
-    // While waiting for the task, the footer and chunks may have been moved to disk to free host
-    // memory. Reading them back allocates host memory again, which can fail while it is still
-    // short, so retry: a failed attempt frees what it read back and waits for memory. Timed as
-    // buffer time, which the base reader's wait did not cover.
-    val (footer, buffer) = bufferTime.ns {
-      withRetryNoSplit {
-        closeOnExcept(result.footer.getDataHostBuffer()) { f =>
-          (f, spillBuffer.getDataHostBuffer())
+    result.prepacked match {
+      case Some(pre) if !pipeline.needsDictionaryPruning =>
+        val buffer = bufferTime.ns {
+          withRetryNoSplit[HostMemoryBuffer] {
+            spillBuffer.getDataHostBuffer()
+          }
         }
-      }
-    }
-    withResource(footer) { _ =>
-      val fetched = withResource(buffer) { _ =>
-        val hostChunks = result.chunkOffsets.indices.toArray.safeMap { i =>
-          buffer.slice(result.chunkOffsets(i), result.chunkSizes(i))
+        val fetched = withResource(buffer) { _ =>
+          val hostChunks = result.chunkOffsets.indices.toArray.safeMap { i =>
+            buffer.slice(result.chunkOffsets(i), result.chunkSizes(i))
+          }
+          closeOnExcept(hostChunks) { _ =>
+            new FetchedColumnChunks(result.rowGroups, hostChunks)
+          }
         }
-        closeOnExcept(hostChunks) { _ =>
-          new FetchedColumnChunks(result.rowGroups, hostChunks)
+        pipeline.materializePreplanned(
+          fetched,
+          pre,
+          context.scanFilters.ast.isDefined,
+          () => {
+            val f = bufferTime.ns {
+              withRetryNoSplit[HostMemoryBuffer](result.footer.getDataHostBuffer())
+            }
+            withResource(f) { _ =>
+              HybridScanPipeline.openReader(
+                f,
+                parquetOptions,
+                context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
+            }
+          })
+      case Some(pre) =>
+        val (footer, buffer) = bufferTime.ns {
+          withRetryNoSplit {
+            closeOnExcept(result.footer.getDataHostBuffer()) { f =>
+              (f, spillBuffer.getDataHostBuffer())
+            }
+          }
         }
-      }
-      decodeFetched(footer, fetched)
+        withResource(footer) { _ =>
+          val fetched = withResource(buffer) { _ =>
+            val hostChunks = result.chunkOffsets.indices.toArray.safeMap { i =>
+              buffer.slice(result.chunkOffsets(i), result.chunkSizes(i))
+            }
+            closeOnExcept(hostChunks) { _ =>
+              new FetchedColumnChunks(result.rowGroups, hostChunks)
+            }
+          }
+          val ast = closeOnExcept(fetched) { _ =>
+            context.scanFilters.ast.map(HybridScanPipeline.compileFilter)
+          }
+          withResource(ast) { _ =>
+            val parsed = closeOnExcept(fetched)(_ => HybridScanPipeline.openReader(
+              footer,
+              parquetOptions,
+              context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric)))
+            withResource(parsed) { reader =>
+              val pruned = filterTime.ns {
+                pipeline.pruneFetchedWithDictionaries(reader, ast, fetched)
+              }
+              val table = pruned.flatMap { pf =>
+                if (pf.rowGroups.length == result.rowGroups.length) {
+                  pipeline.materializePreplanned(
+                    pf,
+                    pre,
+                    ast.isDefined,
+                    () => HybridScanPipeline.openReader(footer, parquetOptions, NoopMetric))
+                } else {
+                  pipeline.materializeFetched(reader, ast, pf)
+                }
+              }
+              if (table.isEmpty) {
+                GpuSemaphore.releaseIfNecessary(TaskContext.get())
+              }
+              table
+            }
+          }
+        }
+      case None =>
+        // While waiting for the task, the footer and chunks may have been moved to disk to free
+        // host memory. Reading them back allocates host memory again, which can fail while it is
+        // still short, so retry: a failed attempt frees what it read back and waits for memory.
+        // Timed as buffer time, which the base reader's wait did not cover.
+        val (footer, buffer) = bufferTime.ns {
+          withRetryNoSplit {
+            closeOnExcept(result.footer.getDataHostBuffer()) { f =>
+              (f, spillBuffer.getDataHostBuffer())
+            }
+          }
+        }
+        withResource(footer) { _ =>
+          val fetched = withResource(buffer) { _ =>
+            val hostChunks = result.chunkOffsets.indices.toArray.safeMap { i =>
+              buffer.slice(result.chunkOffsets(i), result.chunkSizes(i))
+            }
+            closeOnExcept(hostChunks) { _ =>
+              new FetchedColumnChunks(result.rowGroups, hostChunks)
+            }
+          }
+          decodeFetched(footer, fetched)
+        }
     }
   }
 

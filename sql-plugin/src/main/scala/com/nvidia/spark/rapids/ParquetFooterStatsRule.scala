@@ -136,6 +136,8 @@ object ParquetFooterStatsRule extends Logging {
   private val HIGH_CARDINALITY_RUN_RATIO: Double = 0.85
 
   private val statsCache = new ConcurrentHashMap[String, CatalogStatistics]()
+  private val unfilteredFooterCache =
+    new ConcurrentHashMap[String, org.apache.parquet.hadoop.metadata.ParquetMetadata]()
   private val boundsCache = new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
   private val denseUniqueRangeCache =
     new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
@@ -143,6 +145,51 @@ object ParquetFooterStatsRule extends Logging {
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
   private val MAX_DENSE_PK_ROWS: Long = 32000000L
   private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
+
+  def clearCaches(): Unit = {
+    statsCache.clear()
+    unfilteredFooterCache.clear()
+    boundsCache.clear()
+    denseUniqueRangeCache.clear()
+    verifiedUniqueColCache.clear()
+  }
+
+  private def getOrReadUnfilteredFooter(
+      p: Path,
+      hadoopConf: Configuration): org.apache.parquet.hadoop.metadata.ParquetMetadata = {
+    val key = com.nvidia.spark.rapids.parquet.DimensionCache.identify(p)
+      .map(id => s"${id.path}|${id.size}|${id.modified.toMillis}|${id.inode}")
+      .orNull
+    if (key != null) {
+      val hit = unfilteredFooterCache.get(key)
+      if (hit != null) {
+        hit
+      } else {
+        val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+        val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
+        if (unfilteredFooterCache.size() < 8192) {
+          unfilteredFooterCache.putIfAbsent(key, meta)
+        }
+        meta
+      }
+    } else {
+      val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+      GpuParquetUtilsShims.readUnfilteredFooter(inFile)
+    }
+  }
+
+  @scala.annotation.nowarn("msg=method open in class ParquetFileReader is deprecated")
+  private def openKeyReader(
+      readers: ParquetKeyReaderFactory,
+      hadoopConf: Configuration,
+      path: Path,
+      meta: org.apache.parquet.hadoop.metadata.ParquetMetadata): ParquetFileReader = {
+    if (path.toUri.getScheme == "file") {
+      ParquetFileReader.open(hadoopConf, path, meta)
+    } else {
+      readers.open(HadoopInputFile.fromPath(path, hadoopConf))
+    }
+  }
 
   def makeMinimalFkFilter(
       keepSide: LogicalPlan,
@@ -244,15 +291,14 @@ object ParquetFooterStatsRule extends Logging {
             Some(b.toByteBuffer.order(java.nio.ByteOrder.BIG_ENDIAN).getLong())
           case _ => None
         }
-        val pathsQueue =
-          new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, Option[Long])]()
+        val pathsQueue = new java.util.concurrent.ConcurrentLinkedQueue[
+          (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata, Long, Option[Long])]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
         java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
           if (okFooters.get()) {
             val p = new Path(fileStr)
-            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
+            val meta = getOrReadUnfilteredFooter(p, hadoopConf)
             var fRows = 0L
             var prefix = Option.empty[Long]
             meta.getBlocks.asScala.foreach { blk =>
@@ -275,17 +321,17 @@ object ParquetFooterStatsRule extends Logging {
               }
               fRows += blk.getRowCount
             }
-            if (fRows > 0L) pathsQueue.add((p, fRows, prefix))
+            if (fRows > 0L) pathsQueue.add((p, meta, fRows, prefix))
           }
         }
 
         val entries = pathsQueue.asScala.toArray
-        val totalRows = entries.map(_._2).sum
+        val totalRows = entries.map(_._3).sum
         if (!okFooters.get() || totalRows <= 0L || totalRows > MAX_STRING_UNIQUE_ROWS) {
           false
         } else {
-          val prefix = entries.head._3
-          val compact = prefix.isDefined && entries.forall(_._3 == prefix)
+          val prefix = entries.head._4
+          val compact = prefix.isDefined && entries.forall(_._4 == prefix)
           val first = prefix.getOrElse(0L)
           val words = if (compact) 1 else 2
           val rawCap = java.lang.Integer.highestOneBit((totalRows * 2L).toInt) << 1
@@ -294,7 +340,7 @@ object ParquetFooterStatsRule extends Logging {
           // Each file owns a disjoint slice. Publish the initialized key by CAS on
           // its one-based row index. A losing writer must compare against the winner
           // before probing the next slot, even when both files contain the same key.
-          val offsets = entries.scanLeft(0)((start, file) => start + file._2.toInt)
+          val offsets = entries.scanLeft(0)((start, file) => start + file._3.toInt)
           // Large dimensions can require hundreds of MiB. Allocate and zero the table
           // in parallel before publishing any rows. Pages hold up to 256 KiB of keys.
           // Probing still spans the entire table.
@@ -329,6 +375,7 @@ object ParquetFooterStatsRule extends Logging {
           val readers = new ParquetKeyReaderFactory
           java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
             val path = entries(file)._1
+            val meta = entries(file)._2
             if (validData.get()) {
               var row = offsets(file)
               val end = offsets(file + 1)
@@ -363,8 +410,7 @@ object ParquetFooterStatsRule extends Logging {
                 row += 1
               }
 
-              val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-              Arm.withResource(readers.open(inFile)) { reader =>
+              Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
                 val fullSchema = reader.getFooter.getFileMetaData.getSchema
                 val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
                 val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
@@ -384,66 +430,72 @@ object ParquetFooterStatsRule extends Logging {
                     while (pages != null && validData.get()) {
                       val rgRows = pages.getRowCount
                       val pr = new KeyPages(pages.getPageReader(colDesc))
-                      var bad = false
-                      def addKey(bytes: ByteBuffer, len: Int): Unit = {
-                        if (expectedLen.get() == -1) expectedLen.compareAndSet(-1, len)
-                        val start = bytes.position()
-                        if (len < 1 || len > 16 || expectedLen.get() != len) {
-                          bad = true
-                        } else if (len == java.lang.Long.BYTES) {
-                          insert(bytes.getLong(start), 0L)
-                        } else if (len > java.lang.Long.BYTES) {
-                          // At a fixed width of 8 to 16 bytes, the first and last
-                          // words cover every byte, even when they overlap.
-                          insert(bytes.getLong(start),
-                            bytes.getLong(start + len - java.lang.Long.BYTES))
-                        } else {
-                          var hi = 0L
-                          var bi = 0
-                          while (bi < len) {
-                            hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
-                            bi += 1
-                          }
-                          insert(hi, 0L)
-                        }
-                      }
-                      val binary = colDesc.getPrimitiveType.getPrimitiveTypeName ==
-                        PrimitiveTypeName.BINARY
-                      val plain = if (binary && colDesc.getMaxRepetitionLevel == 0) {
-                        pr.plainValues(rgRows, maxDef)
+                      val dict = pr.readDictionaryPage()
+                      if (dict != null && dict.getDictionarySize < rgRows) {
+                        validData.set(false)
                       } else {
-                        None
-                      }
-                      plain match {
-                        case Some(bytes) =>
-                          // PLAIN binary length prefixes are little endian. Read the keys
-                          // in place without allocating a Binary and buffer for each row.
-                          var r = 0L
-                          while (r < rgRows && !bad && validData.get()) {
-                            val len = Integer.reverseBytes(bytes.getInt())
-                            addKey(bytes, len)
-                            if (!bad) bytes.position(bytes.position() + len)
-                            r += 1L
-                          }
-                          if (bytes.hasRemaining) bad = true
-                        case None =>
-                          val conv = new PrimitiveConverter {
-                            override def addBinary(value: Binary): Unit =
-                              addKey(value.toByteBuffer.order(ByteOrder.BIG_ENDIAN), value.length())
-                          }
-                          val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
-                          var r = 0L
-                          while (r < rgRows && !bad && validData.get()) {
-                            if (cr.getCurrentDefinitionLevel != maxDef) {
-                              bad = true
-                            } else {
-                              cr.writeCurrentValueToConverter()
+                        var bad = false
+                        def addKey(bytes: ByteBuffer, len: Int): Unit = {
+                          if (expectedLen.get() == -1) expectedLen.compareAndSet(-1, len)
+                          val start = bytes.position()
+                          if (len < 1 || len > 16 || expectedLen.get() != len) {
+                            bad = true
+                          } else if (len == java.lang.Long.BYTES) {
+                            insert(bytes.getLong(start), 0L)
+                          } else if (len > java.lang.Long.BYTES) {
+                            // At a fixed width of 8 to 16 bytes, the first and last
+                            // words cover every byte, even when they overlap.
+                            insert(bytes.getLong(start),
+                              bytes.getLong(start + len - java.lang.Long.BYTES))
+                          } else {
+                            var hi = 0L
+                            var bi = 0
+                            while (bi < len) {
+                              hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
+                              bi += 1
                             }
-                            cr.consume()
-                            r += 1L
+                            insert(hi, 0L)
                           }
+                        }
+                        val binary = colDesc.getPrimitiveType.getPrimitiveTypeName ==
+                          PrimitiveTypeName.BINARY
+                        val plain = if (binary && colDesc.getMaxRepetitionLevel == 0) {
+                          pr.plainValues(rgRows, maxDef)
+                        } else {
+                          None
+                        }
+                        plain match {
+                          case Some(bytes) =>
+                            // PLAIN binary length prefixes are little endian. Read the keys
+                            // in place without allocating a Binary and buffer for each row.
+                            var r = 0L
+                            while (r < rgRows && !bad && validData.get()) {
+                              val len = Integer.reverseBytes(bytes.getInt())
+                              addKey(bytes, len)
+                              if (!bad) bytes.position(bytes.position() + len)
+                              r += 1L
+                            }
+                            if (bytes.hasRemaining) bad = true
+                          case None =>
+                            val conv = new PrimitiveConverter {
+                              override def addBinary(value: Binary): Unit =
+                                addKey(value.toByteBuffer.order(ByteOrder.BIG_ENDIAN),
+                                  value.length())
+                            }
+                            val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                            var r = 0L
+                            while (r < rgRows && !bad && validData.get()) {
+                              if (cr.getCurrentDefinitionLevel != maxDef) {
+                                bad = true
+                              } else {
+                                cr.writeCurrentValueToConverter()
+                              }
+                              cr.consume()
+                              r += 1L
+                            }
+                        }
+                        if (bad) validData.set(false)
                       }
-                      if (bad) validData.set(false)
                       pages = if (validData.get()) reader.readNextRowGroup() else null
                     }
                     if (row != end) validData.set(false)
@@ -491,14 +543,14 @@ object ParquetFooterStatsRule extends Logging {
     } else {
       try {
         val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-        val footerMeta = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, Long, Long)]()
+        val footerMeta = new java.util.concurrent.ConcurrentLinkedQueue[
+          (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata, Long, Long, Long)]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
         java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
           if (okFooters.get()) {
             val p = new Path(fileStr)
-            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
+            val meta = getOrReadUnfilteredFooter(p, hadoopConf)
             var fRows = 0L
             var fMin = Long.MaxValue
             var fMax = Long.MinValue
@@ -531,18 +583,18 @@ object ParquetFooterStatsRule extends Logging {
               }
             }
             if (fRows > 0L) {
-              footerMeta.add((p, fRows, fMin, fMax))
+              footerMeta.add((p, meta, fRows, fMin, fMax))
             }
           }
         }
 
-        val entries = footerMeta.asScala.toArray.sortBy(_._3)
+        val entries = footerMeta.asScala.toArray.sortBy(_._4)
         if (!okFooters.get() || entries.isEmpty) {
           None
         } else {
-          val totalRows = entries.map(_._2).sum
-          val globalMin = entries.map(_._3).min
-          val globalMax = entries.map(_._4).max
+          val totalRows = entries.map(_._3).sum
+          val globalMin = entries.map(_._4).min
+          val globalMax = entries.map(_._5).max
           val span = globalMax - globalMin + 1L
           if (totalRows <= 0L || totalRows > MAX_DENSE_PK_ROWS || span != totalRows) {
             None
@@ -550,10 +602,10 @@ object ParquetFooterStatsRule extends Logging {
             // When files tile the key range, each worker can prove uniqueness in its
             // own interval. Still check every decoded value against that interval.
             // Interleaved files need the shared bitmap to detect cross-file duplicates.
-            val tiled = entries.forall { case (_, rows, lo, hi) =>
+            val tiled = entries.forall { case (_, _, rows, lo, hi) =>
               lo <= hi && hi - lo + 1L == rows
             } && entries.iterator.zip(entries.iterator.drop(1)).forall { case (a, b) =>
-              a._4 < b._3
+              a._5 < b._4
             }
             val globalBits = if (tiled) None else Some(new java.util.BitSet(span.toInt))
             val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
@@ -563,13 +615,13 @@ object ParquetFooterStatsRule extends Logging {
             java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
               val entry = entries(file)
               val path = entry._1
+              val meta = entry._2
               if (validData.get()) {
-                val lower = if (tiled) entry._3 else globalMin
-                val width = if (tiled) entry._2 else span
+                val lower = if (tiled) entry._4 else globalMin
+                val width = if (tiled) entry._3 else span
                 val localBits = new java.util.BitSet(width.toInt)
                 var localCount = 0L
-                val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-                Arm.withResource(readers.open(inFile)) { reader =>
+                Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
                   val fullSchema = reader.getFooter.getFileMetaData.getSchema
                   val createdBy =
                     VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
@@ -783,8 +835,7 @@ object ParquetFooterStatsRule extends Logging {
           override def accept(uri: String): Unit = {
             try {
               val p = new Path(uri)
-              val inputFile = HadoopInputFile.fromPath(p, hadoopConf)
-              footerList.add((p, GpuParquetUtilsShims.readUnfilteredFooter(inputFile)))
+              footerList.add((p, getOrReadUnfilteredFooter(p, hadoopConf)))
             } catch {
               case NonFatal(_) =>
             }

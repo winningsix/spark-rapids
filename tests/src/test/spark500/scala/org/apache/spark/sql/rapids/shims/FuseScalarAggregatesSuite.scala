@@ -98,6 +98,18 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(filteredBuckets)
       check(filteredBuckets.replace("LEFT JOIN", "JOIN"))
       check(filteredBuckets.replace("(v & 1L)", "(coalesce(v, 0L) & 1L)"))
+      val conditionalRanges = periodsByBucket
+        .replace("k < 90", "coalesce(v & 3L, 0L) < 2L")
+        .replace("k > 15", "1L <= if(v IS NULL, 2L, k DIV 20L)")
+      check(conditionalRanges)
+      check(conditionalRanges.replace("LEFT JOIN", "JOIN"))
+      check(conditionalRanges.replace("coalesce(v & 3L, 0L) < 2L",
+        "CASE WHEN v IS NULL THEN 0L ELSE v END <> 2L"))
+      // Comparing an INT conditional with the BIGINT key widens the conditional.
+      check(conditionalRanges.replace("coalesce(v & 3L, 0L) < 2L",
+        "if(v IS NULL, 20, 50) < k"))
+      check(conditionalRanges.replace("coalesce(v & 3L, 0L)",
+        "k > 0 AND coalesce(v, 100L DIV k)"), scans = 2)
       check(filteredBuckets.replace("1L < (k DIV 20L)", "k > 0 AND (100L DIV k) > 1L"),
         scans = 2)
       check(filteredBuckets.replace("1L < (k DIV 20L)",

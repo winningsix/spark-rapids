@@ -2762,14 +2762,20 @@ object RapidsPipelinedExchangeUtils {
       // A residual can reject a pair, but cannot supply a required key.
       // Only collect equalities from top-level conjuncts, never from an OR.
       // Restrict skipped comparisons to attributes and literals.
+      private def isNormalizedAtom(e: Expression): Boolean = e match {
+        case _: Attribute | _: Literal => true
+        case org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero(child) =>
+          isNormalizedAtom(child)
+        case org.apache.spark.sql.catalyst.expressions.KnownFloatingPointNormalized(child) =>
+          isNormalizedAtom(child)
+        case _ => false
+      }
+
       private def safePredicate(e: Expression): Boolean = e match {
         case And(l, r) => safePredicate(l) && safePredicate(r)
         case Or(l, r) => safePredicate(l) && safePredicate(r)
         case _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual |
-            _: LessThan | _: LessThanOrEqual => e.children.forall {
-          case _: Attribute | _: Literal => true
-          case _ => false
-        }
+            _: LessThan | _: LessThanOrEqual => e.children.forall(isNormalizedAtom)
         case _ => false
       }
 
@@ -2830,8 +2836,10 @@ object RapidsPipelinedExchangeUtils {
       // With a single summary key the savings come from the detail
       // aggregation shuffle, even when the summary itself can be broadcast.
       val eligible = largeInput(input, reuseOnly = hintedOnly)
-      if ((!eligible && (hintedOnly || !largeInput(input, reuseOnly = true))) ||
-          (keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
+      val canChainThroughGrouped = layers.nonEmpty && !hintedOnly
+      if ((!eligible && !canChainThroughGrouped &&
+            (hintedOnly || !largeInput(input, reuseOnly = true))) ||
+          (layers.isEmpty && keys.size > 1 && probe.stats.sizeInBytes <= broadcastLimit)) {
         None
       } else {
         keys.iterator.flatMap {
@@ -2848,15 +2856,46 @@ object RapidsPipelinedExchangeUtils {
               (build, key) <- lookup(probe, src)
               if ((eligible && !reuseOnly) || reusable(build)) &&
                 build.outputSet.intersect(input.outputSet).isEmpty
-            } yield {
-              val relation = build match {
-                case Project(_, filtered @ Filter(_, _: LogicalRelation))
-                    if !hintedOnly && build.output.size > 1 =>
-                  Project(Seq(key), filtered)
-                case _ => build
+              prunedInput <- {
+                val relation = build match {
+                  case Project(_, filtered @ Filter(_, _: LogicalRelation))
+                      if !hintedOnly && build.output.size > 1 =>
+                    Project(Seq(key), filtered)
+                  case _ => build
+                }
+                if (eligible || largeInput(input, reuseOnly = true)) {
+                  Some(Join(input, relation, LeftSemi, Some(EqualTo(column, key)), semiHint))
+                } else {
+                  def attachSemiToFact(p: LogicalPlan): Option[LogicalPlan] = p match {
+                    case _ if largeInput(p, reuseOnly = true) &&
+                        p.outputSet.intersect(relation.outputSet).isEmpty =>
+                      Some(Join(p, relation, LeftSemi, Some(EqualTo(column, key)), semiHint))
+                    case pr @ Project(cols, child)
+                        if pr.outputSet.contains(column) &&
+                           cols.forall(_.isInstanceOf[Attribute]) =>
+                      attachSemiToFact(child).map(c => pr.copy(child = c))
+                    case j @ Join(jl, jr, Inner | LeftSemi,
+                        Some(EqualTo(_: Attribute, _: Attribute)), JoinHint.NONE)
+                        if !j.references.contains(column) =>
+                      if (jl.outputSet.contains(column) &&
+                          jr.stats.sizeInBytes <= broadcastLimit) {
+                        attachSemiToFact(jl).map(nl => j.copy(left = nl))
+                      } else if (jr.outputSet.contains(column) &&
+                          jl.stats.sizeInBytes <= broadcastLimit) {
+                        attachSemiToFact(jr).map(nr => j.copy(right = nr))
+                      } else {
+                        None
+                      }
+                    case a @ Aggregate(groups, _, child, _)
+                        if Grouped.prunable(a) && groups.exists(_.semanticEquals(column)) =>
+                      attachSemiToFact(child).map(nc => a.copy(child = nc))
+                    case _ => None
+                  }
+                  attachSemiToFact(input)
+                }
               }
-              val semi = Join(input, relation, LeftSemi, Some(EqualTo(column, key)), semiHint)
-              layers.foldLeft[LogicalPlan](semi) { case (child, (layer, agg)) =>
+            } yield {
+              layers.foldLeft[LogicalPlan](prunedInput) { case (child, (layer, agg)) =>
                 Grouped.rebuild(layer, agg, child)
               }
             }
@@ -5423,7 +5462,8 @@ object RapidsPipelinedExchangeUtils {
       val constrained = constrainFactPairs(projectRollupMeasure(semiPlan))
       if (new RapidsConf(SQLConf.get).isSqlEnabled) {
         val pruned = pruneJoinInputs(FoldRankJoins(constrained))
-        val restricted = restrictGroupedSummary(pruneImpliedLookupBounds(pruned))
+        val restricted = FoldCorrelatedThresholdWindow(
+          restrictGroupedSummary(pruneImpliedLookupBounds(pruned)))
         val shared = shareGroupedInputs(mergeDisjointScans(restricted))
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
@@ -8235,17 +8275,43 @@ object RapidsPipelinedExchangeUtils {
    * converted `GpuShuffleExchangeExec` right after `GpuOverrides` (before Spark's
    * `InsertTransitions` inspects `ReusedExchangeExec.supportsColumnar`).
    */
+  private def promoteRootTopNSingleExchange(plan: SparkPlan): SparkPlan = {
+    val conf = plan.conf
+    if (!conf.adaptiveExecutionEnabled ||
+        !conf.pipelinedShuffleFullPlanAQEEnabled ||
+        !isUcxPipelinedEligible(plan, conf) ||
+        !org.apache.spark.SparkContext.getActive.exists(!_.isLocal) ||
+        plan.isInstanceOf[Exchange] ||
+        Thread.currentThread().getName.startsWith("subquery")) {
+      plan
+    } else {
+      plan match {
+        case top @ com.nvidia.spark.rapids.GpuTopN(limit, _, _,
+            ex @ GpuShuffleExchangeExec(
+              com.nvidia.spark.rapids.GpuSinglePartitioning,
+              _: com.nvidia.spark.rapids.GpuTopN,
+              ENSURE_REQUIREMENTS, _, false), _)
+            if limit > 0 && top.subqueriesAll.isEmpty =>
+          val piped = ex.withPipelinedShuffle
+          top.withNewChildren(Seq(piped))
+        case _ =>
+          plan
+      }
+    }
+  }
+
   def rewirePipelinedReusedExchanges(
       originalPlan: SparkPlan,
       convertedPlan: SparkPlan): SparkPlan = {
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       convertedPlan
     } else {
+      val candidatePlan = promoteRootTopNSingleExchange(convertedPlan)
       originalPlan.getTagValue(gpuResultIdsTag).foreach { ids =>
-        convertedPlan.setTagValue(gpuResultIdsTag, ids)
+        candidatePlan.setTagValue(gpuResultIdsTag, ids)
       }
       val gpuByReuseKey = mutable.HashMap.empty[Int, GpuShuffleExchangeExec]
-      (convertedPlan +: convertedPlan.subqueriesAll).foreach { scope =>
+      (candidatePlan +: candidatePlan.subqueriesAll).foreach { scope =>
         scope.foreach {
           case g: GpuShuffleExchangeExec if g.pipelined =>
             gpuByReuseKey.put(g.pipelinedReuseKey, g)
@@ -8253,9 +8319,9 @@ object RapidsPipelinedExchangeUtils {
         }
       }
       if (gpuByReuseKey.isEmpty) {
-        convertedPlan
+        candidatePlan
       } else {
-        val rewired = convertedPlan.transformUpWithSubqueries {
+        val rewired = candidatePlan.transformUpWithSubqueries {
           case r @ ReusedExchangeExec(output, s: ShuffleExchangeExec)
               if s.pipelined && gpuByReuseKey.contains(s.pipelinedReuseKey) =>
             val target = gpuByReuseKey(s.pipelinedReuseKey)
@@ -8456,12 +8522,31 @@ object RapidsPipelinedExchangeUtils {
         (estimatedPlanBytes(agg.child) * 35) / 100
       }
     case bhj: org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase =>
-      val probe = if (bhj.buildSide == com.nvidia.spark.rapids.GpuBuildRight) {
-        estimatedPlanBytes(bhj.left)
+      val (probePlan, buildPlan) = if (bhj.buildSide == com.nvidia.spark.rapids.GpuBuildRight) {
+        (bhj.left, bhj.right)
       } else {
-        estimatedPlanBytes(bhj.right)
+        (bhj.right, bhj.left)
       }
-      (probe * 75) / 100
+      val probe = estimatedPlanBytes(probePlan)
+      def buildSelConjuncts(p: SparkPlan): Int = p match {
+        case bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec =>
+          buildSelConjuncts(bqs.plan)
+        case ReusedExchangeExec(_, ch) =>
+          buildSelConjuncts(ch)
+        case f: com.nvidia.spark.rapids.GpuFilterExecBase =>
+          countSelectiveConjuncts(f.condition) + f.children.map(buildSelConjuncts).sum
+        case FilterExec(cond, ch) =>
+          countSelectiveConjuncts(cond) + buildSelConjuncts(ch)
+        case other =>
+          other.children.map(buildSelConjuncts).sum
+      }
+      bhj.joinType match {
+        case org.apache.spark.sql.catalyst.plans.LeftSemi =>
+          val sel = buildSelConjuncts(buildPlan)
+          if (sel > 0) scaleBySelectivity(probe, sel) else (probe * 75) / 100
+        case _ =>
+          (probe * 75) / 100
+      }
     case bhj: org.apache.spark.sql.execution.joins.BroadcastHashJoinExec =>
       val probe = if (bhj.buildSide == org.apache.spark.sql.catalyst.optimizer.BuildRight) {
         estimatedPlanBytes(bhj.left)

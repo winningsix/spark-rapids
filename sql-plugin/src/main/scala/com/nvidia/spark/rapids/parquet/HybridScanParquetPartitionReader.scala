@@ -423,25 +423,42 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
    * planned may decode. Takes `fetched` and closes it as soon as it is decoded, before the output
    * filter runs.
    */
-  private def materialize(
-      reader: HybridScanReader,
+  private[parquet] def canPreplanPacked(hasFilter: Boolean): Boolean =
+    !hasFilter || outputFilter(hasFilter).isDefined
+
+  private[parquet] def needsDictionaryPruning: Boolean =
+    scanFilters.ast.isDefined &&
+      scanFilters.pushed.exists(FilterToAstConverter.canPruneWithDictionary)
+
+  private[parquet] def materializePreplanned(
       fetched: FetchedColumnChunks,
-      ast: Option[CompiledExpression],
-      outputAst: Option[AstExpression]): Option[Table] = {
+      preplanned: PackedPages.Plan,
+      hasFilter: Boolean,
+      fallbackReader: () => HybridScanReader): Option[Table] = {
+    require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
+    val outputAst = closeOnExcept(fetched)(_ => outputFilter(hasFilter))
     val table = withResource(fetched) { f =>
-      setDecodeFilter(reader, ast)
-      f.deviceFetch match {
-        case Some(deviceFetch) => materializeFromDevice(reader, f.rowGroups, deviceFetch)
-        case None =>
-          val plan = reader match {
-            case packed: PackedPages.Reader if ast.isEmpty || outputAst.isDefined =>
-              PackedPages.plan(packed.metadata, readDataSchema, f,
-                reader.allColumnChunksByteRanges(f.rowGroups))
-            case _ => None
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+      withStagedOnDevice(f.hostChunks) { chunks =>
+        NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
+          preplanned.materialize(chunks).getOrElse {
+            withResource(fallbackReader()) { r =>
+              r.materializeAllColumns(f.rowGroups, chunks)
+            }
           }
-          withResource(plan)(_ => materializeFromHostBuffers(reader, f, plan))
+        }
       }
     }
+    val res = finishMaterialized(table, outputAst)
+    if (res.isEmpty) {
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
+    }
+    res
+  }
+
+  private def finishMaterialized(
+      table: Table,
+      outputAst: Option[AstExpression]): Option[Table] = {
     val filtered = closeOnExcept(table) { t =>
       // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
@@ -484,6 +501,28 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       execMetrics(NUM_OUTPUT_BATCHES) += 1
       Some(materialized)
     }
+  }
+
+  private def materialize(
+      reader: HybridScanReader,
+      fetched: FetchedColumnChunks,
+      ast: Option[CompiledExpression],
+      outputAst: Option[AstExpression]): Option[Table] = {
+    val table = withResource(fetched) { f =>
+      setDecodeFilter(reader, ast)
+      f.deviceFetch match {
+        case Some(deviceFetch) => materializeFromDevice(reader, f.rowGroups, deviceFetch)
+        case None =>
+          val plan = reader match {
+            case packed: PackedPages.Reader if ast.isEmpty || outputAst.isDefined =>
+              PackedPages.plan(packed.metadata, readDataSchema, f,
+                reader.allColumnChunksByteRanges(f.rowGroups))
+            case _ => None
+          }
+          withResource(plan)(_ => materializeFromHostBuffers(reader, f, plan))
+      }
+    }
+    finishMaterialized(table, outputAst)
   }
 
   /** Copy the fetched host buffers to the device under the semaphore and decode them. */

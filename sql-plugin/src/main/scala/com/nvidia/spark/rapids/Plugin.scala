@@ -51,7 +51,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.internal.StaticSQLConf
 import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuShuffleEnv, GpuShuffleRegistry,
   ShuffleCleanupListener, UcxSqlEndListener, XxHash64Utils}
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExecBase, TrampolineUtil}
 
 class PluginException(msg: String) extends RuntimeException(msg)
 
@@ -597,13 +597,31 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
               done = true
             } else {
               attempts += 1
-              Thread.sleep(50L)
+              Thread.sleep(10L)
             }
           }
         }
       }
       driverInitThread.setDaemon(true)
       driverInitThread.start()
+    }
+    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+      val overridesWarmup = new Thread("rapids-driver-overrides-warmup") {
+        override def run(): Unit = {
+          try {
+            val shims = com.nvidia.spark.rapids.shims.SparkShimImpl
+            val _ = shims.getExprs.size
+            val _ = shims.getExecs.size
+            val _ = GpuOverrides.commonExpressions.size
+            val _ = GpuOverrides.expressions.size
+            val _ = GpuOverrides.execs.size
+          } catch {
+            case scala.util.control.NonFatal(_) =>
+          }
+        }
+      }
+      overridesWarmup.setDaemon(true)
+      overridesWarmup.start()
     }
     // Use isRapidsShuffleConfigured (SparkConf-only, no SparkEnv dependency) to gate
     // heartbeat manager creation. On Spark 4.x, DriverPlugin.init is called before SparkEnv
@@ -675,6 +693,8 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           }),
           // After the drain above, so pending executions still record.
           () => HistoryHeuristics.stop(),
+          () => GpuBroadcastExchangeExecBase.clearDimensions(),
+          () => ParquetFooterStatsRule.clearCaches(),
           () => GpuFileSourceScanExec.clearReaderConfs(),
           () => FileCacheLocalityManager.shutdown(),
           // Shutdown listener first to trigger cleanup for any remaining jobs
@@ -782,6 +802,10 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         logInfo("Initializing memory from Executor Plugin")
         GpuDeviceManager.initializeGpuAndMemory(pluginContext.resources().asScala.toMap, conf,
           numCores)
+        if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+          val _ = ExactReduction.kernel
+          parquet.PackedPages.warmup()
+        }
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           GpuShuffleEnv.initShuffleManager()
         }
@@ -933,10 +957,13 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => GpuTimeZoneDB.shutdown(),
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
+        () => parquet.DimensionCache.shutdown(),
         () => HybridScanPipeline.shutdown(),
         // Closed before the device teardown, so no reclaim starts during it, and the one in
         // flight stops at its next free, which close() waits for.
         () => Option(ucxReclaimEndpoint).foreach(_.close()),
+        () => org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
+          .stopPipelinedShuffleManagerIfNeeded(),
         () => GpuDeviceManager.shutdown(),
         () => ProfilerOnExecutor.shutdown(),
         () => if (isAsyncProfilerEnabled) {
