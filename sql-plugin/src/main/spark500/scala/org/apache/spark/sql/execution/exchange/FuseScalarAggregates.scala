@@ -51,11 +51,9 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   }
 
   private def safeMembershipKey(key: Expression): Boolean =
-    key.dataType.isInstanceOf[IntegralType] && (key match {
-      case _: Attribute => true
-      case op: BinaryArithmetic => safeValue(op)
-      case _ => false
-    })
+    // A conditional or default can match even when its input is null. Validate
+    // every arm for evaluation on other branches' rows, keeping the probe intact.
+    key.dataType.isInstanceOf[IntegralType] && safeValue(key)
 
   // Moving a predicate out of a scan can expose it to additional rows. In particular
   // casts, UDFs and arithmetic can throw, or depend on evaluation order.

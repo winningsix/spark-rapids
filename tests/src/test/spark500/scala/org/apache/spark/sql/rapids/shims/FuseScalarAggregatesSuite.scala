@@ -107,6 +107,13 @@ class FuseScalarAggregatesSuite extends AnyFunSuite {
       check(bucketLists)
       check(bucketLists.replace("LEFT JOIN", "JOIN"))
       check(bucketLists.replace("(v & 3L)", "(coalesce(v, 1L) & 3L)"))
+      val defaults = bucketLists.replace("(v & 3L)", "coalesce(v, 1L)")
+        .replace("(k DIV 5L)", "if(v IS NULL, 12L, k DIV 5L)")
+      check(defaults)
+      check(defaults.replace("LEFT JOIN", "JOIN"))
+      check(defaults.replace("coalesce(v, 1L)", "CASE WHEN v IS NULL THEN k ELSE v END"))
+      // The guard only protects the division on rows from the original branch.
+      check(defaults.replace("coalesce(v, 1L)", "k > 0 AND coalesce(v, 100L DIV k)"), scans = 2)
       check(bucketLists.replace("(k DIV 5L)", "k > 0 AND (100L DIV k)"), scans = 2)
       check(bucketLists.replace("1L, 2L, NULL", "1L, k, NULL"), scans = 2)
       val bucketLookups = """SELECT a.bucket, a.n, b.s FROM
