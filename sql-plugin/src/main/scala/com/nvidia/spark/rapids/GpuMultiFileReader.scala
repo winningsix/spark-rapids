@@ -616,8 +616,7 @@ abstract class MultiFileCloudPartitionReaderBase(
    * Given a set of host buffers actually read have the GPU read them and update the
    * batchIter with the returned Columnar batches.
    */
-  private def readBuffersToBatch(fileHostBuffers: HostMemoryBuffersWithMetaDataBase,
-      addTaskIfNeeded: Boolean): Unit = {
+  private def readBuffersToBatch(fileHostBuffers: BufferInfo): Unit = {
     if (getNumRowsInHostBuffers(fileHostBuffers) == 0) {
       // Close the currentFileHostBuffers on the deck if it is the fileHostBuffers being passed
       // in, otherwise close the fileHostBuffers passed in. It assumes that we will always handle
@@ -627,7 +626,6 @@ abstract class MultiFileCloudPartitionReaderBase(
       } else {
         fileHostBuffers.close()
       }
-      if (addTaskIfNeeded) addNextTaskIfNeeded()
     } else {
       val file = fileHostBuffers.partitionedFile.filePath
       batchIter = try {
@@ -641,8 +639,6 @@ abstract class MultiFileCloudPartitionReaderBase(
             EmptyGpuColumnarBatchIterator
           }
       }
-      // the data is copied to GPU so submit another task if we were limited
-      if (addTaskIfNeeded) addNextTaskIfNeeded()
     }
   }
 
@@ -681,9 +677,10 @@ abstract class MultiFileCloudPartitionReaderBase(
     var takeMore = true
     var currSize = initSize
     var currNumRows = initNumRows
-    while (takeMore && !hasMetCombineThreshold(currSize, currNumRows) && filesToRead > 0) {
+    while (takeMore && !hasMetCombineThreshold(currSize, currNumRows) &&
+        filesToRead > 0 && !tasks.isEmpty) {
       val hmbFuture = if (keepReadsInOrder) {
-        tasks.poll()
+        if (tasks.peek().isDone) tasks.poll() else null
       } else {
         val fut = fcs.poll()
         if (fut != null) {
@@ -695,7 +692,14 @@ abstract class MultiFileCloudPartitionReaderBase(
         if (combineConf.combineWaitTime > 0) {
           // no more are ready, wait to see if any finish within wait time
           val taskResult = if (keepReadsInOrder) {
-            tasks.poll().get(combineConf.combineWaitTime, TimeUnit.MILLISECONDS)
+            val head = tasks.peek()
+            try {
+              val result = head.get(combineConf.combineWaitTime, TimeUnit.MILLISECONDS)
+              tasks.poll()
+              result
+            } catch {
+              case _: java.util.concurrent.TimeoutException => null
+            }
           } else {
             val fut = fcs.poll(combineConf.combineWaitTime, TimeUnit.MILLISECONDS)
             if (fut == null) {
@@ -712,6 +716,7 @@ abstract class MultiFileCloudPartitionReaderBase(
             val hmbAndMeta = convertAsyncResult(taskResult)
             results.append(hmbAndMeta)
             currSize += hmbAndMeta.memBuffersAndSizes.map(_.bytes).sum
+            currNumRows += hmbAndMeta.memBuffersAndSizes.map(_.numRows).sum
             filesToRead -= 1
           }
         } else {
@@ -752,6 +757,7 @@ abstract class MultiFileCloudPartitionReaderBase(
         // check if more are ready as well
         readReadyFiles(sizeRead, numRowsRead, results)
       }
+      refillCombined(results)
       combineHMBs(results.toArray)
     }
   }
@@ -789,6 +795,7 @@ abstract class MultiFileCloudPartitionReaderBase(
         val curSize = leftOvers.map(_.memBuffersAndSizes.map(_.bytes).sum).sum
         val curNumRows = leftOvers.map(_.memBuffersAndSizes.map(_.numRows).sum).sum
         readReadyFiles(curSize, curNumRows, results)
+        refillCombined(results)
         combineHMBs(leftOvers ++ results)
       }
     }
@@ -821,12 +828,13 @@ abstract class MultiFileCloudPartitionReaderBase(
         batchIter = EmptyGpuColumnarBatchIterator
         // if we have batch left from the last file read return it
         if (currentFileHostBuffers.isDefined) {
-          readBuffersToBatch(currentFileHostBuffers.get, false)
+          readBuffersToBatch(currentFileHostBuffers.get)
         } else if (combineLeftOverFiles.isDefined) {
           // this means we already grabbed some while combining but something between
           // files was incompatible and couldn't be combined.
+          val before = filesToRead
           val fileBufsAndMeta = handleLeftOverCombineFiles()
-          readBuffersToBatch(fileBufsAndMeta, true)
+          decodeWithRefill(fileBufsAndMeta, before - filesToRead)
         } else {
           if (filesToRead > 0 && !isDone) {
             // Filter time here includes the buffer time as well since those
@@ -839,6 +847,7 @@ abstract class MultiFileCloudPartitionReaderBase(
             val filterGpuIdleTime = metrics.getOrElse(FILTER_TIME_BUBBLE, NoopMetric)
             val scheduleGpuIdleTime = metrics.getOrElse(SCHEDULE_TIME_BUBBLE, NoopMetric)
 
+            val before = filesToRead
             val fileBufsAndMeta = {
               if (GpuMetric.isTimeMetric(bufTime) &&
                 GpuMetric.isTimeMetric(filterTime) &&
@@ -881,7 +890,7 @@ abstract class MultiFileCloudPartitionReaderBase(
               inputFileToSet.filePath.toString(),
               inputFileToSet.start,
               inputFileToSet.length)
-            readBuffersToBatch(fileBufsAndMeta, true)
+            decodeWithRefill(fileBufsAndMeta, before - filesToRead)
           } else {
             isDone = true
           }
@@ -906,6 +915,26 @@ abstract class MultiFileCloudPartitionReaderBase(
 
   private def getNumRowsInHostBuffers(fileInfo: HostMemoryBuffersWithMetaDataBase): Long = {
     fileInfo.memBuffersAndSizes.map(_.numRows).sum
+  }
+
+  // Only overlap replacement reads with the current buffers when the pool accounts
+  // for their memory. Take a fixed snapshot first, excluding any deferred buffers.
+  private val refillEarly = poolConf.isInstanceOf[MemoryBoundedPoolConf]
+
+  private def refill(count: Int): Unit = {
+    for (_ <- 0 until math.min(count, tasksToRun.size)) addNextTaskIfNeeded()
+  }
+
+  private def refillCombined(results: ArrayBuffer[BufferInfo]): Unit = {
+    if (refillEarly) refill(results.size)
+  }
+
+  private def decodeWithRefill(meta: BufferInfo, consumed: Int): Unit = {
+    if (refillEarly && !canUseCombine) {
+      closeOnExcept(meta)(_ => refill(consumed))
+    }
+    readBuffersToBatch(meta)
+    if (!refillEarly) refill(consumed)
   }
 
   private def addNextTaskIfNeeded(): Unit = {
