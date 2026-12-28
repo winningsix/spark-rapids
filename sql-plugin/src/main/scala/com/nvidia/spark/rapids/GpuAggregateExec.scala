@@ -1207,11 +1207,18 @@ object GpuAggregateIterator extends Logging {
 object GpuAggFirstPassIterator {
   def apply(cbIter: Iterator[ColumnarBatch],
       aggHelper: AggHelper,
-      metrics: GpuHashAggregateMetrics
+      metrics: GpuHashAggregateMetrics,
+      splitOnFallback: Boolean = false
   ): Iterator[SpillableColumnarBatch] = {
     def regular(input: Iterator[ColumnarBatch],
         helper: AggHelper = aggHelper): Iterator[SpillableColumnarBatch] = {
-      val projected = input.map { cb =>
+      val splitIter = if (splitOnFallback) {
+        new PreProjectSplitIterator(input, helper.preStepBound, metrics.opTime,
+          metrics.numPreSplits)
+      } else {
+        input
+      }
+      val projected = splitIter.map { cb =>
         val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
         helper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
       }
@@ -2869,10 +2876,13 @@ class DynamicGpuPartialAggregateIterator(
     } else {
       inputIter
     }
-    // We still want to split the input, because the heuristic may not be perfect and
-    //  this is relatively light weight
-    val splitInputIter = new PreProjectSplitIterator(nonEmptyInputIter,
-      preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
+    val deferSplit = preProcessAggHelper.exactPlan.isDefined
+    val splitInputIter = if (deferSplit) {
+      nonEmptyInputIter
+    } else {
+      new PreProjectSplitIterator(nonEmptyInputIter,
+        preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
+    }
 
     val localInputRowsMetrics = new LocalGpuMetric
 
@@ -2882,7 +2892,8 @@ class DynamicGpuPartialAggregateIterator(
         cb
       }),
       preProcessAggHelper,
-      metrics)
+      metrics,
+      splitOnFallback = deferSplit)
 
     val mergeIter = new GpuMergeAggregateIterator(
       new CloseableBufferedIterator(firstPassIter),
@@ -2909,7 +2920,10 @@ class DynamicGpuPartialAggregateIterator(
       val preProcessAggHelper = new AggHelper(
         inputAttrs, groupingExprs, aggregateExprs,
         forceMerge = false, isSorted = true, conf = conf, metrics = allMetrics)
-      val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg) {
+      val hasExactFastPath = !forceSinglePassAgg && !alreadySorted &&
+        ExactReduction.plan(inputAttrs, groupingExprs, aggregateExprs,
+          conf, allMetrics).isDefined
+      val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg && !hasExactFastPath) {
         if (forceSinglePassAgg || alreadySorted) {
           (cbIter, true)
         } else {

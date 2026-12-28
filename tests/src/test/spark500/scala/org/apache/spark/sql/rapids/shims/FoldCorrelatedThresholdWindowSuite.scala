@@ -127,6 +127,62 @@ class FoldCorrelatedThresholdWindowSuite extends AnyFunSuite {
       val actualDup = dfDup.collect().head.getDouble(0)
       // Key 2 matches twice in dup_dim_tbl (2 * 100 = 200), key 4 once (100) => 300.0.
       assert(actualDup == expectedDup && actualDup == 300.0)
+
+      // Verify correlated MIN extremum with outer unique snowflake dimension chain + CBO reorder.
+      val regPath = dir.resolve("region").toString
+      val natPath = dir.resolve("nation").toString
+      val supPath = dir.resolve("supplier").toString
+      val psPath = dir.resolve("partsupp").toString
+      Seq((1L, "EUROPE"), (2L, "ASIA"))
+        .toDF("r_key", "r_name").coalesce(1).write.mode("overwrite").parquet(regPath)
+      Seq((1L, 1L, "FR"), (2L, 2L, "JP"))
+        .toDF("n_key", "n_rkey", "n_name").coalesce(1).write.mode("overwrite").parquet(natPath)
+      (1L to 4L).map(s => (s, if (s <= 2L) 1L else 2L, s"S$s"))
+        .toDF("s_key", "s_nkey", "s_name").coalesce(1).write.mode("overwrite").parquet(supPath)
+      val psRows = (1L to 10L).flatMap { pk =>
+        Seq(
+          (pk, 1L, 50.0 + pk),
+          (pk, 2L, 30.0 + pk),
+          (pk, 3L, 10.0 + pk))
+      }
+      psRows.toDF("ps_pkey", "ps_skey", "ps_cost")
+        .repartition(2).write.mode("overwrite").parquet(psPath)
+      ParquetFooterStatsRule.clearCaches()
+      spark.read.parquet(regPath).createOrReplaceTempView("reg_tbl")
+      spark.read.parquet(natPath).createOrReplaceTempView("nat_tbl")
+      spark.read.parquet(supPath).createOrReplaceTempView("sup_tbl")
+      spark.read.parquet(psPath).createOrReplaceTempView("ps_tbl")
+
+      spark.conf.set("spark.sql.cbo.joinReorder.enabled", "true")
+      val snowSql =
+        """SELECT d_key, s_name, n_name, ps_cost
+          |FROM dim_tbl, sup_tbl, ps_tbl, nat_tbl, reg_tbl
+          |WHERE d_key = ps_pkey
+          |  AND s_key = ps_skey
+          |  AND s_nkey = n_key
+          |  AND n_rkey = r_key
+          |  AND d_tag = 'TARGET'
+          |  AND r_name = 'EUROPE'
+          |  AND ps_cost = (
+          |    SELECT min(ps2.ps_cost)
+          |    FROM ps_tbl ps2, sup_tbl s2, nat_tbl n2, reg_tbl r2
+          |    WHERE d_key = ps2.ps_pkey
+          |      AND s2.s_key = ps2.ps_skey
+          |      AND s2.s_nkey = n2.n_key
+          |      AND n2.n_rkey = r2.r_key
+          |      AND r2.r_name = 'EUROPE'
+          |  )
+          |ORDER BY d_key""".stripMargin
+      enabled = false
+      val expectedSnow = spark.sql(snowSql).collect().map(_.toSeq).toSeq
+      enabled = true
+      val dfSnow = spark.sql(snowSql)
+      val planSnow = dfSnow.queryExecution.optimizedPlan
+      val psScans = planSnow.collect {
+        case lr: LogicalRelation if lr.output.exists(_.name == "ps_cost") => lr
+      }
+      assert(psScans.size == 1, planSnow)
+      assert(dfSnow.collect().map(_.toSeq).toSeq == expectedSnow)
     } finally {
       ParquetFooterStatsRule.clearCaches()
       spark.stop()

@@ -183,7 +183,40 @@ private[sql] object BroadcastKeyDomain {
     var secondLo = Long.MaxValue
     var secondHi = Long.MinValue
     var count = 0
-    val distinct = mutable.HashSet.empty[Long]
+    val tableCap = 16384
+    val tableMask = tableCap - 1
+    val distinctKeys = new Array[Long](tableCap)
+    val distinctUsed = new java.util.BitSet(tableCap)
+    var distinctSize = 0
+    def addDistinct(v: Long): Unit = if (distinctSize <= MaxDistinctValues) {
+      var mix = v * 0x9e3779b97f4a7c15L
+      mix ^= (mix >>> 32)
+      var slot = mix.toInt & tableMask
+      var present = false
+      while (distinctUsed.get(slot) && !present) {
+        if (distinctKeys(slot) == v) {
+          present = true
+        } else {
+          slot = (slot + 1) & tableMask
+        }
+      }
+      if (!present) {
+        distinctUsed.set(slot)
+        distinctKeys(slot) = v
+        distinctSize += 1
+      }
+    }
+    def collectDistinctArray(): Array[Long] = {
+      val arr = new Array[Long](distinctSize)
+      var idx = 0
+      var s = distinctUsed.nextSetBit(0)
+      while (s >= 0) {
+        arr(idx) = distinctKeys(s)
+        idx += 1
+        s = distinctUsed.nextSetBit(s + 1)
+      }
+      arr
+    }
     // Clustered input can have many distinct keys but very few contiguous
     // runs. Save those runs during the first pass, even if partitions arrive
     // out of order. Stop tracking as soon as the scan budget is exhausted.
@@ -216,17 +249,22 @@ private[sql] object BroadcastKeyDomain {
       } else if (v < hi && v > secondHi) {
         secondHi = v
       }
-      if (distinct.size <= MaxDistinctValues) distinct.add(v)
+      addDistinct(v)
     }
-    val complete = distinct.size <= MaxDistinctValues
-    val exact = if (distinct.size <= MaxExactValues) Some(distinct.toSeq.sorted) else None
-    val dense = count > 0 && complete && BigInt(hi) - lo + 1 == distinct.size
+    val complete = distinctSize <= MaxDistinctValues
+    val sortedDistinct: Array[Long] = if (complete && distinctSize > 0) {
+      val arr = collectDistinctArray()
+      java.util.Arrays.sort(arr)
+      arr
+    } else {
+      Array.emptyLongArray
+    }
+    val exact = if (distinctSize <= MaxExactValues) Some(sortedDistinct.toSeq) else None
+    val dense = count > 0 && complete && BigInt(hi) - lo + 1 == distinctSize
     val ranges = if (dense || exact.isDefined) {
       Nil
     } else if (complete) {
-      val keys = distinct.toArray
-      java.util.Arrays.sort(keys)
-      compactRanges(keys.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
+      compactRanges(sortedDistinct.iterator.map(k => (k, k)).toIndexedSeq, MaxScanRanges)
     } else if (runs.size <= MaxScanRanges) {
       // Partitions may repeat or overlap a previous run. Merge their union
       // before ranking gaps, retaining the outer endpoint for nested runs.
@@ -289,7 +327,7 @@ private[sql] object BroadcastKeyDomain {
     }
     // Only the complete distinct set can prove exact row membership.
     val exactRuns = if (complete && !dense && exact.isEmpty) {
-      RapidsPipelinedExchangeUtils.compactBroadcastRuns(distinct.toSeq)
+      RapidsPipelinedExchangeUtils.compactBroadcastRuns(sortedDistinct.toSeq)
     } else {
       Nil
     }

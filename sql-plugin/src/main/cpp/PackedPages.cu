@@ -282,6 +282,7 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_expand(
 }
 
 namespace {
+__attribute__((target("ssse3,bmi2")))
 bool expand_ids_remap(uint8_t const* data, int size, uint8_t* out, int n,
                       uint8_t const* remap, int entries)
 {
@@ -298,6 +299,7 @@ bool expand_ids_remap(uint8_t const* data, int size, uint8_t* out, int n,
   int bits = data[pos++];
   if (defs || bits < 1 || bits > 8) return false;
   unsigned mask = (1u << bits) - 1;
+  __m128i const remap_vec = _mm_loadu_si128(reinterpret_cast<__m128i const*>(remap));
   while (pos < size && n > 0) {
     unsigned header = 0;
     int shift = 0;
@@ -311,7 +313,21 @@ bool expand_ids_remap(uint8_t const* data, int size, uint8_t* out, int n,
     if (header & 1) {
       if (run > (n + 7) / 8 || run * bits > size - pos) return false;
       int take = std::min(n, run * 8);
-      for (int i = 0; i < take; ++i) {
+      int i = 0;
+      if (bits <= 4 && entries <= 16) {
+        constexpr uint64_t ones = 0x0101010101010101ULL;
+        for (; i + 8 <= take && pos + (i / 8) * bits + 4 <= size; i += 8) {
+          unsigned packed;
+          std::memcpy(&packed, data + pos + (i / 8) * bits, 4);
+          auto const ids = _pdep_u64(packed, ones * mask);
+          if ((ids + ones * (128 - entries)) & (ones * 128)) return false;
+          auto const mapped = static_cast<uint64_t>(_mm_cvtsi128_si64(
+            _mm_shuffle_epi8(remap_vec, _mm_cvtsi64_si128(static_cast<long long>(ids)))));
+          std::memcpy(out, &mapped, 8);
+          out += 8;
+        }
+      }
+      for (; i < take; ++i) {
         int off = i * bits;
         auto id = unsigned(data[pos + off / 8]);
         if (off % 8 + bits > 8) id |= unsigned(data[pos + off / 8 + 1]) << 8;
@@ -336,7 +352,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nvidia_spark_rapids_parquet_PackedPages_expandRemap(
   JNIEnv* env, jobject, jlong input, jint size, jlong output, jint n, jbyteArray remap_arr)
 {
-  if (n <= 0 || n > (1 << 24) || remap_arr == nullptr) return false;
+  if (n <= 0 || n > (1 << 24) || remap_arr == nullptr ||
+      !__builtin_cpu_supports("ssse3") || !__builtin_cpu_supports("bmi2")) return false;
   auto const entries = env->GetArrayLength(remap_arr);
   if (entries <= 0 || entries > 256) return false;
   uint8_t remap[256]{};
@@ -353,9 +370,25 @@ struct byte_dictionary {
 
 __global__ void unpack_bytes(uint8_t* chars, int* offsets, int rows, byte_dictionary dict)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i <= rows) offsets[i] = i;
-  if (i < rows) chars[i] = dict.values[chars[i]];
+  int const tid = blockIdx.x * blockDim.x + threadIdx.x;
+  int const base = tid * 4;
+  if (base + 4 <= rows && (reinterpret_cast<uintptr_t>(chars) & 3) == 0 &&
+      (reinterpret_cast<uintptr_t>(offsets) & 15) == 0) {
+    *reinterpret_cast<int4*>(offsets + base) = make_int4(base, base + 1, base + 2, base + 3);
+    uint32_t const idx4 = *reinterpret_cast<uint32_t const*>(chars + base);
+    uint32_t const out4 = uint32_t(dict.values[idx4 & 0xff]) |
+                          (uint32_t(dict.values[(idx4 >> 8) & 0xff]) << 8) |
+                          (uint32_t(dict.values[(idx4 >> 16) & 0xff]) << 16) |
+                          (uint32_t(dict.values[(idx4 >> 24) & 0xff]) << 24);
+    *reinterpret_cast<uint32_t*>(chars + base) = out4;
+    if (base + 4 == rows) offsets[rows] = rows;
+  } else {
+    for (int k = 0; k < 4; ++k) {
+      int const i = base + k;
+      if (i <= rows) offsets[i] = i;
+      if (i < rows) chars[i] = dict.values[chars[i]];
+    }
+  }
 }
 }  // namespace
 
@@ -372,10 +405,11 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_unpackBytes(
   env->GetByteArrayRegion(values, 0, size, reinterpret_cast<jbyte*>(dict.values));
   if (env->ExceptionCheck()) return;
   // expand_ids already validated the indices. Include the terminal string offset.
-  unpack_bytes<<<rows / 256 + 1, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  int const threads = (rows + 4) / 4;
+  unpack_bytes<<<(threads + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
     reinterpret_cast<uint8_t*>(chars), reinterpret_cast<int*>(offsets), rows, dict);
   auto error = cudaGetLastError();
   if (error != cudaSuccess) {
-    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(error));
+    env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), cudaGetErrorString(error));
   }
 }

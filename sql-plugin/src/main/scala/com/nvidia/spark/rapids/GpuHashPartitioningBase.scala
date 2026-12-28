@@ -137,6 +137,9 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
 
   private val nativeRoute = RapidsConf.SHUFFLE_NATIVE_HASH_ROUTE.get(SQLConf.get)
 
+  private lazy val canNativeRoute: Boolean =
+    nativeRoute && GpuHashPartitioningBase.canNativePermute(hashFunc, numPartitions)
+
   private def rowPermutation(cb: ColumnarBatch, input: Table): (Array[Int], ColumnVector) = {
     val routed = if (nativeRoute) {
       GpuHashPartitioningBase.nativePermutation(hashFunc, numPartitions, input)
@@ -176,8 +179,12 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
                 end += 1
               }
               val splits = offsets.slice(first + 1, end).map(_ - start)
-              val tables = withResource(indices.subVector(start, offsets(end))) { map =>
-                withResource(input.gather(map))(_.contiguousSplit(splits: _*))
+              val tables = if (start == 0 && offsets(end) == cb.numRows()) {
+                withResource(input.gather(indices))(_.contiguousSplit(splits: _*))
+              } else {
+                withResource(indices.subVector(start, offsets(end))) { map =>
+                  withResource(input.gather(map))(_.contiguousSplit(splits: _*))
+                }
               }
               // Append in permutation order. Finish each group before gathering the
               // next so the compressor never retains an entire uncompressed shuffle.
@@ -203,16 +210,21 @@ abstract class GpuHashPartitioningBase(expressions: Seq[Expression], numPartitio
     //  We are doing this here because the cudf partition command is at this level
     NvtxRegistry.HASH_PARTITION {
       val numRows = batch.numRows
-      val bytes = if (gatherTarget > 0 && numRows > 0 && batch.numCols() > 0 &&
-          numPartitions > 1 && usesGPUShuffle && !usesKudoGPUSlicing) {
+      val canGather = numRows > 0 && batch.numCols() > 0 &&
+        numPartitions > 1 && usesGPUShuffle && !usesKudoGPUSlicing
+      val bytes = if (canGather && gatherTarget > 0) {
         GpuColumnVector.getTotalDeviceMemoryUsed(batch)
       } else {
         0L
       }
-      if (bytes > gatherTarget) {
+      if (bytes > gatherTarget && gatherTarget > 0) {
         val targetRows = math.max(1, (numRows.toDouble * gatherTarget / bytes).toInt)
         NvtxRegistry.HASH_PARTITION_SLICE {
           gatherAndClose(batch, targetRows)
+        }
+      } else if (canGather && canNativeRoute && numRows >= 4096) {
+        NvtxRegistry.HASH_PARTITION_SLICE {
+          gatherAndClose(batch, numRows)
         }
       } else {
         val (partitionIndexes, partitionColumns) = NvtxRegistry.HASH_PARTITION_SLICE {
@@ -238,6 +250,16 @@ object GpuHashPartitioningBase extends Logging {
     case _: ClassNotFoundException | _: NoSuchMethodException =>
       logWarning("Native hash router unavailable, using cuDF partitioning")
       None
+  }
+
+  private[rapids] def canNativePermute(hash: GpuHashExpression, count: Int): Boolean = hash match {
+    case GpuMurmur3Hash(keys, DEFAULT_HASH_SEED)
+        if keys.nonEmpty && keys.size <= 16 && count > 1 && count <= 4096 && hashRouter.isDefined =>
+      keys.forall {
+        case ref: GpuBoundReference => ref.dataType == IntegerType || ref.dataType == LongType
+        case _ => false
+      }
+    case _ => false
   }
 
   // This router implements Spark's seed-42 Murmur3 and returns a permutation, not

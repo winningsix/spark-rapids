@@ -20,9 +20,11 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.exchange
 
+import scala.collection.mutable
+
 import com.nvidia.spark.rapids.ParquetFooterStatsRule
 
-import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.{Left => _, Right => _, _}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average,
   Complete, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
@@ -48,16 +50,106 @@ import org.apache.spark.sql.types.{DateType, IntegralType}
  */
 private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
 
+  private final case class DimNode(
+      id: Int,
+      parent: Either[Attribute, (Int, Attribute)],
+      dimLr: LogicalRelation,
+      dimFs: HadoopFsRelation,
+      rawPk: Attribute,
+      requireUnique: Boolean,
+      dimPreds: Seq[Expression],
+      bloomFks: Seq[Attribute] = Nil)
+
   private final case class FactChain(
       factLr: LogicalRelation,
       factFs: HadoopFsRelation,
       factPreds: Seq[Expression],
-      dimLookups: Seq[(Attribute, LogicalPlan)],
+      dimNodes: Vector[DimNode],
+      outToSource: Map[ExprId, Either[Attribute, (Int, Attribute)]],
       outToRawFact: Map[ExprId, Attribute],
-      rawFactToOut: Map[ExprId, Attribute])
+      rawFactToOut: Map[ExprId, Attribute],
+      preAggMeasureKind: Map[ExprId, Class[_]] = Map.empty) {
+
+    def dimLookups: Seq[(Attribute, LogicalPlan)] = buildDimLookups(freshInstances = false)
+
+    def freshDimLookups: Seq[(Attribute, LogicalPlan)] = buildDimLookups(freshInstances = true)
+
+    def verifyAllUniqueRequirements(): Boolean = {
+      val bloomsCovered = dimNodes.forall { n =>
+        n.bloomFks.forall { bfk =>
+          dimNodes.exists { ch =>
+            ch.parent match {
+              case Right((pid, pfk)) => pid == n.id && pfk.exprId == bfk.exprId
+              case _ => false
+            }
+          }
+        }
+      }
+      bloomsCovered && dimNodes.forall { n =>
+        !n.requireUnique || ParquetFooterStatsRule.lookupVerifiedUniqueColumn(n.dimFs, n.rawPk.name)
+      }
+    }
+
+    private def buildDimLookups(freshInstances: Boolean): Seq[(Attribute, LogicalPlan)] = {
+      def buildSubtree(node: DimNode): (LogicalPlan, Attribute) = {
+        val (lrUse, remap) = if (freshInstances) {
+          val fresh = node.dimLr.newInstance()
+          val m = node.dimLr.output.map(_.exprId).zip(fresh.output).toMap
+          (fresh, m)
+        } else {
+          (node.dimLr, Map.empty[ExprId, Attribute])
+        }
+        def mapAttr(e: Expression): Expression =
+          if (remap.isEmpty) e
+          else e.transform {
+            case a: Attribute if remap.contains(a.exprId) =>
+              remap(a.exprId).withNullability(a.nullable)
+          }
+        val pkUse = remap.getOrElse(node.rawPk.exprId, node.rawPk)
+        val nonTrivial = node.dimPreds.map(mapAttr).filterNot {
+          case IsNotNull(a: Attribute) => a.exprId == pkUse.exprId
+          case _ => false
+        }
+        val baseCond = (IsNotNull(pkUse) +: nonTrivial).reduceLeft(And)
+        val children = dimNodes.filter { ch =>
+          ch.parent match {
+            case Right((pid, _)) => pid == node.id
+            case _ => false
+          }
+        }
+        val childParentFks = children.map { ch =>
+          val orig = ch.parent.toOption.get._2
+          remap.getOrElse(orig.exprId, orig)
+        }
+        val neededCols = (Seq(pkUse) ++ childParentFks)
+          .foldLeft(Vector.empty[Attribute]) { (acc, a) =>
+            if (acc.exists(_.exprId == a.exprId)) acc else acc :+ a
+          }
+        val basePlan: LogicalPlan = Project(neededCols, Filter(baseCond, lrUse))
+        val withChildren = children.foldLeft(basePlan) { (acc, ch) =>
+          val parentFkOrig = ch.parent.toOption.get._2
+          val parentFkUse = remap.getOrElse(parentFkOrig.exprId, parentFkOrig)
+          val (chPlan, chPk) = buildSubtree(ch)
+          Join(acc, chPlan, LeftSemi, Some(EqualTo(parentFkUse, chPk)), JoinHint.NONE)
+        }
+        (Project(Seq(pkUse), withChildren), pkUse)
+      }
+
+      dimNodes.flatMap { n =>
+        n.parent match {
+          case Left(rawFactFk) =>
+            val (plan, _) = buildSubtree(n)
+            Some((rawFactFk, plan))
+          case Right(_) =>
+            None
+        }
+      }
+    }
+  }
 
   private final case class SplitLookupLeft(
       semiLeft: LogicalPlan,
+      factSide: LogicalPlan,
       factKeyAttr: Attribute,
       dimKeyAttr: Attribute,
       dimSide: LogicalPlan,
@@ -74,14 +166,40 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
     case _ => false
   }
 
-  private def extractDimKeyPlan(
+  private def stripImpliedRuntimeBloomFilters(
+      cond: Expression): Option[(Expression, Seq[Attribute])] = {
+    val bloomAttrs = mutable.ArrayBuffer.empty[Attribute]
+    val kept = mutable.ArrayBuffer.empty[Expression]
+    var ok = true
+    splitConjunctivePredicates(cond).foreach {
+      case BloomFilterMightContain(_: ScalarSubquery, XxHash64(Seq(fk: Attribute), _)) =>
+        bloomAttrs += fk
+      case other if safePureExpr(other) =>
+        kept += other
+      case _ =>
+        ok = false
+    }
+    if (!ok) None
+    else Some((if (kept.isEmpty) Literal.TrueLiteral else kept.reduceLeft(And), bloomAttrs.toSeq))
+  }
+
+  private final case class ExtractedDimSubtree(
+      rootLr: LogicalRelation,
+      rootFs: HadoopFsRelation,
+      rawPk: Attribute,
+      requireUnique: Boolean,
+      rootPreds: Seq[Expression],
+      rootBloomFks: Seq[Attribute],
+      outToRootRaw: Map[ExprId, Attribute],
+      subNodes: Vector[(Either[Attribute, (Int, Attribute)],
+        LogicalRelation, HadoopFsRelation, Attribute, Boolean, Seq[Expression], Seq[Attribute])],
+      outToSub: Map[ExprId, (Int, Attribute)])
+
+  private def extractDimSubtree(
       dimSide: LogicalPlan,
       dimKey: Attribute,
-      requireUnique: Boolean): Option[LogicalPlan] = {
-    def walk(
-        p: LogicalPlan,
-        preds: Seq[Expression]): Option[(LogicalRelation, HadoopFsRelation,
-          Map[ExprId, Attribute], Seq[Expression])] = p match {
+      requireUnique: Boolean): Option[ExtractedDimSubtree] = {
+    def walk(p: LogicalPlan): Option[ExtractedDimSubtree] = p match {
       case lr: LogicalRelation =>
         lr.relation match {
           case fs: HadoopFsRelation
@@ -89,49 +207,163 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
                  fs.partitionSchema.isEmpty &&
                  fs.location.rootPaths.nonEmpty =>
             val idMap = lr.output.map(a => a.exprId -> a).toMap
-            Some((lr, fs, idMap, preds))
+            Some(ExtractedDimSubtree(
+              lr, fs, lr.output.head, requireUnique, Nil, Nil, idMap, Vector.empty, Map.empty))
           case _ => None
         }
-      case Filter(cond, child) if safePureExpr(cond) =>
-        walk(child, preds).flatMap { case (lr, fs, childMap, accPreds) =>
-          if (cond.references.forall(a => childMap.contains(a.exprId))) {
-            val mapped = cond.transform {
-              case a: Attribute if childMap.contains(a.exprId) => childMap(a.exprId)
+      case Filter(rawCond, child) =>
+        stripImpliedRuntimeBloomFilters(rawCond).flatMap { case (cond, bloomFks) =>
+          walk(child).flatMap { st =>
+            val conj = if (cond == Literal.TrueLiteral) Nil else splitConjunctivePredicates(cond)
+            var nextRootPreds = st.rootPreds
+            var nextRootBlooms = st.rootBloomFks
+            var nextSubNodes = st.subNodes
+            var ok = true
+            bloomFks.foreach { bfk =>
+              if (ok) {
+                st.outToRootRaw.get(bfk.exprId) match {
+                  case Some(rawBfk) => nextRootBlooms = nextRootBlooms :+ rawBfk
+                  case None =>
+                    st.outToSub.get(bfk.exprId) match {
+                      case Some((sid, rawSubBfk)) =>
+                        val cur = nextSubNodes(sid)
+                        nextSubNodes = nextSubNodes.updated(
+                          sid,
+                          (cur._1, cur._2, cur._3, cur._4, cur._5, cur._6, cur._7 :+ rawSubBfk))
+                      case None => ok = false
+                    }
+                }
+              }
             }
-            Some((lr, fs, childMap, accPreds ++ splitConjunctivePredicates(mapped)))
-          } else {
-            None
+            conj.foreach { c =>
+              if (ok) {
+                if (c.references.nonEmpty &&
+                    c.references.forall(a => st.outToRootRaw.contains(a.exprId))) {
+                  val mapped = c.transform {
+                    case a: Attribute if st.outToRootRaw.contains(a.exprId) =>
+                      st.outToRootRaw(a.exprId)
+                  }
+                  nextRootPreds = nextRootPreds :+ mapped
+                } else {
+                  val subIds = c.references.toSeq.flatMap(a => st.outToSub.get(a.exprId).map(_._1))
+                  if (subIds.size == c.references.size && subIds.distinct.size == 1) {
+                    val sid = subIds.head
+                    val mapped = c.transform {
+                      case a: Attribute if st.outToSub.contains(a.exprId) =>
+                        st.outToSub(a.exprId)._2
+                    }
+                    val cur = nextSubNodes(sid)
+                    nextSubNodes = nextSubNodes.updated(
+                      sid, (cur._1, cur._2, cur._3, cur._4, cur._5, cur._6 :+ mapped, cur._7))
+                  } else {
+                    ok = false
+                  }
+                }
+              }
+            }
+            if (ok) {
+              Some(st.copy(
+                rootPreds = nextRootPreds,
+                rootBloomFks = nextRootBlooms,
+                subNodes = nextSubNodes))
+            } else None
           }
         }
       case Repartition(_, false, child) =>
-        walk(child, preds)
+        walk(child)
       case Project(cols, child) if isPureColumnProj(cols) =>
-        walk(child, preds).map { case (lr, fs, childMap, accPreds) =>
-          val nextMap = cols.flatMap {
-            case a: Attribute => childMap.get(a.exprId).map(a.exprId -> _)
-            case al @ Alias(a: Attribute, _) => childMap.get(a.exprId).map(al.exprId -> _)
-            case _ => None
-          }.toMap
-          (lr, fs, nextMap, accPreds)
+        walk(child).map { st =>
+          val nextRoot = mutable.HashMap.empty[ExprId, Attribute]
+          val nextSub = mutable.HashMap.empty[ExprId, (Int, Attribute)]
+          cols.foreach {
+            case a: Attribute =>
+              st.outToRootRaw.get(a.exprId).foreach(r => nextRoot.put(a.exprId, r))
+              st.outToSub.get(a.exprId).foreach(s => nextSub.put(a.exprId, s))
+            case al @ Alias(a: Attribute, _) =>
+              st.outToRootRaw.get(a.exprId).foreach(r => nextRoot.put(al.exprId, r))
+              st.outToSub.get(a.exprId).foreach(s => nextSub.put(al.exprId, s))
+            case _ =>
+          }
+          st.copy(outToRootRaw = nextRoot.toMap, outToSub = nextSub.toMap)
         }
+      case Join(dl, dr, jKind @ (Inner | LeftSemi),
+          Some(EqualTo(k1: Attribute, k2: Attribute)), JoinHint.NONE)
+          if k1.dataType == k2.dataType =>
+        def tryJoin(mainSide: LogicalPlan, subSide: LogicalPlan): Option[ExtractedDimSubtree] = {
+          val (mKeyOpt, sKeyOpt) =
+            if (mainSide.outputSet.contains(k1) && subSide.outputSet.contains(k2)) {
+              (Some(k1), Some(k2))
+            } else if (mainSide.outputSet.contains(k2) && subSide.outputSet.contains(k1)) {
+              (Some(k2), Some(k1))
+            } else {
+              (None, None)
+            }
+          for {
+            mKey <- mKeyOpt
+            sKey <- sKeyOpt
+            if mainSide.outputSet.contains(dimKey)
+            mainSt <- walk(mainSide)
+            parentRef <- mainSt.outToRootRaw.get(mKey.exprId).map(Left(_))
+              .orElse(mainSt.outToSub.get(mKey.exprId).map(Right(_)))
+            subSt <- extractDimSubtree(subSide, sKey, requireUnique = (jKind == Inner))
+          } yield {
+            val baseIdx = mainSt.subNodes.length
+            val rootEntry = (
+              parentRef, subSt.rootLr, subSt.rootFs, subSt.rawPk,
+              subSt.requireUnique, subSt.rootPreds, subSt.rootBloomFks)
+            val rebasedChildren = subSt.subNodes.map {
+              case (Left(rAttr), lr, fs, pk, reqU, ps, bfs) =>
+                (Right((baseIdx, rAttr)), lr, fs, pk, reqU, ps, bfs)
+              case (Right((oldIdx, rAttr)), lr, fs, pk, reqU, ps, bfs) =>
+                (Right((baseIdx + 1 + oldIdx, rAttr)), lr, fs, pk, reqU, ps, bfs)
+            }
+            val extraSubMap = if (jKind == Inner) {
+              val fromSubRoot = subSt.outToRootRaw.map { case (eid, rAttr) =>
+                eid -> ((baseIdx, rAttr))
+              }
+              val fromSubChildren = subSt.outToSub.map { case (eid, (oldIdx, rAttr)) =>
+                eid -> ((baseIdx + 1 + oldIdx, rAttr))
+              }
+              mainSt.outToSub ++ fromSubRoot ++ fromSubChildren
+            } else {
+              mainSt.outToSub
+            }
+            mainSt.copy(
+              subNodes = (mainSt.subNodes :+ rootEntry) ++ rebasedChildren,
+              outToSub = extraSubMap)
+          }
+        }
+        if (jKind == LeftSemi) tryJoin(dl, dr)
+        else tryJoin(dl, dr).orElse(tryJoin(dr, dl))
       case _ => None
     }
 
-    walk(dimSide, Nil).flatMap { case (lr, fs, outMap, preds) =>
-      outMap.get(dimKey.exprId).flatMap { rawPk =>
-        if (requireUnique && !ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, rawPk.name)) {
-          None
-        } else {
-          val nonTrivial = preds.filterNot {
-            case IsNotNull(a: Attribute) => a.exprId == rawPk.exprId
-            case _ => false
-          }
-          val combined = (IsNotNull(rawPk) +: nonTrivial).reduceLeft(And)
-          Some(Project(Seq(rawPk), Filter(combined, lr)))
-        }
+    walk(dimSide).flatMap { st =>
+      st.outToRootRaw.get(dimKey.exprId).map { rawPk =>
+        st.copy(rawPk = rawPk, requireUnique = requireUnique)
       }
     }
   }
+
+  private def extractDimKeyPlan(
+      dimSide: LogicalPlan,
+      dimKey: Attribute,
+      requireUnique: Boolean): Option[LogicalPlan] =
+    extractDimSubtree(dimSide, dimKey, requireUnique).flatMap { st =>
+      val dummyFc = FactChain(
+        st.rootLr, st.rootFs, Nil,
+        DimNode(0, Left(st.rawPk), st.rootLr, st.rootFs, st.rawPk,
+          st.requireUnique, st.rootPreds, st.rootBloomFks) +:
+          st.subNodes.zipWithIndex.map {
+            case ((Left(a), lr, fs, pk, reqU, ps, bfs), idx) =>
+              DimNode(idx + 1, Right((0, a)), lr, fs, pk, reqU, ps, bfs)
+            case ((Right((pIdx, a)), lr, fs, pk, reqU, ps, bfs), idx) =>
+              DimNode(idx + 1, Right((pIdx + 1, a)), lr, fs, pk, reqU, ps, bfs)
+          },
+        Map.empty, Map.empty, Map.empty)
+      if (!dummyFc.verifyAllUniqueRequirements()) None
+      else Some(dummyFc.dimLookups.head._2)
+    }
 
   private def extractFactChain(plan: LogicalPlan): Option[FactChain] = plan match {
     case lr: LogicalRelation =>
@@ -141,38 +373,142 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
                fs.partitionSchema.isEmpty &&
                fs.location.rootPaths.nonEmpty =>
           val m = lr.output.map(a => a.exprId -> a).toMap
-          Some(FactChain(lr, fs, Nil, Nil, m, m))
+          val src = lr.output.map { a =>
+            a.exprId -> (Left(a): Either[Attribute, (Int, Attribute)])
+          }.toMap
+          Some(FactChain(lr, fs, Nil, Vector.empty, src, m, m))
         case _ => None
       }
-    case Filter(cond, child) if safePureExpr(cond) =>
+    case Filter(rawCond, child) =>
+      stripImpliedRuntimeBloomFilters(rawCond).flatMap { case (cond, bloomFks) =>
       extractFactChain(child).flatMap { fc =>
-        if (cond.references.forall(a => fc.outToRawFact.contains(a.exprId))) {
-          val mapped = cond.transform {
-            case a: Attribute if fc.outToRawFact.contains(a.exprId) => fc.outToRawFact(a.exprId)
+        val conj = if (cond == Literal.TrueLiteral) Nil else splitConjunctivePredicates(cond)
+        var nextFactPreds = fc.factPreds
+        var nextDimNodes = fc.dimNodes
+        var ok = true
+        bloomFks.foreach { bfk =>
+          if (ok) {
+            fc.outToSource.get(bfk.exprId) match {
+              case Some(Left(_)) =>
+              case Some(Right((did, rawDimFk))) =>
+                val cur = nextDimNodes(did)
+                nextDimNodes = nextDimNodes.updated(
+                  did, cur.copy(bloomFks = cur.bloomFks :+ rawDimFk))
+              case None => ok = false
+            }
           }
-          Some(fc.copy(factPreds = fc.factPreds ++ splitConjunctivePredicates(mapped)))
-        } else {
-          None
         }
+        conj.foreach { c =>
+          if (ok) {
+            if (c.references.forall(a => fc.outToRawFact.contains(a.exprId))) {
+              val mapped = c.transform {
+                case a: Attribute if fc.outToRawFact.contains(a.exprId) =>
+                  fc.outToRawFact(a.exprId)
+              }
+              nextFactPreds = nextFactPreds :+ mapped
+            } else {
+              val dimRefs = c.references.toSeq.flatMap { a =>
+                fc.outToSource.get(a.exprId).flatMap(_.toOption)
+              }
+              if (dimRefs.size == c.references.size && dimRefs.map(_._1).distinct.size == 1) {
+                val did = dimRefs.head._1
+                val mapped = c.transform {
+                  case a: Attribute =>
+                    fc.outToSource.get(a.exprId) match {
+                      case Some(Right((_, rawDimAttr))) => rawDimAttr
+                      case _ => a
+                    }
+                }
+                val cur = nextDimNodes(did)
+                nextDimNodes = nextDimNodes.updated(
+                  did, cur.copy(dimPreds = cur.dimPreds :+ mapped))
+              } else {
+                ok = false
+              }
+            }
+          }
+        }
+        if (ok) Some(fc.copy(factPreds = nextFactPreds, dimNodes = nextDimNodes)) else None
+      }
       }
     case Project(cols, child) if isPureColumnProj(cols) =>
       extractFactChain(child).map { fc =>
-        val nextOutToRaw = scala.collection.mutable.HashMap.empty[ExprId, Attribute]
-        val nextRawToOut = scala.collection.mutable.HashMap.empty[ExprId, Attribute]
+        val nextOutToRaw = mutable.HashMap.empty[ExprId, Attribute]
+        val nextRawToOut = mutable.HashMap.empty[ExprId, Attribute]
+        val nextOutToSrc = mutable.HashMap.empty[ExprId, Either[Attribute, (Int, Attribute)]]
+        val nextPreAgg = mutable.HashMap.empty[ExprId, Class[_]]
         cols.foreach {
           case a: Attribute =>
+            fc.outToSource.get(a.exprId).foreach(s => nextOutToSrc.put(a.exprId, s))
+            fc.preAggMeasureKind.get(a.exprId).foreach(k => nextPreAgg.put(a.exprId, k))
             fc.outToRawFact.get(a.exprId).foreach { raw =>
               nextOutToRaw.put(a.exprId, raw)
-              nextRawToOut.getOrElseUpdate(raw.exprId, a)
+              if (!fc.preAggMeasureKind.contains(a.exprId)) {
+                nextRawToOut.getOrElseUpdate(raw.exprId, a)
+              }
             }
           case al @ Alias(a: Attribute, _) =>
+            fc.outToSource.get(a.exprId).foreach(s => nextOutToSrc.put(al.exprId, s))
+            fc.preAggMeasureKind.get(a.exprId).foreach(k => nextPreAgg.put(al.exprId, k))
             fc.outToRawFact.get(a.exprId).foreach { raw =>
               nextOutToRaw.put(al.exprId, raw)
-              nextRawToOut.getOrElseUpdate(raw.exprId, al.toAttribute)
+              if (!fc.preAggMeasureKind.contains(a.exprId)) {
+                nextRawToOut.getOrElseUpdate(raw.exprId, al.toAttribute)
+              }
             }
           case _ =>
         }
-        fc.copy(outToRawFact = nextOutToRaw.toMap, rawFactToOut = nextRawToOut.toMap)
+        fc.copy(
+          outToSource = nextOutToSrc.toMap,
+          outToRawFact = nextOutToRaw.toMap,
+          rawFactToOut = nextRawToOut.toMap,
+          preAggMeasureKind = nextPreAgg.toMap)
+      }
+    case Aggregate(groupExprs, aggExprs, child, _)
+        if groupExprs.nonEmpty && groupExprs.forall(_.isInstanceOf[Attribute]) =>
+      extractFactChain(child).flatMap { fc =>
+        val gAttrs = groupExprs.map(_.asInstanceOf[Attribute])
+        if (!gAttrs.forall(a =>
+            fc.outToRawFact.contains(a.exprId) && !fc.preAggMeasureKind.contains(a.exprId))) {
+          None
+        } else {
+          val nextOutToRaw = mutable.HashMap.empty[ExprId, Attribute]
+          val nextRawToOut = mutable.HashMap.empty[ExprId, Attribute]
+          val nextOutToSrc = mutable.HashMap.empty[ExprId, Either[Attribute, (Int, Attribute)]]
+          val nextPreAgg = mutable.HashMap.empty[ExprId, Class[_]]
+          var ok = true
+          aggExprs.foreach {
+            case a: Attribute if gAttrs.exists(_.exprId == a.exprId) =>
+              fc.outToSource.get(a.exprId).foreach(s => nextOutToSrc.put(a.exprId, s))
+              fc.outToRawFact.get(a.exprId).foreach { raw =>
+                nextOutToRaw.put(a.exprId, raw)
+                nextRawToOut.getOrElseUpdate(raw.exprId, a)
+              }
+            case al @ Alias(ae: AggregateExpression, _)
+                if ae.mode == Complete && !ae.isDistinct && ae.filter.isEmpty &&
+                   ae.references.size == 1 &&
+                   (ae.aggregateFunction.isInstanceOf[Min] ||
+                    ae.aggregateFunction.isInstanceOf[Max]) =>
+              val mIn = ae.references.head
+              fc.outToRawFact.get(mIn.exprId) match {
+                case Some(rawM)
+                    if fc.preAggMeasureKind.get(mIn.exprId)
+                      .forall(_ == ae.aggregateFunction.getClass) =>
+                  nextOutToRaw.put(al.exprId, rawM)
+                  nextOutToSrc.put(al.exprId, Left(rawM))
+                  nextPreAgg.put(al.exprId, ae.aggregateFunction.getClass)
+                case _ => ok = false
+              }
+            case _ => ok = false
+          }
+          if (ok) {
+            Some(fc.copy(
+              outToSource = nextOutToSrc.toMap,
+              outToRawFact = nextOutToRaw.toMap,
+              rawFactToOut = nextRawToOut.toMap,
+              preAggMeasureKind = nextPreAgg.toMap))
+          } else None
+        }
       }
     case Join(l, r, kind @ (Inner | LeftSemi),
         Some(EqualTo(k1: Attribute, k2: Attribute)), JoinHint.NONE)
@@ -190,21 +526,44 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
           fKey <- fKeyOpt
           dKey <- dKeyOpt
           fc <- extractFactChain(factSide)
-          rawFk <- fc.outToRawFact.get(fKey.exprId)
-          dimKeyPlan <- extractDimKeyPlan(dimSide, dKey, requireUnique = kind == Inner)
+          parentRef <- fc.outToSource.get(fKey.exprId)
+          dimSt <- extractDimSubtree(dimSide, dKey, requireUnique = kind == Inner)
         } yield {
-          val extraOutToRaw = if (kind == Inner) {
-            fc.outToRawFact + (dKey.exprId -> rawFk)
-          } else {
-            fc.outToRawFact
+          val rootId = fc.dimNodes.length
+          val rootNode = DimNode(
+            rootId, parentRef, dimSt.rootLr, dimSt.rootFs, dimSt.rawPk,
+            dimSt.requireUnique, dimSt.rootPreds, dimSt.rootBloomFks)
+          val childNodes = dimSt.subNodes.zipWithIndex.map {
+            case ((Left(rAttr), lr, fs, pk, reqU, ps, bfs), idx) =>
+              DimNode(rootId + 1 + idx, Right((rootId, rAttr)), lr, fs, pk, reqU, ps, bfs)
+            case ((Right((pIdx, rAttr)), lr, fs, pk, reqU, ps, bfs), idx) =>
+              DimNode(
+                rootId + 1 + idx, Right((rootId + 1 + pIdx, rAttr)), lr, fs, pk, reqU, ps, bfs)
           }
-          val extraRawToOut = if (kind == Inner && !fc.rawFactToOut.contains(rawFk.exprId)) {
-            fc.rawFactToOut + (rawFk.exprId -> dKey)
+          val extraOutToRaw = (kind, parentRef) match {
+            case (Inner, Left(rawFk)) => fc.outToRawFact + (dKey.exprId -> rawFk)
+            case _ => fc.outToRawFact
+          }
+          val extraRawToOut = (kind, parentRef) match {
+            case (Inner, Left(rawFk)) if !fc.rawFactToOut.contains(rawFk.exprId) =>
+              fc.rawFactToOut + (rawFk.exprId -> dKey)
+            case _ => fc.rawFactToOut
+          }
+          val extraOutToSrc = if (kind == Inner) {
+            val fromRoot = dimSt.outToRootRaw.map { case (eid, rAttr) =>
+              if (eid == dKey.exprId && parentRef.isLeft) eid -> parentRef
+              else eid -> Right((rootId, rAttr))
+            }
+            val fromSub = dimSt.outToSub.map { case (eid, (sIdx, rAttr)) =>
+              eid -> Right((rootId + 1 + sIdx, rAttr))
+            }
+            fc.outToSource ++ fromRoot ++ fromSub
           } else {
-            fc.rawFactToOut
+            fc.outToSource
           }
           fc.copy(
-            dimLookups = fc.dimLookups :+ ((rawFk, dimKeyPlan)),
+            dimNodes = (fc.dimNodes :+ rootNode) ++ childNodes,
+            outToSource = extraOutToSrc,
             outToRawFact = extraOutToRaw,
             rawFactToOut = extraRawToOut)
         }
@@ -249,13 +608,16 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
             _ <- extractFactChain(factSide)
             _ <- extractDimKeyPlan(dimSide, dKey, requireUnique = false)
           } yield {
-            val semi = Join(
-              factSide,
-              Project(Seq(dKey), dimSide),
-              LeftSemi,
-              Some(EqualTo(fKey, dKey)),
-              JoinHint.NONE)
-            SplitLookupLeft(semi, fKey, dKey, dimSide, outerColsOpt)
+            val partSemiProj = Project(Seq(dKey), dimSide)
+            val semi = factSide match {
+              case outerSemi @ Join(innerFact, _, LeftSemi, _, JoinHint.NONE)
+                  if innerFact.outputSet.contains(fKey) =>
+                outerSemi.copy(left = Join(
+                  innerFact, partSemiProj, LeftSemi, Some(EqualTo(fKey, dKey)), JoinHint.NONE))
+              case _ =>
+                Join(factSide, partSemiProj, LeftSemi, Some(EqualTo(fKey, dKey)), JoinHint.NONE)
+            }
+            SplitLookupLeft(semi, factSide, fKey, dKey, dimSide, outerColsOpt)
           }
         }
         if (l.stats.sizeInBytes >= r.stats.sizeInBytes) {
@@ -268,14 +630,17 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
   }
 
   private def isNullRejectingOn(preds: Seq[Expression], target: Attribute): Boolean = {
+    def nullPreservingOfTarget(x: Expression): Boolean = x match {
+      case a: Attribute => a.exprId == target.exprId
+      case Cast(ch, _, _, _) => nullPreservingOfTarget(ch)
+      case KnownFloatingPointNormalized(ch) => nullPreservingOfTarget(ch)
+      case org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero(ch) =>
+        nullPreservingOfTarget(ch)
+      case _ => false
+    }
     def rejects(e: Expression): Boolean = e match {
-      case IsNotNull(a: Attribute) => a.exprId == target.exprId
-      case b: BinaryComparison =>
-        b.children.exists {
-          case a: Attribute => a.exprId == target.exprId
-          case Cast(a: Attribute, _, _, _) => a.exprId == target.exprId
-          case _ => false
-        }
+      case IsNotNull(x) => nullPreservingOfTarget(x)
+      case b: BinaryComparison => b.children.exists(nullPreservingOfTarget)
       case And(l, r) => rejects(l) || rejects(r)
       case _ => false
     }
@@ -350,6 +715,199 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
       } yield outerProj.copy(child = rewrittenInner)).getOrElse(outerProj)
   }
 
+  /**
+   * When verified-unique PK dimension equijoins sit ABOVE `coreJoin = Join(left, right)`
+   * (where `right` is the correlated summary aggregate) because their non-key payload columns
+   * are projected in the outer `SELECT` (as in TPC-H Q2: `(part JOIN partsupp) JOIN sub`
+   * followed by `JOIN supplier JOIN nation JOIN region`), push a fresh-ExprId `LeftSemi`
+   * copy of those constrained dimensions into `left`'s fact chain so `tryFoldJoin` can fold
+   * `coreJoin` into a single `Window` scan while keeping the outer `Inner` joins intact to
+   * supply payload attributes on the small filtered output.
+   */
+  /**
+   * CBO can reorder `(dim JOIN fact) JOIN summary` into `(dim JOIN summary) JOIN fact` when `dim`
+   * is small. Reassociate such an inner join pair back to `(dim JOIN fact) JOIN summary` for
+   * folding; because this is only used inside `locateCore` / `tryFoldReassociated`, CBO's join
+   * order is preserved untouched whenever folding does not apply.
+   */
+  private def reassociateDimSummaryJoin(j: Join): Option[LogicalPlan] = {
+    def attempt(midSide: LogicalPlan, factSide: LogicalPlan): Option[LogicalPlan] = {
+      val (midColsOpt, innerJoinOpt) = midSide match {
+        case Project(cols, ij: Join) if isPureColumnProj(cols) => (Some(cols), Some(ij))
+        case ij: Join => (None, Some(ij))
+        case _ => (None, None)
+      }
+      for {
+        Join(il, ir, Inner, Some(EqualTo(ik1: Attribute, ik2: Attribute)), JoinHint.NONE) <-
+          innerJoinOpt
+        (dimSide, sumSide, dimKey, sumKey) <-
+          if (extractSummary(ir).isDefined && il.outputSet.contains(ik1) &&
+              ir.outputSet.contains(ik2)) {
+            Some((il, ir, ik1, ik2))
+          } else if (extractSummary(ir).isDefined && il.outputSet.contains(ik2) &&
+              ir.outputSet.contains(ik1)) {
+            Some((il, ir, ik2, ik1))
+          } else if (extractSummary(il).isDefined && ir.outputSet.contains(ik1) &&
+              il.outputSet.contains(ik2)) {
+            Some((ir, il, ik1, ik2))
+          } else if (extractSummary(il).isDefined && ir.outputSet.contains(ik2) &&
+              il.outputSet.contains(ik1)) {
+            Some((ir, il, ik2, ik1))
+          } else {
+            None
+          }
+        outerCond <- j.condition
+        conj = splitConjunctivePredicates(outerCond)
+        if conj.forall(safePureExpr)
+        aliasToOrig = midColsOpt.getOrElse(Nil).collect {
+          case a: Attribute => a.exprId -> a
+          case al @ Alias(a: Attribute, _) => al.exprId -> a
+        }.toMap
+        dimFactEqs = conj.collect {
+          case eq @ EqualTo(a: Attribute, b: Attribute)
+              if aliasToOrig.getOrElse(a.exprId, a).exprId == dimKey.exprId &&
+                 factSide.outputSet.contains(b) =>
+            (eq, b)
+          case eq @ EqualTo(a: Attribute, b: Attribute)
+              if aliasToOrig.getOrElse(b.exprId, b).exprId == dimKey.exprId &&
+                 factSide.outputSet.contains(a) =>
+            (eq, a)
+        }
+        if dimFactEqs.size == 1
+        (dfEq, factKey) = dimFactEqs.head
+        rest = conj.filterNot(_ eq dfEq).map(_.transform {
+          case a: Attribute if aliasToOrig.contains(a.exprId) => aliasToOrig(a.exprId)
+        })
+        if rest.nonEmpty
+      } yield {
+        val newLeft = Join(
+          dimSide, factSide, Inner, Some(EqualTo(dimKey, factKey)), JoinHint.NONE)
+        val newCoreCond = (EqualTo(dimKey, sumKey) +: rest).reduceLeft(And)
+        val newCore = Join(newLeft, sumSide, Inner, Some(newCoreCond), JoinHint.NONE)
+        val origToNew = midColsOpt.getOrElse(Nil).collect {
+          case al @ Alias(a: Attribute, _) =>
+            al.exprId -> Alias(a, al.name)(
+              exprId = al.exprId,
+              qualifier = al.qualifier,
+              explicitMetadata = al.explicitMetadata)
+        }.toMap
+        val outCols: Seq[NamedExpression] = j.output.map { outAttr =>
+          origToNew.getOrElse(outAttr.exprId, outAttr)
+        }
+        Project(outCols, newCore)
+      }
+    }
+
+    j match {
+      case Join(l, r, Inner, Some(_), JoinHint.NONE) if j.duplicateResolved =>
+        attempt(l, r).orElse(attempt(r, l))
+      case _ => None
+    }
+  }
+
+  private def tryFoldSpineWithOuterUniqueDims(root: LogicalPlan): Option[LogicalPlan] = {
+    def locateCore(
+        node: LogicalPlan)
+      : Option[(Join, LogicalPlan => LogicalPlan, LogicalPlan => LogicalPlan)] =
+      node match {
+        case j @ Join(_, right, Inner, Some(_), JoinHint.NONE)
+            if j.duplicateResolved && extractSummary(right).isDefined =>
+          if (tryFoldJoin(j).isDefined) None
+          else Some((j, identity[LogicalPlan], identity[LogicalPlan]))
+        case j: Join if reassociateDimSummaryJoin(j).isDefined =>
+          locateCore(reassociateDimSummaryJoin(j).get)
+        case p @ Project(cols, child) if isPureColumnProj(cols) =>
+          locateCore(child).flatMap { case (core, substLeft, rebuild) =>
+            val keptOnCore =
+              cols.filter(ne => ne.references.subsetOf(substLeft(core.left).outputSet))
+            if (keptOnCore.isEmpty) None
+            else Some((
+              core,
+              (l: LogicalPlan) => {
+                val sub = substLeft(l)
+                Project(cols.filter(_.references.subsetOf(sub.outputSet)), sub)
+              },
+              (r: LogicalPlan) => p.copy(child = rebuild(r))))
+          }
+        case f @ Filter(cond, child) if safePureExpr(cond) =>
+          locateCore(child).flatMap { case (core, substLeft, rebuild) =>
+            val subTree = substLeft(core.left)
+            if (!cond.references.subsetOf(subTree.outputSet)) None
+            else Some((
+              core,
+              l => Filter(cond, substLeft(l)),
+              r => f.copy(child = rebuild(r))))
+          }
+        case j @ Join(jl, jr, Inner, Some(eq @ EqualTo(k1: Attribute, k2: Attribute)),
+            JoinHint.NONE)
+            if k1.dataType == k2.dataType =>
+          val inLeft = locateCore(jl).flatMap { case (core, substL, rebuildL) =>
+            val subL = substL(core.left)
+            if (eq.references.subsetOf(subL.outputSet ++ jr.outputSet)) {
+              Some((
+                core,
+                (l: LogicalPlan) => Join(substL(l), jr, Inner, Some(eq), JoinHint.NONE),
+                (r: LogicalPlan) => j.copy(left = rebuildL(r))))
+            } else None
+          }
+          inLeft.orElse {
+            locateCore(jr).flatMap { case (core, substR, rebuildR) =>
+              val subR = substR(core.left)
+              if (eq.references.subsetOf(jl.outputSet ++ subR.outputSet)) {
+                Some((
+                  core,
+                  (l: LogicalPlan) => Join(jl, substR(l), Inner, Some(eq), JoinHint.NONE),
+                  (r: LogicalPlan) => j.copy(right = rebuildR(r))))
+              } else None
+            }
+          }
+        case _ => None
+      }
+
+    def attachFreshSemisAboveScan(
+        factSide: LogicalPlan,
+        factChain: FactChain,
+        extraSemis: Seq[(Attribute, LogicalPlan)]): Option[LogicalPlan] = {
+      val resolved = extraSemis.flatMap { case (rawFk, semiPlan) =>
+        factChain.rawFactToOut.get(rawFk.exprId).map(outFk => (outFk, semiPlan))
+      }
+      if (resolved.size != extraSemis.size) {
+        None
+      } else {
+        Some(resolved.foldLeft(factSide) { case (acc, (outFk, semiPlan)) =>
+          Join(acc, semiPlan, LeftSemi, Some(EqualTo(outFk, semiPlan.output.head)), JoinHint.NONE)
+        })
+      }
+    }
+
+    for {
+      (coreJoin, substLeft, rebuildOuter) <- locateCore(root)
+      if (substLeft(coreJoin.left) ne coreJoin.left)
+      splitOpt = trySplitUnverifiedTopInnerLookup(coreJoin.left)
+      baseLeft = splitOpt.map(_.semiLeft).getOrElse(coreJoin.left)
+      innerChain <- extractFactChain(baseLeft)
+      outerChain <- extractFactChain(substLeft(baseLeft))
+      existingDims = innerChain.dimLookups.map(d => (d._1.exprId, d._2))
+      addedFresh = outerChain.freshDimLookups.filterNot { case (fk, plan) =>
+        existingDims.exists(ed => sameDimLookup(ed, (fk.exprId, plan)))
+      }
+      if addedFresh.nonEmpty
+      if outerChain.verifyAllUniqueRequirements()
+      augmentedLeft <- splitOpt match {
+        case Some(sp) =>
+          attachFreshSemisAboveScan(sp.factSide, innerChain, addedFresh).map { withSemisOnFact =>
+            val rebuiltJoin = Join(
+              withSemisOnFact, sp.dimSide, Inner,
+              Some(EqualTo(sp.factKeyAttr, sp.dimKeyAttr)), JoinHint.NONE)
+            sp.outerProjCols.map(Project(_, rebuiltJoin)).getOrElse(rebuiltJoin)
+          }
+        case None =>
+          attachFreshSemisAboveScan(coreJoin.left, innerChain, addedFresh)
+      }
+      foldedCore <- tryFoldJoin(coreJoin.copy(left = augmentedLeft))
+    } yield rebuildOuter(foldedCore)
+  }
+
   private def sameDimLookup(
       a: (ExprId, LogicalPlan),
       b: (ExprId, LogicalPlan)): Boolean =
@@ -358,8 +916,8 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
   private def tryFoldJoin(j: Join): Option[LogicalPlan] = j match {
     case Join(left, right, Inner, Some(cond), JoinHint.NONE) if j.duplicateResolved =>
       val (effectiveLeftOpt, splitOpt) = extractFactChain(left) match {
-        case Some(fc) => (Some((left, fc)), None)
-        case None =>
+        case Some(fc) if fc.verifyAllUniqueRequirements() => (Some((left, fc)), None)
+        case _ =>
           trySplitUnverifiedTopInnerLookup(left) match {
             case Some(sp) =>
               extractFactChain(sp.semiLeft).map(fc => ((sp.semiLeft, fc), Some(sp))) match {
@@ -380,13 +938,16 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
         rRawToLRaw = rightChain.factLr.output.map(_.exprId)
           .zip(leftChain.factLr.output).toMap
         rRawGroupKey <- rightChain.outToRawFact.get(rGroupKey.exprId)
+        if !rightChain.preAggMeasureKind.contains(rGroupKey.exprId) &&
+           leftChain.preAggMeasureKind.isEmpty
         lRawGroupKey <- rRawToLRaw.get(rRawGroupKey.exprId)
         if splitOpt.forall(sp =>
           leftChain.outToRawFact.get(sp.factKeyAttr.exprId).exists(_.exprId == lRawGroupKey.exprId))
         rRawMeasure <- rightChain.outToRawFact.get(rMeasureIn.exprId)
+        if rightChain.preAggMeasureKind.get(rMeasureIn.exprId)
+             .forall(_ == aggExpr.aggregateFunction.getClass)
         lRawMeasure <- rRawToLRaw.get(rRawMeasure.exprId)
         lMeasureOut <- leftChain.rawFactToOut.get(lRawMeasure.exprId)
-        // Map any outer projection aliases on `left` back to `winChild` attributes when split.
         outerAliasToInner = splitOpt.flatMap(_.outerProjCols).getOrElse(Nil).collect {
           case a: Attribute => a.exprId -> a
           case al @ Alias(a: Attribute, _) => al.exprId -> a
@@ -420,8 +981,6 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
         }
         residuals = conjuncts.filterNot(_ eq eqPred)
         if residuals.nonEmpty
-        // When `splitOpt` is active, residuals inside the pre-rejoin Filter can only reference
-        // `winChild.output` + `thrAlias` + `rGroupOut` (any `dimKeyAttr` maps to `winPartAttr`).
         rewrittenResidualsOpt <- {
           val mapped = residuals.map(_.transform {
             case a: Attribute if a.exprId == rGroupOut.exprId => winPartAttr
@@ -464,6 +1023,7 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
         extraLeftDims = leftDims.filterNot(ld =>
           mappedRightDims.exists(rd => sameDimLookup(ld, rd)))
         if extraLeftDims.forall(_._1 == lRawGroupKey.exprId)
+        if leftChain.verifyAllUniqueRequirements() && rightChain.verifyAllUniqueRequirements()
       } yield {
         val mappedAggExpr = aggExpr.transform {
           case a: Attribute if a.exprId == rMeasureIn.exprId => lMeasureOut
@@ -526,8 +1086,18 @@ private[sql] object FoldCorrelatedThresholdWindow extends PredicateHelper {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     val prepared = pushOuterUniqueDimSemiIntoLeft(plan)
-    prepared.transformUp {
-      case j: Join => tryFoldJoin(j).getOrElse(j)
+    val spineFolded = prepared.transformDown {
+      case p @ (_: Project | _: Join | _: Filter) =>
+        tryFoldSpineWithOuterUniqueDims(p).getOrElse(p)
+    }
+    spineFolded.transformUp {
+      case j: Join =>
+        tryFoldJoin(j).orElse {
+          reassociateDimSummaryJoin(j).flatMap {
+            case Project(cols, core: Join) => tryFoldJoin(core).map(Project(cols, _))
+            case _ => None
+          }
+        }.getOrElse(j)
     }
   }
 }

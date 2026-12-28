@@ -299,7 +299,40 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
    *       [[GpuShuffleCoalesceExec]] immediately followed by a [[GpuCoalesceBatches]] is
    *       not unusual.
    */
+  private def capPreShuffleCoalesce(node: SparkPlan, capBytes: Long): SparkPlan = node match {
+    case co @ GpuCoalesceBatches(inner, TargetSize(sz))
+        if sz > capBytes && !isGpuShuffleLike(inner) =>
+      val resized = GpuCoalesceBatches(inner, TargetSize(capBytes))
+      resized.copyTagsFrom(co)
+      resized
+    case p: GpuProjectExec =>
+      p.withNewChildren(Seq(capPreShuffleCoalesce(p.child, capBytes)))
+    case bhj: org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase =>
+      val jt = bhj.joinType
+      val probeLeft = bhj.buildSide == GpuBuildRight &&
+        (jt == org.apache.spark.sql.catalyst.plans.Inner ||
+          jt == org.apache.spark.sql.catalyst.plans.LeftOuter ||
+          jt == org.apache.spark.sql.catalyst.plans.LeftSemi ||
+          jt == org.apache.spark.sql.catalyst.plans.LeftAnti)
+      val probeRight = bhj.buildSide == GpuBuildLeft &&
+        jt == org.apache.spark.sql.catalyst.plans.Inner
+      if (probeLeft) {
+        bhj.withNewChildren(Seq(capPreShuffleCoalesce(bhj.left, capBytes), bhj.right))
+      } else if (probeRight) {
+        bhj.withNewChildren(Seq(bhj.left, capPreShuffleCoalesce(bhj.right, capBytes)))
+      } else {
+        bhj
+      }
+    case other => other
+  }
+
   def optimizeCoalesce(plan: SparkPlan): SparkPlan = plan match {
+    case ex: GpuShuffleExchangeExecBase
+        if ex.isPipelinedShuffle &&
+          RapidsConf.SHUFFLE_GATHER_TARGET_SIZE.get(ex.conf) >= 134217728L =>
+      val gatherTarget = RapidsConf.SHUFFLE_GATHER_TARGET_SIZE.get(ex.conf)
+      val optChild = optimizeCoalesce(ex.child)
+      ex.withNewChildren(Seq(capPreShuffleCoalesce(optChild, gatherTarget)))
     // Drop predicate-only columns before concatenating filtered batches. Restrict this
     // to distinct input attributes so the projection cannot expand the batch, evaluate
     // expressions on different rows, or touch compressed shuffle input.

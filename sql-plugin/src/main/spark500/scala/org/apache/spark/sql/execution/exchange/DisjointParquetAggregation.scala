@@ -24,10 +24,8 @@ import scala.jdk.CollectionConverters._
 import scala.language.existentials
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.ParquetFooterStatsRule
 import org.apache.hadoop.fs.Path
-import org.apache.parquet.hadoop.ParquetFileReader
-import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
@@ -58,41 +56,49 @@ private[sql] object DisjointParquetAggregation {
         (key.dataType != LongType && key.dataType != IntegerType)) {
       false
     } else {
-      try {
-        val files = fs.location.inputFiles
-        val expected = if (key.dataType == LongType) PrimitiveTypeName.INT64
-          else PrimitiveTypeName.INT32
-        val conf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-        val ranges = new java.util.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
-        val valid = files.nonEmpty && files.forall(_.startsWith("file:")) &&
-          java.util.Arrays.stream(files).parallel().allMatch { uri =>
-            val file = HadoopInputFile.fromPath(new Path(uri), conf)
-            val footer = withResource(ParquetFileReader.open(file))(_.getFooter)
-            val fields = footer.getFileMetaData.getSchema.getFields.asScala
-              .filter(_.getName.equalsIgnoreCase(key.name))
-            fields.size == 1 && fields.head.getName == key.name && fields.head.isPrimitive &&
-              fields.head.asPrimitiveType().getPrimitiveTypeName == expected &&
-              fields.head.getLogicalTypeAnnotation == null &&
-              footer.getBlocks.asScala.forall { block =>
-                val col = block.getColumns.asScala.find(_.getPath.toArray.sameElements(
-                  Array(key.name)))
-                col.exists { c =>
-                  val stats = c.getStatistics
-                  stats != null && stats.hasNonNullValue && stats.isNumNullsSet &&
-                    stats.getNumNulls == 0L && c.getValueCount == block.getRowCount &&
-                    ranges.add((stats.genericGetMin.asInstanceOf[Number].longValue(),
-                      stats.genericGetMax.asInstanceOf[Number].longValue()))
-                }
+      val roots = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+      val files = fs.location.inputFiles
+      if (roots.isEmpty || files.isEmpty) {
+        false
+      } else {
+        val rootKey =
+          s"$roots#${fs.location.sizeInBytes}#${scala.util.hashing.MurmurHash3.arrayHash(files)}"
+        ParquetFooterStatsRule.lookupOrComputeDisjoint((rootKey, key.name, key.dataType)) {
+          try {
+            val expected = if (key.dataType == LongType) PrimitiveTypeName.INT64
+              else PrimitiveTypeName.INT32
+            val conf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+            val ranges = new java.util.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
+            val valid = files.nonEmpty && files.forall(_.startsWith("file:")) &&
+              java.util.Arrays.stream(files).parallel().allMatch { uri =>
+                val footer = ParquetFooterStatsRule.getOrReadCachedFooter(new Path(uri), conf)
+                val fields = footer.getFileMetaData.getSchema.getFields.asScala
+                  .filter(_.getName.equalsIgnoreCase(key.name))
+                fields.size == 1 && fields.head.getName == key.name && fields.head.isPrimitive &&
+                  fields.head.asPrimitiveType().getPrimitiveTypeName == expected &&
+                  fields.head.getLogicalTypeAnnotation == null &&
+                  footer.getBlocks.asScala.forall { block =>
+                    val col = block.getColumns.asScala.find(_.getPath.toArray.sameElements(
+                      Array(key.name)))
+                    col.exists { c =>
+                      val stats = c.getStatistics
+                      stats != null && stats.hasNonNullValue && stats.isNumNullsSet &&
+                        stats.getNumNulls == 0L && c.getValueCount == block.getRowCount &&
+                        ranges.add((stats.genericGetMin.asInstanceOf[Number].longValue(),
+                          stats.genericGetMax.asInstanceOf[Number].longValue()))
+                    }
+                  }
               }
-          }
-        valid && ranges.size() > 1 && {
-          val sorted = ranges.asScala.toArray.sortBy(_._1)
-          sorted.indices.forall { i =>
-            sorted(i)._1 <= sorted(i)._2 && (i == 0 || sorted(i - 1)._2 < sorted(i)._1)
+            valid && ranges.size() > 1 && {
+              val sorted = ranges.asScala.toArray.sortBy(_._1)
+              sorted.indices.forall { i =>
+                sorted(i)._1 <= sorted(i)._2 && (i == 0 || sorted(i - 1)._2 < sorted(i)._1)
+              }
+            }
+          } catch {
+            case NonFatal(_) => false
           }
         }
-      } catch {
-        case NonFatal(_) => false
       }
     }
   }

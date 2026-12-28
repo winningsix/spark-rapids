@@ -615,6 +615,47 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
             val _ = GpuOverrides.commonExpressions.size
             val _ = GpuOverrides.expressions.size
             val _ = GpuOverrides.execs.size
+            val _ = ParquetFooterStatsRule.getClass
+            ParquetFooterStatsRule.warmupDriver()
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.exchange.FuseScalarAggregates$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.exchange.IntegralAccumulation$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.adaptive.StreamingStageGroupPlanning$")
+            val parser = new org.apache.spark.sql.execution.SparkSqlParser()
+            val _ = parser.parsePlan(
+              "WITH c AS (SELECT k, SUM(v) AS s FROM t WHERE d <= 10 GROUP BY k) " +
+              "SELECT c.k, AVG(c.s), COUNT(1) FROM c WHERE c.s > (SELECT AVG(s) FROM c) " +
+              "GROUP BY c.k ORDER BY c.k LIMIT 10")
+            val kAl = org.apache.spark.sql.catalyst.expressions.Alias(
+              org.apache.spark.sql.catalyst.expressions.Literal("A"), "k")()
+            val vAl = org.apache.spark.sql.catalyst.expressions.Alias(
+              org.apache.spark.sql.catalyst.expressions.Literal(1.0), "v")()
+            val dAl = org.apache.spark.sql.catalyst.expressions.Alias(
+              org.apache.spark.sql.catalyst.expressions.Literal(
+                1, org.apache.spark.sql.types.DateType), "d")()
+            val scan = org.apache.spark.sql.execution.ProjectExec(
+              Seq(kAl, vAl, dAl), org.apache.spark.sql.execution.OneRowRelationExec())
+            val kAttr = kAl.toAttribute
+            val vAttr = vAl.toAttribute
+            val dAttr = dAl.toAttribute
+            val filt = org.apache.spark.sql.execution.FilterExec(
+              org.apache.spark.sql.catalyst.expressions.LessThanOrEqual(
+                dAttr, org.apache.spark.sql.catalyst.expressions.Literal(10,
+                  org.apache.spark.sql.types.DateType)),
+              scan)
+            val proj = org.apache.spark.sql.execution.ProjectExec(Seq(kAttr, vAttr), filt)
+            val sort = org.apache.spark.sql.execution.SortExec(
+              Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
+                kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
+              global = false, child = proj)
+            val wConf = new RapidsConf(new org.apache.spark.sql.internal.SQLConf())
+            val meta = GpuOverrides.wrapPlan(sort, wConf, None)
+            meta.tagForGpu()
+            val _ = new GpuTransitionOverrides().optimizeCoalesce(meta.convertIfNeeded())
           } catch {
             case scala.util.control.NonFatal(_) =>
           }
@@ -805,6 +846,30 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
           val _ = ExactReduction.kernel
           parquet.PackedPages.warmup()
+          try {
+            parquet.PackedPages.warmupDevice()
+            ExactReduction.kernel.foreach { k =>
+              Arm.withResource(ai.rapids.cudf.DeviceMemoryBuffer.allocate(16384L)) { scr =>
+                Arm.withResource(ai.rapids.cudf.ColumnVector.fromDoubles(1.0)) { dcol =>
+                  val _ = k.reduceMasked(
+                    ai.rapids.cudf.Cuda.DEFAULT_STREAM.getStream,
+                    scr.getAddress, scr.getLength, 1, 0L,
+                    Array.emptyLongArray, Array.emptyLongArray,
+                    Array(dcol.getData.getAddress), Array(1.0),
+                    Array(0, 100, -3), Array(0, 3))
+                }
+              }
+            }
+            Arm.withResource(ai.rapids.cudf.ColumnVector.fromInts(1)) { cv =>
+              Arm.withResource(new ai.rapids.cudf.Table(cv)) { tbl =>
+                Arm.withResource(tbl.groupBy(0).aggregate(
+                  ai.rapids.cudf.GroupByAggregation.sum().onColumn(0))) { _ => }
+              }
+            }
+            ai.rapids.cudf.Cuda.DEFAULT_STREAM.sync()
+          } catch {
+            case scala.util.control.NonFatal(_) =>
+          }
         }
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           GpuShuffleEnv.initShuffleManager()

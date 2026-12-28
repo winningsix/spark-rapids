@@ -20,10 +20,24 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims.parquet
 
+import com.nvidia.spark.rapids.Arm
+import org.apache.parquet.ParquetReadOptions
 import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.io.InputFile
 
 // Older Parquet versions lack the builder overload accepting a configuration.
+private[rapids] object ParquetKeyReaderFactory {
+  def warmup(): Unit = ()
+}
+
 private[rapids] final class ParquetKeyReaderFactory {
   def open(file: InputFile): ParquetFileReader = ParquetFileReader.open(file)
+
+  def open(file: InputFile, meta: ParquetMetadata): ParquetFileReader = {
+    val opts = ParquetReadOptions.builder().build()
+    Arm.closeOnExcept(file.newStream()) { stream =>
+      ParquetFileReader.open(file, meta, opts, stream)
+    }
+  }
 }

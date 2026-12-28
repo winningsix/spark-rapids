@@ -1753,7 +1753,8 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
           List(Row(1, 1L), Row(2, 1L), Row(3, 2L)))
         val plan = result.queryExecution.executedPlan
         assert(collect(plan) {
-          case f: com.nvidia.spark.rapids.GpuFilterExec => f
+          case f @ (_: com.nvidia.spark.rapids.GpuFilterExec |
+                    _: com.nvidia.spark.rapids.GpuFilterProjectExec) => f
         }.size >= 2, plan)
       }
     } finally {

@@ -437,19 +437,25 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       fallbackReader: () => HybridScanReader): Option[Table] = {
     require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
     val outputAst = closeOnExcept(fetched)(_ => outputFilter(hasFilter))
+    var usedPacked = false
     val table = withResource(fetched) { f =>
       GpuSemaphore.acquireIfNecessary(TaskContext.get())
       withStagedOnDevice(f.hostChunks) { chunks =>
         NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
-          preplanned.materialize(chunks).getOrElse {
-            withResource(fallbackReader()) { r =>
-              r.materializeAllColumns(f.rowGroups, chunks)
-            }
+          preplanned.materialize(chunks) match {
+            case Some(t) =>
+              usedPacked = true
+              t
+            case None =>
+              withResource(fallbackReader()) { r =>
+                r.materializeAllColumns(f.rowGroups, chunks)
+              }
           }
         }
       }
     }
-    val res = finishMaterialized(table, outputAst)
+    val res = finishMaterialized(
+      table, if (usedPacked || scanFilters.delegatesToFastRangeFilter) None else outputAst)
     if (res.isEmpty) {
       GpuSemaphore.releaseIfNecessary(TaskContext.get())
     }
@@ -460,7 +466,6 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       table: Table,
       outputAst: Option[AstExpression]): Option[Table] = {
     val filtered = closeOnExcept(table) { t =>
-      // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
       outputAst.flatMap { expr =>
         if (scanFilters.canSkipOutputMask(t.getRowCount, filterKeepThreshold)(
@@ -468,7 +473,6 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
           None
         } else {
           withResource(HybridScanPipeline.compileFilter(expr)) { compiled =>
-            // The decoded table outlives each attempt, so a retry filters it again.
             withRetryNoSplit[Option[Table]] {
               NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_OUTPUT_FILTER,
                   metric(HYBRID_SCAN_OUTPUT_FILTER_TIME)) {
@@ -508,6 +512,7 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       fetched: FetchedColumnChunks,
       ast: Option[CompiledExpression],
       outputAst: Option[AstExpression]): Option[Table] = {
+    var usedPacked = false
     val table = withResource(fetched) { f =>
       setDecodeFilter(reader, ast)
       f.deviceFetch match {
@@ -519,23 +524,29 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
                 reader.allColumnChunksByteRanges(f.rowGroups))
             case _ => None
           }
-          withResource(plan)(_ => materializeFromHostBuffers(reader, f, plan))
+          withResource(plan) { p =>
+            val (tbl, fromPacked) = materializeFromHostBuffers(reader, f, p)
+            usedPacked = fromPacked
+            tbl
+          }
       }
     }
-    finishMaterialized(table, outputAst)
+    finishMaterialized(
+      table, if (usedPacked || scanFilters.delegatesToFastRangeFilter) None else outputAst)
   }
 
   /** Copy the fetched host buffers to the device under the semaphore and decode them. */
   private def materializeFromHostBuffers(
       reader: HybridScanReader,
       fetched: FetchedColumnChunks,
-      plan: Option[PackedPages.Plan]): Table = {
+      plan: Option[PackedPages.Plan]): (Table, Boolean) = {
     GpuSemaphore.acquireIfNecessary(TaskContext.get())
     // Timed inside the staging, so the decode time leaves out the copies and retry waits.
     withStagedOnDevice(fetched.hostChunks) { chunks =>
       NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
-        plan.flatMap(_.materialize(chunks)).getOrElse {
-          reader.materializeAllColumns(fetched.rowGroups, chunks)
+        plan.flatMap(_.materialize(chunks)) match {
+          case Some(t) => (t, true)
+          case None => (reader.materializeAllColumns(fetched.rowGroups, chunks), false)
         }
       }
     }
@@ -591,25 +602,10 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
     }
   }
 
-  /**
-   * Apply `ast` to a table the reader decoded in full, unless it keeps more than
-   * `filterKeepThreshold` of the rows.
-   *
-   * Every projected column of every surviving row group has already been decoded, so the filter
-   * saves no decoding here; it shrinks the batch handed to the rest of the query, and the rows
-   * that survive have to be copied out to do it. Once nearly all of them survive, that copy of
-   * the whole projection costs more than the smaller batch saves, so the rows are returned as
-   * they are. Spark's filter above the scan removes the rest either way, which is what makes
-   * both choices correct.
-   *
-   * None when the rows are returned as they are. Never closes `table`.
-   */
   private def applyOutputFilter(
       table: Table,
       ast: CompiledExpression): Option[Table] = {
     withResource(ast.computeColumn(table)) { mask =>
-      // A null verdict rejects the row, matching what the reader would have done with this same
-      // filter, so counting the true entries counts exactly the rows a gather would keep.
       val kept = withResource(mask.sum(DType.INT32)) { sum =>
         if (sum.isValid) sum.getInt else 0
       }
@@ -1249,6 +1245,30 @@ class HybridScanFilters(
 
   private[parquet] lazy val onlyNullChecks: Boolean =
     pushed.nonEmpty && pushed.forall(_.isInstanceOf[org.apache.spark.sql.sources.IsNotNull])
+
+  /**
+   * True when every pushed conjunct is a null check or scalar range/equality comparison on an
+   * integral, date, or double column handled in a single fused kernel by `GpuFilter` /
+   * `ExactReduction.rangeMask` directly above the scan (which also projects out predicate-only
+   * columns before gathering). Skipping redundant AST evaluation and full-width gather inside
+   * `finishMaterialized` avoids filtering and gathering every surviving batch twice.
+   */
+  private[parquet] lazy val delegatesToFastRangeFilter: Boolean = {
+    import org.apache.spark.sql.sources._
+    def fastCol(name: String): Boolean = byName.columnType(name).exists {
+      case ByteType | ShortType | IntegerType | LongType | DateType | DoubleType => true
+      case _ => false
+    }
+    pushed.nonEmpty && pushed.forall {
+      case IsNotNull(c) => fastCol(c)
+      case EqualTo(c, _) => fastCol(c)
+      case LessThan(c, _) => fastCol(c)
+      case LessThanOrEqual(c, _) => fastCol(c)
+      case GreaterThan(c, _) => fastCol(c)
+      case GreaterThanOrEqual(c, _) => fastCol(c)
+      case _ => false
+    }
+  }
 
   private lazy val nullCheckColumns = pushed.collect {
     case org.apache.spark.sql.sources.IsNotNull(name) => byName.columnIndex(name).get

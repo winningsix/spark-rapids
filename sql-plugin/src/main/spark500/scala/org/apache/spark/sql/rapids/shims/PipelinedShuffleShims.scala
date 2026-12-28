@@ -233,6 +233,69 @@ object PipelinedShuffleShims {
     }
   }
 
+  private def hintBoundedWindowExtremumJoin(join: Join): Option[Join] = {
+    import org.apache.spark.sql.catalyst.expressions.WindowExpression
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+    import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo, Window}
+
+    def isBoundedWindowExtremum(side: LogicalPlan, limit: Long): Boolean = {
+      def hasExtremumEq(p: LogicalPlan): Boolean = p match {
+        case Project(_, ch) => hasExtremumEq(ch)
+        case Filter(cond, Project(_, w: Window)) =>
+          w.windowExpressions.exists {
+            case al @ Alias(WindowExpression(ae: AggregateExpression, _), _)
+                if ae.aggregateFunction.isInstanceOf[Min] ||
+                   ae.aggregateFunction.isInstanceOf[Max] =>
+              cond.exists {
+                case EqualTo(l, r) =>
+                  l.references.contains(al.toAttribute) || r.references.contains(al.toAttribute)
+                case _ => false
+              }
+            case _ => false
+          }
+        case Filter(cond, w: Window) =>
+          w.windowExpressions.exists {
+            case al @ Alias(WindowExpression(ae: AggregateExpression, _), _)
+                if ae.aggregateFunction.isInstanceOf[Min] ||
+                   ae.aggregateFunction.isInstanceOf[Max] =>
+              cond.exists {
+                case EqualTo(l, r) =>
+                  l.references.contains(al.toAttribute) || r.references.contains(al.toAttribute)
+                case _ => false
+              }
+            case _ => false
+          }
+        case _ => false
+      }
+      val innerJoinOpt = side match {
+        case Project(cols, ij: Join) if cols.forall(_.isInstanceOf[Attribute]) => Some(ij)
+        case ij: Join => Some(ij)
+        case _ => None
+      }
+      innerJoinOpt.exists {
+        case Join(il, ir, Inner, Some(_: EqualTo), _) =>
+          (hasExtremumEq(il) && ir.stats.sizeInBytes > 0 && ir.stats.sizeInBytes <= limit) ||
+            (hasExtremumEq(ir) && il.stats.sizeInBytes > 0 && il.stats.sizeInBytes <= limit)
+        case _ => false
+      }
+    }
+
+    join match {
+      case Join(l, r, Inner, Some(_: EqualTo), JoinHint.NONE)
+          if join.conf.autoBroadcastJoinThreshold > 0 =>
+        val limit = join.conf.autoBroadcastJoinThreshold
+        val bcast = Some(HintInfo(strategy = Some(BROADCAST)))
+        if (isBoundedWindowExtremum(l, limit) && r.stats.sizeInBytes > limit / 4) {
+          Some(join.copy(hint = JoinHint(bcast, None)))
+        } else if (isBoundedWindowExtremum(r, limit) && l.stats.sizeInBytes > limit / 4) {
+          Some(join.copy(hint = JoinHint(None, bcast)))
+        } else {
+          None
+        }
+      case _ => None
+    }
+  }
+
   // Compress an entire narrow lookup tuple, not just its join keys: different
   // payloads must still produce separate groups. Planning after DecimalAggregates
   // lets us restrict the transformation to Spark's wrapping Long accumulator.
@@ -272,10 +335,13 @@ object PipelinedShuffleShims {
           Some(_: And | _: EqualTo), JoinHint.NONE) if !j.isStreaming && j.deterministic &&
             j.conf.adaptiveExecutionEnabled && j.conf.exchangeReuseEnabled =>
         val pruned = RapidsPipelinedExchangeUtils.pruneJoinInputs(j, hintedOnly = true)
-        Option.when(pruned ne j)(pruned).orElse(deferWideLookup(j, conf)).orElse {
-          keepPartitionedBuild(j).filter(_ => j.conf.pipelinedShuffleFullPlanAQEEnabled &&
-            StreamingStageGroup.enabled(j.conf) && isUcxPipelinedShuffleAvailable(conf))
-        }
+        Option.when(pruned ne j)(pruned)
+          .orElse(hintBoundedWindowExtremumJoin(j))
+          .orElse(deferWideLookup(j, conf))
+          .orElse {
+            keepPartitionedBuild(j).filter(_ => j.conf.pipelinedShuffleFullPlanAQEEnabled &&
+              StreamingStageGroup.enabled(j.conf) && isUcxPipelinedShuffleAvailable(conf))
+          }
       case _: Join => deferWideLookup(plan, conf)
       case agg: Aggregate if agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) =>
         agg.child match {

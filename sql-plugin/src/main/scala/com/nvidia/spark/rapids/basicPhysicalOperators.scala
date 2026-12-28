@@ -1401,7 +1401,10 @@ object GpuFilter extends ShimPredicateHelper {
       // Amortize descriptor setup over a large batch.
       case _ if cb.numRows() >= 65536 && ExactReduction.kernel.isDefined =>
         val fused = boundCondition.rangePredicate.flatMap {
-          case expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet) => ExactReduction.rangeMask(expr, cb)
+          case expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet | _: GpuEqualTo |
+              _: GpuGreaterThan | _: GpuGreaterThanOrEqual |
+              _: GpuLessThan | _: GpuLessThanOrEqual) =>
+            ExactReduction.rangeMask(expr, cb)
           case _ => None
         }
         fused match {
@@ -1994,6 +1997,8 @@ case class GpuCoalesceExec(numPartitions: Int, child: SparkPlan)
       // Make sure we don't output an RDD with 0 partitions, when claiming that we have a
       // `SinglePartition`.
       new GpuCoalesceExec.EmptyRDDWithPartitions(sparkContext, numPartitions)
+    } else if (rdd.getNumPartitions == numPartitions) {
+      rdd
     } else {
       rdd.coalesce(numPartitions, shuffle = false)
     }

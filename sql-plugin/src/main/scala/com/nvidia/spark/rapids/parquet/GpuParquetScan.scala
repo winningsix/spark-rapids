@@ -81,7 +81,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceUtils, PartitionedF
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuTaskMetrics, isTimestampNTZ}
+import org.apache.spark.sql.rapids.{isTimestampNTZ, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.{And, Filter, GreaterThan, GreaterThanOrEqual, IsNotNull, IsNull, LessThan, LessThanOrEqual, Or}
 import org.apache.spark.sql.types._
@@ -964,7 +964,8 @@ protected case class GpuParquetFileFilterHandler(
           // Avoid reopening the file and decoding dictionaries per row group.
           if (GpuParquetFileFilterHandler.canFilterFromFooter(conf, filters,
               GpuParquetFileFilterHandler.isSmallLocalFile(file))) {
-            val pred = pushedFilters.get
+            val pred = org.apache.parquet.filter2.predicate.LogicalInverseRewriter
+              .rewrite(pushedFilters.get)
             SchemaCompatibilityValidator.validate(pred, fileSchema)
             footer.getBlocks.asScala.filterNot { blk =>
               StatisticsFilter.canDrop(pred, blk.getColumns)

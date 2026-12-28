@@ -143,6 +143,8 @@ object ParquetFooterStatsRule extends Logging {
     new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
   private val verifiedUniqueColCache =
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
+  private val disjointColCache =
+    new ConcurrentHashMap[(String, String, DataType), java.lang.Boolean]()
   private val MAX_DENSE_PK_ROWS: Long = 32000000L
   private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
 
@@ -152,6 +154,44 @@ object ParquetFooterStatsRule extends Logging {
     boundsCache.clear()
     denseUniqueRangeCache.clear()
     verifiedUniqueColCache.clear()
+    disjointColCache.clear()
+  }
+
+  def lookupOrComputeDisjoint(
+      key: (String, String, DataType))(
+      compute: => Boolean): Boolean = {
+    val hit = disjointColCache.get(key)
+    if (hit != null) {
+      hit.booleanValue()
+    } else {
+      val ok = compute
+      disjointColCache.putIfAbsent(key, java.lang.Boolean.valueOf(ok))
+      ok
+    }
+  }
+
+  def getOrReadCachedFooter(
+      p: Path,
+      hadoopConf: Configuration): org.apache.parquet.hadoop.metadata.ParquetMetadata =
+    getOrReadUnfilteredFooter(p, hadoopConf)
+
+  def lookupColumnDistinctCount(
+      fs: HadoopFsRelation,
+      colName: String): Option[BigInt] = {
+    getOrComputeStats(fs.sparkSession, fs)
+      .flatMap(_.colStats.get(colName))
+      .flatMap(_.distinctCount)
+  }
+
+  private def toInputFile(
+      p: Path,
+      hadoopConf: Configuration): org.apache.parquet.io.InputFile = {
+    val uri = p.toUri
+    if (uri.getScheme == "file") {
+      new org.apache.parquet.io.LocalInputFile(java.nio.file.Paths.get(uri))
+    } else {
+      HadoopInputFile.fromPath(p, hadoopConf)
+    }
   }
 
   private def getOrReadUnfilteredFooter(
@@ -165,7 +205,7 @@ object ParquetFooterStatsRule extends Logging {
       if (hit != null) {
         hit
       } else {
-        val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+        val inFile = toInputFile(p, hadoopConf)
         val meta = GpuParquetUtilsShims.readUnfilteredFooter(inFile)
         if (unfilteredFooterCache.size() < 8192) {
           unfilteredFooterCache.putIfAbsent(key, meta)
@@ -173,22 +213,160 @@ object ParquetFooterStatsRule extends Logging {
         meta
       }
     } else {
-      val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+      val inFile = toInputFile(p, hadoopConf)
       GpuParquetUtilsShims.readUnfilteredFooter(inFile)
     }
   }
 
-  @scala.annotation.nowarn("msg=method open in class ParquetFileReader is deprecated")
+  private val snappyThreadScratch = new ThreadLocal[(Array[Byte], Array[Byte])] {
+    override def initialValue(): (Array[Byte], Array[Byte]) =
+      (new Array[Byte](1 << 20), new Array[Byte](1 << 20))
+  }
+
+  private[rapids] def warmupDriver(): Unit = {
+    ParquetKeyReaderFactory.warmup()
+    val _ = org.xerial.snappy.Snappy.maxCompressedLength(16)
+  }
+
+  private def readLocalSnappyPlainFile(
+      path: Path,
+      meta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
+      colName: String): Option[(org.apache.parquet.column.ColumnDescriptor,
+        Array[Array[(ByteBuffer, Int)]])] = {
+    val uri = path.toUri
+    if (uri.getScheme != "file") {
+      None
+    } else {
+      val fullSchema = meta.getFileMetaData.getSchema
+      val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+        val pa = cd.getPath
+        pa.length == 1 && pa(0) == colName
+      }
+      colDescOpt.flatMap { colDesc =>
+        if (colDesc.getMaxRepetitionLevel != 0) {
+          None
+        } else {
+          val maxDef = colDesc.getMaxDefinitionLevel
+          val blocks = meta.getBlocks.asScala
+          val chunkMetas = blocks.flatMap { blk =>
+            blk.getColumns.asScala.find { c =>
+              val pa = c.getPath.toArray
+              pa.length == 1 && pa(0) == colName
+            }.map(cm => (blk.getRowCount, cm))
+          }
+          if (chunkMetas.size != blocks.size || chunkMetas.isEmpty ||
+              !chunkMetas.forall { case (rgRows, cm) =>
+                !cm.hasDictionaryPage &&
+                  cm.getCodec == org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY &&
+                  cm.getFirstDataPageOffset > 0L &&
+                  cm.getTotalSize > 0L && cm.getTotalSize <= (1L << 28) &&
+                  cm.getValueCount == rgRows && rgRows > 0L
+              }) {
+            None
+          } else {
+            try {
+              Arm.withResource(java.nio.channels.FileChannel.open(
+                  java.nio.file.Paths.get(uri),
+                  java.nio.file.StandardOpenOption.READ)) { fc =>
+                val rgOut = new Array[Array[(ByteBuffer, Int)]](chunkMetas.size)
+                var rgIdx = 0
+                var (compScratch, rawScratch) = snappyThreadScratch.get()
+                while (rgIdx < chunkMetas.size) {
+                  val (rgRows, cm) = chunkMetas(rgIdx)
+                  val cSize = cm.getTotalSize.toInt
+                  val useSharedComp = chunkMetas.size == 1
+                  val compressed = if (useSharedComp) {
+                    if (compScratch.length < cSize) {
+                      compScratch = new Array[Byte](math.max(cSize, compScratch.length * 2))
+                      snappyThreadScratch.set((compScratch, rawScratch))
+                    }
+                    compScratch
+                  } else {
+                    new Array[Byte](cSize)
+                  }
+                  val dst = ByteBuffer.wrap(compressed, 0, cSize)
+                  var fPos = cm.getFirstDataPageOffset
+                  while (dst.hasRemaining) {
+                    val n = fc.read(dst, fPos)
+                    if (n <= 0) return None
+                    fPos += n
+                  }
+                  val bais = new java.io.ByteArrayInputStream(compressed, 0, cSize)
+                  val slices = mutable.ArrayBuffer.empty[(ByteBuffer, Int)]
+                  var sumRows = 0L
+                  while (bais.available() > 0) {
+                    val ph = org.apache.parquet.format.Util.readPageHeader(bais)
+                    if (ph.isSetCrc ||
+                        ph.getType != org.apache.parquet.format.PageType.DATA_PAGE) {
+                      return None
+                    }
+                    val dph = ph.getData_page_header
+                    if (dph == null ||
+                        dph.getEncoding != org.apache.parquet.format.Encoding.PLAIN ||
+                        dph.getNum_values <= 0) {
+                      return None
+                    }
+                    val compLen = ph.getCompressed_page_size
+                    val uncompLen = ph.getUncompressed_page_size
+                    if (compLen <= 0 || uncompLen <= 0 || uncompLen > (1 << 26) ||
+                        compLen > bais.available()) {
+                      return None
+                    }
+                    val payloadOff = cSize - bais.available()
+                    val useSharedRaw = chunkMetas.size == 1 && slices.isEmpty &&
+                      compLen == bais.available()
+                    val raw = if (useSharedRaw) {
+                      if (rawScratch.length < uncompLen) {
+                        rawScratch = new Array[Byte](math.max(uncompLen, rawScratch.length * 2))
+                        snappyThreadScratch.set((compScratch, rawScratch))
+                      }
+                      rawScratch
+                    } else {
+                      new Array[Byte](uncompLen)
+                    }
+                    if (org.xerial.snappy.Snappy.uncompress(
+                        compressed, payloadOff, compLen, raw, 0) != uncompLen) {
+                      return None
+                    }
+                    if (bais.skip(compLen.toLong) != compLen.toLong) return None
+                    val in = ByteBuffer.wrap(raw, 0, uncompLen).order(ByteOrder.LITTLE_ENDIAN)
+                    val pRows = dph.getNum_values
+                    val allPresent = maxDef == 0 ||
+                      (maxDef == 1 &&
+                        dph.getDefinition_level_encoding ==
+                          org.apache.parquet.format.Encoding.RLE && {
+                          val run = new ByteArrayOutputStream(8)
+                          BytesUtils.writeUnsignedVarInt(pRows << 1, run)
+                          run.write(1)
+                          in.remaining() >= 4 + run.size() &&
+                            in.getInt() == run.size() &&
+                            run.toByteArray.forall(b => in.get() == b)
+                        })
+                    if (!allPresent) return None
+                    slices += ((in.slice().order(ByteOrder.BIG_ENDIAN), pRows))
+                    sumRows += pRows.toLong
+                  }
+                  if (sumRows != rgRows || slices.isEmpty) return None
+                  rgOut(rgIdx) = slices.toArray
+                  rgIdx += 1
+                }
+                Some((colDesc, rgOut))
+              }
+            } catch {
+              case NonFatal(_) => None
+            }
+          }
+        }
+      }
+    }
+  }
+
   private def openKeyReader(
       readers: ParquetKeyReaderFactory,
       hadoopConf: Configuration,
       path: Path,
       meta: org.apache.parquet.hadoop.metadata.ParquetMetadata): ParquetFileReader = {
-    if (path.toUri.getScheme == "file") {
-      ParquetFileReader.open(hadoopConf, path, meta)
-    } else {
-      readers.open(HadoopInputFile.fromPath(path, hadoopConf))
-    }
+    readers.open(toInputFile(path, hadoopConf), meta)
   }
 
   def makeMinimalFkFilter(
@@ -227,50 +405,120 @@ object ParquetFooterStatsRule extends Logging {
     }
   }
 
-  // Peek at the first page without taking a second copy of the column. Replay it to
-  // ColumnReaderImpl for dictionaries, multiple pages and other unsupported layouts.
+  // Peek at pages without taking a second copy of the column. Replay them to
+  // ColumnReaderImpl for dictionaries and unsupported layouts.
   private final class KeyPages(source: PageReader) extends PageReader {
     private val dictionary = source.readDictionaryPage()
-    private var first = source.readPage()
+    private val replayQueue = new java.util.ArrayDeque[DataPage]()
+    private val firstInit = source.readPage()
+    if (firstInit != null) replayQueue.addLast(firstInit)
 
     override def readDictionaryPage(): DictionaryPage = dictionary
     override def getTotalValueCount(): Long = source.getTotalValueCount
     override def readPage(): DataPage = {
-      if (first == null) {
-        source.readPage()
+      if (!replayQueue.isEmpty) {
+        replayQueue.removeFirst()
       } else {
-        val page = first
-        first = null
-        page
+        source.readPage()
       }
     }
 
-    // A flat V1 page has no repetition levels. For an optional key, require a
-    // single RLE run of present values, including the exact level section length.
-    def plainValues(rows: Long, maxDef: Int): Option[ByteBuffer] = first match {
-      case p: DataPageV1 if dictionary == null && rows > 0 && rows == getTotalValueCount() &&
-          rows == p.getValueCount && p.getValueEncoding == Encoding.PLAIN =>
-        val page = p.getBytes.toInputStream.slice(Math.toIntExact(p.getBytes.size()))
-        val in = page.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-        val allPresent = maxDef == 0 || (maxDef == 1 && p.getDlEncoding == Encoding.RLE && {
-          // Compare the exact expected header instead of decoding an unbounded varint.
-          // The low bit distinguishes an RLE run from a bit-packed group.
-          val run = new ByteArrayOutputStream()
-          BytesUtils.writeUnsignedVarInt(rows.toInt << 1, run)
-          run.write(1)
-          in.getInt() == run.size() && run.toByteArray.forall(b => in.get() == b)
-        })
-        if (allPresent) {
-          Some(in.slice().order(ByteOrder.BIG_ENDIAN))
-        } else {
-          // Decompressed BytesInput may be a one-shot stream. Replay the entire
-          // page when the general reader needs to decode bit-packed levels.
-          first = new DataPageV1(BytesInput.from(page), p.getValueCount,
-            p.getUncompressedSize, p.getStatistics, p.getRlEncoding, p.getDlEncoding,
-            p.getValueEncoding)
-          None
+    def plainPages(rows: Long, maxDef: Int): Option[Array[(ByteBuffer, Int)]] = {
+      if (dictionary != null || rows <= 0 || rows != getTotalValueCount()) {
+        None
+      } else {
+        replayQueue.peekFirst() match {
+          case p: DataPageV1
+              if p.getValueCount == rows && p.getValueEncoding == Encoding.PLAIN =>
+            val page = p.getBytes.toInputStream.slice(Math.toIntExact(p.getBytes.size()))
+            val in = page.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+            val allPresent = maxDef == 0 ||
+              (maxDef == 1 && p.getDlEncoding == Encoding.RLE && {
+                val run = new ByteArrayOutputStream(8)
+                BytesUtils.writeUnsignedVarInt(p.getValueCount << 1, run)
+                run.write(1)
+                in.remaining() >= 4 + run.size() &&
+                  in.getInt() == run.size() &&
+                  run.toByteArray.forall(b => in.get() == b)
+              })
+            if (allPresent) {
+              val _ = replayQueue.removeFirst()
+              Some(Array((in.slice().order(ByteOrder.BIG_ENDIAN), p.getValueCount)))
+            } else {
+              val _ = replayQueue.removeFirst()
+              replayQueue.addFirst(new DataPageV1(
+                BytesInput.from(page), p.getValueCount, p.getUncompressedSize,
+                p.getStatistics, p.getRlEncoding, p.getDlEncoding, p.getValueEncoding))
+              None
+            }
+          case _ =>
+            val rawPages = mutable.ArrayBuffer.empty[DataPage]
+            val slices = mutable.ArrayBuffer.empty[(ByteBuffer, Int)]
+            var sumRows = 0L
+            var ok = true
+            var next = readPage()
+            while (next != null) {
+              rawPages += next
+              if (ok) {
+                next match {
+                  case p: DataPageV1
+                      if p.getValueCount > 0 && p.getValueEncoding == Encoding.PLAIN =>
+                    val page = p.getBytes.toInputStream.slice(Math.toIntExact(p.getBytes.size()))
+                    val in = page.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                    val allPresent = maxDef == 0 ||
+                      (maxDef == 1 && p.getDlEncoding == Encoding.RLE && {
+                        val run = new ByteArrayOutputStream(8)
+                        BytesUtils.writeUnsignedVarInt(p.getValueCount << 1, run)
+                        run.write(1)
+                        in.remaining() >= 4 + run.size() &&
+                          in.getInt() == run.size() &&
+                          run.toByteArray.forall(b => in.get() == b)
+                      })
+                    rawPages(rawPages.length - 1) = new DataPageV1(
+                      BytesInput.from(page), p.getValueCount, p.getUncompressedSize,
+                      p.getStatistics, p.getRlEncoding, p.getDlEncoding, p.getValueEncoding)
+                    if (allPresent) {
+                      slices += ((in.slice().order(ByteOrder.BIG_ENDIAN), p.getValueCount))
+                      sumRows += p.getValueCount.toLong
+                    } else {
+                      ok = false
+                    }
+                  case _ =>
+                    ok = false
+                }
+              }
+              next = source.readPage()
+            }
+            if (ok && sumRows == rows && slices.nonEmpty) {
+              Some(slices.toArray)
+            } else {
+              rawPages.foreach(replayQueue.addLast)
+              None
+            }
         }
-      case _ => None
+      }
+    }
+  }
+
+  private final class LongBucketBuf(initCap: Int) {
+    var data: Array[Long] = new Array[Long](math.max(16, initCap))
+    var len: Int = 0
+
+    def add1(v0: Long): Unit = {
+      if (len >= data.length) {
+        data = java.util.Arrays.copyOf(data, data.length << 1)
+      }
+      data(len) = v0
+      len += 1
+    }
+
+    def add2(v0: Long, v1: Long): Unit = {
+      if (len + 1 >= data.length) {
+        data = java.util.Arrays.copyOf(data, math.max(16, data.length << 1))
+      }
+      data(len) = v0
+      data(len + 1) = v1
+      len += 2
     }
   }
 
@@ -279,7 +527,14 @@ object ParquetFooterStatsRule extends Logging {
       colName: String): Boolean = {
     val isString = fs.dataSchema.fields.find(_.name == colName).exists(_.dataType == StringType)
     val allFiles = fs.location.inputFiles
+    val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+    val cachedStats = Option(statsCache.get(rootKey))
     if (!isString || allFiles.isEmpty) {
+      false
+    } else if (cachedStats.exists { st =>
+        st.rowCount.exists(rc => rc <= 0 || rc > BigInt(MAX_STRING_UNIQUE_ROWS) * 2) ||
+          st.colStats.get(colName).exists(_.nullCount.exists(_ > 0))
+      }) {
       false
     } else {
       try {
@@ -334,176 +589,265 @@ object ParquetFooterStatsRule extends Logging {
           val compact = prefix.isDefined && entries.forall(_._4 == prefix)
           val first = prefix.getOrElse(0L)
           val words = if (compact) 1 else 2
-          val rawCap = java.lang.Integer.highestOneBit((totalRows * 2L).toInt) << 1
-          val cap = math.max(1024, rawCap)
-          val mask = cap - 1
-          // Each file owns a disjoint slice. Publish the initialized key by CAS on
-          // its one-based row index. A losing writer must compare against the winner
-          // before probing the next slot, even when both files contain the same key.
-          val offsets = entries.scanLeft(0)((start, file) => start + file._3.toInt)
-          // Large dimensions can require hundreds of MiB. Allocate and zero the table
-          // in parallel before publishing any rows. Pages hold up to 256 KiB of keys.
-          // Probing still spans the entire table.
-          val pageBits = 14
-          val pageSize = 1 << pageBits
-          val pageMask = pageSize - 1
-          def pageCount(n: Int): Int = (n + pageMask) >>> pageBits
-          val keys = new Array[Array[Long]](pageCount(totalRows.toInt))
-          val slots = new Array[java.util.concurrent.atomic.AtomicIntegerArray](pageCount(cap))
-          def allocatePage(i: Int): Unit = {
-            val start = i << pageBits
-            slots(i) = new java.util.concurrent.atomic.AtomicIntegerArray(
-              math.min(pageSize, cap - start))
-            if (i < keys.length) {
-              keys(i) = new Array[Long](words * math.min(pageSize, totalRows.toInt - start))
-            }
+          val numBuckets = 256
+          val fileBuckets = Array.tabulate(entries.length) { f =>
+            val estPerBucket = ((entries(f)._3 / numBuckets) + 32L).toInt * words
+            Array.fill(numBuckets)(new LongBucketBuf(estPerBucket))
           }
-          if (slots.length == 1) {
-            allocatePage(0)
-          } else {
-            java.util.stream.IntStream.range(0, slots.length).parallel().forEach { i =>
-              allocatePage(i)
-            }
-          }
-          // The row limit fits in 24 bits. Store a hash byte in the remaining bits to
-          // avoid random key loads on most collisions. Always compare matching tags.
-          val rowMask = 0x00ffffff
-          require(totalRows <= rowMask)
           val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
+          val decodedCount = new java.util.concurrent.atomic.AtomicLong(0L)
 
           val readers = new ParquetKeyReaderFactory
           java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
             val path = entries(file)._1
             val meta = entries(file)._2
+            val fRowsExpected = entries(file)._3
+            val localBuckets = fileBuckets(file)
+            var localRows = 0L
             if (validData.get()) {
-              var row = offsets(file)
-              val end = offsets(file + 1)
               def insert(hi: Long, lo: Long): Unit = {
-                if (row >= end || (compact && hi != first)) {
+                if (localRows >= fRowsExpected || (compact && hi != first)) {
                   validData.set(false)
                   return
                 }
-                val page = keys(row >>> pageBits)
-                val index = words * (row & pageMask)
-                page(index) = lo
-                if (!compact) page(index + 1) = hi
                 var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
                 mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
-                var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
-                val tag = (mix >>> 32).toInt & ~rowMask
-                val entry = tag | (row + 1)
-                while (!slots(slot >>> pageBits).compareAndSet(slot & pageMask, 0, entry)) {
-                  val found = slots(slot >>> pageBits).get(slot & pageMask)
-                  if ((found & ~rowMask) == tag) {
-                    val other = (found & rowMask) - 1
-                    val otherPage = keys(other >>> pageBits)
-                    val otherIndex = words * (other & pageMask)
-                    if (otherPage(otherIndex) == lo &&
-                        (compact || otherPage(otherIndex + 1) == hi)) {
-                      validData.set(false)
-                      return
-                    }
-                  }
-                  slot = (slot + 1) & mask
+                val b = (mix >>> 56).toInt
+                if (compact) {
+                  localBuckets(b).add1(lo)
+                } else {
+                  localBuckets(b).add2(lo, hi)
                 }
-                row += 1
+                localRows += 1L
               }
 
-              Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
-                val fullSchema = reader.getFooter.getFileMetaData.getSchema
-                val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
-                val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
-                  val pa = cd.getPath
-                  pa.length == 1 && pa(0) == colName
+              def addKey(bytes: ByteBuffer, len: Int): Boolean = {
+                if (expectedLen.get() == -1) expectedLen.compareAndSet(-1, len)
+                val start = bytes.position()
+                if (len < 1 || len > 16 || expectedLen.get() != len) {
+                  false
+                } else {
+                  if (len == java.lang.Long.BYTES) {
+                    insert(bytes.getLong(start), 0L)
+                  } else if (len > java.lang.Long.BYTES) {
+                    insert(bytes.getLong(start),
+                      bytes.getLong(start + len - java.lang.Long.BYTES))
+                  } else {
+                    var hi = 0L
+                    var bi = 0
+                    while (bi < len) {
+                      hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
+                      bi += 1
+                    }
+                    insert(hi, 0L)
+                  }
+                  true
                 }
-                colDescOpt match {
-                  case None =>
-                    validData.set(false)
-                  case Some(colDesc) =>
-                    val idx = fullSchema.getFieldIndex(colName)
-                    val projSchema = new org.apache.parquet.schema.MessageType(
-                      fullSchema.getName, fullSchema.getType(idx))
-                    reader.setRequestedSchema(projSchema)
-                    val maxDef = colDesc.getMaxDefinitionLevel
-                    var pages = reader.readNextRowGroup()
-                    while (pages != null && validData.get()) {
-                      val rgRows = pages.getRowCount
-                      val pr = new KeyPages(pages.getPageReader(colDesc))
-                      val dict = pr.readDictionaryPage()
-                      if (dict != null && dict.getDictionarySize < rgRows) {
-                        validData.set(false)
-                      } else {
-                        var bad = false
-                        def addKey(bytes: ByteBuffer, len: Int): Unit = {
-                          if (expectedLen.get() == -1) expectedLen.compareAndSet(-1, len)
-                          val start = bytes.position()
-                          if (len < 1 || len > 16 || expectedLen.get() != len) {
+              }
+
+              readLocalSnappyPlainFile(path, meta, colName) match {
+                case Some((colDesc, rgPages))
+                    if colDesc.getPrimitiveType.getPrimitiveTypeName ==
+                      PrimitiveTypeName.BINARY =>
+                  var bad = false
+                  var rgi = 0
+                  while (rgi < rgPages.length && !bad && validData.get()) {
+                    val pageArr = rgPages(rgi)
+                    var pi = 0
+                    while (pi < pageArr.length && !bad && validData.get()) {
+                      val (bytes, pRows) = pageArr(pi)
+                      var r = 0
+                      while (r < pRows && !bad && validData.get()) {
+                        if (bytes.remaining() < 4) {
+                          bad = true
+                        } else {
+                          val len = Integer.reverseBytes(bytes.getInt())
+                          if (bytes.remaining() < len || !addKey(bytes, len)) {
                             bad = true
-                          } else if (len == java.lang.Long.BYTES) {
-                            insert(bytes.getLong(start), 0L)
-                          } else if (len > java.lang.Long.BYTES) {
-                            // At a fixed width of 8 to 16 bytes, the first and last
-                            // words cover every byte, even when they overlap.
-                            insert(bytes.getLong(start),
-                              bytes.getLong(start + len - java.lang.Long.BYTES))
                           } else {
-                            var hi = 0L
-                            var bi = 0
-                            while (bi < len) {
-                              hi = (hi << 8) | (bytes.get(start + bi) & 0xffL)
-                              bi += 1
-                            }
-                            insert(hi, 0L)
+                            bytes.position(bytes.position() + len)
                           }
                         }
-                        val binary = colDesc.getPrimitiveType.getPrimitiveTypeName ==
-                          PrimitiveTypeName.BINARY
-                        val plain = if (binary && colDesc.getMaxRepetitionLevel == 0) {
-                          pr.plainValues(rgRows, maxDef)
-                        } else {
-                          None
-                        }
-                        plain match {
-                          case Some(bytes) =>
-                            // PLAIN binary length prefixes are little endian. Read the keys
-                            // in place without allocating a Binary and buffer for each row.
-                            var r = 0L
-                            while (r < rgRows && !bad && validData.get()) {
-                              val len = Integer.reverseBytes(bytes.getInt())
-                              addKey(bytes, len)
-                              if (!bad) bytes.position(bytes.position() + len)
-                              r += 1L
-                            }
-                            if (bytes.hasRemaining) bad = true
-                          case None =>
-                            val conv = new PrimitiveConverter {
-                              override def addBinary(value: Binary): Unit =
-                                addKey(value.toByteBuffer.order(ByteOrder.BIG_ENDIAN),
-                                  value.length())
-                            }
-                            val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
-                            var r = 0L
-                            while (r < rgRows && !bad && validData.get()) {
-                              if (cr.getCurrentDefinitionLevel != maxDef) {
-                                bad = true
-                              } else {
-                                cr.writeCurrentValueToConverter()
-                              }
-                              cr.consume()
-                              r += 1L
-                            }
-                        }
-                        if (bad) validData.set(false)
+                        r += 1
                       }
-                      pages = if (validData.get()) reader.readNextRowGroup() else null
+                      if (bytes.hasRemaining) bad = true
+                      pi += 1
                     }
-                    if (row != end) validData.set(false)
-                }
+                    rgi += 1
+                  }
+                  if (bad || localRows != fRowsExpected) validData.set(false)
+                  else decodedCount.addAndGet(localRows)
+
+                case _ =>
+                  Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
+                    val fullSchema = reader.getFooter.getFileMetaData.getSchema
+                    val createdBy =
+                      VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
+                    val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+                      val pa = cd.getPath
+                      pa.length == 1 && pa(0) == colName
+                    }
+                    colDescOpt match {
+                      case None =>
+                        validData.set(false)
+                      case Some(colDesc) =>
+                        val idx = fullSchema.getFieldIndex(colName)
+                        val projSchema = new org.apache.parquet.schema.MessageType(
+                          fullSchema.getName, fullSchema.getType(idx))
+                        reader.setRequestedSchema(projSchema)
+                        val maxDef = colDesc.getMaxDefinitionLevel
+                        var pages = reader.readNextRowGroup()
+                        while (pages != null && validData.get()) {
+                          val rgRows = pages.getRowCount
+                          val pr = new KeyPages(pages.getPageReader(colDesc))
+                          val dict = pr.readDictionaryPage()
+                          if (dict != null && dict.getDictionarySize < rgRows) {
+                            validData.set(false)
+                          } else {
+                            var bad = false
+                            val binary = colDesc.getPrimitiveType.getPrimitiveTypeName ==
+                              PrimitiveTypeName.BINARY
+                            val plain = if (binary && colDesc.getMaxRepetitionLevel == 0) {
+                              pr.plainPages(rgRows, maxDef)
+                            } else {
+                              None
+                            }
+                            plain match {
+                              case Some(pageArr) =>
+                                var pi = 0
+                                while (pi < pageArr.length && !bad && validData.get()) {
+                                  val (bytes, pRows) = pageArr(pi)
+                                  var r = 0
+                                  while (r < pRows && !bad && validData.get()) {
+                                    if (bytes.remaining() < 4) {
+                                      bad = true
+                                    } else {
+                                      val len = Integer.reverseBytes(bytes.getInt())
+                                      if (!addKey(bytes, len)) bad = true
+                                      if (!bad) bytes.position(bytes.position() + len)
+                                    }
+                                    r += 1
+                                  }
+                                  if (bytes.hasRemaining) bad = true
+                                  pi += 1
+                                }
+                              case None =>
+                                val conv = new PrimitiveConverter {
+                                  override def addBinary(value: Binary): Unit = {
+                                    if (!addKey(
+                                        value.toByteBuffer.order(ByteOrder.BIG_ENDIAN),
+                                        value.length())) {
+                                      bad = true
+                                    }
+                                  }
+                                }
+                                val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                                var r = 0L
+                                while (r < rgRows && !bad && validData.get()) {
+                                  if (cr.getCurrentDefinitionLevel != maxDef) {
+                                    bad = true
+                                  } else {
+                                    cr.writeCurrentValueToConverter()
+                                  }
+                                  cr.consume()
+                                  r += 1L
+                                }
+                            }
+                            if (bad) validData.set(false)
+                          }
+                          pages = if (validData.get()) reader.readNextRowGroup() else null
+                        }
+                        if (localRows != fRowsExpected) validData.set(false)
+                        else decodedCount.addAndGet(localRows)
+                    }
+                  }
               }
             }
           }
-          validData.get()
+
+          if (!validData.get() || decodedCount.get() != totalRows) {
+            false
+          } else {
+            java.util.stream.IntStream.range(0, numBuckets).parallel().allMatch { b =>
+              if (!validData.get()) {
+                false
+              } else {
+                var nKeys = 0
+                var f = 0
+                while (f < entries.length) {
+                  nKeys += fileBuckets(f)(b).len / words
+                  f += 1
+                }
+                if (nKeys <= 1) {
+                  true
+                } else if (compact) {
+                  val keys = new Array[Long](nKeys)
+                  var outPos = 0
+                  var fi = 0
+                  while (fi < entries.length) {
+                    val buf = fileBuckets(fi)(b)
+                    val lim = buf.len
+                    if (lim > 0) {
+                      System.arraycopy(buf.data, 0, keys, outPos, lim)
+                      outPos += lim
+                    }
+                    fileBuckets(fi)(b) = null
+                    fi += 1
+                  }
+                  java.util.Arrays.sort(keys)
+                  var ok = true
+                  var idx = 1
+                  while (idx < nKeys && ok) {
+                    if (keys(idx) == keys(idx - 1)) {
+                      ok = false
+                      validData.set(false)
+                    }
+                    idx += 1
+                  }
+                  ok
+                } else {
+                  val rawCap = java.lang.Integer.highestOneBit(nKeys * 2) << 1
+                  val cap = math.max(16, rawCap)
+                  val mask = cap - 1
+                  val occupied = new java.util.BitSet(cap)
+                  val tableLo = new Array[Long](cap)
+                  val tableHi = if (compact) null else new Array[Long](cap)
+                  var ok = true
+                  var fi = 0
+                  while (fi < entries.length && ok && validData.get()) {
+                    val buf = fileBuckets(fi)(b)
+                    val arr = buf.data
+                    val lim = buf.len
+                    var pos = 0
+                    while (pos < lim && ok) {
+                      val lo = arr(pos)
+                      val hi = if (compact) first else arr(pos + 1)
+                      var mix = (lo ^ java.lang.Long.rotateLeft(hi, 27)) * 0xc4ceb9fe1a85ec53L
+                      mix ^= (mix >>> 33)
+                      var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
+                      while (occupied.get(slot) && ok) {
+                        if (tableLo(slot) == lo && (compact || tableHi(slot) == hi)) {
+                          ok = false
+                          validData.set(false)
+                        } else {
+                          slot = (slot + 1) & mask
+                        }
+                      }
+                      if (ok) {
+                        occupied.set(slot)
+                        tableLo(slot) = lo
+                        if (!compact) tableHi(slot) = hi
+                      }
+                      pos += words
+                    }
+                    fi += 1
+                  }
+                  ok
+                }
+              }
+            } && validData.get()
+          }
         }
       } catch {
         case NonFatal(_) => false
@@ -539,6 +883,19 @@ object ParquetFooterStatsRule extends Logging {
     }
     val allFiles = fs.location.inputFiles
     if (!isIntegral || allFiles.isEmpty) {
+      None
+    } else if (getOrComputeStats(fs.sparkSession, fs).exists { st =>
+        st.rowCount.exists(rc => rc <= 0 || rc > BigInt(MAX_DENSE_PK_ROWS) * 2) ||
+          st.colStats.get(colName).exists { cs =>
+            cs.nullCount.exists(_ > 0) || (for {
+              dt <- fieldOpt.map(_.dataType)
+              loStr <- cs.min
+              hiStr <- cs.max
+              (lo, hi) <- parseLongBounds(dt, loStr, hiStr)
+            } yield hi < lo || BigInt(hi) - BigInt(lo) + 1 > BigInt(MAX_DENSE_PK_ROWS))
+              .getOrElse(false)
+          }
+      }) {
       None
     } else {
       try {
@@ -612,75 +969,145 @@ object ParquetFooterStatsRule extends Logging {
             val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
 
             val readers = new ParquetKeyReaderFactory
-            java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
-              val entry = entries(file)
-              val path = entry._1
-              val meta = entry._2
-              if (validData.get()) {
-                val lower = if (tiled) entry._4 else globalMin
-                val width = if (tiled) entry._3 else span
-                val localBits = new java.util.BitSet(width.toInt)
-                var localCount = 0L
-                Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
-                  val fullSchema = reader.getFooter.getFileMetaData.getSchema
-                  val createdBy =
-                    VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
-                  val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
-                    val pa = cd.getPath
-                    pa.length == 1 && pa(0) == colName
-                  }
-                  colDescOpt match {
-                    case None =>
-                      validData.set(false)
-                    case Some(colDesc) =>
-                      val idx = fullSchema.getFieldIndex(colName)
-                      val projSchema =
-                        new org.apache.parquet.schema.MessageType(
-                          fullSchema.getName, fullSchema.getType(idx))
-                      reader.setRequestedSchema(projSchema)
-                      val maxDef = colDesc.getMaxDefinitionLevel
-                      val bytesPerKey = colDesc.getPrimitiveType.getPrimitiveTypeName match {
-                        case PrimitiveTypeName.INT32 => Integer.BYTES
-                        case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
-                        case _ => 0
-                      }
-                      var pages = reader.readNextRowGroup()
-                      while (pages != null && validData.get()) {
-                        val rgRows = pages.getRowCount
-                        val pr = new KeyPages(pages.getPageReader(colDesc))
-                        var dupOrOut = false
-                        def addKey(value: Long): Unit = {
-                          val off = value - lower
-                          if (off < 0L || off >= width || localBits.get(off.toInt)) {
-                            dupOrOut = true
-                          } else {
-                            localBits.set(off.toInt)
-                            localCount += 1L
-                          }
-                        }
-                        val plain = if (bytesPerKey != 0 && colDesc.getMaxRepetitionLevel == 0) {
-                          pr.plainValues(rgRows, maxDef)
+            if (entries.length == 1 && entries(0)._2.getBlocks.size() > 1 &&
+                readLocalSnappyPlainFile(entries(0)._1, entries(0)._2, colName).isEmpty) {
+              val (path, meta, _, _, _) = entries(0)
+              val numRgs = meta.getBlocks.size()
+              val fullSchema = meta.getFileMetaData.getSchema
+              val createdBy = VersionParser.parse(meta.getFileMetaData.getCreatedBy)
+              val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+                val pa = cd.getPath
+                pa.length == 1 && pa(0) == colName
+              }
+              colDescOpt match {
+                case None =>
+                  validData.set(false)
+                case Some(colDesc) =>
+                  val idx = fullSchema.getFieldIndex(colName)
+                  val projSchema = new org.apache.parquet.schema.MessageType(
+                    fullSchema.getName, fullSchema.getType(idx))
+                  val maxDef = colDesc.getMaxDefinitionLevel
+                  val sharedBits = new java.util.BitSet(span.toInt)
+                  java.util.stream.IntStream.range(0, numRgs).parallel().forEach { rgIdx =>
+                    if (validData.get()) {
+                      val rgBits = new java.util.BitSet(span.toInt)
+                      var rgCount = 0L
+                      var dupOrOut = false
+                      Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
+                        reader.setRequestedSchema(projSchema)
+                        val pages = reader.readRowGroup(rgIdx)
+                        if (pages == null) {
+                          dupOrOut = true
                         } else {
-                          None
-                        }
-                        plain match {
-                          case Some(bytes) =>
-                            // PLAIN integers are little endian. Require exactly one fixed-width
-                            // value per row before decoding directly into the uniqueness bitmap.
-                            bytes.order(ByteOrder.LITTLE_ENDIAN)
-                            if (bytes.remaining() != rgRows * bytesPerKey) {
+                          val rgRows = pages.getRowCount
+                          val pr = pages.getPageReader(colDesc)
+                          def addRgKey(value: Long): Unit = {
+                            val off = value - globalMin
+                            if (off < 0L || off >= span || rgBits.get(off.toInt)) {
                               dupOrOut = true
-                            } else if (bytesPerKey == Integer.BYTES) {
-                              while (bytes.hasRemaining && !dupOrOut) addKey(bytes.getInt().toLong)
                             } else {
-                              while (bytes.hasRemaining && !dupOrOut) addKey(bytes.getLong())
+                              rgBits.set(off.toInt)
+                              rgCount += 1L
                             }
-                          case None =>
+                          }
+                          val dictPage = pr.readDictionaryPage()
+                          val bpk = colDesc.getPrimitiveType.getPrimitiveTypeName match {
+                            case PrimitiveTypeName.INT32 => Integer.BYTES
+                            case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
+                            case _ => 0
+                          }
+                          if (dictPage != null && bpk != 0 && colDesc.getMaxRepetitionLevel == 0) {
+                            val dSize = dictPage.getDictionarySize
+                            if (dSize.toLong < rgRows) {
+                              dupOrOut = true
+                            } else {
+                              val dict = dictPage.getEncoding.initDictionary(colDesc, dictPage)
+                              val usedIds = new java.util.BitSet(dSize)
+                              var remRows = 0L
+                              var dp = pr.readPage()
+                              var fallback = false
+                              while (dp != null && !dupOrOut && !fallback) {
+                                dp match {
+                                  case v1: DataPageV1
+                                      if v1.getValueEncoding.usesDictionary &&
+                                         (maxDef == 0 ||
+                                           (maxDef == 1 && v1.getDlEncoding == Encoding.RLE)) =>
+                                    val pRows = v1.getValueCount
+                                    val in = v1.getBytes.toInputStream
+                                    val allPres = maxDef == 0 || {
+                                      val run = new ByteArrayOutputStream(8)
+                                      BytesUtils.writeUnsignedVarInt(pRows << 1, run)
+                                      run.write(1)
+                                      in.available() >= 4 + run.size() &&
+                                        BytesUtils.readIntLittleEndian(in) == run.size() &&
+                                        run.toByteArray.forall(b => in.read() == (b & 0xff))
+                                    }
+                                    if (!allPres) {
+                                      fallback = true
+                                    } else {
+                                      val vr = v1.getValueEncoding.getDictionaryBasedValuesReader(
+                                        colDesc, org.apache.parquet.column.ValuesType.VALUES, dict)
+                                      vr.initFromPage(pRows, in)
+                                      var i = 0
+                                      while (i < pRows && !dupOrOut) {
+                                        val id = vr.readValueDictionaryId()
+                                        if (id < 0 || id >= dSize || usedIds.get(id)) {
+                                          dupOrOut = true
+                                        } else {
+                                          usedIds.set(id)
+                                          val kv = if (bpk == Integer.BYTES) {
+                                            dict.decodeToInt(id).toLong
+                                          } else {
+                                            dict.decodeToLong(id)
+                                          }
+                                          addRgKey(kv)
+                                        }
+                                        i += 1
+                                      }
+                                      remRows += pRows.toLong
+                                    }
+                                  case _ =>
+                                    fallback = true
+                                }
+                                dp = if (!dupOrOut && !fallback) pr.readPage() else null
+                              }
+                              if (fallback) {
+                                // Re-open for clean ColumnReaderImpl fallback on exotic pages
+                                rgBits.clear()
+                                rgCount = 0L
+                                Arm.withResource(
+                                    openKeyReader(readers, hadoopConf, path, meta)) { r2 =>
+                                  r2.setRequestedSchema(projSchema)
+                                  val p2 = r2.readRowGroup(rgIdx)
+                                  val conv = new PrimitiveConverter {
+                                    override def addInt(value: Int): Unit = addRgKey(value.toLong)
+                                    override def addLong(value: Long): Unit = addRgKey(value)
+                                  }
+                                  val cr = new ColumnReaderImpl(
+                                    colDesc, p2.getPageReader(colDesc), conv, createdBy)
+                                  var r = 0L
+                                  while (r < rgRows && !dupOrOut) {
+                                    if (cr.getCurrentDefinitionLevel != maxDef) dupOrOut = true
+                                    else cr.writeCurrentValueToConverter()
+                                    cr.consume()
+                                    r += 1L
+                                  }
+                                }
+                              } else if (remRows != rgRows) {
+                                dupOrOut = true
+                              }
+                            }
+                          } else {
+                            val replay = new PageReader {
+                              override def readDictionaryPage(): DictionaryPage = dictPage
+                              override def getTotalValueCount: Long = pr.getTotalValueCount
+                              override def readPage(): DataPage = pr.readPage()
+                            }
                             val conv = new PrimitiveConverter {
-                              override def addInt(value: Int): Unit = addKey(value.toLong)
-                              override def addLong(value: Long): Unit = addKey(value)
+                              override def addInt(value: Int): Unit = addRgKey(value.toLong)
+                              override def addLong(value: Long): Unit = addRgKey(value)
                             }
-                            val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                            val cr = new ColumnReaderImpl(colDesc, replay, conv, createdBy)
                             var r = 0L
                             while (r < rgRows && !dupOrOut) {
                               if (cr.getCurrentDefinitionLevel != maxDef) {
@@ -691,11 +1118,164 @@ object ParquetFooterStatsRule extends Logging {
                               cr.consume()
                               r += 1L
                             }
+                          }
                         }
-                        if (dupOrOut) validData.set(false)
-                        pages = if (validData.get()) reader.readNextRowGroup() else null
                       }
+                      if (dupOrOut) {
+                        validData.set(false)
+                      } else {
+                        readRowsSum.addAndGet(rgCount)
+                        sharedBits.synchronized {
+                          if (sharedBits.intersects(rgBits)) validData.set(false)
+                          else sharedBits.or(rgBits)
+                        }
+                      }
+                    }
                   }
+                  if (sharedBits.cardinality().toLong != totalRows) {
+                    validData.set(false)
+                  } else {
+                    globalBits.foreach(_.or(sharedBits))
+                  }
+              }
+            } else {
+            java.util.stream.IntStream.range(0, entries.length).parallel().forEach { file =>
+              val entry = entries(file)
+              val path = entry._1
+              val meta = entry._2
+              if (validData.get()) {
+                val lower = if (tiled) entry._4 else globalMin
+                val width = if (tiled) entry._3 else span
+                val localBits = new java.util.BitSet(width.toInt)
+                var localCount = 0L
+                def addKey(value: Long): Boolean = {
+                  val off = value - lower
+                  if (off < 0L || off >= width || localBits.get(off.toInt)) {
+                    false
+                  } else {
+                    localBits.set(off.toInt)
+                    localCount += 1L
+                    true
+                  }
+                }
+
+                val fastOpt = readLocalSnappyPlainFile(path, meta, colName).flatMap {
+                  case (colDesc, rgPages) =>
+                    val bpk = colDesc.getPrimitiveType.getPrimitiveTypeName match {
+                      case PrimitiveTypeName.INT32 => Integer.BYTES
+                      case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
+                      case _ => 0
+                    }
+                    if (bpk == 0) None else Some((bpk, rgPages))
+                }
+
+                fastOpt match {
+                  case Some((bytesPerKey, rgPages)) =>
+                    var dupOrOut = false
+                    var rgi = 0
+                    while (rgi < rgPages.length && !dupOrOut && validData.get()) {
+                      val pageArr = rgPages(rgi)
+                      var pi = 0
+                      while (pi < pageArr.length && !dupOrOut && validData.get()) {
+                        val (bytes, pRows) = pageArr(pi)
+                        bytes.order(ByteOrder.LITTLE_ENDIAN)
+                        if (bytes.remaining() != pRows.toLong * bytesPerKey) {
+                          dupOrOut = true
+                        } else if (bytesPerKey == Integer.BYTES) {
+                          while (bytes.hasRemaining && !dupOrOut) {
+                            if (!addKey(bytes.getInt().toLong)) dupOrOut = true
+                          }
+                        } else {
+                          while (bytes.hasRemaining && !dupOrOut) {
+                            if (!addKey(bytes.getLong())) dupOrOut = true
+                          }
+                        }
+                        pi += 1
+                      }
+                      rgi += 1
+                    }
+                    if (dupOrOut) validData.set(false)
+
+                  case None =>
+                    Arm.withResource(openKeyReader(readers, hadoopConf, path, meta)) { reader =>
+                      val fullSchema = reader.getFooter.getFileMetaData.getSchema
+                      val createdBy =
+                        VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
+                      val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+                        val pa = cd.getPath
+                        pa.length == 1 && pa(0) == colName
+                      }
+                      colDescOpt match {
+                        case None =>
+                          validData.set(false)
+                        case Some(colDesc) =>
+                          val idx = fullSchema.getFieldIndex(colName)
+                          val projSchema =
+                            new org.apache.parquet.schema.MessageType(
+                              fullSchema.getName, fullSchema.getType(idx))
+                          reader.setRequestedSchema(projSchema)
+                          val maxDef = colDesc.getMaxDefinitionLevel
+                          val bytesPerKey = colDesc.getPrimitiveType.getPrimitiveTypeName match {
+                            case PrimitiveTypeName.INT32 => Integer.BYTES
+                            case PrimitiveTypeName.INT64 => java.lang.Long.BYTES
+                            case _ => 0
+                          }
+                          var pages = reader.readNextRowGroup()
+                          while (pages != null && validData.get()) {
+                            val rgRows = pages.getRowCount
+                            val pr = new KeyPages(pages.getPageReader(colDesc))
+                            var dupOrOut = false
+                            val plain = if (bytesPerKey != 0 &&
+                                colDesc.getMaxRepetitionLevel == 0) {
+                              pr.plainPages(rgRows, maxDef)
+                            } else {
+                              None
+                            }
+                            plain match {
+                              case Some(pageArr) =>
+                                var pi = 0
+                                while (pi < pageArr.length && !dupOrOut) {
+                                  val (bytes, pRows) = pageArr(pi)
+                                  bytes.order(ByteOrder.LITTLE_ENDIAN)
+                                  if (bytes.remaining() != pRows.toLong * bytesPerKey) {
+                                    dupOrOut = true
+                                  } else if (bytesPerKey == Integer.BYTES) {
+                                    while (bytes.hasRemaining && !dupOrOut) {
+                                      if (!addKey(bytes.getInt().toLong)) dupOrOut = true
+                                    }
+                                  } else {
+                                    while (bytes.hasRemaining && !dupOrOut) {
+                                      if (!addKey(bytes.getLong())) dupOrOut = true
+                                    }
+                                  }
+                                  pi += 1
+                                }
+                              case None =>
+                                val conv = new PrimitiveConverter {
+                                  override def addInt(value: Int): Unit = {
+                                    if (!addKey(value.toLong)) dupOrOut = true
+                                  }
+                                  override def addLong(value: Long): Unit = {
+                                    if (!addKey(value)) dupOrOut = true
+                                  }
+                                }
+                                val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                                var r = 0L
+                                while (r < rgRows && !dupOrOut) {
+                                  if (cr.getCurrentDefinitionLevel != maxDef) {
+                                    dupOrOut = true
+                                  } else {
+                                    cr.writeCurrentValueToConverter()
+                                  }
+                                  cr.consume()
+                                  r += 1L
+                                }
+                            }
+                            if (dupOrOut) validData.set(false)
+                            pages = if (validData.get()) reader.readNextRowGroup() else null
+                          }
+                      }
+                    }
                 }
                 if (validData.get()) {
                   readRowsSum.addAndGet(localCount)
@@ -712,6 +1292,7 @@ object ParquetFooterStatsRule extends Logging {
                   }
                 }
               }
+            }
             }
 
             if (validData.get() &&
@@ -874,7 +1455,7 @@ object ParquetFooterStatsRule extends Logging {
         val totalRows = BigInt(totalRowsLong)
 
         // Sample dictionary size or first MAX_SAMPLE_VALUES values from the first non-empty file
-        sampleFirstRowGroup(hadoopConf, footers.head._1, fieldsByName)
+        sampleFirstRowGroup(hadoopConf, footers.head._1, footers.head._2, fieldsByName)
 
         var rowWidthSum = 8L
         val colStatsMap = mutable.HashMap.empty[String, CatalogColumnStat]
@@ -995,10 +1576,11 @@ object ParquetFooterStatsRule extends Logging {
   private def sampleFirstRowGroup(
       hadoopConf: Configuration,
       firstPath: Path,
+      firstMeta: org.apache.parquet.hadoop.metadata.ParquetMetadata,
       fieldsByName: Map[String, ColAcc]): Unit = {
     try {
-      val inputFile = HadoopInputFile.fromPath(firstPath, hadoopConf)
-      Arm.withResource(ParquetFileReader.open(inputFile)) { reader =>
+      val readers = new ParquetKeyReaderFactory
+      Arm.withResource(openKeyReader(readers, hadoopConf, firstPath, firstMeta)) { reader =>
         val schema = reader.getFooter.getFileMetaData.getSchema
         val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
         val pages = reader.readNextRowGroup()

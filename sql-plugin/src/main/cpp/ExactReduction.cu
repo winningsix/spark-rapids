@@ -24,15 +24,114 @@
 namespace {
 constexpr int slots = 32;
 constexpr int max_terms = 8;
+constexpr int max_cols = 8;
+constexpr int max_consts = 8;
+constexpr int max_prog_ops = 64;
 constexpr int max_keys = 4;
 using word = unsigned long long;
+
+struct term_program {
+  double const* cols[max_cols];
+  double consts[max_consts];
+  int prog[max_prog_ops];
+  int prog_off[max_terms + 1];
+  int num_cols;
+  int num_consts;
+  int values;
+};
+
+__device__ inline double eval_term(term_program const& tp, int j, int row)
+{
+  int const start = tp.prog_off[j];
+  int const end = tp.prog_off[j + 1];
+  if (end == start + 1) {
+    int const op0 = tp.prog[start];
+    if (op0 >= 0 && op0 < tp.num_cols) return tp.cols[op0][row];
+    return tp.consts[op0 - 100];
+  }
+  double st[4];
+  int sp = 0;
+  for (int p = start; p < end; ++p) {
+    int const op = tp.prog[p];
+    if (op >= 100) {
+      st[sp++] = tp.consts[op - 100];
+    } else if (op >= 0) {
+      st[sp++] = tp.cols[op][row];
+    } else if (op == -5) {
+      st[sp - 1] = -st[sp - 1];
+    } else {
+      double const b = st[--sp];
+      double const a = st[sp - 1];
+      st[sp - 1] = (op == -1) ? __dadd_rn(a, b)
+                 : (op == -2) ? __dsub_rn(a, b)
+                              : __dmul_rn(a, b);
+    }
+  }
+  return st[0];
+}
+
+bool parse_term_program(
+  JNIEnv* env, jlongArray cols, jdoubleArray consts, jintArray prog, jintArray prog_off,
+  term_program& tp)
+{
+  tp.num_cols = cols ? env->GetArrayLength(cols) : 0;
+  tp.num_consts = consts ? env->GetArrayLength(consts) : 0;
+  int const off_len = prog_off ? env->GetArrayLength(prog_off) : 0;
+  int const prog_len = prog ? env->GetArrayLength(prog) : 0;
+  if (tp.num_cols < 0 || tp.num_cols > max_cols || tp.num_consts < 0 ||
+      tp.num_consts > max_consts || off_len < 2 || off_len > max_terms + 1 ||
+      prog_len <= 0 || prog_len > max_prog_ops) {
+    return false;
+  }
+  tp.values = off_len - 1;
+  if (tp.num_cols > 0) {
+    jlong addrs[max_cols]{};
+    env->GetLongArrayRegion(cols, 0, tp.num_cols, addrs);
+    for (int i = 0; i < tp.num_cols; ++i) {
+      if (addrs[i] == 0) return false;
+      tp.cols[i] = reinterpret_cast<double const*>(addrs[i]);
+    }
+  }
+  if (tp.num_consts > 0) {
+    env->GetDoubleArrayRegion(consts, 0, tp.num_consts, tp.consts);
+  }
+  env->GetIntArrayRegion(prog, 0, prog_len, tp.prog);
+  env->GetIntArrayRegion(prog_off, 0, off_len, tp.prog_off);
+  if (env->ExceptionCheck()) return false;
+  if (tp.prog_off[0] != 0 || tp.prog_off[tp.values] != prog_len) return false;
+  for (int j = 0; j < tp.values; ++j) {
+    int const s = tp.prog_off[j];
+    int const e = tp.prog_off[j + 1];
+    if (s >= e) return false;
+    int sp = 0;
+    for (int p = s; p < e; ++p) {
+      int const op = tp.prog[p];
+      if (op >= 100) {
+        if (op - 100 >= tp.num_consts || sp >= 4) return false;
+        ++sp;
+      } else if (op >= 0) {
+        if (op >= tp.num_cols || sp >= 4) return false;
+        ++sp;
+      } else if (op == -5) {
+        if (sp < 1) return false;
+      } else if (op >= -3 && op <= -1) {
+        if (sp < 2) return false;
+        --sp;
+      } else {
+        return false;
+      }
+    }
+    if (sp != 1) return false;
+  }
+  return true;
+}
 
 struct inputs {
   int const* offsets[max_keys];
   unsigned char const* chars[max_keys];
-  double const* terms[max_terms];
+  uint8_t const* mask;
+  term_program tp;
   int keys;
-  int values;
 };
 struct result {
   word tag[slots];
@@ -55,71 +154,70 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
   int const slot_in_block = threadIdx.x % slots;
   int const term = threadIdx.x / slots;
   if (term == 0) counts[slot_in_block] = tags[slot_in_block] = 0;
-  if (term < in.values) {
+  if (term < in.tp.values) {
     for (int k = 0; k < 3; ++k) digits[term][k][slot_in_block] = 0;
     for (int k = 0; k < stripes; ++k) sums[term][slot_in_block][k] = 0;
   }
   __syncthreads();
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rows;
        i += blockDim.x * gridDim.x) {
-    // Pack one ASCII byte per key, with a nonzero prefix for the empty grouping set.
-    word key = 1;
-    for (int j = 0; j < in.keys; ++j) {
-      auto const start = in.offsets[j][i];
-      if (in.offsets[j][i + 1] != start + 1 || in.chars[j][start] >= 128 ||
-          in.chars[j][start] == 0) {
-        atomicExch(&out->retry, 1ULL);
-        key = 0;
-        break;
-      }
-      key = (key << 8) | in.chars[j][start];
-    }
-    if (key == 0) break;
-    // The global dictionary gives all blocks the same slots. Probe once per warp
-    // peer group, then accumulate locally to reduce contention on common keys.
-    auto const peers = __match_any_sync(__activemask(), key);
-    auto const leader = __ffs(peers) - 1;
-    unsigned slot = (key * 2654435769U >> 27) & (slots - 1);
-    if (threadIdx.x % 32 == leader) {
-      for (int tries = 0; tries < slots; ++tries) {
-        // Global slots only transition from empty to a permanent key. Cache
-        // the winner even on collisions so repeated probes stay in the block.
-        // The tag itself is the only shared state published by this store.
-        cuda::atomic_ref<word, cuda::thread_scope_block> entry(tags[slot]);
-        auto tag = entry.load(cuda::memory_order_relaxed);
-        if (tag == 0) {
-          tag = atomicCAS(&out->tag[slot], 0ULL, key);
-          entry.store(tag ? tag : key, cuda::memory_order_relaxed);
+    bool const active_row = (in.mask == nullptr) || (in.mask[i] != 0);
+    if (active_row) {
+      // Pack one ASCII byte per key, with a nonzero prefix for the empty grouping set.
+      word key = 1;
+      for (int j = 0; j < in.keys; ++j) {
+        auto const start = in.offsets[j][i];
+        if (in.offsets[j][i + 1] != start + 1 || in.chars[j][start] >= 128 ||
+            in.chars[j][start] == 0) {
+          atomicExch(&out->retry, 1ULL);
+          key = 0;
+          break;
         }
-        if (tag == 0 || tag == key) break;
-        if (tries == slots - 1) atomicExch(&out->retry, 1ULL);
-        slot = (slot + 1) & (slots - 1);
+        key = (key << 8) | in.chars[j][start];
       }
-      atomicAdd(&counts[slot], static_cast<word>(__popc(peers)));
-    }
-    slot = __shfl_sync(peers, slot, leader);
-    for (int j = 0; j < in.values; ++j) {
-      constexpr double radix = 1073741824.0;
-      auto const x = in.terms[j][i];
-      if (!(fabs(x) < radix)) {
-        atomicExch(&out->retry, 1ULL);
-        break;
+      if (key == 0) break;
+      // The global dictionary gives all blocks the same slots. Probe once per warp
+      // peer group, then accumulate locally to reduce contention on common keys.
+      auto const peers = __match_any_sync(__activemask(), key);
+      auto const leader = __ffs(peers) - 1;
+      unsigned slot = (key * 2654435769U >> 27) & (slots - 1);
+      if (threadIdx.x % 32 == leader) {
+        for (int tries = 0; tries < slots; ++tries) {
+          cuda::atomic_ref<word, cuda::thread_scope_block> entry(tags[slot]);
+          auto tag = entry.load(cuda::memory_order_relaxed);
+          if (tag == 0) {
+            tag = atomicCAS(&out->tag[slot], 0ULL, key);
+            entry.store(tag ? tag : key, cuda::memory_order_relaxed);
+          }
+          if (tag == 0 || tag == key) break;
+          if (tries == slots - 1) atomicExch(&out->retry, 1ULL);
+          slot = (slot + 1) & (slots - 1);
+        }
+        atomicAdd(&counts[slot], static_cast<word>(__popc(peers)));
       }
-      int const high = static_cast<int>(x);
-      double const frac = (x - high) * radix;
-      int const mid = static_cast<int>(frac);
-      double const rem = (frac - mid) * radix;
-      int const low = static_cast<int>(rem);
-      if (low != rem) {
-        atomicExch(&out->retry, 1ULL);
-        break;
+      slot = __shfl_sync(peers, slot, leader);
+      int const row = static_cast<int>(i);
+      for (int j = 0; j < in.tp.values; ++j) {
+        constexpr double radix = 1073741824.0;
+        auto const x = eval_term(in.tp, j, row);
+        if (!(fabs(x) < radix)) {
+          atomicExch(&out->retry, 1ULL);
+          break;
+        }
+        int const high = static_cast<int>(x);
+        double const frac = (x - high) * radix;
+        int const mid = static_cast<int>(frac);
+        double const rem = (frac - mid) * radix;
+        int const low = static_cast<int>(rem);
+        if (low != rem) {
+          atomicExch(&out->retry, 1ULL);
+          break;
+        }
+        if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
+        if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
+        if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
+        atomicAdd(&sums[j][slot][stripe], x);
       }
-      // Signed base-2^30 digits fit in a signed 64-bit sum for an INT32 row count.
-      // Unsigned atomic addition preserves the two's complement bit pattern.
-      if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
-      if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
-      if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
-      atomicAdd(&sums[j][slot][stripe], x);
     }
   }
   __syncthreads();
@@ -127,7 +225,7 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
   int const j = threadIdx.x / slots;
   if (counts[slot] > 0) {
     if (j == 0) atomicAdd(&out->count[slot], counts[slot]);
-    if (j < in.values) {
+    if (j < in.tp.values) {
       for (int k = 0; k < 3; ++k)
         atomicAdd(&out->digits[j][k][slot], digits[j][k][slot]);
       double total = 0;
@@ -136,29 +234,28 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
     }
   }
 }
-}
 
-extern "C" JNIEXPORT jlongArray JNICALL
-Java_com_nvidia_spark_rapids_ExactReduction_reduce(
-  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
-  jlongArray offsets, jlongArray chars, jlongArray terms)
+jlongArray run_reduce_terms(
+  JNIEnv* env, jlong stream_ptr, jlong scratch, jlong capacity, jint n, jlong mask_ptr,
+  jlongArray offsets, jlongArray chars, term_program const& tp)
 {
   static_assert(sizeof(void*) == sizeof(jlong));
   static_assert(sizeof(result) <= 16384);
   inputs in{};
   in.keys = env->GetArrayLength(offsets);
-  in.values = env->GetArrayLength(terms);
+  in.mask = reinterpret_cast<uint8_t const*>(mask_ptr);
+  in.tp = tp;
   if (n <= 0 || capacity < static_cast<jlong>(sizeof(result)) || in.keys > max_keys ||
-      in.values > max_terms || env->GetArrayLength(chars) != in.keys) return nullptr;
+      in.tp.values <= 0 || in.tp.values > max_terms ||
+      env->GetArrayLength(chars) != in.keys) return nullptr;
   auto fill = [&](jlongArray src, auto& dst, int cnt) {
     if (cnt == 0 || env->ExceptionCheck()) return;
-    jlong addresses[max_terms]{};
+    jlong addresses[max_keys]{};
     env->GetLongArrayRegion(src, 0, cnt, addresses);
     std::memcpy(dst, addresses, cnt * sizeof(jlong));
   };
   fill(offsets, in.offsets, in.keys);
   fill(chars, in.chars, in.keys);
-  fill(terms, in.terms, in.values);
   if (env->ExceptionCheck()) return nullptr;
   auto* out = reinterpret_cast<result*>(scratch);
   auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -169,8 +266,6 @@ Java_com_nvidia_spark_rapids_ExactReduction_reduce(
   };
   if (!check(cudaMemsetAsync(out, 0, sizeof(result), stream))) return nullptr;
   reduce_terms<<<std::min(2048, 1 + (n - 1) / 256), 256, 0, stream>>>(in, n, out);
-  // Only compact aggregate buffers cross to the host. An unsupported value or key
-  // discards the whole attempt, so the caller can run the original plan on the input.
   result host;
   if (!check(cudaGetLastError()) ||
       !check(cudaMemcpyAsync(&host, out, sizeof(result), cudaMemcpyDeviceToHost, stream)) ||
@@ -181,14 +276,49 @@ Java_com_nvidia_spark_rapids_ExactReduction_reduce(
     if (host.count[i] == 0) continue;
     data[used++] = host.tag[i];
     data[used++] = host.count[i];
-    for (int j = 0; j < in.values; ++j) {
+    for (int j = 0; j < in.tp.values; ++j) {
       for (int k = 0; k < 3; ++k) data[used++] = host.digits[j][k][i];
       std::memcpy(&data[used++], &host.sums[j][i], sizeof(double));
     }
   }
   auto ret = env->NewLongArray(used);
-  if (ret != nullptr) env->SetLongArrayRegion(ret, 0, used, data);
+  if (ret != nullptr && used > 0) env->SetLongArrayRegion(ret, 0, used, data);
   return ret;
+}
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduce(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
+  jlongArray offsets, jlongArray chars, jlongArray terms)
+{
+  int const cnt = terms ? env->GetArrayLength(terms) : 0;
+  if (cnt <= 0 || cnt > max_terms) return nullptr;
+  term_program tp{};
+  tp.num_cols = cnt;
+  tp.values = cnt;
+  jlong addrs[max_terms]{};
+  env->GetLongArrayRegion(terms, 0, cnt, addrs);
+  if (env->ExceptionCheck()) return nullptr;
+  for (int j = 0; j < cnt; ++j) {
+    if (addrs[j] == 0) return nullptr;
+    tp.cols[j] = reinterpret_cast<double const*>(addrs[j]);
+    tp.prog[j] = j;
+    tp.prog_off[j] = j;
+  }
+  tp.prog_off[cnt] = cnt;
+  return run_reduce_terms(env, stream_ptr, scratch, capacity, n, 0, offsets, chars, tp);
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduceMasked(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n, jlong mask_ptr,
+  jlongArray offsets, jlongArray chars, jlongArray cols, jdoubleArray consts,
+  jintArray prog, jintArray prog_off)
+{
+  term_program tp{};
+  if (!parse_term_program(env, cols, consts, prog, prog_off, tp)) return nullptr;
+  return run_reduce_terms(env, stream_ptr, scratch, capacity, n, mask_ptr, offsets, chars, tp);
 }
 
 namespace {
@@ -199,9 +329,9 @@ struct gen_inputs {
   int kind[max_keys];
   int64_t data1[max_keys];
   int64_t data2[max_keys];
-  double const* terms[max_terms];
+  uint8_t const* mask;
+  term_program tp;
   int keys;
-  int values;
 };
 
 struct gen_result {
@@ -301,124 +431,122 @@ __global__ void reduce_general(gen_inputs in, int rows, gen_result* out)
        i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
     if (*reinterpret_cast<uint32_t const volatile*>(&out->retry)) break;
     int const row = static_cast<int>(i);
-    uint64_t const h = hash_gen_row(in, row);
-    unsigned slot = static_cast<unsigned>((h ^ (h >> 32)) & (gen_slots - 1));
-    bool matched = false;
-    for (int tries = 0; tries < gen_slots; ++tries) {
-      cuda::atomic_ref<int, cuda::thread_scope_block> local_ex(block_exemplar[slot]);
-      int ex = local_ex.load(cuda::memory_order_relaxed);
-      if (ex < 0) {
-        word const desired = 2ULL + static_cast<word>(static_cast<uint32_t>(row));
-        word const old = atomicCAS(&out->state[slot], 0ULL, desired);
-        if (old == 0ULL) {
-          if (atomicAdd(&out->active_groups, 1U) >= static_cast<uint32_t>(gen_max_groups)) {
-            atomicExch(&out->retry, 1U);
-            break;
+    if (in.mask == nullptr || in.mask[row] != 0) {
+      uint64_t const h = hash_gen_row(in, row);
+      unsigned slot = static_cast<unsigned>((h ^ (h >> 32)) & (gen_slots - 1));
+      bool matched = false;
+      for (int tries = 0; tries < gen_slots; ++tries) {
+        cuda::atomic_ref<int, cuda::thread_scope_block> local_ex(block_exemplar[slot]);
+        int ex = local_ex.load(cuda::memory_order_relaxed);
+        if (ex < 0) {
+          word const desired = 2ULL + static_cast<word>(static_cast<uint32_t>(row));
+          word const old = atomicCAS(&out->state[slot], 0ULL, desired);
+          if (old == 0ULL) {
+            if (atomicAdd(&out->active_groups, 1U) >= static_cast<uint32_t>(gen_max_groups)) {
+              atomicExch(&out->retry, 1U);
+              break;
+            }
+            ex = row;
+          } else {
+            ex = static_cast<int>(old - 2ULL);
           }
-          ex = row;
-        } else {
-          ex = static_cast<int>(old - 2ULL);
+          local_ex.store(ex, cuda::memory_order_relaxed);
         }
-        local_ex.store(ex, cuda::memory_order_relaxed);
+        if (equal_gen_rows(in, row, ex)) {
+          matched = true;
+          break;
+        }
+        slot = (slot + 1U) & (gen_slots - 1U);
       }
-      if (equal_gen_rows(in, row, ex)) {
-        matched = true;
+      if (!matched) {
+        atomicExch(&out->retry, 1U);
         break;
       }
-      slot = (slot + 1U) & (gen_slots - 1U);
-    }
-    if (!matched) {
-      atomicExch(&out->retry, 1U);
-      break;
-    }
 
-    bool row_bad = false;
-    int high_arr[max_terms];
-    int mid_arr[max_terms];
-    int low_arr[max_terms];
-    double x_arr[max_terms];
-    for (int j = 0; j < in.values; ++j) {
-      constexpr double radix = 1073741824.0;
-      double const x = in.terms[j][row];
-      bool const ok_mag = fabs(x) < radix;
-      int const high = ok_mag ? static_cast<int>(x) : 0;
-      double const frac = ok_mag ? (x - high) * radix : 0.0;
-      int const mid = ok_mag ? static_cast<int>(frac) : 0;
-      double const rem = ok_mag ? (frac - mid) * radix : 0.0;
-      int const low = ok_mag ? static_cast<int>(rem) : 0;
-      if (!ok_mag || low != rem) row_bad = true;
-      high_arr[j] = high;
-      mid_arr[j] = mid;
-      low_arr[j] = low;
-      x_arr[j] = x;
-    }
-
-    unsigned const active = __activemask();
-    if (__any_sync(active, row_bad)) {
-      if (row_bad) atomicExch(&out->retry, 1U);
-      break;
-    }
-
-    unsigned const peers = __match_any_sync(active, slot);
-    int const leader = __ffs(peers) - 1;
-    int const lane = threadIdx.x & 31;
-    int const peer_cnt = __popc(peers);
-    if (lane == leader) {
-      atomicAdd(&out->count[slot], static_cast<word>(peer_cnt));
-    }
-    for (int j = 0; j < in.values; ++j) {
-      int64_t sh = high_arr[j];
-      int64_t sm = mid_arr[j];
-      int64_t sl = low_arr[j];
-      double sx = x_arr[j];
-      if (peer_cnt > 1) {
-        int64_t th = 0, tm = 0, tl = 0;
-        double tx = 0.0;
-        unsigned m = peers;
-        while (m != 0U) {
-          int const src = __ffs(m) - 1;
-          th += __shfl_sync(peers, sh, src);
-          tm += __shfl_sync(peers, sm, src);
-          tl += __shfl_sync(peers, sl, src);
-          tx += __shfl_sync(peers, sx, src);
-          m &= (m - 1U);
-        }
-        sh = th;
-        sm = tm;
-        sl = tl;
-        sx = tx;
+      bool row_bad = false;
+      int high_arr[max_terms];
+      int mid_arr[max_terms];
+      int low_arr[max_terms];
+      double x_arr[max_terms];
+      for (int j = 0; j < in.tp.values; ++j) {
+        constexpr double radix = 1073741824.0;
+        double const x = eval_term(in.tp, j, row);
+        bool const ok_mag = fabs(x) < radix;
+        int const high = ok_mag ? static_cast<int>(x) : 0;
+        double const frac = ok_mag ? (x - high) * radix : 0.0;
+        int const mid = ok_mag ? static_cast<int>(frac) : 0;
+        double const rem = ok_mag ? (frac - mid) * radix : 0.0;
+        int const low = ok_mag ? static_cast<int>(rem) : 0;
+        if (!ok_mag || low != rem) row_bad = true;
+        high_arr[j] = high;
+        mid_arr[j] = mid;
+        low_arr[j] = low;
+        x_arr[j] = x;
       }
+
+      unsigned const active = __activemask();
+      if (__any_sync(active, row_bad)) {
+        if (row_bad) atomicExch(&out->retry, 1U);
+        break;
+      }
+
+      unsigned const peers = __match_any_sync(active, slot);
+      int const leader = __ffs(peers) - 1;
+      int const lane = threadIdx.x & 31;
+      int const peer_cnt = __popc(peers);
       if (lane == leader) {
-        if (sh != 0) atomicAdd(&out->digits[j][0][slot], static_cast<word>(sh));
-        if (sm != 0) atomicAdd(&out->digits[j][1][slot], static_cast<word>(sm));
-        if (sl != 0) atomicAdd(&out->digits[j][2][slot], static_cast<word>(sl));
-        atomicAdd(&out->sums[j][slot], sx);
+        atomicAdd(&out->count[slot], static_cast<word>(peer_cnt));
+      }
+      for (int j = 0; j < in.tp.values; ++j) {
+        int64_t sh = high_arr[j];
+        int64_t sm = mid_arr[j];
+        int64_t sl = low_arr[j];
+        double sx = x_arr[j];
+        if (peer_cnt > 1) {
+          int64_t th = 0, tm = 0, tl = 0;
+          double tx = 0.0;
+          unsigned m = peers;
+          while (m != 0U) {
+            int const src = __ffs(m) - 1;
+            th += __shfl_sync(peers, sh, src);
+            tm += __shfl_sync(peers, sm, src);
+            tl += __shfl_sync(peers, sl, src);
+            tx += __shfl_sync(peers, sx, src);
+            m &= (m - 1U);
+          }
+          sh = th;
+          sm = tm;
+          sl = tl;
+          sx = tx;
+        }
+        if (lane == leader) {
+          if (sh != 0) atomicAdd(&out->digits[j][0][slot], static_cast<word>(sh));
+          if (sm != 0) atomicAdd(&out->digits[j][1][slot], static_cast<word>(sm));
+          if (sl != 0) atomicAdd(&out->digits[j][2][slot], static_cast<word>(sl));
+          atomicAdd(&out->sums[j][slot], sx);
+        }
       }
     }
   }
 }
-}
 
-extern "C" JNIEXPORT jlongArray JNICALL
-Java_com_nvidia_spark_rapids_ExactReduction_reduceGeneral(
-  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
-  jintArray kinds, jlongArray data1, jlongArray data2, jlongArray terms)
+jlongArray run_reduce_general(
+  JNIEnv* env, jlong stream_ptr, jlong scratch, jlong capacity, jint n, jlong mask_ptr,
+  jintArray kinds, jlongArray data1, jlongArray data2, term_program const& tp)
 {
   static_assert(sizeof(gen_result) <= 147456);
   gen_inputs in{};
   in.keys = env->GetArrayLength(kinds);
-  in.values = env->GetArrayLength(terms);
+  in.mask = reinterpret_cast<uint8_t const*>(mask_ptr);
+  in.tp = tp;
   if (n <= 0 || capacity < static_cast<jlong>(sizeof(gen_result)) || in.keys <= 0 ||
-      in.keys > max_keys || in.values <= 0 || in.values > max_terms ||
+      in.keys > max_keys || in.tp.values <= 0 || in.tp.values > max_terms ||
       env->GetArrayLength(data1) != in.keys || env->GetArrayLength(data2) != in.keys) {
     return nullptr;
   }
   env->GetIntArrayRegion(kinds, 0, in.keys, in.kind);
   env->GetLongArrayRegion(data1, 0, in.keys, reinterpret_cast<jlong*>(in.data1));
   env->GetLongArrayRegion(data2, 0, in.keys, reinterpret_cast<jlong*>(in.data2));
-  jlong term_addrs[max_terms]{};
-  env->GetLongArrayRegion(terms, 0, in.values, term_addrs);
-  std::memcpy(in.terms, term_addrs, in.values * sizeof(jlong));
   if (env->ExceptionCheck()) return nullptr;
   for (int m = 0; m < in.keys; ++m) {
     if ((in.kind[m] < 1 || in.kind[m] > 3) || in.data1[m] == 0) return nullptr;
@@ -448,14 +576,50 @@ Java_com_nvidia_spark_rapids_ExactReduction_reduceGeneral(
     ++groups_seen;
     packed[used++] = static_cast<jlong>(host.state[s] - 2ULL);
     packed[used++] = static_cast<jlong>(host.count[s]);
-    for (int j = 0; j < in.values; ++j) {
+    for (int j = 0; j < in.tp.values; ++j) {
       for (int k = 0; k < 3; ++k) packed[used++] = static_cast<jlong>(host.digits[j][k][s]);
       std::memcpy(&packed[used++], &host.sums[j][s], sizeof(double));
     }
   }
   auto ret = env->NewLongArray(used);
-  if (ret != nullptr) env->SetLongArrayRegion(ret, 0, used, packed);
+  if (ret != nullptr && used > 0) env->SetLongArrayRegion(ret, 0, used, packed);
   return ret;
+}
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduceGeneral(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n,
+  jintArray kinds, jlongArray data1, jlongArray data2, jlongArray terms)
+{
+  int const cnt = terms ? env->GetArrayLength(terms) : 0;
+  if (cnt <= 0 || cnt > max_terms) return nullptr;
+  term_program tp{};
+  tp.num_cols = cnt;
+  tp.values = cnt;
+  jlong addrs[max_terms]{};
+  env->GetLongArrayRegion(terms, 0, cnt, addrs);
+  if (env->ExceptionCheck()) return nullptr;
+  for (int j = 0; j < cnt; ++j) {
+    if (addrs[j] == 0) return nullptr;
+    tp.cols[j] = reinterpret_cast<double const*>(addrs[j]);
+    tp.prog[j] = j;
+    tp.prog_off[j] = j;
+  }
+  tp.prog_off[cnt] = cnt;
+  return run_reduce_general(env, stream_ptr, scratch, capacity, n, 0, kinds, data1, data2, tp);
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_reduceGeneralMasked(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jlong capacity, jint n, jlong mask_ptr,
+  jintArray kinds, jlongArray data1, jlongArray data2, jlongArray cols, jdoubleArray consts,
+  jintArray prog, jintArray prog_off)
+{
+  term_program tp{};
+  if (!parse_term_program(env, cols, consts, prog, prog_off, tp)) return nullptr;
+  return run_reduce_general(
+    env, stream_ptr, scratch, capacity, n, mask_ptr, kinds, data1, data2, tp);
 }
 
 namespace {

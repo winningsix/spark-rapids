@@ -443,7 +443,7 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
         "and long column keys. Requires a positive gatherTargetSize.")
       .internal()
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val SHUFFLE_GATHER_TARGET_SIZE =
     conf("spark.cudf.shuffle.partitioning.gatherTargetSize")

@@ -1368,7 +1368,8 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
       // tagging the underlying SparkPlan.
       GpuOverrides.withAqeQueryStagePrep {
         if (prepped.conf.adaptiveExecutionEnabled &&
-            RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(prepped.conf)) {
+            RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(prepped.conf) &&
+            prepped.exists(_.isInstanceOf[BroadcastExchangeExec])) {
           val converted = GpuOverrides().applyWithContext(prepped, Some("AQE Query Stage Prep"))
           DriverlessBroadcastStage.tagEligibleBuilds(prepped, converted)
         } else {

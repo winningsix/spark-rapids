@@ -65,6 +65,17 @@ private[rapids] object PackedPages {
     val _ = kernel.isDefined
   }
 
+  private[rapids] def warmupDevice(): Unit = {
+    kernel.foreach { k =>
+      withResource(DeviceMemoryBuffer.allocate(16L)) { chars =>
+        withResource(DeviceMemoryBuffer.allocate(32L)) { offsets =>
+          k.unpackBytes(Cuda.DEFAULT_STREAM.getStream, chars.getAddress,
+            offsets.getAddress, 4, Array[Byte](65))
+        }
+      }
+    }
+  }
+
   // The caller can release the host buffer immediately after open. Capture only
   // the compact Thrift bytes on the decoding task, never a borrowed host address.
   final class Reader(footer: HostMemoryBuffer, options: ParquetOptions,
@@ -333,10 +344,32 @@ private[rapids] object PackedPages {
               val strings = stringColumns.zipWithIndex.map { case (col, i) =>
                 col -> new Strings(rows.toInt, ids, rows * i)
               }.toMap
-              withResource(HostMemoryBuffer.allocate(strPages.map(_.size).max)) { temp =>
-                strPages.foreach { p =>
-                  strings(p.column).append(p, fetched.hostChunks(p.chunk), k, temp)
+              val maxPageSize = strPages.map(_.size).max
+              if (stringColumns.length == 1) {
+                withResource(HostMemoryBuffer.allocate(maxPageSize, false)) { temp =>
+                  strPages.foreach { p =>
+                    strings(p.column).append(p, fetched.hostChunks(p.chunk), k, temp)
+                  }
                 }
+              } else {
+                val pagesByCol = strPages.groupBy(_.column)
+                val okCols = java.util.stream.IntStream.range(0, stringColumns.length)
+                  .parallel()
+                  .allMatch { idx =>
+                    try {
+                      val col = stringColumns(idx)
+                      val colPages = pagesByCol.getOrElse(col, ArrayBuffer.empty)
+                      withResource(HostMemoryBuffer.allocate(maxPageSize, false)) { temp =>
+                        colPages.foreach { p =>
+                          strings(col).append(p, fetched.hostChunks(p.chunk), k, temp)
+                        }
+                      }
+                      true
+                    } catch {
+                      case scala.util.control.NonFatal(_) => false
+                    }
+                  }
+                require(okCols)
               }
               strings.values.foreach { s =>
                 require(rows * s.values.map(_.length).max <= Int.MaxValue)
