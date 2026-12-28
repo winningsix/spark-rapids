@@ -83,6 +83,14 @@ private[rapids] object LocalGpuBroadcast {
     owner
   }
 
+  // Cancellation can win while the local build is finishing. No task can have
+  // received this newly created payload if its future rejected publication.
+  def publish(result: CompletableFuture[Broadcast[Any]], value: Broadcast[Any]): Unit = {
+    if (!result.complete(value) && value.isInstanceOf[LocalGpuBroadcast]) {
+      value.destroy()
+    }
+  }
+
   private def lookup(key: UUID): Any = synchronized {
     Option(owners.get(key)).flatMap(_.get).getOrElse {
       throw new IllegalStateException(s"Local GPU broadcast $key is no longer available")
@@ -647,7 +655,7 @@ abstract class GpuBroadcastExchangeExecBase(
             session, GpuBroadcastExchangeExecBase.executionContext) {
           result.runStage {
             completeOnError {
-              result.complete(buildBroadcast())
+              LocalGpuBroadcast.publish(result, buildBroadcast())
             }
           }
         })

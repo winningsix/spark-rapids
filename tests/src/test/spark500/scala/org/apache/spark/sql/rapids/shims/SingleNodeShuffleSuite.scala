@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
@@ -30,6 +30,7 @@ import com.nvidia.spark.rapids.shuffle.{RapidsPacketBatch, RapidsUcxOutputQueue,
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.execution.exchange.StreamingStageGroupBudget
 import org.apache.spark.sql.rapids.RapidsShuffleInternalManagerBase
 import org.apache.spark.sql.rapids.execution.LocalGpuBroadcast
@@ -113,6 +114,25 @@ class SingleNodeShuffleSuite extends AnyFunSuite {
     assert(budget.fits(2, 1, Seq(0), 100))
     assert(!budget.copy(device = 699).fits(2, 1, Seq(0), 100))
     assert(!budget.copy(host = 299).fits(2, 1, Seq(0), 100))
+  }
+
+  test("cancellation discards only an unpublished local broadcast") {
+    val cancelled = new CompletableFuture[Broadcast[Any]]()
+    assert(cancelled.cancel(true))
+    val discarded = LocalGpuBroadcast(new Object)
+    LocalGpuBroadcast.publish(cancelled, discarded)
+    assert(!discarded.isValid)
+
+    val completed = new CompletableFuture[Broadcast[Any]]()
+    val shared = LocalGpuBroadcast(new Object)
+    try {
+      LocalGpuBroadcast.publish(completed, shared)
+      assert(!completed.cancel(true))
+      assert(completed.get() eq shared)
+      assert(shared.isValid)
+    } finally {
+      shared.destroy()
+    }
   }
 
   test("local[32] tasks share a nonserializable broadcast payload") {
