@@ -38,17 +38,24 @@ private[sql] object FuseScalarAggregates extends PredicateHelper {
   private case class Input(base: LogicalPlan, predicate: Expression)
 
   // Catalyst can replace a literal IN list with InSet before the fusion rule.
-  // Only share direct integral lookups, never evaluate list expressions on extra rows.
-  private def membership(e: Expression): Option[Attribute] = e match {
+  // Keep the whole probe so a computed key cannot be mistaken for a
+  // null-rejecting lookup on its input column in simplifyScan.
+  private def membership(e: Expression): Option[Expression] = e match {
     // NOT IN preserves unknown for null keys only with a nonempty list.
     // Keep the predicate intact, including null elements, in the branch mask.
     case Not(child) => membership(child)
-    case In(a: Attribute, list) if a.dataType.isInstanceOf[IntegralType] &&
-        list.nonEmpty && list.forall(_.isInstanceOf[Literal]) => Some(a)
-    case InSet(a: Attribute, set) if a.dataType.isInstanceOf[IntegralType] && set.nonEmpty =>
-      Some(a)
+    case In(key, list) if list.nonEmpty && list.forall(_.isInstanceOf[Literal]) =>
+      Option.when(safeMembershipKey(key))(key)
+    case InSet(key, set) if set.nonEmpty => Option.when(safeMembershipKey(key))(key)
     case _ => None
   }
+
+  private def safeMembershipKey(key: Expression): Boolean =
+    key.dataType.isInstanceOf[IntegralType] && (key match {
+      case _: Attribute => true
+      case op: BinaryArithmetic => safeValue(op)
+      case _ => false
+    })
 
   // Moving a predicate out of a scan can expose it to additional rows. In particular
   // casts, UDFs and arithmetic can throw, or depend on evaluation order.
