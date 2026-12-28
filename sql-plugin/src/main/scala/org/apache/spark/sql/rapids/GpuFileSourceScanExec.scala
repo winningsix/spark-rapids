@@ -735,18 +735,29 @@ case class GpuFileSourceScanExec(
   lazy val readerFactory: PartitionReaderFactory = {
     // here we are making an optimization to read more then 1 file at a time on the CPU side
     // if they are small files before sending it down to the GPU
-    val hadoopConf = relation.sparkSession.sessionState.newHadoopConfWithOptions(relation.options)
-    if (prefetchEagerly) {
-      hadoopConf.setBoolean("rapids.sql.scan.prefetch", prefetchEagerly)
-    }
     val session = relation.sparkSession
-    val broadcastedHadoopConf = if (gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
-        !session.sparkContext.isLocal && relation.location.rootPaths.forall(
-          _.toUri.getScheme == "file") &&
-        GpuParquetScan.canShareReaderConf(rapidsConf, hadoopConf)) {
-      GpuFileSourceScanExec.readerBroadcast(session, hadoopConf)
+    val fastBroadcastOpt = if (gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+        !session.sparkContext.isLocal &&
+        relation.options.isEmpty &&
+        !prefetchEagerly &&
+        relation.location.rootPaths.forall(_.toUri.getScheme == "file")) {
+      GpuFileSourceScanExec.fastSharedParquetReaderBroadcast(session, rapidsConf)
     } else {
-      session.sparkContext.broadcast(new SerializableConfiguration(hadoopConf))
+      None
+    }
+    val broadcastedHadoopConf = fastBroadcastOpt.getOrElse {
+      val hadoopConf = session.sessionState.newHadoopConfWithOptions(relation.options)
+      if (prefetchEagerly) {
+        hadoopConf.setBoolean("rapids.sql.scan.prefetch", prefetchEagerly)
+      }
+      if (gpuFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+          !session.sparkContext.isLocal && relation.location.rootPaths.forall(
+            _.toUri.getScheme == "file") &&
+          GpuParquetScan.canShareReaderConf(rapidsConf, hadoopConf)) {
+        GpuFileSourceScanExec.readerBroadcast(session, hadoopConf)
+      } else {
+        session.sparkContext.broadcast(new SerializableConfiguration(hadoopConf))
+      }
     }
     gpuFormat.createMultiFileReaderFactory(
       broadcastedHadoopConf,
@@ -785,10 +796,43 @@ object GpuFileSourceScanExec {
   private val readerConfs = new java.util.LinkedHashMap[ByteBuffer,
     Broadcast[SerializableConfiguration]](MaxReaderConfs, 0.75f, true)
   private var owner = new WeakReference[SparkSession](null)
+  private var fastHadoopOverrides: Map[String, String] = _
+  private var fastBroadcastHandle: Broadcast[SerializableConfiguration] = _
 
   def clearReaderConfs(): Unit = readerConfs.synchronized {
     readerConfs.clear()
     owner.clear()
+    fastHadoopOverrides = null
+    fastBroadcastHandle = null
+  }
+
+  private def fastSharedParquetReaderBroadcast(
+      session: SparkSession,
+      rapidsConf: RapidsConf): Option[Broadcast[SerializableConfiguration]] = {
+    val curOverrides = session.sessionState.conf.getAllConfs.filter { case (k, _) =>
+      k.startsWith("spark.hadoop.") || k.startsWith("parquet.")
+    }
+    readerConfs.synchronized {
+      if ((owner.get() eq session) &&
+          fastBroadcastHandle != null &&
+          fastBroadcastHandle.isValid &&
+          fastHadoopOverrides == curOverrides) {
+        return Some(fastBroadcastHandle)
+      }
+    }
+    val hadoopConf = session.sessionState.newHadoopConfWithOptions(Map.empty)
+    if (!GpuParquetScan.canShareReaderConf(rapidsConf, hadoopConf)) {
+      None
+    } else {
+      val bcast = readerBroadcast(session, hadoopConf)
+      readerConfs.synchronized {
+        if (owner.get() eq session) {
+          fastHadoopOverrides = curOverrides
+          fastBroadcastHandle = bcast
+        }
+      }
+      Some(bcast)
+    }
   }
 
   private[rapids] def readerBroadcast(

@@ -212,6 +212,17 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
+    def prewarmAsync(): Unit = {
+      dispatchExecutor.execute(() => {
+        try {
+          val _ = ensureInitialized()
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"Failed prewarming $poolName slab pool", e)
+        }
+      })
+    }
+
     /**
      * Acquire a pre-mapped immortal `cuda_ipc` slab if one is immediately available, or invoke
      * `onOverflowHost()` so overflow traffic uses pageable host SHM without ever calling runtime
@@ -437,6 +448,11 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       latch.await(30, TimeUnit.SECONDS)
       if (err != null) {
         throw new IllegalStateException("Failed starting RapidsUcxStreamingCommunicator listener", err)
+      }
+      if (hasCudaTransport && GpuDeviceManager.getDeviceId().isDefined &&
+          Option(org.apache.spark.SparkEnv.get).exists(_.executorId != "driver")) {
+        sendSlabPool.prewarmAsync()
+        recvSlabPool.prewarmAsync()
       }
       boundPort
     }

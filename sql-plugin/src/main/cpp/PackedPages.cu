@@ -368,6 +368,21 @@ struct byte_dictionary {
   uint8_t values[256];
 };
 
+__global__ void init_offsets(int* offsets, int rows)
+{
+  int const tid = blockIdx.x * blockDim.x + threadIdx.x;
+  int const base = tid * 4;
+  if (base + 4 <= rows && (reinterpret_cast<uintptr_t>(offsets) & 15) == 0) {
+    *reinterpret_cast<int4*>(offsets + base) = make_int4(base, base + 1, base + 2, base + 3);
+    if (base + 4 == rows) offsets[rows] = rows;
+  } else {
+    for (int k = 0; k < 4; ++k) {
+      int const i = base + k;
+      if (i <= rows) offsets[i] = i;
+    }
+  }
+}
+
 __global__ void unpack_bytes(uint8_t* chars, int* offsets, int rows, byte_dictionary dict)
 {
   int const tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -408,6 +423,23 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_unpackBytes(
   int const threads = (rows + 4) / 4;
   unpack_bytes<<<(threads + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
     reinterpret_cast<uint8_t*>(chars), reinterpret_cast<int*>(offsets), rows, dict);
+  auto error = cudaGetLastError();
+  if (error != cudaSuccess) {
+    env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), cudaGetErrorString(error));
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nvidia_spark_rapids_parquet_PackedPages_initOffsets(
+  JNIEnv* env, jobject, jlong stream, jlong offsets, jint rows)
+{
+  if (rows <= 0 || offsets == 0) {
+    env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Invalid offsets args");
+    return;
+  }
+  int const threads = (rows + 4) / 4;
+  init_offsets<<<(threads + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    reinterpret_cast<int*>(offsets), rows);
   auto error = cudaGetLastError();
   if (error != cudaSuccess) {
     env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), cudaGetErrorString(error));

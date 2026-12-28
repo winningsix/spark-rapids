@@ -624,7 +624,21 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
             val _ = Class.forName(
               "org.apache.spark.sql.execution.exchange.IntegralAccumulation$")
             val _ = Class.forName(
-              "org.apache.spark.sql.execution.adaptive.StreamingStageGroupPlanning$")
+              "org.apache.spark.sql.execution.exchange.FoldCorrelatedThresholdWindow$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.exchange.BroadcastKeyDomain$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.execution.exchange.StreamingStageGroupPlanning$")
+            val _ = Class.forName(
+              "com.nvidia.spark.rapids.parquet.GpuParquetScan$")
+            val _ = Class.forName(
+              "com.nvidia.spark.rapids.parquet.FilterToAstConverter$")
+            val _ = Class.forName(
+              "org.apache.spark.sql.rapids.GpuFileSourceScanExec$")
+            val _ = Class.forName(
+              "com.nvidia.spark.rapids.ScanSplitHeuristic$")
+            val _ = Class.forName(
+              "com.nvidia.spark.rapids.ExactReduction$")
             val parser = new org.apache.spark.sql.execution.SparkSqlParser()
             val _ = parser.parsePlan(
               "WITH c AS (SELECT k, SUM(v) AS s FROM t WHERE d <= 10 GROUP BY k) " +
@@ -648,14 +662,39 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
                   org.apache.spark.sql.types.DateType)),
               scan)
             val proj = org.apache.spark.sql.execution.ProjectExec(Seq(kAttr, vAttr), filt)
+            val exch = org.apache.spark.sql.execution.exchange.ShuffleExchangeExec(
+              org.apache.spark.sql.catalyst.plans.physical.HashPartitioning(Seq(kAttr), 4),
+              proj)
+            val bcast = org.apache.spark.sql.execution.exchange.BroadcastExchangeExec(
+              org.apache.spark.sql.execution.joins.HashedRelationBroadcastMode(Seq(kAttr)),
+              proj)
+            val bhj = org.apache.spark.sql.execution.joins.BroadcastHashJoinExec(
+              Seq(kAttr), Seq(kAttr), org.apache.spark.sql.catalyst.plans.Inner,
+              org.apache.spark.sql.catalyst.optimizer.BuildRight, None, exch, bcast)
+            val sumFn = org.apache.spark.sql.catalyst.expressions.aggregate.Sum(vAttr)
+            val aggExp = org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression(
+              sumFn, org.apache.spark.sql.catalyst.expressions.aggregate.Partial, false)
+            val aggAl = org.apache.spark.sql.catalyst.expressions.Alias(aggExp, "sv")()
+            val hAgg = org.apache.spark.sql.execution.aggregate.HashAggregateExec(
+              None, false, None, Seq(kAttr), Seq(aggExp),
+              sumFn.aggBufferAttributes, 0, Seq(kAttr, aggAl), bhj)
             val sort = org.apache.spark.sql.execution.SortExec(
               Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
                 kAttr, org.apache.spark.sql.catalyst.expressions.Ascending)),
-              global = false, child = proj)
+              global = false, child = hAgg)
             val wConf = new RapidsConf(new org.apache.spark.sql.internal.SQLConf())
-            val meta = GpuOverrides.wrapPlan(sort, wConf, None)
-            meta.tagForGpu()
-            val _ = new GpuTransitionOverrides().optimizeCoalesce(meta.convertIfNeeded())
+            val transOverrides = new GpuTransitionOverrides()
+            var wIter = 0
+            while (wIter < 24) {
+              val meta = GpuOverrides.wrapPlan(sort, wConf, None)
+              meta.tagForGpu()
+              val _ = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
+              wIter += 1
+            }
+            val _ = org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
+              .applyPreOverridePlanRules(
+                org.apache.spark.sql.execution.exchange.RapidsPipelinedExchangeUtils
+                  .prepareAqeQueryStagePrep(sort))
           } catch {
             case scala.util.control.NonFatal(_) =>
           }
@@ -1023,6 +1062,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
         () => parquet.DimensionCache.shutdown(),
+        () => parquet.PackedPages.shutdown(),
         () => HybridScanPipeline.shutdown(),
         // Closed before the device teardown, so no reclaim starts during it, and the one in
         // flight stops at its next free, which close() waits for.

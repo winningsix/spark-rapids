@@ -1496,6 +1496,7 @@ case class GpuFilterProjectExec(
 trait GpuFilterExecBase extends ShimUnaryExecNode with GpuExec {
   def condition: Expression
   protected def selectedColumns: Option[List[NamedExpression]]
+  private[rapids] def selectedColumnsOpt: Option[List[NamedExpression]] = selectedColumns
 
   override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),

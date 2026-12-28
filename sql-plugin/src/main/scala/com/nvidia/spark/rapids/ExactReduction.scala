@@ -628,6 +628,28 @@ private[rapids] object ExactReduction {
     }
   }
 
+  def canPlanPartial(
+      input: Seq[Attribute],
+      keys: Seq[NamedExpression],
+      aggs: Seq[GpuAggregateExpression]): Boolean = {
+    if (input.isEmpty ||
+        keys.size > MaxKeys ||
+        !keys.forall(k => k.isInstanceOf[Attribute] && supportedKeyType(k.dataType)) ||
+        aggs.size < FieldsPerTerm ||
+        aggs.size > MaxTerms * FieldsPerTerm + 1 ||
+        !aggs.forall(a => a.mode == Partial && !a.isDistinct && a.filter.isEmpty)) {
+      false
+    } else {
+      val count = aggs.last.aggregateFunction match {
+        case GpuCount(Seq(l: GpuLiteral), _) => l.value != null
+        case _ => false
+      }
+      val groups = if (count) aggs.dropRight(1) else aggs
+      groups.size % FieldsPerTerm == 0 && groups.nonEmpty &&
+        groups.grouped(FieldsPerTerm).forall(g => measure(g).isDefined)
+    }
+  }
+
   def plan(input: Seq[Attribute], keys: Seq[NamedExpression],
       aggs: Seq[GpuAggregateExpression], conf: SQLConf,
       metrics: Map[String, GpuMetric]): Option[ExactPlan] = {
@@ -836,9 +858,16 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType
             sorted(cols, n).map(Some(_))
           } else if (keyTypes.forall(_ == StringType) &&
               cols.take(keys).forall(c => c.getData != null && c.getData.getLength == n.toLong)) {
+            val keyOffAddrs = cols.take(keys).map { c =>
+              if (com.nvidia.spark.rapids.parquet.PackedPages.isUnitOffsetColumn(c)) {
+                0L
+              } else {
+                c.getOffsets.getAddress
+              }
+            }
             val data = withResource(DeviceMemoryBuffer.allocate(ScratchBytes)) { scratch =>
               kernel.reduceMasked(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress,
-                scratch.getLength, n, maskAddr, cols.take(keys).map(_.getOffsets.getAddress),
+                scratch.getLength, n, maskAddr, keyOffAddrs,
                 cols.take(keys).map(_.getData.getAddress),
                 cols.drop(keys).map(_.getData.getAddress), consts, prog, progOff)
             }

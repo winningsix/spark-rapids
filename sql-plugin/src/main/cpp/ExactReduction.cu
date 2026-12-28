@@ -143,10 +143,11 @@ struct result {
 
 __global__ void reduce_terms(inputs in, int rows, result* out)
 {
-  // Eight partials per key cost 16 KiB per block. Mix in higher lane bits so
-  // keys repeating every eight lanes also spread across counters.
+  // One private stripe per warp (256 threads = 8 warps) eliminates all shared-memory
+  // double atomicCAS contention when peer lanes reduce in registers first.
   constexpr int stripes = 8;
-  int const stripe = (threadIdx.x ^ (threadIdx.x >> 3)) % stripes;
+  int const lane = threadIdx.x & 31;
+  int const warp_id = threadIdx.x >> 5;
   __shared__ double sums[max_terms][slots][stripes];
   __shared__ word counts[slots];
   __shared__ word tags[slots];
@@ -166,14 +167,25 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
       // Pack one ASCII byte per key, with a nonzero prefix for the empty grouping set.
       word key = 1;
       for (int j = 0; j < in.keys; ++j) {
-        auto const start = in.offsets[j][i];
-        if (in.offsets[j][i + 1] != start + 1 || in.chars[j][start] >= 128 ||
-            in.chars[j][start] == 0) {
-          atomicExch(&out->retry, 1ULL);
-          key = 0;
-          break;
+        unsigned char ch;
+        if (in.offsets[j] == nullptr) {
+          ch = in.chars[j][i];
+          if (ch >= 128 || ch == 0) {
+            atomicExch(&out->retry, 1ULL);
+            key = 0;
+            break;
+          }
+        } else {
+          auto const start = in.offsets[j][i];
+          if (in.offsets[j][i + 1] != start + 1 || in.chars[j][start] >= 128 ||
+              in.chars[j][start] == 0) {
+            atomicExch(&out->retry, 1ULL);
+            key = 0;
+            break;
+          }
+          ch = in.chars[j][start];
         }
-        key = (key << 8) | in.chars[j][start];
+        key = (key << 8) | ch;
       }
       if (key == 0) break;
       // The global dictionary gives all blocks the same slots. Probe once per warp
@@ -181,7 +193,7 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
       auto const peers = __match_any_sync(__activemask(), key);
       auto const leader = __ffs(peers) - 1;
       unsigned slot = (key * 2654435769U >> 27) & (slots - 1);
-      if (threadIdx.x % 32 == leader) {
+      if (lane == leader) {
         for (int tries = 0; tries < slots; ++tries) {
           cuda::atomic_ref<word, cuda::thread_scope_block> entry(tags[slot]);
           auto tag = entry.load(cuda::memory_order_relaxed);
@@ -196,27 +208,45 @@ __global__ void reduce_terms(inputs in, int rows, result* out)
         atomicAdd(&counts[slot], static_cast<word>(__popc(peers)));
       }
       slot = __shfl_sync(peers, slot, leader);
+      auto const slot_peers = __match_any_sync(__activemask(), slot);
+      auto const s_leader = __ffs(slot_peers) - 1;
       int const row = static_cast<int>(i);
       for (int j = 0; j < in.tp.values; ++j) {
         constexpr double radix = 1073741824.0;
         auto const x = eval_term(in.tp, j, row);
-        if (!(fabs(x) < radix)) {
+        bool const bad_mag = !(fabs(x) < radix);
+        int const high = bad_mag ? 0 : static_cast<int>(x);
+        double const frac = bad_mag ? 0.0 : (x - high) * radix;
+        int const mid = bad_mag ? 0 : static_cast<int>(frac);
+        double const rem = bad_mag ? 0.0 : (frac - mid) * radix;
+        int const low = bad_mag ? 0 : static_cast<int>(rem);
+        if (bad_mag || low != rem) {
           atomicExch(&out->retry, 1ULL);
-          break;
         }
-        int const high = static_cast<int>(x);
-        double const frac = (x - high) * radix;
-        int const mid = static_cast<int>(frac);
-        double const rem = (frac - mid) * radix;
-        int const low = static_cast<int>(rem);
-        if (low != rem) {
-          atomicExch(&out->retry, 1ULL);
-          break;
+        if (slot_peers == (1u << lane)) {
+          if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
+          if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
+          if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
+          sums[j][slot][warp_id] += x;
+        } else {
+          word sh = 0, sm = 0, sl = 0;
+          double sx = 0.0;
+          unsigned m = slot_peers;
+          while (m != 0u) {
+            int const src = __ffs(m) - 1;
+            sh += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, high, src)));
+            sm += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, mid, src)));
+            sl += static_cast<word>(static_cast<int64_t>(__shfl_sync(slot_peers, low, src)));
+            sx += __shfl_sync(slot_peers, x, src);
+            m &= m - 1u;
+          }
+          if (lane == s_leader) {
+            if (sh != 0) atomicAdd(&digits[j][0][slot], sh);
+            if (sm != 0) atomicAdd(&digits[j][1][slot], sm);
+            if (sl != 0) atomicAdd(&digits[j][2][slot], sl);
+            sums[j][slot][warp_id] += sx;
+          }
         }
-        if (high != 0) atomicAdd(&digits[j][0][slot], static_cast<word>(high));
-        if (mid != 0) atomicAdd(&digits[j][1][slot], static_cast<word>(mid));
-        if (low != 0) atomicAdd(&digits[j][2][slot], static_cast<word>(low));
-        atomicAdd(&sums[j][slot][stripe], x);
       }
     }
   }

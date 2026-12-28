@@ -31,6 +31,7 @@ import org.xerial.snappy.Snappy
 import org.apache.spark.sql.types._
 
 private[parquet] class PackedPages {
+  @native def initOffsets(stream: Long, offsets: Long, rows: Int): Unit
   @native def unpackBytes(stream: Long, chars: Long, offsets: Long, rows: Int,
       dictionary: Array[Byte]): Unit
   @native def expand(input: Long, size: Int, output: Long, count: Int,
@@ -61,16 +62,150 @@ private[rapids] object PackedPages {
     case _: IOException | _: UnsatisfiedLinkError => None
   }
 
+  private val MaxUnitOffsetRows: Int = 36 * 1024 * 1024
+  private val ThreadScratchBytes: Int = 2 << 20
+  @volatile private var unitOffsetsBuf: DeviceMemoryBuffer = _
+  @volatile private var unitOffsetsAddr: Long = 0L
+  private val cachedMetaData = new java.util.concurrent.ConcurrentHashMap[
+    (Int, Int), (Array[Byte], org.apache.parquet.format.FileMetaData)]()
+  private val allocatedThreadScratch =
+    new java.util.concurrent.ConcurrentLinkedQueue[HostMemoryBuffer]()
+  @volatile private var threadScratchPool = new ThreadLocal[HostMemoryBuffer]()
+
+  private def withScratchBuffer[T](needed: Int)(fn: HostMemoryBuffer => T): T = {
+    if (needed > ThreadScratchBytes) {
+      withResource(HostMemoryBuffer.allocate(needed, false))(fn)
+    } else {
+      val tl = threadScratchPool
+      var buf = tl.get()
+      if (buf == null) {
+        val raw = HostMemoryBuffer.allocateRaw(ThreadScratchBytes)
+        allocatedThreadScratch.add(raw)
+        tl.set(raw)
+        buf = raw
+      }
+      fn(buf)
+    }
+  }
+
+  private def parseOrCacheMetaData(bytes: Array[Byte]): org.apache.parquet.format.FileMetaData = {
+    val key = (bytes.length, java.util.Arrays.hashCode(bytes))
+    val hit = cachedMetaData.get(key)
+    if (hit != null && java.util.Arrays.equals(hit._1, bytes)) {
+      hit._2
+    } else {
+      val parsed = Util.readFileMetaData(new ByteArrayInputStream(bytes))
+      if (cachedMetaData.size() < 512) {
+        cachedMetaData.putIfAbsent(key, (bytes, parsed))
+      }
+      parsed
+    }
+  }
+
+  private def sliceUnitOffsets(k: PackedPages, rows: Int): Option[DeviceMemoryBuffer] = {
+    val isClusterExec = Option(org.apache.spark.SparkEnv.get).exists(_.executorId != "driver")
+    if (!isClusterExec || rows <= 0 || rows > MaxUnitOffsetRows) {
+      None
+    } else {
+      var buf = unitOffsetsBuf
+      if (buf == null) {
+        synchronized {
+          buf = unitOffsetsBuf
+          if (buf == null) {
+            closeOnExcept(DeviceMemoryBuffer.allocate(
+                (MaxUnitOffsetRows + 1L) * Integer.BYTES)) { created =>
+              k.initOffsets(Cuda.DEFAULT_STREAM.getStream, created.getAddress, MaxUnitOffsetRows)
+              Cuda.DEFAULT_STREAM.sync()
+              unitOffsetsAddr = created.getAddress
+              unitOffsetsBuf = created
+              buf = created
+            }
+          }
+        }
+      }
+      synchronized {
+        if (unitOffsetsBuf != null) {
+          Some(unitOffsetsBuf.slice(0L, (rows + 1L) * Integer.BYTES))
+        } else {
+          None
+        }
+      }
+    }
+  }
+
+  private[rapids] def isUnitOffsetColumn(cv: ColumnVector): Boolean = {
+    val addr = unitOffsetsAddr
+    addr != 0L && cv.getOffsets != null && cv.getOffsets.getAddress == addr
+  }
+
+  def shutdown(): Unit = synchronized {
+    cachedMetaData.clear()
+    threadScratchPool = new ThreadLocal[HostMemoryBuffer]()
+    var sb = allocatedThreadScratch.poll()
+    while (sb != null) {
+      sb.safeClose()
+      sb = allocatedThreadScratch.poll()
+    }
+    val old = unitOffsetsBuf
+    unitOffsetsBuf = null
+    unitOffsetsAddr = 0L
+    if (old != null) {
+      old.safeClose()
+    }
+  }
+
   private[rapids] def warmup(): Unit = {
     val _ = kernel.isDefined
   }
 
   private[rapids] def warmupDevice(): Unit = {
     kernel.foreach { k =>
+      val isClusterExec = Option(org.apache.spark.SparkEnv.get)
+        .exists(_.executorId != "driver")
+      if (isClusterExec) {
+        sliceUnitOffsets(k, 1).foreach(_.safeClose())
+      }
+      val rawPage = Array[Byte](2, 0, 0, 0, 2, 1, 0, 0, 0, 0)
+      val compPage = Snappy.compress(rawPage)
+      withResource(DeviceMemoryBuffer.allocate(compPage.length)) { compDev =>
+        compDev.copyFromHostBuffer(
+          withResource(HostMemoryBuffer.allocate(compPage.length, false)) { hb =>
+            hb.setBytes(0, compPage, 0, compPage.length)
+            hb
+          })
+        withResource(DeviceMemoryBuffer.allocate(16L)) { outDev =>
+          withResource(DeviceMemoryBuffer.allocate(1L << 20)) { scrDev =>
+            val args = Array[Long](
+              compDev.getAddress, compPage.length, rawPage.length,
+              outDev.getAddress, 4L, 1L, -1L)
+            val _ = k.decode(
+              Cuda.DEFAULT_STREAM.getStream, scrDev.getAddress, scrDev.getLength, args)
+          }
+        }
+      }
       withResource(DeviceMemoryBuffer.allocate(16L)) { chars =>
         withResource(DeviceMemoryBuffer.allocate(32L)) { offsets =>
           k.unpackBytes(Cuda.DEFAULT_STREAM.getStream, chars.getAddress,
             offsets.getAddress, 4, Array[Byte](65))
+        }
+      }
+      val phOut = new java.io.ByteArrayOutputStream(32)
+      val ph = new org.apache.parquet.format.PageHeader(PageType.DATA_PAGE, 10, compPage.length)
+      ph.setData_page_header(
+        new org.apache.parquet.format.DataPageHeader(1, Encoding.PLAIN, Encoding.RLE, Encoding.RLE))
+      Util.writePageHeader(ph, phOut)
+      val framed = phOut.toByteArray ++ compPage
+      withScratchBuffer(64) { scratch =>
+        scratch.setBytes(0, framed, 0, framed.length)
+        val hdrBuf = new Array[Byte](512)
+        val tmpPages = ArrayBuffer.empty[Page]
+        var iter = 0
+        while (iter < 256) {
+          tmpPages.clear()
+          withResource(scratch.slice(0, framed.length)) { slice =>
+            appendPages(slice, 0, 0, 0L, 1L, tmpPages, hdrBuf)
+          }
+          iter += 1
         }
       }
     }
@@ -118,56 +253,114 @@ private[rapids] object PackedPages {
   private case class Page(chunk: Int, offset: Long, compressed: Int, size: Int,
       column: Int, row: Long, count: Int, dictionary: Int)
 
-  private class Strings(rows: Int, ids: HostMemoryBuffer, offset: Long) {
+  private class Strings(rows: Int, val ids: HostMemoryBuffer, val offset: Long) {
     val values = ArrayBuffer.empty[Array[Byte]]
     private val indexByBytes = scala.collection.mutable.HashMap.empty[ByteBuffer, Int]
-    private var currentRemap: Array[Byte] = Array.emptyByteArray
-    private var contiguousBase: Int = -1
+    private var directAscii: Boolean = true
 
-    def append(p: Page, chunk: HostMemoryBuffer, k: PackedPages,
-        temp: HostMemoryBuffer): Unit = {
-      require(p.count <= (1 << 24) && p.compressed <= (1 << 24))
+    def parseDictionary(
+        p: Page,
+        chunk: HostMemoryBuffer,
+        temp: HostMemoryBuffer): (Array[Byte], Int) = {
+      require(p.row < 0 && p.count > 0 && p.count <= 256 && p.compressed <= (1 << 24))
       val raw = chunk.asByteBuffer(p.offset, p.compressed)
       val b = temp.asByteBuffer(0, p.size).order(ByteOrder.LITTLE_ENDIAN)
       require(Snappy.uncompress(raw, b) == p.size)
-      if (p.row < 0) {
-        require(p.count > 0 && p.count <= 256)
-        val remap = new Array[Byte](p.count)
-        var idx = 0
-        while (idx < p.count) {
-          val len = b.getInt()
-          require(len >= 0 && len <= 64 && b.remaining() >= len)
-          val value = new Array[Byte](len)
-          b.get(value)
+      val entries = new Array[Array[Byte]](p.count)
+      var allSingleAscii = directAscii
+      var idx = 0
+      while (idx < p.count) {
+        val len = b.getInt()
+        require(len >= 0 && len <= 64 && b.remaining() >= len)
+        val value = new Array[Byte](len)
+        b.get(value)
+        entries(idx) = value
+        if (len != 1 || value(0) <= 0) {
+          allSingleAscii = false
+        }
+        idx += 1
+      }
+      require(!b.hasRemaining)
+      require(!(directAscii && !allSingleAscii && values.nonEmpty))
+      directAscii = allSingleAscii
+      val remap = new Array[Byte](p.count)
+      idx = 0
+      while (idx < p.count) {
+        val value = entries(idx)
+        if (directAscii) {
+          indexByBytes.getOrElseUpdate(ByteBuffer.wrap(value), {
+            require(values.size < 256)
+            values += value
+            values.size - 1
+          })
+          remap(idx) = value(0)
+        } else {
           val globalId = indexByBytes.getOrElseUpdate(ByteBuffer.wrap(value), {
             require(values.size < 256)
             values += value
             values.size - 1
           })
           remap(idx) = globalId.toByte
-          idx += 1
         }
-        require(!b.hasRemaining)
-        currentRemap = remap
+        idx += 1
+      }
+      val contigBase = if (directAscii) {
+        -1
+      } else {
         val b0 = remap(0) & 0xff
         val isContig = (0 until p.count).forall(i => (remap(i) & 0xff) == b0 + i)
-        contiguousBase = if (isContig) b0 else -1
+        if (isContig) b0 else -1
+      }
+      (remap, contigBase)
+    }
+
+    def expandDataPage(
+        p: Page,
+        chunk: HostMemoryBuffer,
+        k: PackedPages,
+        temp: HostMemoryBuffer,
+        remap: Array[Byte],
+        contigBase: Int): Boolean = {
+      if (p.count <= 0 || p.count > (1 << 24) || p.compressed <= 0 ||
+          p.compressed > (1 << 24) || remap.isEmpty || p.row + p.count > rows) {
+        false
       } else {
-        require(p.dictionary >= 0 && currentRemap.nonEmpty && p.row + p.count <= rows)
-        val ok = if (contiguousBase >= 0) {
+        val raw = chunk.asByteBuffer(p.offset, p.compressed)
+        val b = temp.asByteBuffer(0, p.size).order(ByteOrder.LITTLE_ENDIAN)
+        if (Snappy.uncompress(raw, b) != p.size) {
+          false
+        } else if (contigBase >= 0) {
           k.expand(temp.getAddress, p.size, ids.getAddress + offset + p.row, p.count,
-            contiguousBase, currentRemap.length)
+            contigBase, remap.length)
         } else {
-          k.expandRemap(temp.getAddress, p.size, ids.getAddress + offset + p.row, p.count,
-            currentRemap)
+          k.expandRemap(temp.getAddress, p.size, ids.getAddress + offset + p.row, p.count, remap)
         }
-        require(ok)
       }
     }
 
     // A one-byte dictionary needs neither a size pass nor a variable-length gather.
     // The index allocation becomes the final character buffer.
-    def materialize(k: PackedPages): ColumnVector = if (values.forall(_.length == 1)) {
+    def materialize(k: PackedPages): ColumnVector = if (directAscii && values.nonEmpty) {
+      sliceUnitOffsets(k, rows) match {
+        case Some(sharedOffsets) =>
+          closeOnExcept(sharedOffsets) { offsets =>
+            closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
+              chars.copyFromHostBuffer(0, ids, offset, rows)
+              new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
+                chars, null, offsets)
+            }
+          }
+        case None =>
+          closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
+            closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
+              chars.copyFromHostBuffer(0, ids, offset, rows)
+              k.initOffsets(Cuda.DEFAULT_STREAM.getStream, offsets.getAddress, rows)
+              new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
+                chars, null, offsets)
+            }
+          }
+      }
+    } else if (values.forall(_.length == 1)) {
       closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
         closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
           chars.copyFromHostBuffer(0, ids, offset, rows)
@@ -229,21 +422,22 @@ private[rapids] object PackedPages {
   }
 
   private def appendPages(chunk: HostMemoryBuffer, index: Int, col: Int, first: Long,
-      rows: Long, pages: ArrayBuffer[Page]): Unit = {
+      rows: Long, pages: ArrayBuffer[Page], hdrScratch: Array[Byte]): Unit = {
     var pos = 0L
     var row = first
     var dict = -1
-    while (pos < chunk.getLength) {
+    val chunkLen = chunk.getLength
+    while (pos < chunkLen) {
       // Bound metadata copied from pinned memory. Longer headers use the standard reader.
-      val bytes = ParquetFooterUtils.readBytesFromBuffer(chunk, pos,
-        math.min(512L, chunk.getLength - pos).toInt)
-      val in = new ByteArrayInputStream(bytes)
+      val readLen = math.min(hdrScratch.length.toLong, chunkLen - pos).toInt
+      chunk.getBytes(hdrScratch, 0, pos, readLen)
+      val in = new ByteArrayInputStream(hdrScratch, 0, readLen)
       val h = Util.readPageHeader(in)
-      pos += bytes.length - in.available()
+      pos += readLen - in.available()
       val size = h.uncompressed_page_size
       val compressed = h.compressed_page_size
       require(size > 0 && size <= (1 << 24) && compressed > 0 &&
-        pos + compressed <= chunk.getLength && !h.isSetCrc && pages.size < 8192)
+        pos + compressed <= chunkLen && !h.isSetCrc && pages.size < 8192)
       // This optional library is for trusted Snappy streams only. Check the declared
       // expansion before handing nvCOMP the output allocation.
       require(Snappy.uncompressedLength(chunk.asByteBuffer(pos, compressed)) == size)
@@ -281,7 +475,7 @@ private[rapids] object PackedPages {
     } else {
       kernel.flatMap { k =>
         try {
-          val md = Util.readFileMetaData(new ByteArrayInputStream(bytes))
+          val md = parseOrCacheMetaData(bytes)
           require(md.schema.size == md.schema.get(0).num_children + 1)
           val fields = (1 until md.schema.size).map(i => md.schema.get(i).name -> (i - 1)).toMap
           require(fields.size == md.schema.size - 1)
@@ -295,6 +489,7 @@ private[rapids] object PackedPages {
             i
           }
           var rows = 0L
+          val hdrScratch = new Array[Byte](512)
           fetched.rowGroups.foreach { id =>
             val rg = md.row_groups.get(id)
             require(rg.num_rows > 0 && rg.num_rows <= Int.MaxValue - rows)
@@ -309,7 +504,7 @@ private[rapids] object PackedPages {
               val chunk = fetched.hostChunks(j)
               require(chunk.getLength == c.total_compressed_size &&
                 requested(j).size() == chunk.getLength)
-              appendPages(chunk, j, i, rows, rg.num_rows, pages)
+              appendPages(chunk, j, i, rows, rg.num_rows, pages, hdrScratch)
             }
             rows += rg.num_rows
           }
@@ -344,32 +539,48 @@ private[rapids] object PackedPages {
               val strings = stringColumns.zipWithIndex.map { case (col, i) =>
                 col -> new Strings(rows.toInt, ids, rows * i)
               }.toMap
-              val maxPageSize = strPages.map(_.size).max
-              if (stringColumns.length == 1) {
-                withResource(HostMemoryBuffer.allocate(maxPageSize, false)) { temp =>
-                  strPages.foreach { p =>
-                    strings(p.column).append(p, fetched.hostChunks(p.chunk), k, temp)
+              val dictRemapByPage = scala.collection.mutable.HashMap.empty[Int, (Array[Byte], Int)]
+              val dataPagesBuf = ArrayBuffer.empty[Page]
+              pages.indices.foreach { pIdx =>
+                val p = pages(pIdx)
+                if (types(p.column) == DType.STRING) {
+                  if (p.row < 0) {
+                    val parsed = withScratchBuffer(p.size) { temp =>
+                      strings(p.column).parseDictionary(p, fetched.hostChunks(p.chunk), temp)
+                    }
+                    dictRemapByPage.put(pIdx, parsed)
+                  } else {
+                    require(dictRemapByPage.contains(p.dictionary))
+                    dataPagesBuf += p
                   }
                 }
+              }
+              val dataPages = dataPagesBuf.toArray
+              if (dataPages.length <= 2 || rows < 524288L) {
+                dataPages.foreach { p =>
+                  val (rm, cb) = dictRemapByPage(p.dictionary)
+                  val ok = withScratchBuffer(p.size) { temp =>
+                    strings(p.column).expandDataPage(
+                      p, fetched.hostChunks(p.chunk), k, temp, rm, cb)
+                  }
+                  require(ok)
+                }
               } else {
-                val pagesByCol = strPages.groupBy(_.column)
-                val okCols = java.util.stream.IntStream.range(0, stringColumns.length)
+                val okAll = java.util.stream.IntStream.range(0, dataPages.length)
                   .parallel()
-                  .allMatch { idx =>
+                  .allMatch { di =>
                     try {
-                      val col = stringColumns(idx)
-                      val colPages = pagesByCol.getOrElse(col, ArrayBuffer.empty)
-                      withResource(HostMemoryBuffer.allocate(maxPageSize, false)) { temp =>
-                        colPages.foreach { p =>
-                          strings(col).append(p, fetched.hostChunks(p.chunk), k, temp)
-                        }
+                      val p = dataPages(di)
+                      val (rm, cb) = dictRemapByPage(p.dictionary)
+                      withScratchBuffer(p.size) { temp =>
+                        strings(p.column).expandDataPage(
+                          p, fetched.hostChunks(p.chunk), k, temp, rm, cb)
                       }
-                      true
                     } catch {
                       case scala.util.control.NonFatal(_) => false
                     }
                   }
-                require(okCols)
+                require(okAll)
               }
               strings.values.foreach { s =>
                 require(rows * s.values.map(_.length).max <= Int.MaxValue)

@@ -674,7 +674,8 @@ abstract class GpuBroadcastExchangeExecBase(
           sparkContext.broadcast(broadcastResult)
       }
       broadcastResult match {
-        case batch: SerializeConcatHostBuffersDeserializeBatch =>
+        case batch: SerializeConcatHostBuffersDeserializeBatch
+            if batch.dataSize <= DimensionCache.Limit =>
           key.foreach { k =>
             GpuBroadcastExchangeExecBase.dimensions.put(k, batch.dataSize) {
               GpuBroadcastExchangeExecBase.Dimension(broadcasted, batch.numRows, batch.dataSize)
@@ -814,27 +815,40 @@ object GpuBroadcastExchangeExecBase {
 
   private def dimensionKey(child: SparkPlan, mode: BroadcastMode,
       conf: SQLConf): Option[DimensionKey] = {
-    def source(plan: SparkPlan): Option[GpuFileSourceScanExec] = plan match {
+    val scans = mutable.ArrayBuffer.empty[GpuFileSourceScanExec]
+    var hasFilterOrAgg = false
+    def collectPureScans(plan: SparkPlan): Boolean = plan match {
       case scan: GpuFileSourceScanExec if !scan.queryUsesInputFile && !scan.bucketedScan &&
           DimensionCache.isSingleHostCluster(scan.relation.sparkSession.sparkContext) &&
           scan.relation.fileFormat.getClass == classOf[GpuReadParquetFileFormat] &&
           scan.relation.partitionSchema.isEmpty && scan.partitionFilters.isEmpty &&
           scan.dataFilters.forall(safePureExpr) =>
-        Some(scan)
-      case c: GpuCoalesceExec => source(c.child)
-      case b: GpuCoalesceBatches => source(b.child)
-      case p: GpuProjectExec if p.projectList.forall(safePureExpr) => source(p.child)
-      case f: GpuFilterExecBase if f.expressions.forall(safePureExpr) => source(f.child)
-      case _ => None
+        if (scan.dataFilters.nonEmpty) hasFilterOrAgg = true
+        scans += scan
+        true
+      case c: GpuCoalesceExec => collectPureScans(c.child)
+      case b: GpuCoalesceBatches => collectPureScans(b.child)
+      case p: GpuProjectExec if p.projectList.forall(safePureExpr) => collectPureScans(p.child)
+      case f: GpuFilterExecBase if f.expressions.forall(safePureExpr) =>
+        hasFilterOrAgg = true
+        collectPureScans(f.child)
+      case a: GpuHashAggregateExec if a.gpuExpressions.forall(safePureExpr) =>
+        hasFilterOrAgg = true
+        collectPureScans(a.child)
+      case u: GpuUnionExec => u.children.nonEmpty && u.children.forall(collectPureScans)
+      case _ => false
     }
-    if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) None
-    else source(child).flatMap { scan =>
-      val sc = scan.relation.sparkSession.sparkContext
-      val files = scan.selectedPartitions.iterator.flatMap(_.files.iterator).take(129).toList
+    if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles || !collectPureScans(child) ||
+        scans.isEmpty) {
+      None
+    } else {
+      val files = scans.iterator
+        .flatMap(_.selectedPartitions.iterator.flatMap(_.files.iterator))
+        .take(513)
+        .toList
       val totalLen = files.map(_.getLen).sum
-      val minLen = if (sc.isLocal) 1L else 8192L
-      if (files.nonEmpty && files.size <= 128 && totalLen >= minLen &&
-          totalLen < DimensionCache.Limit) {
+      val maxRawBytes = if (hasFilterOrAgg) 6L * DimensionCache.Limit else DimensionCache.Limit
+      if (files.nonEmpty && files.size <= 512 && totalLen >= 1L && totalLen < maxRawBytes) {
         val ids = files.flatMap(f => DimensionCache.identify(f.getPath))
         if (ids.size == files.size && ids.zip(files).forall { case (id, f) =>
             id.size == f.getLen }) {
