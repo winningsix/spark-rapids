@@ -130,6 +130,65 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     }
   }
 
+  for (window <- Seq(1, 2)) test(s"bounded reader refills $window slots before decode") {
+    val conf = new Configuration(false)
+    val files = Array.tabulate(3 * window)(i =>
+      PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, s"s3a://bucket/$i", 0, 1))
+    val started = Array.fill(files.length)(new java.util.concurrent.CountDownLatch(1))
+    val decoded = ArrayBuffer[Int]()
+    val tc = new MockTaskContext(1L, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      val reader = new MultiFileCloudPartitionReaderBase(conf, files,
+          new ThreadPoolConfBuilder(2, true, 1L << 20, 10000L, false).build(),
+          window, Array.empty, Map.empty, 1000, 1L << 20,
+          combineConf = CombineConf(1L << 20, 100)) {
+        override def canUseCombine: Boolean = window > 1
+
+        override def combineHMBs(inputs: Array[BufferInfo]): BufferInfo = {
+          assert(inputs.length == window)
+          val next = files.indexOf(inputs.last.partitionedFile) + 1
+          for (i <- next until math.min(next + window, files.length)) {
+            assert(started(i).await(5, java.util.concurrent.TimeUnit.SECONDS))
+          }
+          inputs.tail.foreach(_.safeClose())
+          inputs.head
+        }
+
+        override def getFileFormatShortName: String = "Parquet"
+
+        override def getBatchRunner(ctx: TaskContext, file: PartitionedFile,
+            config: Configuration, filters: Array[Filter]): AsyncRunner[BufferInfo] =
+          AsyncRunner.newCpuTask[BufferInfo](() => {
+            started(files.indexOf(file)).countDown()
+            new HostMemoryBuffersWithMetaDataBase {
+              override val partitionedFile: PartitionedFile = file
+              override val memBuffersAndSizes: Array[SingleHMBAndMeta] =
+                Array(SingleHMBAndMeta.empty(1))
+              override val bytesRead: Long = 1
+            }
+          }, memoryBytes = 1L)
+
+        override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+          withResource(meta) { _ =>
+            val index = files.indexOf(meta.partitionedFile)
+            decoded += index
+            for (next <- index + window until math.min(files.length, index + 2 * window)) {
+              assert(started(next).await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            EmptyGpuColumnarBatchIterator
+          }
+      }
+      withResource(reader) { r =>
+        r.eagerPrefetchInit()
+        assert(!r.next())
+        assert(decoded.toList == List(0, window, 2 * window))
+      }
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
+  }
+
   private class PendingFilesReader(firstProducesRows: Boolean)
       extends MultiFileCloudPartitionReaderBase(
         new Configuration(false), Array.empty,
@@ -194,11 +253,12 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     assert(reader.released == 2)
   }
 
-  private class CleanupReader(ordered: Boolean) extends MultiFileCloudPartitionReaderBase(
+  private class CleanupReader(ordered: Boolean, waitMs: Int = 0)
+    extends MultiFileCloudPartitionReaderBase(
       new Configuration(false), Array.empty,
       new ThreadPoolConfBuilder(1, true, 1L << 20, 10000L, false).build(),
       1, Array.empty, Map.empty, 1000, 1L << 20,
-      keepReadsInOrder = ordered, combineConf = CombineConf(1L << 20, 0)) {
+      keepReadsInOrder = ordered, combineConf = CombineConf(1L << 20, waitMs)) {
 
     override def canUseCombine: Boolean = true
 
@@ -301,6 +361,37 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     val future = new CompletableFuture[AsyncResult[HostMemoryBuffersWithMetaDataBase]]()
     future.completeExceptionally(error)
     future
+  }
+
+  test("ordered combine retains the next future after a timeout") {
+    val pending = new CompletableFuture[AsyncResult[HostMemoryBuffersWithMetaDataBase]]()
+    val decoded = ArrayBuffer[Long]()
+    def data(rows: Long) = new HostMemoryBuffersWithMetaDataBase {
+      override val partitionedFile: PartitionedFile =
+        PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, "file:///tmp/test", 0, 1)
+      override val memBuffersAndSizes: Array[SingleHMBAndMeta] = Array(SingleHMBAndMeta.empty(rows))
+      override val bytesRead: Long = 1
+    }
+    val reader = new CleanupReader(ordered = true, waitMs = 1) {
+      override def combineHMBs(inputs: Array[BufferInfo]): BufferInfo = {
+        assert(inputs.length == 1)
+        inputs.head
+      }
+
+      override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+        withResource(meta) { _ =>
+          decoded += meta.memBuffersAndSizes.head.numRows
+          if (decoded.size == 1) {
+            pending.complete(new FastReleaseResult(data(2), AsyncMetrics(0, 0)))
+          }
+          EmptyGpuColumnarBatchIterator
+        }
+    }
+    withResource(reader) { r =>
+      r.seed(Seq(completedRead(data(1)), pending))
+      assert(!r.next())
+      assert(decoded.toList == List(1L, 2L))
+    }
   }
 
   for (ordered <- Seq(true, false)) {
