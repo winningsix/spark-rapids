@@ -20,7 +20,7 @@ import java.util.concurrent.LinkedBlockingQueue
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{ByteRange, Cuda, DeviceMemoryBuffer, DType, HostMemoryBuffer, HybridScanReader, ParquetOptions, Table}
+import ai.rapids.cudf.{ByteRange, ColumnVector => CudfColumn, Cuda, DeviceMemoryBuffer, DType, HostMemoryBuffer, HybridScanReader, ParquetOptions, Table}
 import ai.rapids.cudf.ast.{AstExpression, CompiledExpression}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -70,6 +70,8 @@ private[parquet] class FetchedColumnChunks(
 /** Column-chunk ranges left for the materialize phase to read from `source` to the device. */
 private[parquet] case class DeviceFetch(source: HybridScanByteSource, ranges: Array[ByteRange])
 
+private[parquet] case class PayloadRead(source: HybridScanByteSource, indexed: Boolean)
+
 /** What a hybrid read takes from its scan, the same for every file the scan reads. */
 private[parquet] case class HybridScanContext(
     readDataSchema: StructType,
@@ -97,7 +99,9 @@ private[parquet] case class HybridScanSplit(
  * pruning and the decode take the GPU semaphore, so only the task thread may run them. It holds no
  * per-read state, so pool threads may share it.
  */
-private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Logging {
+private[parquet] class HybridScanPipeline(
+    context: HybridScanContext,
+    val twoStage: Boolean) extends Logging {
   import context.{execMetrics, filterKeepThreshold, gdsMode, maxH2DPackSize, minH2DPackSize,
     maxReadBatchSizeRows, maxReadBatchSizeBytes, skipReadEstimate, readDataSchema, scanFilters}
 
@@ -164,7 +168,8 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       addToMetric(ROW_GROUPS_FETCHED, rowGroups.length)
       setDecodeFilter(reader, ast)
       val ranges = NvtxRegistry.HYBRID_SCAN_GET_BYTE_RANGES {
-        reader.allColumnChunksByteRanges(rowGroups)
+        if (twoStage) reader.filterColumnChunksByteRanges(rowGroups)
+        else reader.allColumnChunksByteRanges(rowGroups)
       }
       addToMetric(HYBRID_SCAN_BYTES_REQUESTED, totalBytes(ranges))
       // Checked before any release, so a device read keeps the GPU semaphore the dictionary
@@ -201,11 +206,123 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
   def materializeFetched(
       reader: HybridScanReader,
       ast: Option[CompiledExpression],
-      fetched: FetchedColumnChunks): Option[Table] = {
+      fetched: FetchedColumnChunks,
+      payload: Option[PayloadRead]): Option[Table] = {
     require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
-    val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
-    withResource(outputAst) { o =>
-      materialize(reader, fetched, ast, o)
+    payload match {
+      case Some(read) =>
+        closeOnExcept(fetched)(_ => reader.setFilter(ast.get))
+        twoStage(reader, fetched, read)
+      case None =>
+        val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
+        withResource(outputAst) { o =>
+          materialize(reader, fetched, ast, o)
+        }
+    }
+  }
+
+  /** The task reader owns the decoded page index. Pool readers only plan filter chunks. */
+  def preparePayload(reader: HybridScanReader, source: HybridScanByteSource): PayloadRead = {
+    val index = reader.pageIndexByteRange()
+    if (index.size() > 0) {
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
+      addToMetric(HYBRID_SCAN_BYTES_REQUESTED, index.size())
+      withResource(metric(BUFFER_TIME).ns(source.fetch(Array(index)))) { bytes =>
+        reader.setupPageIndex(bytes.head)
+      }
+    }
+    PayloadRead(source, index.size() > 0)
+  }
+
+  private def decodeChunks[T](f: FetchedColumnChunks)(
+      decode: Array[DeviceMemoryBuffer] => T): T = {
+    GpuSemaphore.acquireIfNecessary(TaskContext.get())
+    def timed(chunks: Array[DeviceMemoryBuffer]): T =
+      NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
+        decode(chunks)
+      }
+    f.deviceFetch match {
+      case None => withStagedOnDevice(f.hostChunks)(timed)
+      case Some(device) =>
+        withRetryNoSplit[T] {
+          val buffers = NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
+            device.source.fetchToDevice(device.ranges)
+          }
+          withResource(buffers)(timed)
+        }
+    }
+  }
+
+  private def twoStage(
+      reader: HybridScanReader,
+      fetched: FetchedColumnChunks,
+      payload: PayloadRead): Option[Table] = {
+    val groups = fetched.rowGroups
+    val result = withResource(fetched) { f =>
+      decodeChunks(f)(reader.materializeFilterColumns(groups, _, payload.indexed))
+    }
+    withResource(result) { fr =>
+      val named = fr.tableWithColumnNames()
+      if (named.table().getRowCount == 0) {
+        None
+      } else {
+        readPayload(reader, payload, groups, named.table(), named.columnNames(), fr.rowMask())
+      }
+    }
+  }
+
+  private def readPayload(
+      reader: HybridScanReader,
+      payload: PayloadRead,
+      groups: Array[Int],
+      keys: Table,
+      keyNames: Array[String],
+      mask: CudfColumn): Option[Table] = {
+    val ends = groups.map(g => reader.totalRowsInRowGroups(Array(g))).scanLeft(0L)(_ + _).tail
+    require(ends.last == mask.getRowCount)
+    val (survivors, compact) = withRetryNoSplit[(Array[Int], CudfColumn)] {
+      withResource(mask.splitAsViews(ends.init.map(_.toInt): _*)) { slices =>
+        val kept = groups.indices.filter { i =>
+          withResource(slices(i).any())(s => s.isValid && s.getBoolean)
+        }.toArray
+        require(kept.nonEmpty, "nonempty filter table has an empty input mask")
+        val ids = kept.map(groups(_))
+        val reduced = if (kept.length == groups.length) mask.incRefCount()
+          else if (kept.length == 1) slices(kept.head).copyToColumnVector()
+          else CudfColumn.concatenate(kept.map(slices(_)): _*)
+        (ids, reduced)
+      }
+    }
+    withResource(compact) { rowMask =>
+      val ranges = reader.payloadColumnChunksByteRanges(survivors)
+      addToMetric(HYBRID_SCAN_BYTES_REQUESTED, totalBytes(ranges))
+      val chunks = if (useDeviceRead(payload.source, ranges)) {
+        new FetchedColumnChunks(survivors, Array.empty,
+          deviceFetch = Some(DeviceFetch(payload.source, ranges)))
+      } else {
+        // Keep the filtered keys and mask alive, but let other tasks decode while the
+        // host waits for remote I/O. decodeChunks reacquires before staging on device.
+        GpuSemaphore.releaseIfNecessary(TaskContext.get())
+        val host = metric(BUFFER_TIME).ns(payload.source.fetch(ranges))
+        new FetchedColumnChunks(survivors, host)
+      }
+      val decoded = withResource(chunks) { f =>
+        decodeChunks(f)(reader.materializePayloadColumns(survivors, _, rowMask, true))
+      }
+      withResource(decoded) { p =>
+        require(keys.getRowCount == p.table().getRowCount, "hybrid filter/payload row mismatch")
+        val columns = keyNames.zipWithIndex.map { case (name, i) => name -> keys.getColumn(i) } ++
+          p.columnNames().zipWithIndex.map { case (name, i) => name -> p.table().getColumn(i) }
+        val byName = columns.toMap
+        require(byName.size == columns.length, "duplicate hybrid scan column")
+        val ordered = readDataSchema.fieldNames.map(byName)
+        closeOnExcept(new Table(ordered: _*)) { table =>
+          checkDecodedSchema(table)
+          throwIfRebaseNeeded(table)
+          execMetrics(NUM_OUTPUT_BATCHES) += 1
+          Some(table)
+        }
+      }
     }
   }
 
@@ -431,7 +548,8 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       rowGroups: Array[Int],
       chunks: Array[HostMemoryBuffer],
       dictRanges: Array[ByteRange]): Array[HostMemoryBuffer] = {
-    val chunkRanges = reader.allColumnChunksByteRanges(rowGroups)
+    val chunkRanges = if (twoStage) reader.filterColumnChunksByteRanges(rowGroups)
+      else reader.allColumnChunksByteRanges(rowGroups)
     require(chunkRanges.length == chunks.length,
       "hybrid scan column chunk count does not match the fetched buffers")
     val chunkByOffset = chunkRanges.indices.map(i => chunkRanges(i).offset() -> i).toMap
@@ -500,10 +618,7 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       outputAst: Option[CompiledExpression]): Option[Table] = {
     val table = withResource(fetched) { f =>
       setDecodeFilter(reader, ast)
-      f.deviceFetch match {
-        case Some(deviceFetch) => materializeFromDevice(reader, f.rowGroups, deviceFetch)
-        case None => materializeFromHostBuffers(reader, f)
-      }
+      decodeChunks(f)(reader.materializeAllColumns(f.rowGroups, _))
     }
     val filtered = closeOnExcept(table) { t =>
       // Before the output filter, which references columns by index.
@@ -540,42 +655,6 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
     } else {
       execMetrics(NUM_OUTPUT_BATCHES) += 1
       Some(materialized)
-    }
-  }
-
-  /** Copy the fetched host buffers to the device under the semaphore and decode them. */
-  private def materializeFromHostBuffers(
-      reader: HybridScanReader,
-      fetched: FetchedColumnChunks): Table = {
-    GpuSemaphore.acquireIfNecessary(TaskContext.get())
-    // Timed inside the staging, so the decode time leaves out the copies and retry waits.
-    withStagedOnDevice(fetched.hostChunks) { chunks =>
-      NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
-        reader.materializeAllColumns(fetched.rowGroups, chunks)
-      }
-    }
-  }
-
-  /**
-   * Read the column chunks straight to the device and decode them. The read writes to device
-   * memory, so unlike the host path the semaphore is taken before it.
-   */
-  private def materializeFromDevice(
-      reader: HybridScanReader,
-      rowGroups: Array[Int],
-      deviceFetch: DeviceFetch): Table = {
-    GpuSemaphore.acquireIfNecessary(TaskContext.get())
-    // The device chunks do not outlive an attempt, so a retry reads them from the file again.
-    withRetryNoSplit[Table] {
-      val deviceChunks =
-        NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
-          deviceFetch.source.fetchToDevice(deviceFetch.ranges)
-        }
-      withResource(deviceChunks) { chunks =>
-        NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_MATERIALIZE, metric(GPU_DECODE_TIME)) {
-          reader.materializeAllColumns(rowGroups, chunks)
-        }
-      }
     }
   }
 
@@ -692,7 +771,7 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
 
   /** Whether the output filter applies the pushed filter, rather than the reader during decode. */
   private def filtersOnOutput(hasFilter: Boolean): Boolean =
-    hasFilter && filterKeepThreshold < 1.0 && scanFilters.outputAst.isDefined
+    !twoStage && hasFilter && filterKeepThreshold < 1.0 && scanFilters.outputAst.isDefined
 
   /**
    * Set the filter the reader takes byte ranges and decodes with: none when the output filter
@@ -705,6 +784,10 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
 
 /** The hybrid scan logic that does not need a pipeline instance. */
 object HybridScanPipeline extends Logging {
+
+  private[parquet] def stageParallelRead(file: java.net.URI, pageIndexBytes: Long): Boolean =
+    pageIndexBytes > 0 || !"file".equalsIgnoreCase(file.getScheme) ||
+      Option(file.getAuthority).exists(_.nonEmpty)
 
   /**
    * The events host-to-device copies record, one per executor core: an event can't be shared by
@@ -1002,7 +1085,8 @@ object HybridScanPipeline extends Logging {
     } else {
       val pushedFilters = if (sqlConf.parquetFilterPushDown) filters else Array.empty[Filter]
       val config = HybridScanConfig(rapidsConf,
-        new HybridScanFilters(readDataSchema, sqlConf.caseSensitiveAnalysis, pushedFilters))
+        new HybridScanFilters(readDataSchema, sqlConf.caseSensitiveAnalysis, pushedFilters,
+          rapidsConf.hybridScanTwoStageEnabled))
       val eligible = isEligible(hybridScanEnabled = true, failOnFallback, readDataSchema,
         config.filters, useChunkedReader,
         compressCfg.decompressSnappyCpu || compressCfg.decompressZstdCpu,
@@ -1163,7 +1247,7 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
 
   import HybridScanPipeline.openReader
 
-  private val pipeline = new HybridScanPipeline(context)
+  private val pipeline = new HybridScanPipeline(context, context.scanFilters.twoStage)
   private var batchIter: GpuColumnarBatchIterator = _
   private var footerClosed = false
   // Set before the read starts, so a read that threw or a closed reader never runs it again
@@ -1219,7 +1303,12 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
             .map(pipeline.splitIntoBatches(reader, _))
             .getOrElse(Array.empty[FetchedColumnChunks])
         }
-        closeOnExcept(batches)(_ => new BatchIterator(ast, reader, batches))
+        closeOnExcept(batches) { _ =>
+          val payload = if (batches.nonEmpty && pipeline.twoStage) {
+            Some(pipeline.preparePayload(reader, split.source))
+          } else None
+          new BatchIterator(ast, reader, batches, payload)
+        }
       }
     }
   }
@@ -1231,7 +1320,8 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
   private class BatchIterator(
       ast: Option[CompiledExpression],
       reader: HybridScanReader,
-      batches: Array[FetchedColumnChunks]) extends GpuColumnarBatchIterator(true) {
+      batches: Array[FetchedColumnChunks],
+      payload: Option[PayloadRead]) extends GpuColumnarBatchIterator(true) {
     private var nextBatch = 0
     private var pending: Option[ColumnarBatch] = None
     private var decodeClosed = false
@@ -1242,7 +1332,7 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
         val fetched = batches(nextBatch)
         nextBatch += 1
         val table = NvtxRegistry.PARQUET_READ_BATCH {
-          pipeline.materializeFetched(reader, ast, fetched)
+          pipeline.materializeFetched(reader, ast, fetched, payload)
         }
         pending = table.map { t =>
           withResource(t)(GpuColumnVector.from(_, context.readDataSchema.fields.map(_.dataType)))
@@ -1317,12 +1407,27 @@ object HybridScanConfig {
 class HybridScanFilters(
     readDataSchema: StructType,
     isCaseSensitive: Boolean,
-    val filters: Array[Filter]) extends Serializable {
+    val filters: Array[Filter],
+    twoStageEnabled: Boolean) extends Serializable {
+
+  def this(readDataSchema: StructType, isCaseSensitive: Boolean, filters: Array[Filter]) =
+    this(readDataSchema, isCaseSensitive, filters, false)
 
   private val byName = FilterToAstConverter(readDataSchema, isCaseSensitive,
     useColumnNames = true)
 
   private val conjuncts = FilterToAstConverter.splitConjuncts(filters)
+
+  // Null checks alone rarely eliminate groups. A second read also needs payload columns.
+  lazy val twoStage: Boolean = {
+    def normalize(name: String): String =
+      if (isCaseSensitive) name else name.toLowerCase(java.util.Locale.ROOT)
+    val names = pushed.flatMap(FilterToAstConverter.getReferencedColumns).map(normalize).toSet
+    twoStageEnabled && pushed.exists(FilterToAstConverter.notNullCheckColumn(_).isEmpty) &&
+      readDataSchema.fieldNames.exists { name =>
+        !names.contains(normalize(org.apache.spark.sql.catalyst.util.quoteIfNeeded(name)))
+      }
+  }
 
   /**
    * Conjuncts on a timestamp column are withheld: it may be stored as INT96, whose statistics

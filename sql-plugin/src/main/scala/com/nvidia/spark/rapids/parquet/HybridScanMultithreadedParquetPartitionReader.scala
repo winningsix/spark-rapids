@@ -71,9 +71,21 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
 
   private val parquetOptions =
     HybridScanPipeline.parquetOptions(context.readDataSchema.fieldNames)
-  private val pipeline = new HybridScanPipeline(context)
   private val filterTime = context.execMetrics.getOrElse(FILTER_TIME, NoopMetric)
   private val bufferTime = context.execMetrics.getOrElse(BUFFER_TIME, NoopMetric)
+
+  // Without a page index the second read can only skip entire row groups. For local
+  // files keep the payload in the parallel fetch in that case. Both threads decide
+  // from the same footer so the task decodes exactly the chunks the worker fetched.
+  private def pipelineFor(
+      file: PartitionedFile,
+      reader: HybridScanReader,
+      metrics: Map[String, GpuMetric]): HybridScanPipeline = {
+    val staged = context.scanFilters.twoStage &&
+      HybridScanPipeline.stageParallelRead(new URI(file.filePath.toString()),
+        reader.pageIndexByteRange().size())
+    new HybridScanPipeline(context.copy(execMetrics = metrics), staged)
+  }
 
   /** A pool thread's result, with its partial metric counts for the task thread to add. */
   private trait HybridResult extends HostMemoryBuffersWithMetaDataBase {
@@ -111,15 +123,17 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    * as in `PERFILE`. A file decoded in one batch closes it at once.
    */
   private class OpenReader(
+      val pipeline: HybridScanPipeline,
       val reader: HybridScanReader,
       val ast: Option[CompiledExpression],
-      val buffer: HostMemoryBuffer)
+      val buffer: HostMemoryBuffer,
+      val payload: Option[PayloadRead])
     extends ReaderSource {
     private var closed = false
 
     override def close(): Unit = if (!closed) {
       closed = true
-      (Seq[AutoCloseable](reader, buffer) ++ ast).safeClose()
+      (Seq[AutoCloseable](reader, buffer) ++ ast ++ payload.map(_.source)).safeClose()
     }
   }
 
@@ -296,7 +310,6 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     private def planAndFetchForPool(
         footer: HostMemoryBuffer,
         metrics: Map[String, GpuMetric]): Option[(FetchedColumnChunks, Long)] = {
-      val filePipeline = new HybridScanPipeline(context.copy(execMetrics = metrics))
       val parsed = metrics(FILTER_TIME).ns {
         HybridScanPipeline.openReader(footer, parquetOptions,
           metrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
@@ -305,6 +318,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
           val split = hybridSplit(file, metrics)
           withResource(split.source) { _ =>
+            val filePipeline = pipelineFor(file, reader, metrics)
             filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
               .map { fetched =>
                 closeOnExcept(fetched)(f => (f, reader.totalRowsInRowGroups(f.rowGroups)))
@@ -355,7 +369,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     val (table, remaining) = result.readerSource match {
       case open: OpenReader =>
         val fetched = sliceFirstBatch(result, open.buffer)
-        val table = pipeline.materializeFetched(open.reader, open.ast, fetched)
+        val table = open.pipeline.materializeFetched(open.reader, open.ast, fetched, open.payload)
         val rest = result.batches.tail
         (table, if (rest.isEmpty) None else Some(result.copy(batches = rest)))
       case PoolFooter(footer) => decodeFirstOfFile(result, footer)
@@ -384,9 +398,12 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
       withRetryNoSplit[HostMemoryBuffer](result.chunkBuffer.getDataHostBuffer())
     }
     val fetched = closeOnExcept(buffer)(sliceFirstBatch(result, _))
-    val open = closeOnExcept(fetched)(_ => closeOnExcept(buffer)(openForTask(footer, _)))
+    val open = closeOnExcept(fetched) { _ =>
+      closeOnExcept(buffer)(openForTask(result.partitionedFile, footer, _))
+    }
     val bufferAddress = buffer.getAddress
     closeOnExcept(open) { _ =>
+      val pipeline = open.pipeline
       // After the wait the base reader times, so this is filter time it never counted.
       val pruned = filterTime.ns {
         pipeline.pruneFetchedWithDictionaries(open.reader, open.ast, fetched)
@@ -401,7 +418,9 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         }
       }
       val table =
-        batches.headOption.flatMap(pipeline.materializeFetched(open.reader, open.ast, _))
+        batches.headOption.flatMap { batch =>
+          pipeline.materializeFetched(open.reader, open.ast, batch, open.payload)
+        }
       if (rest.isEmpty) {
         closeOnExcept(table)(_ => open.close())
         (table, None)
@@ -428,6 +447,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    * returned takes `buffer`.
    */
   private def openForTask(
+      file: PartitionedFile,
       spillFooter: SpillableHostBuffer,
       buffer: HostMemoryBuffer): OpenReader = {
     // Read back with retry, as for the chunks.
@@ -445,7 +465,17 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         HybridScanPipeline.openReader(footer, parquetOptions,
           context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
       }
-      new OpenReader(reader, ast, buffer)
+      closeOnExcept(reader) { _ =>
+        // The worker closed its range reader. Open a task-owned one for the page index
+        // and late payload reads, retained across batches and closed on cancellation.
+        val pipeline = pipelineFor(file, reader, context.execMetrics)
+        val payload = if (pipeline.twoStage) {
+          closeOnExcept(hybridSplit(file, context.execMetrics).source) { source =>
+            Some(pipeline.preparePayload(reader, source))
+          }
+        } else None
+        new OpenReader(pipeline, reader, ast, buffer, payload)
+      }
     }
   }
 }
