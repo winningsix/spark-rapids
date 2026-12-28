@@ -57,6 +57,41 @@ class ShuffleBufferCatalogSuite
     SpillFramework.shutdown()
   }
 
+  test("small shuffle spills survive sibling release and host spill across cleanup batches") {
+    val catalog = new ShuffleBufferCatalog
+    catalog.registerShuffle(1)
+    val count = 8195
+    try {
+      val ids = (0 until count).map { i =>
+        withResource(RapidsShuffleTestHelper.buildContiguousTable(1 + i % 7)) { table =>
+          catalog.addContiguousTable(ShuffleBlockId(1, 0L, i), table, -1)
+        }
+      }
+      assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0L)
+      val store = SpillFramework.stores.hostStore
+      assert(store.numHandles > 0 && store.numHandles < count / 2)
+      catalog.removeCachedHandles(Seq(ids(1)))
+      assert(store.spill(Long.MaxValue) > 0L)
+      assert(store.numHandles == 0)
+      for (i <- Seq(2, 4096, count - 1)) {
+        withResource(catalog.getColumnarBatchIterator(ids(i).blockId, Array[DataType](IntegerType))
+            .toArray) { batches =>
+          assertResult(Seq(1 + i % 7))(batches.toSeq.map(_.numRows()))
+          withResource(RapidsShuffleTestHelper.buildContiguousTable(1 + i % 7)) { expected =>
+            TestUtils.compareColumns(expected.getTable.getColumn(0),
+              batches.head.column(0).asInstanceOf[GpuColumnVector].getBase)
+          }
+        }
+      }
+    } finally {
+      catalog.unregisterShuffle(1)
+    }
+    assertResult((0, 0, 0))(catalog.bookkeepingSizes)
+    assertResult(0)(SpillFramework.stores.hostStore.numHandles)
+    assertResult(0)(SpillFramework.stores.deviceStore.numHandles)
+    assertResult(0)(SpillFramework.stores.diskStore.numHandles)
+  }
+
   test("registered shuffles should be active") {
     val shuffleCatalog = new ShuffleBufferCatalog()
     assertResult(false)(shuffleCatalog.hasActiveShuffle(123))

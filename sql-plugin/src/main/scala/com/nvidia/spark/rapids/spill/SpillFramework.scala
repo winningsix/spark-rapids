@@ -975,8 +975,20 @@ object SpillableDeviceBufferHandle {
     handle
   }
 
-  def apply(dmb: DeviceMemoryBuffer, overrideTaskPriority: Long): SpillableDeviceBufferHandle = {
-    val handle = new SpillableDeviceBufferHandle(dmb.getLength, dev = Some(dmb))
+  def apply(dmb: DeviceMemoryBuffer, overrideTaskPriority: Long): SpillableDeviceBufferHandle =
+    track(dmb, overrideTaskPriority, packSmall = false)
+
+  private[rapids] def forShuffle(
+      dmb: DeviceMemoryBuffer,
+      priority: Long): SpillableDeviceBufferHandle =
+    track(dmb, priority, packSmall = dmb.getLength > 0 && dmb.getLength < 4096)
+
+  private def track(
+      dmb: DeviceMemoryBuffer,
+      overrideTaskPriority: Long,
+      packSmall: Boolean): SpillableDeviceBufferHandle = {
+    val handle = new SpillableDeviceBufferHandle(dmb.getLength, dev = Some(dmb),
+      packSmall = packSmall)
     // Must be set before adding into the deviceStore
     handle.taskPriority = overrideTaskPriority
     SpillFramework.stores.deviceStore.track(handle)
@@ -987,7 +999,8 @@ object SpillableDeviceBufferHandle {
 class SpillableDeviceBufferHandle private (
     val sizeInBytes: Long,
     private[spill] override var dev: Option[DeviceMemoryBuffer],
-    private[spill] var host: Option[SpillableHostBufferHandle] = None)
+    private[spill] var host: Option[SpillableHostBufferHandle] = None,
+    packSmall: Boolean = false)
     extends DeviceSpillableHandle[DeviceMemoryBuffer] {
 
   override val approxSizeInBytes: Long = sizeInBytes
@@ -1062,12 +1075,15 @@ class SpillableDeviceBufferHandle private (
           withResource(dev.get) { buf =>
             // the spill IO is non-blocking as it won't impact dev or host directly
             // instead we "atomically" swap the buffers below once they are ready
-            var stagingHost: Option[SpillableHostBufferHandle] =
+            val packed = if (packSmall) {
+              SpillFramework.stores.hostStore.stageSmallBlock(buf, taskPriority)
+            } else None
+            val stagingHost = packed.orElse {
               Some(SpillableHostBufferHandle.createHostHandleFromDeviceBuff(buf, taskPriority))
+            }
             synchronized {
               if (closed) {
                 stagingHost.foreach(_.close())
-                stagingHost = None
               } else {
                 host = stagingHost
               }
@@ -1940,6 +1956,89 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
     with Logging {
 
   private[spill] var totalSize: Long = 0L
+
+  // Tiny materialized shuffle blocks otherwise enter the pinned pool and the spill queue
+  // individually. Pack them by producer and priority. Only the slab owns native memory,
+  // and only the slab spills. A weak hint never extends its lifetime past the last block.
+  private val slabBytes = 64 * 1024L
+  private val lastSlab = new ThreadLocal[java.lang.ref.WeakReference[ShuffleSlab]]
+
+  private class ShuffleSlab(buffer: HostMemoryBuffer, priority: Long)
+      extends SpillableHostBufferHandle(slabBytes, Some(buffer)) {
+    taskPriority = priority
+    private var used = 0L
+    private var live = 0
+    private var retired = false
+
+    def append(src: DeviceMemoryBuffer, priority: Long): Option[SpillableHostBufferHandle] =
+      synchronized {
+        if (closed || retired || spilling || disk.isDefined || host.isEmpty ||
+            priority != taskPriority ||
+            taskId != Option(TaskContext.get()).map(_.taskAttemptId()) ||
+            src.getLength > sizeInBytes - used) {
+          None
+        } else {
+          // Serialize with the transition to spilling. The copy completes before publication.
+          host.get.copyFromMemoryBuffer(used, src, 0, src.getLength, Cuda.DEFAULT_STREAM)
+          val block = new SlabBlock(this, used, src.getLength)
+          used += src.getLength
+          live += 1
+          Some(block)
+        }
+      }
+
+    def releaseBlock(): Unit = {
+      val last = synchronized {
+        live -= 1
+        retired = live == 0
+        retired
+      }
+      if (last) close()
+    }
+  }
+
+  private class SlabBlock(slab: ShuffleSlab, offset: Long, length: Long)
+      extends SpillableHostBufferHandle(length) {
+    override def doClose(): Unit = slab.releaseBlock()
+
+    override private[spill] def materializeToDeviceMemoryBuffer(dst: DeviceMemoryBuffer): Unit = {
+      require(dst.getLength == length)
+      GpuTaskMetrics.get.readSpillFromHostTime {
+        withResource(slab.materialize()) { src =>
+          dst.copyFromHostBuffer(0, src, offset, length)
+        }
+      }
+    }
+  }
+
+  private[spill] def stageSmallBlock(
+      src: DeviceMemoryBuffer,
+      priority: Long): Option[SpillableHostBufferHandle] = {
+    Option(lastSlab.get()).flatMap(ref => Option(ref.get()))
+      .flatMap(_.append(src, priority)).orElse {
+        val room = synchronized {
+          maxSize.forall(limit => slabBytes <= limit - totalSize)
+        }
+        if (!room) None else {
+          HostAlloc.tryAlloc(slabBytes).flatMap { buf =>
+            withResource(buf) { _ =>
+              // A partial slab can spill, so never write uninitialized tail bytes to disk.
+              buf.setMemory(0, slabBytes, 0.toByte)
+              buf.incRefCount()
+              closeOnExcept(new ShuffleSlab(buf, priority)) { slab =>
+                val first = slab.append(src, priority)
+                if (first.isDefined && tryTrack(slab)) {
+                  lastSlab.set(new java.lang.ref.WeakReference(slab))
+                  first
+                } else {
+                  withResource(slab)(_ => None)
+                }
+              }
+            }
+          }
+        }
+      }
+  }
 
   private def tryTrack(handle: HostSpillableHandle[_]): Boolean = {
     if (maxSize.isEmpty || handle.approxSizeInBytes == 0) {
