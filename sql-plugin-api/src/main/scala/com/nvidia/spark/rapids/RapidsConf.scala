@@ -753,6 +753,7 @@ class RapidsConf(rawConf: Map[String, String]) {
     }
   }
 
+  lazy val hybridScanTwoStageEnabled: Boolean = get(PARQUET_HYBRID_SCAN_TWO_STAGE_ENABLED)
   lazy val isParquetHybridScanEnabled: Boolean = get(PARQUET_HYBRID_SCAN_ENABLED)
 
   lazy val testParquetHybridScanFailOnFallback: Boolean =

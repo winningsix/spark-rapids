@@ -626,6 +626,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val PARQUET_HYBRID_SCAN_TWO_STAGE_ENABLED =
+    conf("spark.cudf.sql.format.parquet.hybridScan.twoStage.enabled")
+      .doc("Read filter columns first and fetch payload only for matching row groups.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val PARQUET_HYBRID_SCAN_SINGLE_STAGE_FILTER_KEEP_THRESHOLD =
     conf("spark.cudf.sql.format.parquet.hybridScan.singleStage.filterKeepThreshold")
       .doc("Largest fraction of rows the pushed filter may keep for a single-stage hybrid scan " +
