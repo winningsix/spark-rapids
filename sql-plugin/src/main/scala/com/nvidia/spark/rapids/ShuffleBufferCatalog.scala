@@ -147,23 +147,50 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
   private def removeAndCloseBuffers(
       bufferIds: Iterable[ShuffleBufferId],
       isStopped: () => Boolean = () => false): (Int, Long) = {
+    // Bound transient storage for large shuffles and avoid a closure per handle.
+    // No block or registration monitor is held while a batch releases native buffers.
+    val batchSize = 4096
     val handles = new ArrayBuffer[SpillableDeviceBufferHandle]()
     var removed = 0
     var bytes = 0L
-    bufferIds.foreach { id =>
-      // table ids wrap around, so only remove the mapping if it is still this buffer's
+    var failure: Throwable = null
+    var stopped = false
+
+    def flush(): Unit = {
+      var i = 0
+      while (i < handles.length && !stopped) {
+        try {
+          stopped = isStopped()
+          if (!stopped) handles(i).safeClose()
+        } catch {
+          case t: Throwable =>
+            if (failure == null) failure = t
+            else if (failure ne t) failure.addSuppressed(t)
+            if (t.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+        }
+        i += 1
+      }
+      handles.clear()
+    }
+
+    val it = bufferIds.iterator
+    while (it.hasNext) {
+      val id = it.next()
+      // Table ids wrap around. Only remove the mapping if it is still this buffer's.
       tableMap.remove(id.tableId, id)
       val handleAndMeta = bufferIdToHandle.remove(id)
       if (handleAndMeta != null) {
         removed += 1
-        handleAndMeta._1.foreach { handle =>
+        if (handleAndMeta._1.isDefined) {
+          val handle = handleAndMeta._1.get
           handles += handle
           bytes += handle.sizeInBytes
+          if (handles.length == batchSize) flush()
         }
       }
     }
-    // each close checks for a stop first, so a stop ends the frees at the next handle
-    handles.map(handle => (() => if (!isStopped()) handle.close()): AutoCloseable).safeClose()
+    if (handles.nonEmpty) flush()
+    if (failure != null) throw failure
     (removed, bytes)
   }
 
@@ -221,7 +248,9 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
       val tableMeta = MetaUtils.buildTableMeta(bufferId.tableId, contigTable)
       val buff = contigTable.getBuffer
       buff.incRefCount()
-      val handle = closeOnExcept(buff)(_ => SpillableDeviceBufferHandle(buff, initialSpillPriority))
+      val handle = closeOnExcept(buff) { buffer =>
+        SpillableDeviceBufferHandle.forShuffle(buffer, initialSpillPriority)
+      }
       trackCachedHandle(bufferId, handle, tableMeta)
     }
   }
@@ -248,7 +277,9 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
       tableMeta.bufferMeta().mutateId(bufferId.tableId)
       val buff = compressed.getTableBuffer
       buff.incRefCount()
-      val handle = closeOnExcept(buff)(_ => SpillableDeviceBufferHandle(buff, initialSpillPriority))
+      val handle = closeOnExcept(buff) { buffer =>
+        SpillableDeviceBufferHandle.forShuffle(buffer, initialSpillPriority)
+      }
       trackCachedHandle(bufferId, handle, tableMeta)
     }
   }
@@ -733,7 +764,7 @@ object ShuffleBufferCatalog {
       val bufferIds = new ArrayBuffer[ShuffleBufferId]()
       val idCollector: Consumer[ArrayBuffer[ShuffleBufferId]] = { blockBufferIds =>
         // a failed writer of this shuffle can still be removing its own buffers
-        bufferIds ++= blockBufferIds.synchronized(blockBufferIds.toList)
+        blockBufferIds.synchronized { bufferIds ++= blockBufferIds }
       }
       blocks.forEachValue(Long.MaxValue, idCollector)
       bufferIds
