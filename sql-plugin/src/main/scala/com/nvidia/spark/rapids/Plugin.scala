@@ -838,19 +838,38 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           try {
             parquet.PackedPages.warmupDevice()
             ExactReduction.kernel.foreach { k =>
-              Arm.withResource(ai.rapids.cudf.DeviceMemoryBuffer.allocate(16384L)) { scr =>
+              Arm.withResource(ai.rapids.cudf.DeviceMemoryBuffer.allocate(262144L)) { scr =>
                 Arm.withResource(ai.rapids.cudf.ColumnVector.fromDoubles(1.0, 2.0)) { dcol =>
                   Arm.withResource(ai.rapids.cudf.ColumnVector.fromInts(1, 2)) { icol =>
-                    val stream = ai.rapids.cudf.Cuda.DEFAULT_STREAM.getStream
-                    val bounds = Array(icol.getData.getAddress, 0L, 4L, 1L, 2L)
-                    k.filterRanges(stream, 2, bounds, scr.getAddress)
-                    k.filterPredicateTree(stream, 2, bounds, scr.getAddress)
-                    val _ = k.reduceMasked(
-                      stream,
-                      scr.getAddress, scr.getLength, 2, 0L,
-                      Array.emptyLongArray, Array.emptyLongArray,
-                      Array(dcol.getData.getAddress), Array(1.0),
-                      Array(0, 100, -3), Array(0, 3))
+                    Arm.withResource(ai.rapids.cudf.ColumnVector.fromStrings("A", "B")) { scol =>
+                      val stream = ai.rapids.cudf.Cuda.DEFAULT_STREAM.getStream
+                      val bounds = Array(icol.getData.getAddress, 0L, 4L, 1L, 2L)
+                      k.filterRanges(stream, 2, bounds, scr.getAddress)
+                      k.filterPredicateTree(stream, 2, bounds, scr.getAddress)
+                      val _ = k.reduceMasked(
+                        stream,
+                        scr.getAddress, scr.getLength, 2, 0L,
+                        Array(scol.getOffsets.getAddress), Array(scol.getData.getAddress),
+                        Array(dcol.getData.getAddress), Array(1.0),
+                        Array(0, 100, -3), Array(0, 3))
+                      val _ = k.reduceGeneralMasked(
+                        stream,
+                        scr.getAddress, scr.getLength, 2, 0L,
+                        Array(0, 1),
+                        Array(scol.getOffsets.getAddress, icol.getData.getAddress),
+                        Array(scol.getData.getAddress, 0L),
+                        Array(dcol.getData.getAddress), Array(1.0),
+                        Array(0, 100, -3), Array(0, 3))
+                      Arm.withResource(ai.rapids.cudf.ColumnVector.fromLongs(1L, 2L)) { lcol =>
+                        val _ = k.runs(
+                          stream, scr.getAddress, 2,
+                          lcol.getData.getAddress, dcol.getData.getAddress, 0L, 0L)
+                        val _ = k.runs2(
+                          stream, scr.getAddress, 2,
+                          lcol.getData.getAddress, lcol.getData.getAddress,
+                          dcol.getData.getAddress, 0L, 0L)
+                      }
+                    }
                   }
                 }
               }
@@ -896,6 +915,19 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
                           Arm.withResource(
                             ai.rapids.cudf.Table.readParquet(rOpts, hmb, 0L, rawBytes.length)) {
                             _ =>
+                          }
+                          val footerLen = java.nio.ByteBuffer
+                            .wrap(rawBytes, rawBytes.length - 8, 4)
+                            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            .getInt
+                          if (footerLen > 0 && footerLen + 8 <= rawBytes.length) {
+                            val footerOff = rawBytes.length - 8 - footerLen
+                            Arm.withResource(hmb.slice(footerOff, footerLen)) { fSlice =>
+                              Arm.withResource(
+                                new ai.rapids.cudf.HybridScanReader(fSlice, rOpts)) { hsr =>
+                                val _ = hsr.allRowGroups()
+                              }
+                            }
                           }
                       }
                       val hConf = new org.apache.hadoop.conf.Configuration()
@@ -967,7 +999,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
                   done = true
                 } else {
                   attempts += 1
-                  Thread.sleep(50L)
+                  Thread.sleep(5L)
                 }
               }
             }

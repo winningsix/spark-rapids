@@ -272,15 +272,23 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       reader: HybridScanReader,
       rowGroups: Array[Int]): Array[Int] = {
     val splitEnd = split.start + split.length
-    rowGroups.filter { rowGroup =>
-      val ranges = reader.allColumnChunksByteRanges(Array(rowGroup))
-      if (ranges.isEmpty) {
-        // A row group with no column chunks has no offset to place, so give it to the first
-        // split rather than dropping it.
-        split.start == 0
-      } else {
-        val firstByte = ranges.map(_.offset()).min
-        firstByte >= split.start && firstByte < splitEnd
+    val fastOpt = reader match {
+      case pr: PackedPages.Reader =>
+        PackedPages.rowGroupsInScope(pr.metadata, split.start, splitEnd)
+      case _ =>
+        None
+    }
+    fastOpt.getOrElse {
+      rowGroups.filter { rowGroup =>
+        val ranges = reader.allColumnChunksByteRanges(Array(rowGroup))
+        if (ranges.isEmpty) {
+          // A row group with no column chunks has no offset to place, so give it to the first
+          // split rather than dropping it.
+          split.start == 0
+        } else {
+          val firstByte = ranges.map(_.offset()).min
+          firstByte >= split.start && firstByte < splitEnd
+        }
       }
     }
   }

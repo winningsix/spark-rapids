@@ -772,4 +772,56 @@ class ExactReductionSuite extends AnyFunSuite {
       }
     }
   }
+
+  test("runs2 reduces unsorted secondary keys within bounded sorted primary runs") {
+    assume(ExactReduction.kernel.isDefined && Cuda.getComputeCapabilityMajor >= 8)
+    def run2(keys0: Array[Long], keys1: Array[Long], x: Double, expected: Int): Unit = {
+      withRetryNoSplit[Unit] {
+        withResource(ColumnVector.fromLongs(keys0: _*)) { k0 =>
+          withResource(ColumnVector.fromLongs(keys1: _*)) { k1 =>
+            withResource(ColumnVector.fromDoubles(Array.fill(keys0.length)(x): _*)) { v =>
+              withResource(DeviceMemoryBuffer.allocate(8L)) { scratch =>
+                def launch(output: Long): Int = ExactReduction.kernel.get.runs2(
+                  Cuda.DEFAULT_STREAM.getStream,
+                  scratch.getAddress,
+                  keys0.length,
+                  k0.getData.getAddress,
+                  k1.getData.getAddress,
+                  v.getData.getAddress,
+                  output,
+                  32L)
+                val count = launch(0L)
+                if (count == 0) {
+                  assert(expected == 0)
+                } else {
+                  val bytes = 32L * 8 * 8
+                  withResource(DeviceMemoryBuffer.allocate(bytes)) { out =>
+                    assert(launch(out.getAddress) == expected)
+                    withResource(HostMemoryBuffer.allocate(bytes)) { host =>
+                      host.copyFromDeviceBuffer(out)
+                      val pairs = keys0.zip(keys1)
+                      val actual = (0 until expected).map { row =>
+                        def field(i: Int): Long = host.getLong((i * 32L + row) * 8)
+                        val pair = (field(0), field(1))
+                        val n = pairs.count(_ == pair).toLong
+                        assert(n > 0 && n == field(2) && n == field(3))
+                        assert(field(4) == -n && field(5) == -n * (1L << 29) && field(6) == 0L)
+                        assert(java.lang.Double.longBitsToDouble(field(7)) == n * x)
+                        pair
+                      }
+                      if (expected > 0) assert(actual.toSet == pairs.toSet)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    run2(Array(10L, 10L, 10L, 12L), Array(50L, 20L, 50L, 20L), -1.5, 3)
+    run2(Array(2L, 1L), Array(1L, 2L), -1.5, 0)
+    run2(Array.fill(33)(4L), Array.tabulate(33)(_.toLong), -1.5, 0)
+    run2(Array(1L, 1L), Array(2L, 3L), Double.NaN, 0)
+  }
 }

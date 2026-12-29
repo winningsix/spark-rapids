@@ -102,6 +102,51 @@ private[rapids] object PackedPages {
     }
   }
 
+  private[parquet] def rowGroupsInScope(
+      bytes: Array[Byte],
+      splitStart: Long,
+      splitEnd: Long): Option[Array[Int]] = {
+    try {
+      val md = parseOrCacheMetaData(bytes)
+      val rgs = md.row_groups
+      if (rgs == null) {
+        None
+      } else {
+        val n = rgs.size()
+        val buf = new ArrayBuffer[Int](n)
+        var rgIdx = 0
+        while (rgIdx < n) {
+          val cols = rgs.get(rgIdx).columns
+          if (cols == null || cols.isEmpty) {
+            if (splitStart == 0L) buf += rgIdx
+          } else {
+            var minOff = Long.MaxValue
+            var cIdx = 0
+            val cLen = cols.size()
+            while (cIdx < cLen) {
+              val cm = cols.get(cIdx).meta_data
+              if (cm == null) return None
+              val off = if (cm.isSetDictionary_page_offset && cm.dictionary_page_offset > 0L) {
+                math.min(cm.dictionary_page_offset, cm.data_page_offset)
+              } else {
+                cm.data_page_offset
+              }
+              if (off < minOff) minOff = off
+              cIdx += 1
+            }
+            if (minOff >= splitStart && minOff < splitEnd) {
+              buf += rgIdx
+            }
+          }
+          rgIdx += 1
+        }
+        Some(buf.toArray)
+      }
+    } catch {
+      case _: Throwable => None
+    }
+  }
+
   private def sliceUnitOffsets(k: PackedPages, rows: Int): Option[DeviceMemoryBuffer] = {
     val isClusterExec = Option(org.apache.spark.SparkEnv.get).exists(_.executorId != "driver")
     if (!isClusterExec || rows <= 0 || rows > MaxUnitOffsetRows) {
@@ -397,12 +442,27 @@ private[rapids] object PackedPages {
       val outputs = numeric.safeMap(i =>
         DeviceMemoryBuffer.allocate(rows * types(i).getSizeInBytes))
       withResource(outputs) { _ =>
-        val byColumn = numeric.zip(outputs).toMap
-        val args = pages.flatMap { p =>
+        val byColumn = new Array[DeviceMemoryBuffer](types.length)
+        var ni = 0
+        while (ni < numeric.length) {
+          byColumn(numeric(ni)) = outputs(ni)
+          ni += 1
+        }
+        val args = new Array[Long](pages.length * 7)
+        var pi = 0
+        while (pi < pages.length) {
+          val p = pages(pi)
           val width = types(p.column).getSizeInBytes
           val out = if (p.row < 0) 0L else byColumn(p.column).getAddress + p.row * width
-          Array[Long](chunks(p.chunk).getAddress + p.offset, p.compressed, p.size, out,
-            width, p.count, p.dictionary)
+          val base = pi * 7
+          args(base) = chunks(p.chunk).getAddress + p.offset
+          args(base + 1) = p.compressed
+          args(base + 2) = p.size
+          args(base + 3) = out
+          args(base + 4) = width
+          args(base + 5) = p.count
+          args(base + 6) = p.dictionary
+          pi += 1
         }
         val ok = withResource(DeviceMemoryBuffer.allocate(scratchSize)) { scratch =>
           kernel.decode(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, scratchSize, args)
@@ -421,18 +481,49 @@ private[rapids] object PackedPages {
     }
   }
 
+  private def readSnappyLength(baseAddr: Long, compLen: Int): Int = {
+    var shift = 0
+    var result = 0L
+    var i = 0
+    val limit = math.min(5, compLen)
+    while (i < limit) {
+      val b = org.apache.spark.unsafe.Platform.getByte(null, baseAddr + i) & 0xff
+      result |= (b & 0x7fL) << shift
+      if ((b & 0x80) == 0) {
+        return if (result <= Int.MaxValue) result.toInt else -1
+      }
+      shift += 7
+      i += 1
+    }
+    -1
+  }
+
   private def appendPages(chunk: HostMemoryBuffer, index: Int, col: Int, first: Long,
       rows: Long, pages: ArrayBuffer[Page], hdrScratch: Array[Byte]): Unit = {
     var pos = 0L
     var row = first
     var dict = -1
+    val chunkAddr = chunk.getAddress
     val chunkLen = chunk.getLength
     while (pos < chunkLen) {
       // Bound metadata copied from pinned memory. Longer headers use the standard reader.
-      val readLen = math.min(hdrScratch.length.toLong, chunkLen - pos).toInt
-      chunk.getBytes(hdrScratch, 0, pos, readLen)
-      val in = new ByteArrayInputStream(hdrScratch, 0, readLen)
-      val h = Util.readPageHeader(in)
+      val fastLen = math.min(96L, chunkLen - pos).toInt
+      org.apache.spark.unsafe.Platform.copyMemory(
+        null, chunkAddr + pos, hdrScratch, org.apache.spark.unsafe.Platform.BYTE_ARRAY_OFFSET,
+        fastLen)
+      var readLen = fastLen
+      var in = new ByteArrayInputStream(hdrScratch, 0, readLen)
+      val h = try {
+        Util.readPageHeader(in)
+      } catch {
+        case _: IOException if fastLen < hdrScratch.length && (chunkLen - pos) > fastLen =>
+          readLen = math.min(hdrScratch.length.toLong, chunkLen - pos).toInt
+          org.apache.spark.unsafe.Platform.copyMemory(
+            null, chunkAddr + pos, hdrScratch, org.apache.spark.unsafe.Platform.BYTE_ARRAY_OFFSET,
+            readLen)
+          in = new ByteArrayInputStream(hdrScratch, 0, readLen)
+          Util.readPageHeader(in)
+      }
       pos += readLen - in.available()
       val size = h.uncompressed_page_size
       val compressed = h.compressed_page_size
@@ -440,7 +531,7 @@ private[rapids] object PackedPages {
         pos + compressed <= chunkLen && !h.isSetCrc && pages.size < 8192)
       // This optional library is for trusted Snappy streams only. Check the declared
       // expansion before handing nvCOMP the output allocation.
-      require(Snappy.uncompressedLength(chunk.asByteBuffer(pos, compressed)) == size)
+      require(readSnappyLength(chunkAddr + pos, compressed) == size)
       h.getType match {
         case PageType.DICTIONARY_PAGE =>
           val d = h.dictionary_page_header

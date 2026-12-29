@@ -256,7 +256,7 @@ object RapidsPipelinedExchangeUtils {
   }
 
   private val TINY_PROBE_BLOOM_ELIDE_MAX_BYTES: Long = 16L * 1024L * 1024L
-  private val SMALL_BCAST_AGG_SCAN_MAX_BYTES: Long = 16L * 1024L * 1024L
+  private val SMALL_BCAST_AGG_SCAN_MAX_BYTES: Long = 32L * 1024L * 1024L
   private val HUGE_FACT_BCAST_FLIP_MIN_BYTES: Long = 8L * 1024L * 1024L * 1024L
   private val HIGH_ARITY_AGG_ELIDE_SCAN_MIN_BYTES: Long = 256L * 1024L * 1024L
 
@@ -265,6 +265,15 @@ object RapidsPipelinedExchangeUtils {
     var totalScanBytes = 0L
     var scanCount = 0
     def visit(p: SparkPlan): Unit = p match {
+      case sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+          if sqs.isMaterialized =>
+        val szBig = sqs.getRuntimeStatistics.sizeInBytes
+        if (szBig < 0 || szBig > maxBytes || totalScanBytes + szBig.toLong > maxBytes) {
+          hasJoinOrExch = true
+        } else {
+          totalScanBytes += szBig.toLong
+          scanCount += 1
+        }
       case _: Exchange |
            _: org.apache.spark.sql.execution.joins.BaseJoinExec |
            _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
@@ -291,10 +300,13 @@ object RapidsPipelinedExchangeUtils {
   private def isOrderInvariantAgg(
       fn: org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.aggregate._
+    import org.apache.spark.sql.types.{DecimalType, IntegralType}
     fn match {
       case _: Max | _: Min | _: Count | _: BitOrAgg | _: BitAndAgg => true
       case s: Sum =>
-        org.apache.spark.sql.types.IntegralType.acceptsType(s.dataType)
+        IntegralType.acceptsType(s.dataType) || s.dataType.isInstanceOf[DecimalType]
+      case avg: Average =>
+        avg.dataType.isInstanceOf[DecimalType]
       case _ => false
     }
   }
@@ -302,6 +314,20 @@ object RapidsPipelinedExchangeUtils {
   private def collapseSmallDistinctAggToCoalesce1(
       node: SparkPlan,
       maxBytes: Long): SparkPlan = node match {
+    case f @ FilterExec(cond, ch) if cond.deterministic =>
+      val nc = collapseSmallDistinctAggToCoalesce1(ch, maxBytes)
+      if (nc eq ch) f else {
+        val u = f.copy(child = nc)
+        u.copyTagsFrom(f)
+        u
+      }
+    case p @ ProjectExec(cols, ch) if cols.forall(_.deterministic) =>
+      val nc = collapseSmallDistinctAggToCoalesce1(ch, maxBytes)
+      if (nc eq ch) p else {
+        val u = p.copy(child = nc)
+        u.copyTagsFrom(p)
+        u
+      }
     case aggFinal: org.apache.spark.sql.execution.aggregate.BaseAggregateExec
         if !aggFinal.isStreaming &&
            aggFinal.groupingExpressions.nonEmpty &&
@@ -321,12 +347,22 @@ object RapidsPipelinedExchangeUtils {
                        ae.filter.isEmpty && !ae.isDistinct &&
                        isOrderInvariantAgg(ae.aggregateFunction)) &&
                    smallPureScanSubtreeBytes(aggPart.child, maxBytes).isDefined =>
-              val coal = CoalesceExec(1, aggPart.child)
-              val newPart = aggPart.withNewChildren(Seq(coal))
-              newPart.copyTagsFrom(aggPart)
-              val newFinal = aggFinal.withNewChildren(Seq(newPart))
-              newFinal.copyTagsFrom(aggFinal)
-              newFinal
+              val hasInnerAgg = aggPart.child.exists(
+                _.isInstanceOf[org.apache.spark.sql.execution.aggregate.BaseAggregateExec])
+              val cand = if (!hasInnerAgg) {
+                val coal = CoalesceExec(1, aggPart.child)
+                val newPart = aggPart.withNewChildren(Seq(coal))
+                newPart.copyTagsFrom(aggPart)
+                val newFinal = aggFinal.withNewChildren(Seq(newPart))
+                newFinal.copyTagsFrom(aggFinal)
+                newFinal
+              } else {
+                val coal = CoalesceExec(1, aggPart)
+                val newFinal = aggFinal.withNewChildren(Seq(coal))
+                newFinal.copyTagsFrom(aggFinal)
+                newFinal
+              }
+              if (ValidateRequirements.validate(cand)) cand else node
             case _ =>
               node
           }
@@ -5473,8 +5509,15 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.expressions.ScalarSubquery
     import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
     import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+    import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
     import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
     import org.apache.spark.sql.internal.SQLConf
+
+    if (!plan.containsPattern(PLAN_EXPRESSION) &&
+        plan.exists(_.isInstanceOf[LogicalQueryStage]) &&
+        !plan.exists(_.isInstanceOf[LogicalRelation])) {
+      return plan
+    }
 
     val folded =
       if (plan.resolved && !plan.isStreaming && plan.containsPattern(PLAN_EXPRESSION)) {
@@ -6972,6 +7015,11 @@ object RapidsPipelinedExchangeUtils {
     import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
     import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 
+    if (!plan.exists(
+        _.isInstanceOf[org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec])) {
+      return plan
+    }
+
     def mapThroughProject(
         projectList: Seq[org.apache.spark.sql.catalyst.expressions.NamedExpression],
         constraints: Seq[BroadcastKeyConstraint]): Seq[BroadcastKeyConstraint] = {
@@ -7159,6 +7207,41 @@ object RapidsPipelinedExchangeUtils {
           else bhj.copy(left = newLeft, right = newRight)
         }
         if (redundant) newLeft else (streamKeys, buildKeys, buildPlan.output) match {
+          case (Seq(key: Attribute), Seq(bk: Attribute), Seq(id))
+              if bhj.joinType == LeftOuter && bhj.buildSide == BuildRight &&
+                !bhj.isSkewJoin && bhj.condition.isEmpty && bk.semanticEquals(id) &&
+                key.dataType == id.dataType && isIntegralOrDateType(key.dataType) =>
+            val projected = for {
+              bqs <- unwrapMaterializedBroadcastStage(buildPlan)
+              (_, dom) <- extractBroadcastKeyDomain(bqs, 0, id.dataType)
+              if dom.unique
+              matchedVal <- {
+                if (dom.nonNullCount == 0) {
+                  Some(Literal.create(null, id.dataType))
+                } else if (dom.isDenseRange) {
+                  val lo = toIntegralOrDateLiteral(dom.minLong, key.dataType)
+                  val hi = toIntegralOrDateLiteral(dom.maxLong, key.dataType)
+                  val inDom = if (dom.minLong == dom.maxLong) {
+                    EqualTo(key, lo)
+                  } else {
+                    And(GreaterThanOrEqual(key, lo), LessThanOrEqual(key, hi))
+                  }
+                  Some(org.apache.spark.sql.catalyst.expressions.If(
+                    inDom, key, Literal.create(null, id.dataType)))
+                } else {
+                  dom.sparsePredicate(key).map { sp =>
+                    org.apache.spark.sql.catalyst.expressions.If(
+                      sp, key, Literal.create(null, id.dataType))
+                  }
+                }
+              }
+            } yield {
+              ProjectExec(
+                newLeft.output :+
+                  Alias(matchedVal, id.name)(id.exprId, id.qualifier, Some(id.metadata)),
+                newLeft)
+            }
+            projected.getOrElse(unchangedJoin)
           case (Seq(key: Attribute), Seq(bk: Attribute), Seq(id, label))
               if bhj.joinType == Inner && bhj.buildSide == BuildRight &&
                 !bhj.isSkewJoin && bhj.condition.isEmpty && bk.semanticEquals(id) &&
@@ -7585,6 +7668,21 @@ object RapidsPipelinedExchangeUtils {
     // scan statistics here: the exact broadcast supplying the key is required.
     case class Encoding(key: Attribute, encoded: Alias, decode: Expression)
 
+    val openedHostBatches = new java.util.IdentityHashMap[
+      org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch,
+      org.apache.spark.sql.vectorized.ColumnarBatch]()
+
+    def withSharedHostBatch[T](
+        data: org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch)(
+        fn: org.apache.spark.sql.vectorized.ColumnarBatch => T): T = {
+      var cb = openedHostBatches.get(data)
+      if (cb == null) {
+        cb = data.hostBatch
+        openedHostBatches.put(data, cb)
+      }
+      fn(cb)
+    }
+
     // For fixed-width identifiers keep only the varying middle. Verify every
     // byte: substring indexes characters, and the grouping must remain binary.
     def identifier(exchange: SparkPlan, index: Int, source: Attribute,
@@ -7594,7 +7692,7 @@ object RapidsPipelinedExchangeUtils {
         case _ => None
       }
       batch.filter(_.numRows <= BroadcastKeyDomain.MaxDistinctValues).flatMap { data =>
-        com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
+        withSharedHostBatch(data) { cb =>
           val col = cb.column(index)
           val values = (0 until cb.numRows()).filterNot(col.isNullAt)
           val minSavings = 8
@@ -7669,7 +7767,7 @@ object RapidsPipelinedExchangeUtils {
         }
         val specOpt: Option[CachedDictSpec] = cachedOpt.getOrElse {
           val computed: Option[CachedDictSpec] =
-            com.nvidia.spark.rapids.Arm.withResource(data.hostBatch) { cb =>
+            withSharedHostBatch(data) { cb =>
               val col = cb.column(index)
               val rowsPerSlice = 32768
               val nRows = cb.numRows()
@@ -7694,9 +7792,8 @@ object RapidsPipelinedExchangeUtils {
                 }
                 ok
               }
-              val valid = if (slices == 1) scan(0) else {
-                java.util.stream.IntStream.range(0, slices).parallel().allMatch(i => scan(i))
-              }
+              val valid = scan(0) && (slices == 1 ||
+                java.util.stream.IntStream.range(1, slices).parallel().allMatch(i => scan(i)))
               val keys = parts.head
               val complete = valid && parts.iterator.drop(1).forall { part =>
                 keys ++= part
@@ -7838,7 +7935,7 @@ object RapidsPipelinedExchangeUtils {
                 Option(broadcastUniquePairCache.get(batch)).flatMap(_.get((idIndex, labelIndex)))
               }
               cachedPair.getOrElse {
-                val ok = com.nvidia.spark.rapids.Arm.withResource(batch.hostBatch) { cb =>
+                val ok = withSharedHostBatch(batch) { cb =>
                   val ids = cb.column(idIndex)
                   val labels = cb.column(labelIndex)
                   val capacity = 2 * cb.numRows()
@@ -7989,18 +8086,29 @@ object RapidsPipelinedExchangeUtils {
       case _ => limit
     }
 
-    plan.transformUp {
-      case filter @ FilterExec(GreaterThan(tested: Attribute, Literal(_: Long, LongType)),
-          f: HashAggregateExec) =>
-        filter.withNewChildren(Seq(frequencyCount(f, tested)))
-      case s: ShuffleExchangeExec if s.child.isInstanceOf[WindowGroupLimitExec] &&
-          s.child.asInstanceOf[WindowGroupLimitExec].mode == PartialRank =>
-        val limit = s.child.asInstanceOf[WindowGroupLimitExec]
-        val child = limit.child match {
-          case sort: SortExec => sort.child
-          case other => other
-        }
-        s.withNewChildren(Seq(rewrite(child, limit)))
+    try {
+      plan.transformUp {
+        case filter @ FilterExec(GreaterThan(tested: Attribute, Literal(_: Long, LongType)),
+            f: HashAggregateExec) =>
+          filter.withNewChildren(Seq(frequencyCount(f, tested)))
+        case s: ShuffleExchangeExec if s.child.isInstanceOf[WindowGroupLimitExec] &&
+            s.child.asInstanceOf[WindowGroupLimitExec].mode == PartialRank =>
+          val limit = s.child.asInstanceOf[WindowGroupLimitExec]
+          val child = limit.child match {
+            case sort: SortExec => sort.child
+            case other => other
+          }
+          s.withNewChildren(Seq(rewrite(child, limit)))
+      }
+    } finally {
+      import com.nvidia.spark.rapids.RapidsPluginImplicits._
+      val it = openedHostBatches.values().iterator()
+      val buf = mutable.ArrayBuffer.empty[org.apache.spark.sql.vectorized.ColumnarBatch]
+      while (it.hasNext) {
+        buf += it.next()
+      }
+      openedHostBatches.clear()
+      buf.safeClose()
     }
   }
 
@@ -8698,6 +8806,13 @@ object RapidsPipelinedExchangeUtils {
         }
       case _ => false
     }
+    val hasCandidate = plan.exists {
+      case ShuffleExchangeExec(SinglePartition, ch, ENSURE_REQUIREMENTS, None, _) => singlePart(ch)
+      case _ => false
+    }
+    if (!hasCandidate) {
+      return plan
+    }
     val counts = scala.collection.mutable.HashMap.empty[SparkPlan, Int]
     plan.foreach {
       case s: ShuffleExchangeExec =>
@@ -9084,6 +9199,17 @@ object RapidsPipelinedExchangeUtils {
                 _.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])) =>
           val piped = ex.withPipelinedShuffle
           top.withNewChildren(Seq(piped))
+        case sort @ com.nvidia.spark.rapids.GpuSortExec(_, true,
+            ex @ GpuShuffleExchangeExec(
+              com.nvidia.spark.rapids.GpuSinglePartitioning,
+              innerChild,
+              ENSURE_REQUIREMENTS, _, false), _)
+            if sort.subqueriesAll.isEmpty &&
+              innerChild.collectLeaves().forall(l =>
+                l.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec] ||
+                  estimatedPlanBytes(l) <= BigInt(256L * 1024L * 1024L)) =>
+          val piped = ex.withPipelinedShuffle
+          sort.withNewChildren(Seq(piped))
         case _ =>
           plan
       }
@@ -10050,12 +10176,37 @@ object RapidsPipelinedExchangeUtils {
     val wConf = new RapidsConf(new SQLConf())
     val transOverrides = new com.nvidia.spark.rapids.GpuTransitionOverrides()
     var wIter = 0
+    var lastGpuPlan: SparkPlan = topN
     while (wIter < 24) {
       val meta = com.nvidia.spark.rapids.GpuOverrides.wrapPlan(topN, wConf, None)
       meta.tagForGpu()
-      val _ = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
+      lastGpuPlan = transOverrides.optimizeCoalesce(meta.convertIfNeeded())
       wIter += 1
     }
     val _ = applyPreOverridePlanRules(prepareAqeQueryStagePrep(topN))
+    val _ = StreamingStageGroupPlanning.annotate(lastGpuPlan)
+    val ser = new org.apache.spark.serializer.JavaSerializer(
+      new org.apache.spark.SparkConf(false)).newInstance()
+    val _ = ser.serialize(lastGpuPlan)
+    val lRel = org.apache.spark.sql.catalyst.plans.logical.LocalRelation(kAttr, vAttr, dAttr)
+    val lFilt = org.apache.spark.sql.catalyst.plans.logical.Filter(
+      org.apache.spark.sql.catalyst.expressions.LessThanOrEqual(
+        dAttr, org.apache.spark.sql.catalyst.expressions.Literal(10,
+          org.apache.spark.sql.types.DateType)),
+      lRel)
+    val lSum = org.apache.spark.sql.catalyst.expressions.Alias(
+      org.apache.spark.sql.catalyst.expressions.aggregate.Sum(vAttr).toAggregateExpression(),
+      "s")()
+    val lAgg = org.apache.spark.sql.catalyst.plans.logical.Aggregate(
+      Seq(kAttr), Seq(kAttr, lSum), lFilt)
+    var cIter = 0
+    while (cIter < 12) {
+      val ia = IntegralAccumulation(lAgg)
+      val cf = org.apache.spark.sql.catalyst.optimizer.ConstantFolding(
+        org.apache.spark.sql.catalyst.optimizer.BooleanSimplification(ia))
+      val _ = org.apache.spark.sql.catalyst.optimizer.ColumnPruning(
+        applySafeSubplanMerging(cf))
+      cIter += 1
+    }
   }
 }

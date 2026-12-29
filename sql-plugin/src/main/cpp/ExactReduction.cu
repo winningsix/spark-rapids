@@ -101,14 +101,16 @@ __device__ inline double reduce_double_peers(unsigned mask, double val)
     val += __shfl_down_sync(0xffffffffu, val, 1);
     return val;
   }
-  double sx = 0.0;
-  unsigned m = mask;
-  while (m != 0u) {
-    int const src = __ffs(m) - 1;
-    sx += __shfl_sync(mask, val, src);
-    m &= m - 1u;
+  int const cnt = __popc(mask);
+  int const lane = threadIdx.x & 31;
+  int const rank = __popc(mask & ((1u << lane) - 1u));
+  for (int step = 1; step < cnt; step <<= 1) {
+    int const partner = rank + step;
+    int const src = (partner < cnt) ? static_cast<int>(__fns(mask, 0, partner + 1)) : lane;
+    double const other = __shfl_sync(mask, val, src);
+    if (partner < cnt) val += other;
   }
-  return sx;
+  return val;
 }
 
 bool parse_term_program(
@@ -743,6 +745,74 @@ __global__ void sum_runs(int64_t const* keys, double const* values, int n, segme
   output[pos + 5 * stride] = low;
   output[pos + 6 * stride] = __double_as_longlong(sum);
 }
+
+__global__ void check_runs2(
+  int64_t const* keys0, int64_t const* keys1, int n, segments* state)
+{
+  int const i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int64_t const k0 = keys0[i];
+  if ((i > 0 && k0 < keys0[i - 1]) || (i >= 32 && k0 == keys0[i - 32])) {
+    atomicExch(&state->invalid, 1);
+    return;
+  }
+  int64_t const k1 = keys1[i];
+  for (int j = i - 1; j >= 0 && keys0[j] == k0; --j) {
+    if (keys1[j] == k1) return;
+  }
+  atomicAdd(&state->count, 1);
+}
+
+__global__ void sum_runs2(
+  int64_t const* keys0, int64_t const* keys1, double const* values, int n,
+  segments* state, int64_t* output, int64_t stride)
+{
+  int const i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int64_t const k0 = keys0[i];
+  int64_t const k1 = keys1[i];
+  for (int j = i - 1; j >= 0 && keys0[j] == k0; --j) {
+    if (keys1[j] == k1) return;
+  }
+  int64_t high = 0, mid = 0, low = 0, cnt = 0;
+  double sum = 0.0;
+  for (int end = i; end < n && keys0[end] == k0; ++end) {
+    if (keys1[end] != k1) continue;
+    constexpr double radix = 1073741824.0;
+    double const x = values[end];
+    if (!(fabs(x) < radix)) {
+      atomicExch(&state->invalid, 1);
+      return;
+    }
+    int const h = static_cast<int>(x);
+    double const frac = (x - h) * radix;
+    int const m = static_cast<int>(frac);
+    double const rem = (frac - m) * radix;
+    int const l = static_cast<int>(rem);
+    if (rem != l) {
+      atomicExch(&state->invalid, 1);
+      return;
+    }
+    sum += x;
+    high += h;
+    mid += m;
+    low += l;
+    ++cnt;
+  }
+  auto const pos = atomicAdd(&state->count, 1);
+  if (pos >= stride) {
+    atomicExch(&state->invalid, 1);
+    return;
+  }
+  output[pos] = k0;
+  output[pos + stride] = k1;
+  output[pos + 2 * stride] = cnt;
+  output[pos + 3 * stride] = cnt;
+  output[pos + 4 * stride] = high;
+  output[pos + 5 * stride] = mid;
+  output[pos + 6 * stride] = low;
+  output[pos + 7 * stride] = __double_as_longlong(sum);
+}
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -764,6 +834,35 @@ Java_com_nvidia_spark_rapids_ExactReduction_runs(
   if (!check(cudaMemsetAsync(state, 0, sizeof(segments), stream))) return 0;
   if (output == 0) check_runs<<<blocks, 256, 0, stream>>>(keys, n, state);
   else sum_runs<<<blocks, 256, 0, stream>>>(keys, reinterpret_cast<double const*>(values_ptr),
+    n, state, reinterpret_cast<int64_t*>(output), stride);
+  segments host;
+  if (!check(cudaGetLastError()) ||
+      !check(cudaMemcpyAsync(&host, state, sizeof(host), cudaMemcpyDeviceToHost, stream)) ||
+      !check(cudaStreamSynchronize(stream)) || host.invalid) return 0;
+  return host.count;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nvidia_spark_rapids_ExactReduction_runs2(
+  JNIEnv* env, jobject, jlong stream_ptr, jlong scratch, jint n, jlong keys0_ptr, jlong keys1_ptr,
+  jlong values_ptr, jlong output, jlong stride)
+{
+  auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  static_assert(sizeof(segments) <= 8);
+  if (n <= 0 || (output != 0 && stride <= 0)) return 0;
+  auto* state = reinterpret_cast<segments*>(scratch);
+  auto const* keys0 = reinterpret_cast<int64_t const*>(keys0_ptr);
+  auto const* keys1 = reinterpret_cast<int64_t const*>(keys1_ptr);
+  auto const blocks = 1 + (n - 1) / 256;
+  auto check = [&](cudaError_t status) {
+    if (status == cudaSuccess) return true;
+    env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(status));
+    return false;
+  };
+  if (!check(cudaMemsetAsync(state, 0, sizeof(segments), stream))) return 0;
+  if (output == 0) check_runs2<<<blocks, 256, 0, stream>>>(keys0, keys1, n, state);
+  else sum_runs2<<<blocks, 256, 0, stream>>>(keys0, keys1,
+    reinterpret_cast<double const*>(values_ptr),
     n, state, reinterpret_cast<int64_t*>(output), stride);
   segments host;
   if (!check(cudaGetLastError()) ||

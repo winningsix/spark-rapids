@@ -66,12 +66,22 @@ case class ParquetFooterStatsRule(session: SparkSession)
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (plan.isStreaming) {
       plan
-    } else if (!session.sessionState.conf.cboEnabled) {
-      prewarmPlanRelationsAsync(session, plan)
-      plan
     } else {
-      prewarmInnerRelationsAsync(session, plan)
-      enrichPlan(plan, None)
+      val seen = enrichFixedPointCache.get()
+      if (seen.containsKey(plan)) {
+        plan
+      } else if (!session.sessionState.conf.cboEnabled) {
+        if (seen.size() >= 64) seen.clear()
+        seen.put(plan, java.lang.Boolean.TRUE)
+        prewarmPlanRelationsAsync(session, plan)
+        plan
+      } else {
+        prewarmInnerRelationsAsync(session, plan)
+        val res = enrichPlan(plan, None)
+        if (seen.size() >= 64) seen.clear()
+        seen.put(res, java.lang.Boolean.TRUE)
+        res
+      }
     }
   }
 
@@ -79,7 +89,8 @@ case class ParquetFooterStatsRule(session: SparkSession)
     val withSubs = if (plan.containsPattern(PLAN_EXPRESSION)) {
       plan.transformExpressions {
         case sub: SubqueryExpression =>
-          sub.withNewPlan(enrichPlan(sub.plan, None))
+          val np = enrichPlan(sub.plan, None)
+          if (np eq sub.plan) sub else sub.withNewPlan(np)
       }
     } else {
       plan
@@ -139,6 +150,9 @@ object ParquetFooterStatsRule extends Logging {
   private val LOW_CARDINALITY_RATIO_DIVISOR: Int = 4
   private val HIGH_CARDINALITY_RUN_RATIO: Double = 0.85
 
+  private val enrichFixedPointCache =
+    ThreadLocal.withInitial[java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]](
+      () => new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean](64))
   private val statsCache = new ConcurrentHashMap[String, CatalogStatistics]()
   private val unfilteredFooterCache =
     new ConcurrentHashMap[String, org.apache.parquet.hadoop.metadata.ParquetMetadata]()
@@ -168,6 +182,9 @@ object ParquetFooterStatsRule extends Logging {
   private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
 
   def clearCaches(): Unit = {
+    enrichFixedPointCache.get().clear()
+    PushSelectiveDimJoinBelowFactJoinRule.clearCache()
+    SafeMergeSubplansLogicalRule.clearCache()
     statsCache.clear()
     unfilteredFooterCache.clear()
     boundsCache.clear()
@@ -3071,17 +3088,61 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
     }
   }
 
+  private val optFixedPointCache =
+    ThreadLocal.withInitial[java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]](
+      () => new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean](64))
+
+  def clearCache(): Unit = {
+    optFixedPointCache.get().clear()
+  }
+
   override def apply(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, UNION}
+    import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
     if (plan.isStreaming || !plan.resolved) {
       plan
     } else {
-      val unionCollapsed = EliminateBijectionKeyJoinSpineRule.collapseSingleBranchUnions(plan)
-      val distinctElided = elideIdempotentDistinctOnVerifiedUniqueKey(unionCollapsed)
-      val fdPruned = PruneFunctionallyDependentGroupingKeysRule(distinctElided)
-      val bijSimplified = EliminateBijectionKeyJoinSpineRule(fdPruned)
-      val constPruned = PruneFunctionallyDependentGroupingKeysRule(bijSimplified)
-      val pushed = optimizeTree(constPruned)
-      EliminateVerifiedDensePKJoinRule(pushed)
+      val seen = optFixedPointCache.get()
+      if (seen.containsKey(plan)) {
+        plan
+      } else if (!plan.containsPattern(PLAN_EXPRESSION) &&
+          !plan.containsPattern(UNION) &&
+          plan.exists(_.isInstanceOf[LogicalQueryStage]) &&
+          !plan.exists(_.isInstanceOf[LogicalRelation])) {
+        if (seen.size() >= 64) seen.clear()
+        seen.put(plan, java.lang.Boolean.TRUE)
+        plan
+      } else {
+        val hasSub = plan.containsPattern(PLAN_EXPRESSION)
+        val unionCollapsed =
+          if (plan.containsPattern(UNION) || hasSub) {
+            EliminateBijectionKeyJoinSpineRule.collapseSingleBranchUnions(plan)
+          } else {
+            plan
+          }
+        val hasAgg = unionCollapsed.containsPattern(AGGREGATE) ||
+          unionCollapsed.containsPattern(PLAN_EXPRESSION)
+        val distinctElided =
+          if (hasAgg) elideIdempotentDistinctOnVerifiedUniqueKey(unionCollapsed)
+          else unionCollapsed
+        val fdPruned =
+          if (hasAgg) PruneFunctionallyDependentGroupingKeysRule(distinctElided)
+          else distinctElided
+        val hasJoin = fdPruned.containsPattern(JOIN) || fdPruned.containsPattern(PLAN_EXPRESSION)
+        val res = if (!hasJoin) {
+          fdPruned
+        } else {
+          val bijSimplified = EliminateBijectionKeyJoinSpineRule(fdPruned)
+          val constPruned =
+            if (bijSimplified eq fdPruned) fdPruned
+            else PruneFunctionallyDependentGroupingKeysRule(bijSimplified)
+          val pushed = optimizeTree(constPruned)
+          EliminateVerifiedDensePKJoinRule(pushed)
+        }
+        if (seen.size() >= 64) seen.clear()
+        seen.put(res, java.lang.Boolean.TRUE)
+        res
+      }
     }
   }
 
@@ -4321,10 +4382,35 @@ object EliminateVerifiedDensePKJoinRule extends Rule[LogicalPlan] {
 }
 
 object SafeMergeSubplansLogicalRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.trees.TreePattern.{JOIN, PLAN_EXPRESSION}
+
+  private val mergeFixedPointCache =
+    ThreadLocal.withInitial[java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]](
+      () => new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean](64))
+
+  def clearCache(): Unit = {
+    mergeFixedPointCache.get().clear()
+  }
+
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    val withDisj = InferDisjunctiveJoinSideFiltersRule(plan)
-    val reassociated = ReassociateCoKeyedThreeWayInnerJoinRule(withDisj)
-    com.nvidia.spark.rapids.shims.SparkShimImpl.applyShimLogicalPlanMerging(reassociated)
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      val seen = mergeFixedPointCache.get()
+      if (seen.containsKey(plan)) {
+        plan
+      } else {
+        val hasJoin = plan.containsPattern(JOIN) || plan.containsPattern(PLAN_EXPRESSION)
+        val withDisj = if (hasJoin) InferDisjunctiveJoinSideFiltersRule(plan) else plan
+        val reassociated =
+          if (hasJoin) ReassociateCoKeyedThreeWayInnerJoinRule(withDisj) else withDisj
+        val res = com.nvidia.spark.rapids.shims.SparkShimImpl.applyShimLogicalPlanMerging(
+          reassociated)
+        if (seen.size() >= 64) seen.clear()
+        seen.put(res, java.lang.Boolean.TRUE)
+        res
+      }
+    }
   }
 }
 

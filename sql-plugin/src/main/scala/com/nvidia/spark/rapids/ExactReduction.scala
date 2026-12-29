@@ -38,6 +38,8 @@ private[rapids] class ExactReduction {
   @native def filterPredicateTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit
   @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
       output: Long, stride: Long): Int
+  @native def runs2(stream: Long, scratch: Long, n: Int, keys0: Long, keys1: Long, values: Long,
+      output: Long, stride: Long): Int
   @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
       offsets: Array[Long], chars: Array[Long], terms: Array[Long]): Array[Long]
   @native def reduceMasked(stream: Long, scratch: Long, capacity: Long, n: Int, mask: Long,
@@ -654,8 +656,9 @@ private[rapids] object ExactReduction {
       aggs: Seq[GpuAggregateExpression], conf: SQLConf,
       metrics: Map[String, GpuMetric]): Option[ExactPlan] = {
     // Complete mode still needs one buffer per group before its final projection.
-    val ordered = keys.size == 1 && keys.head.isInstanceOf[Attribute] &&
-      keys.head.dataType == LongType && aggs.size == FieldsPerTerm &&
+    val ordered = (keys.size == 1 || keys.size == 2) &&
+      keys.forall(k => k.isInstanceOf[Attribute] && k.dataType == LongType) &&
+      aggs.size == FieldsPerTerm &&
       aggs.forall(a => a.mode == Complete && !a.isDistinct && a.filter.isEmpty)
     if (ordered) {
       measure(aggs).flatMap { e =>
@@ -705,15 +708,23 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType
 
   // Each output column starts on a 256-byte boundary. Bound the speculative allocation
   // for high-cardinality input, where the existing retryable cuDF path is preferable.
-  private val RunColumns = 1 + ExactReduction.FieldsPerTerm
+  private val RunColumns = keys + ExactReduction.FieldsPerTerm
   private val MaxRunBytes = 512L * 1024 * 1024
   private val Alignment = 32L
 
   private def sorted(cols: Array[ColumnVector], n: Int): Option[SpillableColumnarBatch] = {
     withResource(DeviceMemoryBuffer.allocate(8L)) { scratch =>
-      def run(out: Long, stride: Long): Int = kernel.runs(Cuda.DEFAULT_STREAM.getStream,
-        scratch.getAddress, n, cols(0).getData.getAddress,
-        cols(1).getData.getAddress, out, stride)
+      def run(out: Long, stride: Long): Int = {
+        if (keys == 1) {
+          kernel.runs(Cuda.DEFAULT_STREAM.getStream,
+            scratch.getAddress, n, cols(0).getData.getAddress,
+            cols(1).getData.getAddress, out, stride)
+        } else {
+          kernel.runs2(Cuda.DEFAULT_STREAM.getStream,
+            scratch.getAddress, n, cols(0).getData.getAddress, cols(1).getData.getAddress,
+            cols(2).getData.getAddress, out, stride)
+        }
+      }
       val rows = run(0L, 0L)
       val stride = (rows + Alignment - 1) / Alignment * Alignment
       val bytes = stride * RunColumns * java.lang.Long.BYTES
@@ -724,13 +735,14 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType
           if (run(buffer.getAddress, stride) != rows) {
             None
           } else {
+            val dblColIdx = keys + 5
             val result = (0 until RunColumns).toArray.safeMap[SparkColumnVector] { i =>
-              val dtype = if (i == 6) DType.FLOAT64 else DType.INT64
+              val dtype = if (i == dblColIdx) DType.FLOAT64 else DType.INT64
               val col = closeOnExcept(buffer.slice(i * stride * 8, rows.toLong * 8)) { data =>
                 new ColumnVector(dtype, rows, java.util.Optional.of(Long.box(0L)),
                   data, null, null)
               }
-              GpuColumnVector.from(col, if (i == 6) DoubleType else LongType)
+              GpuColumnVector.from(col, if (i == dblColIdx) DoubleType else LongType)
             }
             Some(SpillableColumnarBatch(new ColumnarBatch(result, rows),
               SpillPriorities.ACTIVE_BATCHING_PRIORITY))
@@ -854,7 +866,8 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType
           val n = batch.numRows()
           if (cols.exists(_.getNullCount != 0) || cols.drop(keys).exists(_.getData == null)) {
             None
-          } else if (runMode && keys == 1 && cols.head.getType == DType.INT64) {
+          } else if (runMode && (keys == 1 || keys == 2) &&
+              cols.take(keys).forall(_.getType == DType.INT64)) {
             sorted(cols, n).map(Some(_))
           } else if (keyTypes.forall(_ == StringType) &&
               cols.take(keys).forall(c => c.getData != null && c.getData.getLength == n.toLong)) {
