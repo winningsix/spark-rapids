@@ -1488,7 +1488,8 @@ case class GpuParquetMultiFilePartitionReaderFactory(
     poolConfBuilder: ThreadPoolConfBuilder,
     metrics: Map[String, GpuMetric],
     queryUsesInputFile: Boolean,
-    hybridScanAllowed: Boolean = false)
+    hybridScanAllowed: Boolean = false,
+    runtimeBloom: Option[HybridBloom] = None)
   extends AbstractGpuParquetMultiFilePartitionReaderFactory(sqlConf, broadcastedConf,
     dataSchema, readDataSchema, partitionSchema, filters, rapidsConf, poolConfBuilder,
     metrics, queryUsesInputFile, hybridScanAllowed) {
@@ -1534,7 +1535,7 @@ case class GpuParquetMultiFilePartitionReaderFactory(
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
           config.maxH2DPackSize, config.minH2DPackSize, execMetrics,
           RapidsConf.GpuDirectStorageMode.OFF, maxReadBatchSizeRows, maxReadBatchSizeBytes,
-          skipReadEstimate),
+          skipReadEstimate, runtimeBloom),
         readFooter,
         maxReadBatchSizeRows = maxReadBatchSizeRows,
         maxReadBatchSizeBytes = maxReadBatchSizeBytes,

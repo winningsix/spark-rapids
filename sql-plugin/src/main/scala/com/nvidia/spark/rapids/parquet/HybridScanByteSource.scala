@@ -224,6 +224,9 @@ private[parquet] class RapidsFileIORangeReader(execMetrics: Map[String, GpuMetri
       execMetrics.getOrElse(READ_FS_TIME, NoopMetric).ns {
         inputFile.readVectored(buffer, ranges.asJava)
       }
+      execMetrics.get(HYBRID_SCAN_FILE_IO_BYTES_READ).foreach { bytes =>
+        bytes += ranges.map(_.getLength).sum
+      }
     }
   }
 }

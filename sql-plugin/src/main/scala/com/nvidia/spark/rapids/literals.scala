@@ -552,6 +552,10 @@ class GpuScalar private(
     scalar.get
   }
 
+  /** Return an existing host value without forcing a device-to-host transfer. */
+  private[rapids] def hostBinary: Option[Array[Byte]] =
+    value.collect { case bytes: Array[Byte] => bytes }
+
   /** Inspect a host struct without attempting to extract a device-only struct scalar. */
   def hostStruct: Option[InternalRow] = value.collect { case row: InternalRow => row }
 

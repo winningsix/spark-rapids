@@ -30,12 +30,12 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.rdd.{InputFileBlockHolder, RDD}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
-import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, BoundReference, DynamicPruningExpression, Expression, Literal, PlanExpression, Predicate, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, BoundReference, DynamicPruningExpression, Expression, GetStructField, Literal, PlanExpression, Predicate, SortOrder}
 import org.apache.spark.sql.catalyst.json.rapids.GpuReadJsonFileFormat
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.read.PartitionReaderFactory
-import org.apache.spark.sql.execution.{ExecSubqueryExpression, ExplainUtils, FileSourceScanExec, SQLExecution}
+import org.apache.spark.sql.execution.{ExecSubqueryExpression, ExplainUtils, FileSourceScanExec, ScalarSubquery, SQLExecution}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
@@ -76,7 +76,9 @@ case class GpuFileSourceScanExec(
     partitionFilters: Seq[Expression],
     optionalBucketSet: Option[BitSet],
     optionalNumCoalescedBuckets: Option[Int],
-    dataFilters: Seq[Expression],
+    // Reader factories receive translated predicates. Keep the original driver-side
+    // scalar results (which can include an entire Bloom bitmap) out of task closures.
+    @transient dataFilters: Seq[Expression],
     tableIdentifier: Option[TableIdentifier],
     disableBucketedScan: Boolean = false,
     queryUsesInputFile: Boolean = false,
@@ -126,6 +128,16 @@ case class GpuFileSourceScanExec(
   }
 
   private var prefetchEagerly = false
+
+  @transient private var _broadcastBloom: Option[com.nvidia.spark.rapids.parquet.HybridBloom] = None
+
+  def broadcastBloom: Option[com.nvidia.spark.rapids.parquet.HybridBloom] =
+    Option(_broadcastBloom).flatten
+
+  def setBroadcastBloom(
+      bloom: com.nvidia.spark.rapids.parquet.HybridBloom): Unit = {
+    _broadcastBloom = Some(bloom)
+  }
 
   def applyEagerPrefetch(): Unit = prefetchEagerly = true
 
@@ -270,10 +282,30 @@ case class GpuFileSourceScanExec(
   }
 
   @transient
-  private lazy val pushedDownFilters = {
+  private lazy val staticFilters = {
     val supportNestedPredicatePushdown =
       DataSourceUtils.supportNestedPredicatePushdown(relation)
     dataFilters.flatMap(DataSourceStrategy.translateFilter(_, supportNestedPredicatePushdown))
+  }
+
+  // Metadata is requested during planning, before Spark has run scalar subqueries.
+  // Materialize integral endpoints only when constructing the reader. In particular,
+  // never copy the sibling Bloom bitmap into a data source filter or the history key.
+  @transient
+  private lazy val pushedDownFilters = {
+    val nested = DataSourceUtils.supportNestedPredicatePushdown(relation)
+    val dynamic = dataFilters.filter(ExecSubqueryExpression.hasSubquery).flatMap { filter =>
+      val resolved = filter.transformDown {
+        case field @ GetStructField(_: ScalarSubquery, _, _)
+            if field.dataType.isInstanceOf[org.apache.spark.sql.types.IntegralType] =>
+          Literal.create(field.eval(), field.dataType)
+        case sub: ScalarSubquery
+            if sub.dataType.isInstanceOf[org.apache.spark.sql.types.IntegralType] =>
+          Literal.create(sub.eval(), sub.dataType)
+      }
+      DataSourceStrategy.translateFilter(resolved, nested)
+    }
+    (staticFilters ++ dynamic).distinct
   }
 
   override lazy val metadata: Map[String, String] = {
@@ -289,7 +321,7 @@ case class GpuFileSourceScanExec(
         "ReadSchema" -> requiredSchema.catalogString,
         "Batched" -> supportsColumnar.toString,
         "PartitionFilters" -> seqToString(partitionFilters),
-        "PushedFilters" -> seqToString(pushedDownFilters),
+        "PushedFilters" -> seqToString(staticFilters),
         "DataFilters" -> seqToString(dataFilters),
         "Location" -> locationDesc,
         "Eager_IO_Prefetch" -> prefetchEagerly.toString)
@@ -614,9 +646,40 @@ case class GpuFileSourceScanExec(
       }
       logInfo(s"Planning scan with bin packing, max size: $packBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
-      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, packBytes)
+      val cacheExecs = activeFileCacheExecutorLocations()
+      if (cacheExecs.nonEmpty) {
+        val perExec = Array.tabulate(cacheExecs.size) { idx =>
+          val loc = Array(cacheExecs(idx))
+          val tagged = splitFiles.filter { pf =>
+            val h = scala.util.hashing.MurmurHash3.mix(
+              scala.util.hashing.MurmurHash3.stringHash(pf.filePath.toString),
+              (pf.start >>> 30).toInt)
+            math.floorMod(h, cacheExecs.size) == idx
+          }.map(pf => PartitionedFileUtilsShim.withNewLocations(pf, loc ++ pf.locations))
+          FilePartitionShims.getFilePartitions(fsRelation, tagged, packBytes)
+        }
+        val maxLen = perExec.map(_.length).foldLeft(0)(math.max)
+        (0 until maxLen).flatMap(r => perExec.flatMap(_.lift(r))).zipWithIndex.map {
+          case (fp, i) => FilePartition(i, FilePartitionShims.getFiles(fp))
+        }
+      } else {
+        FilePartitionShims.getFilePartitions(fsRelation, splitFiles, packBytes)
+      }
     }
     getFinalRDD(readFile, partitions)
+  }
+
+  private def activeFileCacheExecutorLocations(): IndexedSeq[String] = {
+    val fileCacheOn =
+      relation.sparkSession.sparkContext.conf.getBoolean("spark.cudf.filecache.enabled", false)
+    if (!fileCacheOn) {
+      IndexedSeq.empty
+    } else {
+      Option(org.apache.spark.SparkEnv.get).flatMap(e => Option(e.blockManager)).toSeq
+        .flatMap(bm => Option(bm.master).toSeq.flatMap(_.getPeers(bm.blockManagerId)))
+        .filterNot(_.isDriver).sortBy(b => (b.host, b.executorId))
+        .map(b => s"executor_${b.host}_${b.executorId}").toIndexedSeq
+    }
   }
 
   /**
@@ -657,15 +720,26 @@ case class GpuFileSourceScanExec(
       }
     }.getOrElse(partitions)
 
-    // Update the preferred locations based on the file cache locality
+    val cacheExecs = activeFileCacheExecutorLocations()
     val locatedPartitions = prunedPartitions.map { partition =>
       val newFiles = FilePartitionShims.getFiles(partition).map { partFile =>
-        val cacheLocations = FileCacheLocalityManager.get.getLocations(partFile.filePath.toString)
-        if (cacheLocations.nonEmpty) {
-          val newLocations = cacheLocations ++ partFile.locations
-          PartitionedFileUtilsShim.withNewLocations(partFile, newLocations)
+        if (cacheExecs.nonEmpty) {
+          val h = scala.util.hashing.MurmurHash3.mix(
+            scala.util.hashing.MurmurHash3.stringHash(partFile.filePath.toString),
+            (partFile.start >>> 30).toInt)
+          val ownerLoc = cacheExecs(math.floorMod(h, cacheExecs.size))
+          if (partFile.locations.headOption.contains(ownerLoc)) partFile
+          else PartitionedFileUtilsShim.withNewLocations(partFile,
+            Array(ownerLoc) ++ partFile.locations.filterNot(_ == ownerLoc))
         } else {
-          partFile
+          val cacheLocations =
+            FileCacheLocalityManager.get.getLocations(partFile.filePath.toString)
+          if (cacheLocations.nonEmpty) {
+            PartitionedFileUtilsShim.withNewLocations(
+              partFile, cacheLocations ++ partFile.locations)
+          } else {
+            partFile
+          }
         }
       }
       FilePartitionShims.copyWithFiles(partition, newFiles)
