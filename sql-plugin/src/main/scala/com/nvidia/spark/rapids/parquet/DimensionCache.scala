@@ -90,6 +90,15 @@ object DimensionCache {
     }
   }
 
+  private[parquet] def normalizeLoopbackHost(h: String): String = {
+    if (h == null) ""
+    else if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0:0:0:0:0:0:0:1") {
+      "127.0.0.1"
+    } else {
+      h
+    }
+  }
+
   def isSingleHostCluster(sc: SparkContext): Boolean = {
     if (sc.isLocal) {
       true
@@ -99,10 +108,11 @@ object DimensionCache {
         if (bm == null || bm.master == null || bm.blockManagerId == null) {
           false
         } else {
-          val driverHost = bm.blockManagerId.host
+          val driverHost = normalizeLoopbackHost(bm.blockManagerId.host)
           val ids = bm.master.getMemoryStatus.keysIterator.toList
           val execIds = ids.filterNot(_.executorId == "driver")
-          execIds.nonEmpty && execIds.forall(_.host == driverHost)
+          execIds.nonEmpty &&
+            execIds.forall(id => normalizeLoopbackHost(id.host) == driverHost)
         }
       }
     }

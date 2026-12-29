@@ -101,4 +101,71 @@ class DimensionCacheSuite extends AnyFunSuite {
       Files.delete(path)
     }
   }
+
+  test("loopback host normalization and PackedPages row-group stats pruning") {
+    assert(DimensionCache.normalizeLoopbackHost("localhost") == "127.0.0.1")
+    assert(DimensionCache.normalizeLoopbackHost("127.0.0.1") == "127.0.0.1")
+    assert(DimensionCache.normalizeLoopbackHost("::1") == "127.0.0.1")
+    assert(DimensionCache.normalizeLoopbackHost("0:0:0:0:0:0:0:1") == "127.0.0.1")
+    assert(DimensionCache.normalizeLoopbackHost("10.0.0.5") == "10.0.0.5")
+
+    import java.io.ByteArrayOutputStream
+    import java.nio.{ByteBuffer, ByteOrder}
+    import java.util.Arrays
+    import org.apache.parquet.format.{ColumnChunk, ColumnMetaData, CompressionCodec, Encoding,
+      FieldRepetitionType, FileMetaData, RowGroup, SchemaElement, Statistics => PqStats,
+      Type, Util}
+    import org.apache.spark.sql.sources.{GreaterThan, In, IsNotNull, LessThanOrEqual}
+    import org.apache.spark.sql.types.{LongType, StringType}
+
+    def le32(v: Int): Array[Byte] =
+      ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+    def le64(v: Long): Array[Byte] =
+      ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+
+    val fields = Arrays.asList(
+      new SchemaElement("schema").setNum_children(2),
+      new SchemaElement("k").setType(Type.INT32).setRepetition_type(FieldRepetitionType.OPTIONAL),
+      new SchemaElement("v").setType(Type.INT64).setRepetition_type(FieldRepetitionType.OPTIONAL))
+
+    def makeRg(kLo: Int, kHi: Int, vNulls: Long, vLo: Long, vHi: Long): RowGroup = {
+      val kStats = new PqStats().setNull_count(0L).setMin_value(le32(kLo)).setMax_value(le32(kHi))
+      val kMeta = new ColumnMetaData(Type.INT32, Arrays.asList(Encoding.PLAIN),
+        Arrays.asList("k"), CompressionCodec.SNAPPY, 2L, 8L, 8L, 4L).setStatistics(kStats)
+      val vStats = new PqStats().setNull_count(vNulls)
+      if (vNulls < 2L) {
+        vStats.setMin_value(le64(vLo)).setMax_value(le64(vHi))
+      }
+      val vMeta = new ColumnMetaData(Type.INT64, Arrays.asList(Encoding.PLAIN),
+        Arrays.asList("v"), CompressionCodec.SNAPPY, 2L, 16L, 16L, 12L).setStatistics(vStats)
+      new RowGroup(Arrays.asList(
+        new ColumnChunk(4L).setMeta_data(kMeta),
+        new ColumnChunk(12L).setMeta_data(vMeta)), 24L, 2L)
+    }
+
+    val md = new FileMetaData(1, fields, 4L, Arrays.asList(
+      makeRg(10, 20, 0L, 100L, 200L),
+      makeRg(50, 60, 2L, 0L, 0L)))
+    val out = new ByteArrayOutputStream()
+    Util.writeFileMetaData(md, out)
+    val footerBytes = out.toByteArray
+    val schema = new StructType().add("k", IntegerType).add("v", LongType)
+    val rgs = Array(0, 1)
+
+    assert(PackedPages.pruneRowGroupsWithStats(
+      footerBytes, rgs, schema, Array(LessThanOrEqual("k", 25)), isCaseSensitive = true)
+      .exists(_.sameElements(Array(0))))
+    assert(PackedPages.pruneRowGroupsWithStats(
+      footerBytes, rgs, schema, Array(GreaterThan("k", 30)), isCaseSensitive = true)
+      .exists(_.sameElements(Array(1))))
+    assert(PackedPages.pruneRowGroupsWithStats(
+      footerBytes, rgs, schema, Array(In("k", Array[Any](15, 55))), isCaseSensitive = true)
+      .exists(_.sameElements(Array(0, 1))))
+    assert(PackedPages.pruneRowGroupsWithStats(
+      footerBytes, rgs, schema, Array(IsNotNull("v")), isCaseSensitive = true)
+      .exists(_.sameElements(Array(0))))
+    assert(PackedPages.pruneRowGroupsWithStats(
+      footerBytes, rgs, new StructType().add("s", StringType),
+      Array(EqualTo("s", "x")), isCaseSensitive = true).isEmpty)
+  }
 }

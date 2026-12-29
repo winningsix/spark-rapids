@@ -491,11 +491,55 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
     }
   }
 
+  private def trySingleGlobalExtremumWinner(workCB: ColumnarBatch): Option[ColumnarBatch] = {
+    if (rankFunction != RowNumberFunction && partByPositions.isEmpty && limit == 1 &&
+        boundOrderSpec.length == 1 && boundOrderSpec.head.nullOrdering == NullsLast &&
+        boundOrderSpec.head.child.isInstanceOf[GpuBoundReference] &&
+        workCB.numRows() > 1) {
+      val ordPos = boundOrderSpec.head.child.asInstanceOf[GpuBoundReference].ordinal
+      val ordCol = workCB.column(ordPos).asInstanceOf[GpuColumnVector].getBase
+      if (ordCol.getNullCount == 0) {
+        val extOpt = closeOnExcept(
+          if (boundOrderSpec.head.direction == Descending) ordCol.max() else ordCol.min()
+        ) { ext =>
+          val okScalar = ext.isValid && (ordCol.getType match {
+            case cudf.DType.FLOAT32 =>
+              val f = ext.getFloat
+              !java.lang.Float.isNaN(f) && f != 0.0f
+            case cudf.DType.FLOAT64 =>
+              val d = ext.getDouble
+              !java.lang.Double.isNaN(d) && d != 0.0
+            case _ =>
+              true
+          })
+          if (okScalar) Some(ext) else { ext.close(); None }
+        }
+        extOpt.map { ext =>
+          withResource(ext) { scalar =>
+            withResource(ordCol.equalTo(scalar)) { keep =>
+              withResource(GpuColumnVector.from(workCB)) { inputTbl =>
+                withResource(inputTbl.filter(keep)) { winners =>
+                  rowsPruned += workCB.numRows() - winners.getRowCount
+                  GpuColumnVector.from(winners, GpuColumnVector.extractTypes(workCB))
+                }
+              }
+            }
+          }
+        }
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  }
+
   private def filterUnsortedBatchNarrow(
       workCB: ColumnarBatch,
       sorter: GpuSorter,
       fallback: ColumnarBatch => ColumnarBatch): ColumnarBatch = {
     // Row number scans a projected column of ones, not the order values themselves.
+    trySingleGlobalExtremumWinner(workCB).getOrElse {
     if (rankFunction != RowNumberFunction && partByPositions.nonEmpty &&
         boundOrderSpec.length == 1 &&
         boundOrderSpec.head.child.isInstanceOf[GpuBoundReference]) {
@@ -563,6 +607,7 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
       }
     } else {
       withResource(sorter.fullySortBatch(workCB, NoopMetric))(fallback)
+    }
     }
   }
 

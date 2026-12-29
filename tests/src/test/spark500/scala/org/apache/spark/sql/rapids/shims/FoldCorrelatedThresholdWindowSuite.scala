@@ -189,4 +189,105 @@ class FoldCorrelatedThresholdWindowSuite extends AnyFunSuite {
       prev.foreach(SparkSession.setActiveSession)
     }
   }
+
+  test("fold grouped CTE partition-average and global-extremum self-joins with exact parity") {
+    val dir = Files.createTempDirectory("grouped-corr-suite")
+    var enabled = false
+    val prev = SparkSession.getActiveSession
+    val spark = SparkSession.builder()
+      .master("local[2]")
+      .appName("FoldGroupedSelfJoinSuite")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.cbo.enabled", "true")
+      .config("spark.sql.ansi.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.cudf.sql.enabled", "true")
+      .config("spark.cudf.sql.variableFloatAgg.enabled", "true")
+      .config("spark.cudf.sql.optimizer.integralAccumulation.enabled", "true")
+      .withExtensions { ext =>
+        ext.injectResolutionRule(s => ParquetFooterStatsRule(s))
+        ext.injectPostHocResolutionRule(_ => (p: LogicalPlan) =>
+          if (enabled) RapidsPipelinedExchangeUtils.applySharedFactCTEMaterialization(p) else p)
+        ext.injectPreCBORule(_ => (p: LogicalPlan) =>
+          if (enabled) RapidsPipelinedExchangeUtils.applySafeSubplanMerging(p) else p)
+      }
+      .getOrCreate()
+    try {
+      import spark.implicits._
+      val storePath = dir.resolve("store").toString
+      val custPath = dir.resolve("cust").toString
+      val srPath = dir.resolve("sr").toString
+      Seq((1L, "TN"), (2L, "TN"), (3L, "CA"))
+        .toDF("s_sk", "s_state").coalesce(1).write.mode("overwrite").parquet(storePath)
+      Seq((10L, "C10"), (20L, "C20"), (30L, "C30"))
+        .toDF("c_sk", "c_id").coalesce(1).write.mode("overwrite").parquet(custPath)
+      Seq(
+        (Some(10L), 1L, BigDecimal("100.00")),
+        (Some(20L), 1L, BigDecimal("20.00")),
+        (None, 1L, BigDecimal("30.00")),
+        (Some(30L), 2L, BigDecimal("50.00")),
+        (Some(10L), 3L, BigDecimal("500.00")))
+        .toDF("sr_c_sk", "sr_s_sk", "sr_amt")
+        .repartition(2).write.mode("overwrite").parquet(srPath)
+
+      ParquetFooterStatsRule.clearCaches()
+      spark.read.parquet(storePath).createOrReplaceTempView("st_tbl")
+      spark.read.parquet(custPath).createOrReplaceTempView("cu_tbl")
+      spark.read.parquet(srPath).createOrReplaceTempView("sr_tbl")
+
+      val partThrSql =
+        """WITH ctr AS (
+          |  SELECT sr_c_sk AS ctr_c_sk, sr_s_sk AS ctr_s_sk, sum(sr_amt) AS ctr_tot
+          |  FROM sr_tbl
+          |  GROUP BY sr_c_sk, sr_s_sk
+          |)
+          |SELECT c_id
+          |FROM ctr c1, st_tbl, cu_tbl
+          |WHERE c1.ctr_tot > (
+          |    SELECT avg(ctr_tot) * 1.2 FROM ctr c2 WHERE c1.ctr_s_sk = c2.ctr_s_sk
+          |  )
+          |  AND s_sk = c1.ctr_s_sk
+          |  AND s_state = 'TN'
+          |  AND c1.ctr_c_sk = c_sk
+          |ORDER BY c_id""".stripMargin
+
+      enabled = false
+      val expPart = spark.sql(partThrSql).collect().map(_.getString(0)).toSeq
+      enabled = true
+      val dfPart = spark.sql(partThrSql)
+      val planPart = dfPart.queryExecution.optimizedPlan
+      assert(planPart.collect {
+        case lr: LogicalRelation if lr.output.exists(_.name == "sr_amt") => lr
+      }.size == 1, planPart)
+      assert(planPart.collect { case w: Window => w }.size == 1, planPart)
+      assert(dfPart.collect().map(_.getString(0)).toSeq == expPart)
+
+      val globalMaxSql =
+        """WITH rev AS (
+          |  SELECT sr_s_sk AS supp_no, sum(cast(sr_amt as double)) AS total_rev
+          |  FROM sr_tbl
+          |  WHERE sr_s_sk <= 2
+          |  GROUP BY sr_s_sk
+          |)
+          |SELECT s_sk, total_rev
+          |FROM st_tbl, rev
+          |WHERE s_sk = supp_no
+          |  AND total_rev = (SELECT max(total_rev) FROM rev)
+          |ORDER BY s_sk""".stripMargin
+
+      enabled = false
+      val expMax = spark.sql(globalMaxSql).collect().map(_.toSeq).toSeq
+      enabled = true
+      val dfMax = spark.sql(globalMaxSql)
+      val planMax = dfMax.queryExecution.optimizedPlan
+      assert(planMax.collect {
+        case lr: LogicalRelation if lr.output.exists(_.name == "sr_amt") => lr
+      }.size == 1, planMax)
+      assert(dfMax.collect().map(_.toSeq).toSeq == expMax)
+    } finally {
+      ParquetFooterStatsRule.clearCaches()
+      spark.stop()
+      prev.foreach(SparkSession.setActiveSession)
+    }
+  }
 }

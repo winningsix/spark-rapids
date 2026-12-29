@@ -72,6 +72,32 @@ private[rapids] object ExactReduction {
     case _: IOException | _: UnsatisfiedLinkError => None
   }
 
+  @scala.annotation.nowarn("cat=deprecation")
+  private[rapids] def warmupShuffleManager(): Unit = {
+    Option(org.apache.spark.SparkEnv.get).foreach { e =>
+      e.shuffleManager match {
+        case proxy: org.apache.spark.sql.rapids.ProxyRapidsShuffleInternalManagerBase =>
+          val _ = proxy.getRealImpl
+        case _ =>
+      }
+    }
+  }
+
+  private[rapids] def warmupDevice(): Unit = {
+    kernel.foreach { k =>
+      withResource(ColumnVector.fromLongs(1L)) { kCol =>
+        withResource(ColumnVector.fromDoubles(1.0)) { vCol =>
+          withResource(DeviceMemoryBuffer.allocate(8L)) { scratch =>
+            withResource(DeviceMemoryBuffer.allocate(32L * 7L * 8L)) { outBuf =>
+              val _ = k.runs(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, 1,
+                kCol.getData.getAddress, vCol.getData.getAddress, outBuf.getAddress, 32L)
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Match the complete IntegralAccumulation partial state, including the round-trip
   // guard, the fallback sum and the overflow mode of each integer digit.
   private[rapids] val FieldsPerTerm = 6

@@ -257,24 +257,33 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
           metrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
       }
       withResource(parsed) { reader =>
-        withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
-          val split = hybridSplit(file, metrics)
-          withResource(split.source) { _ =>
-            filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
-              .map { fetched =>
-                closeOnExcept(fetched) { f =>
-                  val rows = reader.totalRowsInRowGroups(f.rowGroups)
-                  val prepacked = reader match {
-                    case packed: PackedPages.Reader
-                        if !isDone && filePipeline.canPreplanPacked(ast.isDefined) &&
-                           f.deviceFetch.isEmpty =>
-                      PackedPages.plan(packed.metadata, context.readDataSchema, f,
-                        reader.allColumnChunksByteRanges(f.rowGroups))
-                    case _ => None
-                  }
-                  (f, rows, prepacked)
-                }
+        val split = hybridSplit(file, metrics)
+        withResource(split.source) { _ =>
+          val fastFetchedOpt = reader match {
+            case packed: PackedPages.Reader =>
+              filePipeline.tryPlanAndFetchHostStats(split, packed)
+            case _ =>
+              None
+          }
+          val hasFilter = context.scanFilters.pushed.nonEmpty
+          val fetchedOpt = fastFetchedOpt.getOrElse {
+            withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
+              filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
+            }
+          }
+          fetchedOpt.map { fetched =>
+            closeOnExcept(fetched) { f =>
+              val rows = reader.totalRowsInRowGroups(f.rowGroups)
+              val prepacked = reader match {
+                case packed: PackedPages.Reader
+                    if !isDone && filePipeline.canPreplanPacked(hasFilter) &&
+                       f.deviceFetch.isEmpty =>
+                  PackedPages.plan(packed.metadata, context.readDataSchema, f,
+                    reader.allColumnChunksByteRanges(f.rowGroups))
+                case _ => None
               }
+              (f, rows, prepacked)
+            }
           }
         }
       }

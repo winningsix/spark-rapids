@@ -645,6 +645,12 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
               "SELECT c.k, AVG(c.s), COUNT(1) FROM c WHERE c.s > (SELECT AVG(s) FROM c) " +
               "GROUP BY c.k ORDER BY c.k LIMIT 10")
             com.nvidia.spark.rapids.shims.SparkShimImpl.warmupDriverOverrides()
+            var envTries = 0
+            while (org.apache.spark.SparkEnv.get == null && envTries < 100) {
+              Thread.sleep(10L)
+              envTries += 1
+            }
+            ExactReduction.warmupShuffleManager()
           } catch {
             case scala.util.control.NonFatal(_) =>
           }
@@ -888,6 +894,11 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
             }
             if (pluginContext.executorID() != "driver") {
               GpuDeviceManager.initializeKvikio(conf)
+              if (numCores > 0) {
+                parquet.HybridScanPipeline.init(numCores)
+              }
+              ExactReduction.warmupDevice()
+              ExactReduction.warmupShuffleManager()
               val _ = Class.forName(
                 "com.nvidia.spark.rapids.parquet.GpuParquetMultiFilePartitionReaderFactory")
               val _ = Class.forName(
@@ -969,6 +980,14 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
                               ai.rapids.cudf.Cuda.DEFAULT_STREAM)
                         }
                       }
+                    }
+                    val warmTypes = Array[org.apache.spark.sql.types.DataType](
+                      org.apache.spark.sql.types.LongType,
+                      org.apache.spark.sql.types.StringType)
+                    Arm.withResource(GpuColumnVector.from(wTbl, warmTypes)) { wBatch =>
+                      val sb = new org.apache.spark.sql.rapids.execution
+                        .SerializeBatchDeserializeHostBuffer(wBatch)
+                      Arm.withResource(sb) { _ => }
                     }
                   }
                 }

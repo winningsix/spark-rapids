@@ -196,6 +196,60 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
     }
   }
 
+  private[parquet] def tryPlanAndFetchHostStats(
+      split: HybridScanSplit,
+      reader: PackedPages.Reader): Option[Option[FetchedColumnChunks]] = {
+    val hasPushed = scanFilters.pushed.nonEmpty
+    if (needsDictionaryPruning || !canPreplanPacked(hasPushed)) {
+      None
+    } else {
+      val preChecked: Option[(Int, Array[Int])] = metric(FILTER_TIME).ns {
+        val inSplit = rowGroupsInScope(split, reader, reader.allRowGroups())
+        if (inSplit.isEmpty || !hasPushed) {
+          Some((inSplit.length, inSplit))
+        } else {
+          PackedPages.pruneRowGroupsWithStats(
+            reader.metadata,
+            inSplit,
+            readDataSchema,
+            scanFilters.pushed,
+            scanFilters.caseSensitive).map(kept => (inSplit.length, kept))
+        }
+      }
+      preChecked.map { case (inCount, rowGroups) =>
+        addToMetric(HYBRID_SCAN_SPLITS, 1)
+        addToMetric(ROW_GROUPS_IN_INPUT, inCount)
+        if (hasPushed && inCount > 0) {
+          addToMetric(ROW_GROUPS_PRUNED_BY_STATS, inCount - rowGroups.length)
+        }
+        if (rowGroups.isEmpty || reader.totalRowsInRowGroups(rowGroups) == 0) {
+          None
+        } else {
+          addToMetric(ROW_GROUPS_FETCHED, rowGroups.length)
+          reader.setFilter(null)
+          val ranges = NvtxRegistry.HYBRID_SCAN_GET_BYTE_RANGES {
+            reader.allColumnChunksByteRanges(rowGroups)
+          }
+          addToMetric(HYBRID_SCAN_BYTES_REQUESTED, totalBytes(ranges))
+          if (useDeviceRead(split.source, ranges)) {
+            Some(new FetchedColumnChunks(rowGroups, Array.empty,
+              deviceFetch = Some(DeviceFetch(split.source, ranges))))
+          } else {
+            val layout = HybridScanPipeline.hostBufferLayout(ranges)
+            val buffer =
+              NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
+                split.source.fetchToHostBuffer(ranges, layout)
+              }
+            closeOnExcept(buffer) { _ =>
+              val hostChunks = HybridScanPipeline.sliceRanges(buffer, ranges, layout)
+              Some(new FetchedColumnChunks(rowGroups, hostChunks, Some(buffer)))
+            }
+          }
+        }
+      }
+    }
+  }
+
   /**
    * The materialize phase: set the decode-time filter, materialize the fetched chunks, and apply
    * the output filter. Takes `fetched`, freeing its host chunks once they are decoded. The reader
@@ -1216,6 +1270,8 @@ class HybridScanFilters(
     readDataSchema: StructType,
     isCaseSensitive: Boolean,
     val filters: Array[Filter]) extends Serializable {
+
+  private[parquet] def caseSensitive: Boolean = isCaseSensitive
 
   private val byName = FilterToAstConverter(readDataSchema, isCaseSensitive,
     useColumnNames = true)

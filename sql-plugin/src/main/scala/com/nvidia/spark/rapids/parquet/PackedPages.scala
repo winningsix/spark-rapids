@@ -147,6 +147,208 @@ private[rapids] object PackedPages {
     }
   }
 
+  private final case class StatsConjunct(
+      colIdx: Int,
+      isInt32: Boolean,
+      op: Int,
+      target: Long,
+      inSet: Array[Long])
+
+  private def toEpochOrLong(dt: DataType, raw: Any): Option[Long] = (dt, raw) match {
+    case (_, null) => None
+    case (IntegerType, v: Int) => Some(v.toLong)
+    case (LongType, v: Long) => Some(v)
+    case (DateType, v) => FilterToAstConverter.dateLiteralDays(v).map(_.toLong)
+    case _ => None
+  }
+
+  private def decodeLittleEndianSigned(arr: Array[Byte], isInt32: Boolean): Option[Long] = {
+    if (arr == null) {
+      None
+    } else if (isInt32 && arr.length == 4) {
+      Some(ByteBuffer.wrap(arr).order(ByteOrder.LITTLE_ENDIAN).getInt.toLong)
+    } else if (!isInt32 && arr.length == 8) {
+      Some(ByteBuffer.wrap(arr).order(ByteOrder.LITTLE_ENDIAN).getLong)
+    } else {
+      None
+    }
+  }
+
+  private[parquet] def pruneRowGroupsWithStats(
+      bytes: Array[Byte],
+      rowGroups: Array[Int],
+      readDataSchema: StructType,
+      pushed: Array[org.apache.spark.sql.sources.Filter],
+      isCaseSensitive: Boolean): Option[Array[Int]] = {
+    import org.apache.spark.sql.sources._
+    if (rowGroups.isEmpty || pushed.isEmpty) {
+      Some(rowGroups)
+    } else {
+      try {
+        val md = parseOrCacheMetaData(bytes)
+        if (md.schema == null || md.schema.isEmpty ||
+            md.schema.size != md.schema.get(0).num_children + 1 ||
+            md.row_groups == null) {
+          None
+        } else {
+          def norm(s: String): String =
+            if (isCaseSensitive) s else s.toLowerCase(java.util.Locale.ROOT)
+          val fileFieldByNorm = scala.collection.mutable.HashMap.empty[String, Int]
+          var valid = true
+          var idx = 1
+          while (valid && idx < md.schema.size) {
+            val k = norm(md.schema.get(idx).name)
+            if (fileFieldByNorm.contains(k)) {
+              valid = false
+            } else {
+              fileFieldByNorm.put(k, idx - 1)
+            }
+            idx += 1
+          }
+          val schemaByNorm = scala.collection.mutable.HashMap.empty[String, DataType]
+          var sIdx = 0
+          val sFields = readDataSchema.fields
+          while (valid && sIdx < sFields.length) {
+            val k = norm(sFields(sIdx).name)
+            if (schemaByNorm.contains(k)) {
+              valid = false
+            } else {
+              schemaByNorm.put(k, sFields(sIdx).dataType)
+            }
+            sIdx += 1
+          }
+          val conjuncts = new ArrayBuffer[StatsConjunct](pushed.length)
+          def resolveCol(colName: String): Option[(Int, DataType, Boolean)] = {
+            val k = norm(colName)
+            for {
+              dt <- schemaByNorm.get(k)
+              if dt == IntegerType || dt == DateType || dt == LongType
+              cIdx <- fileFieldByNorm.get(k)
+              if matches(dt, md.schema.get(cIdx + 1))
+            } yield (cIdx, dt, dt != LongType)
+          }
+          var pIdx = 0
+          while (valid && pIdx < pushed.length) {
+            val ok = pushed(pIdx) match {
+              case IsNotNull(c) =>
+                resolveCol(c).exists { case (ci, _, i32) =>
+                  conjuncts += StatsConjunct(ci, i32, 0, 0L, null)
+                  true
+                }
+              case EqualTo(c, v) =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  toEpochOrLong(dt, v).exists { lv =>
+                    conjuncts += StatsConjunct(ci, i32, 1, lv, null)
+                    true
+                  }
+                }
+              case LessThan(c, v) =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  toEpochOrLong(dt, v).exists { lv =>
+                    conjuncts += StatsConjunct(ci, i32, 2, lv, null)
+                    true
+                  }
+                }
+              case LessThanOrEqual(c, v) =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  toEpochOrLong(dt, v).exists { lv =>
+                    conjuncts += StatsConjunct(ci, i32, 3, lv, null)
+                    true
+                  }
+                }
+              case GreaterThan(c, v) =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  toEpochOrLong(dt, v).exists { lv =>
+                    conjuncts += StatsConjunct(ci, i32, 4, lv, null)
+                    true
+                  }
+                }
+              case GreaterThanOrEqual(c, v) =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  toEpochOrLong(dt, v).exists { lv =>
+                    conjuncts += StatsConjunct(ci, i32, 5, lv, null)
+                    true
+                  }
+                }
+              case In(c, vals) if vals != null && vals.nonEmpty =>
+                resolveCol(c).exists { case (ci, dt, i32) =>
+                  val mapped = vals.flatMap(toEpochOrLong(dt, _))
+                  if (mapped.length == vals.length) {
+                    conjuncts += StatsConjunct(ci, i32, 6, 0L, mapped)
+                    true
+                  } else {
+                    false
+                  }
+                }
+              case _ => false
+            }
+            if (!ok) valid = false
+            pIdx += 1
+          }
+          if (!valid) {
+            None
+          } else {
+            val kept = new ArrayBuffer[Int](rowGroups.length)
+            val cjArr = conjuncts.toArray
+            var rPos = 0
+            while (valid && rPos < rowGroups.length) {
+              val rgId = rowGroups(rPos)
+              val rg = md.row_groups.get(rgId)
+              var keepRg = rg.num_rows > 0
+              var cPos = 0
+              while (valid && keepRg && cPos < cjArr.length) {
+                val cj = cjArr(cPos)
+                val cm = rg.columns.get(cj.colIdx).meta_data
+                if (cm == null || cm.path_in_schema == null || cm.path_in_schema.size != 1) {
+                  valid = false
+                } else if (cm.isSetStatistics) {
+                  val st = cm.statistics
+                  if (cm.num_values > 0L && st.isSetNull_count && st.null_count >= cm.num_values) {
+                    keepRg = false
+                  } else if (cj.op != 0) {
+                    val rawMin = if (st.isSetMin_value) st.getMin_value
+                      else if (st.isSetMin) st.getMin else null
+                    val rawMax = if (st.isSetMax_value) st.getMax_value
+                      else if (st.isSetMax) st.getMax else null
+                    (decodeLittleEndianSigned(rawMin, cj.isInt32),
+                        decodeLittleEndianSigned(rawMax, cj.isInt32)) match {
+                      case (Some(lo), Some(hi)) if lo <= hi =>
+                        cj.op match {
+                          case 1 => if (cj.target < lo || cj.target > hi) keepRg = false
+                          case 2 => if (lo >= cj.target) keepRg = false
+                          case 3 => if (lo > cj.target) keepRg = false
+                          case 4 => if (hi <= cj.target) keepRg = false
+                          case 5 => if (hi < cj.target) keepRg = false
+                          case 6 =>
+                            var anyIn = false
+                            var vi = 0
+                            val arr = cj.inSet
+                            while (!anyIn && vi < arr.length) {
+                              val v = arr(vi)
+                              if (v >= lo && v <= hi) anyIn = true
+                              vi += 1
+                            }
+                            if (!anyIn) keepRg = false
+                          case _ =>
+                        }
+                      case _ =>
+                    }
+                  }
+                }
+                cPos += 1
+              }
+              if (valid && keepRg) kept += rgId
+              rPos += 1
+            }
+            if (valid) Some(kept.toArray) else None
+          }
+        }
+      } catch {
+        case _: Throwable => None
+      }
+    }
+  }
+
   private def sliceUnitOffsets(k: PackedPages, rows: Int): Option[DeviceMemoryBuffer] = {
     val isClusterExec = Option(org.apache.spark.SparkEnv.get).exists(_.executorId != "driver")
     if (!isClusterExec || rows <= 0 || rows > MaxUnitOffsetRows) {

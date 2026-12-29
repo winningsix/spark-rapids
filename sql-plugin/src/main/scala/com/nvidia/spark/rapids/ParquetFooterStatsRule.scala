@@ -2968,8 +2968,9 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
     case _ => false
   }
 
-  private def countLargeFactScans(p: LogicalPlan): Int = {
+  private def factScanAndFilterSummary(p: LogicalPlan): (Int, Boolean) = {
     var cnt = 0
+    var hasSel = false
     p.foreach {
       case lr: LogicalRelation =>
         lr.relation match {
@@ -2977,9 +2978,11 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
             cnt += 1
           case _ =>
         }
+      case Filter(cond, _) if !hasSel && hasSelectiveExpr(cond) =>
+        hasSel = true
       case _ =>
     }
-    cnt
+    (cnt, hasSel)
   }
 
   private def extractInnerEquiJoin(
@@ -2998,76 +3001,103 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
     }
 
   private def optimizeTree(plan: LogicalPlan): LogicalPlan = {
-    def step(lp: LogicalPlan): LogicalPlan = lp.transformUp {
-      case Project(outerAttrs, Project(innerAttrs, child))
-          if innerAttrs.forall(_.isInstanceOf[Attribute]) =>
-        Project(outerAttrs, child)
-      case jOuter @ Join(leftSide, smallDim, Inner, Some(cOuter), hOuter)
-          if hOuter.leftHint.isEmpty &&
-             hOuter.rightHint.isEmpty &&
-             isSelectiveSmallDimSubtree(smallDim) &&
-             isPureEquiAttrCond(cOuter) =>
-        extractInnerEquiJoin(leftSide) match {
-          case Some((l1, l2, cInner, hInner))
-              if countLargeFactScans(l1) >= 1 &&
-                 fitsSnowflakeMidDim(l2) &&
-                 cOuter.references.nonEmpty &&
-                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
-                 !cOuter.references.exists(l1.outputSet.contains) =>
-            val snowflaked = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
-            Project(jOuter.output, Join(l1, snowflaked, Inner, Some(cInner), hInner))
-          case Some((l1, l2, cInner, hInner))
-              if fitsSnowflakeMidDim(l1) &&
-                 countLargeFactScans(l2) >= 1 &&
-                 cOuter.references.nonEmpty &&
-                 cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
-                 !cOuter.references.exists(l2.outputSet.contains) =>
-            val snowflaked = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
-            Project(jOuter.output, Join(snowflaked, l2, Inner, Some(cInner), hInner))
-          // Each side of a composite fact join can have a different selective
-          // lookup. An earlier lookup on one fact must not prevent filtering
-          // another before its shuffle. Keep the join to preserve duplicate keys.
-          case Some((l1, l2, cInner: And, hInner))
-              if smallDim.output.size == 1 && isSelectiveSmallParquetDim(smallDim) &&
-                 cOuter.isInstanceOf[EqualTo] && cOuter.references.size == 2 &&
-                 cOuter.references.exists(smallDim.outputSet.contains) &&
-                 smallDim.outputSet.intersect(l1.outputSet ++ l2.outputSet).isEmpty &&
-                 countLargeFactScans(l1) >= 1 && countLargeFactScans(l2) >= 1 &&
-                 jOuter.deterministic =>
-            val (left, right) = if (cOuter.references.exists(l1.outputSet.contains)) {
-              (Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE), l2)
+    val subSeen = optSubtreeCache.get()
+    def step(lp: LogicalPlan): LogicalPlan = {
+      if (subSeen.containsKey(lp)) {
+        lp
+      } else {
+        lp match {
+          case _ if !lp.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.JOIN) =>
+            lp
+          case pr @ Project(outerAttrs, Project(innerAttrs, child))
+              if innerAttrs.forall(_.isInstanceOf[Attribute]) =>
+            val ch = step(child)
+            val _ = pr
+            Project(outerAttrs, ch)
+          case jOuter @ Join(rawLeft, rawRight, Inner, Some(cOuter), hOuter) =>
+            val leftSide = step(rawLeft)
+            val smallDim = step(rawRight)
+            val updatedBase =
+              if ((leftSide eq rawLeft) && (smallDim eq rawRight)) jOuter
+              else jOuter.copy(left = leftSide, right = smallDim)
+            if (hOuter.leftHint.isEmpty &&
+                hOuter.rightHint.isEmpty &&
+                isSelectiveSmallDimSubtree(smallDim) &&
+                isPureEquiAttrCond(cOuter)) {
+              extractInnerEquiJoin(leftSide) match {
+                case Some((l1, l2, cInner, hInner)) =>
+                  val (f1, sel1) = factScanAndFilterSummary(l1)
+                  val (f2, sel2) = factScanAndFilterSummary(l2)
+                  if (f1 >= 1 &&
+                      fitsSnowflakeMidDim(l2) &&
+                      cOuter.references.nonEmpty &&
+                      cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                      !cOuter.references.exists(l1.outputSet.contains)) {
+                    val snowflaked = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+                    Project(updatedBase.output, Join(l1, snowflaked, Inner, Some(cInner), hInner))
+                  } else if (fitsSnowflakeMidDim(l1) &&
+                      f2 >= 1 &&
+                      cOuter.references.nonEmpty &&
+                      cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
+                      !cOuter.references.exists(l2.outputSet.contains)) {
+                    val snowflaked = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+                    Project(updatedBase.output, Join(snowflaked, l2, Inner, Some(cInner), hInner))
+                  // Each side of a composite fact join can have a different selective
+                  // lookup. An earlier lookup on one fact must not prevent filtering
+                  // another before its shuffle. Keep the join to preserve duplicate keys.
+                  } else if (cInner.isInstanceOf[And] &&
+                      smallDim.output.size == 1 && isSelectiveSmallParquetDim(smallDim) &&
+                      cOuter.isInstanceOf[EqualTo] && cOuter.references.size == 2 &&
+                      cOuter.references.exists(smallDim.outputSet.contains) &&
+                      smallDim.outputSet.intersect(l1.outputSet ++ l2.outputSet).isEmpty &&
+                      f1 >= 1 && f2 >= 1 &&
+                      updatedBase.deterministic) {
+                    val (left, right) = if (cOuter.references.exists(l1.outputSet.contains)) {
+                      (Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE), l2)
+                    } else {
+                      (l1, Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE))
+                    }
+                    Project(updatedBase.output, Join(left, right, Inner, Some(cInner), hInner))
+                  } else if (isSelectiveSmallParquetDim(smallDim) &&
+                      ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||
+                       (isKeyOnlyDimension(l2) && smallDim.deterministic && f1 == 1) ||
+                       (f1 == 1 && f2 == 1 && !sel1 && !sel2)) &&
+                      cOuter.references.nonEmpty &&
+                      cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
+                      !cOuter.references.exists(l2.outputSet.contains)) {
+                    val pushed = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+                    Project(updatedBase.output, Join(pushed, l2, Inner, Some(cInner), hInner))
+                  } else if (isSelectiveSmallParquetDim(smallDim) &&
+                      f1 == 1 && f2 == 1 && !sel1 && !sel2 &&
+                      cOuter.references.nonEmpty &&
+                      cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                      !cOuter.references.exists(l1.outputSet.contains)) {
+                    val pushed = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+                    Project(updatedBase.output, Join(l1, pushed, Inner, Some(cInner), hInner))
+                  } else {
+                    if (subSeen.size() >= 256) subSeen.clear()
+                    subSeen.put(updatedBase, java.lang.Boolean.TRUE)
+                    updatedBase
+                  }
+                case None =>
+                  if (subSeen.size() >= 256) subSeen.clear()
+                  subSeen.put(updatedBase, java.lang.Boolean.TRUE)
+                  updatedBase
+              }
             } else {
-              (l1, Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE))
+              if (subSeen.size() >= 256) subSeen.clear()
+              subSeen.put(updatedBase, java.lang.Boolean.TRUE)
+              updatedBase
             }
-            Project(jOuter.output, Join(left, right, Inner, Some(cInner), hInner))
-          case Some((l1, l2, cInner, hInner))
-              if isSelectiveSmallParquetDim(smallDim) &&
-                 ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||
-                  (isKeyOnlyDimension(l2) && smallDim.deterministic &&
-                   countLargeFactScans(l1) == 1) ||
-                  (countLargeFactScans(l1) == 1 &&
-                   countLargeFactScans(l2) == 1 &&
-                   !hasAnySelectiveFilter(l1) &&
-                   !hasAnySelectiveFilter(l2))) &&
-                 cOuter.references.nonEmpty &&
-                 cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
-                 !cOuter.references.exists(l2.outputSet.contains) =>
-            val pushed = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
-            Project(jOuter.output, Join(pushed, l2, Inner, Some(cInner), hInner))
-          case Some((l1, l2, cInner, hInner))
-              if isSelectiveSmallParquetDim(smallDim) &&
-                 countLargeFactScans(l1) == 1 &&
-                 countLargeFactScans(l2) == 1 &&
-                 !hasAnySelectiveFilter(l1) &&
-                 !hasAnySelectiveFilter(l2) &&
-                 cOuter.references.nonEmpty &&
-                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
-                 !cOuter.references.exists(l1.outputSet.contains) =>
-            val pushed = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
-            Project(jOuter.output, Join(l1, pushed, Inner, Some(cInner), hInner))
-          case _ =>
-            jOuter
+          case other =>
+            val mapped = other.mapChildren(step)
+            if (mapped eq other) {
+              if (subSeen.size() >= 256) subSeen.clear()
+              subSeen.put(other, java.lang.Boolean.TRUE)
+            }
+            mapped
         }
+      }
     }
 
     var cur = plan
@@ -3081,10 +3111,14 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
         iter += 1
       }
     }
-    cur.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-      case sub: SubqueryExpression if sub.plan.resolved =>
-        val np = optimizeTree(sub.plan)
-        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    if (!cur.containsPattern(PLAN_EXPRESSION)) {
+      cur
+    } else {
+      cur.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        case sub: SubqueryExpression if sub.plan.resolved =>
+          val np = optimizeTree(sub.plan)
+          if (np eq sub.plan) sub else sub.withNewPlan(np)
+      }
     }
   }
 
@@ -3092,8 +3126,13 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
     ThreadLocal.withInitial[java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]](
       () => new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean](64))
 
+  private val optSubtreeCache =
+    ThreadLocal.withInitial[java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]](
+      () => new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean](256))
+
   def clearCache(): Unit = {
     optFixedPointCache.get().clear()
+    optSubtreeCache.get().clear()
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {

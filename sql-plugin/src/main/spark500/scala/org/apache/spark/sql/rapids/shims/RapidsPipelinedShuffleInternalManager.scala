@@ -1403,10 +1403,42 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
   }
 
   private val startedBgRegister = new AtomicBoolean(false)
+  private val startedDriverCoordInit = new AtomicBoolean(false)
 
   override def eagerInit(): Unit = {
     if (isDriver) {
-      Option(SparkEnv.get).foreach(_ => driverCoordinatorEndpoint)
+      if (SparkEnv.get != null && org.apache.spark.SparkContext.getActive.isDefined) {
+        val _ = driverCoordinatorEndpoint
+      } else if (startedDriverCoordInit.compareAndSet(false, true)) {
+        val t = new Thread("rapids-ucx-driver-coord-init") {
+          override def run(): Unit = {
+            var done = false
+            var attempts = 0
+            while (!done && attempts < 600) {
+              try {
+                if (SparkEnv.get != null &&
+                    SparkEnv.get.rpcEnv != null &&
+                    org.apache.spark.SparkContext.getActive.isDefined) {
+                  val _ = driverCoordinatorEndpoint
+                  done = true
+                }
+              } catch {
+                case NonFatal(_) =>
+              }
+              if (!done) {
+                attempts += 1
+                try {
+                  Thread.sleep(15L)
+                } catch {
+                  case _: InterruptedException => attempts = 600
+                }
+              }
+            }
+          }
+        }
+        t.setDaemon(true)
+        t.start()
+      }
     } else if (!registeredExecutor.get() && startedBgRegister.compareAndSet(false, true)) {
       val capturedEnv = SparkEnv.get
       val t = new Thread("rapids-rapids-ucx-exec-register") {

@@ -1191,6 +1191,259 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private def foldCteExtremumSelfJoins(
+      plan: LogicalPlan,
+      defsById: scala.collection.Map[
+        Long, org.apache.spark.sql.catalyst.plans.logical.CTERelationDef])
+    : LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Ascending, CurrentRow, Descending,
+      ExprId, KnownFloatingPointNormalized, MakeDecimal, NamedExpression,
+      NullsLast, PredicateHelper, Rank, RowFrame, SpecifiedWindowFrame,
+      UnboundedPreceding, UnscaledValue, WindowExpression, WindowSpecDefinition}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Complete, Count, Max, Min}
+    import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
+    import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, SubqueryAlias,
+      View, Window, WithCTE}
+    import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+    import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType}
+
+    if (!plan.containsPattern(CTE)) {
+      plan
+    } else {
+      val allowDouble =
+        SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
+          "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled
+
+      def pureDet(e: Expression): Boolean =
+        e.deterministic && !SubqueryExpression.hasSubquery(e)
+
+      def exactMeas(e: Expression): Boolean = e match {
+        case _: Attribute => true
+        case Alias(ch, _) => exactMeas(ch)
+        case MakeDecimal(ch, _, _, true) => exactMeas(ch)
+        case AggregateExpression(fn, Complete, false, None, _) => fn match {
+          case Count(_) | Min(_) | Max(_) => true
+          case Average(ch, _) =>
+            ch.dataType.isInstanceOf[IntegralType] || ch.dataType.isInstanceOf[DecimalType]
+          case s: Sum =>
+            s.child match {
+              case UnscaledValue(_) => true
+              case ch =>
+                ch.dataType.isInstanceOf[IntegralType] ||
+                  ch.dataType.isInstanceOf[DecimalType] ||
+                  (allowDouble && ch.dataType == DoubleType)
+            }
+          case _ => false
+        }
+        case _ => false
+      }
+
+      def isEligibleCteDef(
+          d: org.apache.spark.sql.catalyst.plans.logical.CTERelationDef): Boolean = {
+        def checkTop(p: LogicalPlan): Boolean = p match {
+          case a: Aggregate =>
+            a.groupingExpressions.nonEmpty &&
+              a.deterministic && !a.containsPattern(PLAN_EXPRESSION) &&
+              a.aggregateExpressions.forall(exactMeas) &&
+              !a.child.exists {
+                case r: LogicalRelation => !r.relation.isInstanceOf[HadoopFsRelation]
+                case _: Project | _: Filter | _: SubqueryAlias | _: View => false
+                case Join(_, _, Inner | LeftSemi, _, _) => false
+                case _ => true
+              }
+          case Project(cols, ch) => cols.forall(pureDet) && checkTop(ch)
+          case Filter(fc, ch) => pureDet(fc) && checkTop(ch)
+          case SubqueryAlias(_, ch) => checkTop(ch)
+          case _ => false
+        }
+        d.deterministic && d.materialized.isEmpty && d.maxDepth.isEmpty && checkTop(d.child)
+      }
+
+      def unwrapLeftCteRef(
+          p: LogicalPlan): Option[(CTERelationRef, Map[ExprId, Expression], Seq[Expression])] =
+        p match {
+          case ref: CTERelationRef if defsById.get(ref.cteId).exists(isEligibleCteDef) =>
+            Some((ref, ref.output.map(a => a.exprId -> (a: Expression)).toMap, Nil))
+          case SubqueryAlias(_, ch) =>
+            unwrapLeftCteRef(ch)
+          case Filter(fc, ch) if pureDet(fc) =>
+            unwrapLeftCteRef(ch).flatMap { case (ref, m, preds) =>
+              if (fc.references.forall(r => m.contains(r.exprId))) {
+                val mapped = fc.transform {
+                  case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                }
+                Some((ref, m, preds :+ mapped))
+              } else {
+                None
+              }
+            }
+          case Project(cols, ch) if cols.forall(pureDet) =>
+            unwrapLeftCteRef(ch).flatMap { case (ref, m, preds) =>
+              if (cols.forall(_.references.forall(r => m.contains(r.exprId)))) {
+                val nextM = cols.map { ne =>
+                  val body = ne match {
+                    case al: Alias => al.child
+                    case other => other
+                  }
+                  ne.exprId -> body.transform {
+                    case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                  }
+                }.toMap
+                Some((ref, nextM, preds))
+              } else {
+                None
+              }
+            }
+          case _ => None
+        }
+
+      def unwrapPureToCteOrd(p: LogicalPlan): Option[(Long, Map[ExprId, Int])] = p match {
+        case ref: CTERelationRef if defsById.get(ref.cteId).exists(isEligibleCteDef) =>
+          Some((ref.cteId, ref.output.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap))
+        case SubqueryAlias(_, ch) =>
+          unwrapPureToCteOrd(ch)
+        case Project(cols, ch) =>
+          unwrapPureToCteOrd(ch).flatMap { case (cid, m) =>
+            val pairs = cols.flatMap {
+              case at: Attribute => m.get(at.exprId).map(at.exprId -> _)
+              case al @ Alias(at: Attribute, _) => m.get(at.exprId).map(al.exprId -> _)
+              case _ => None
+            }
+            if (pairs.length == cols.length) Some((cid, pairs.toMap)) else None
+          }
+        case _ => None
+      }
+
+      def unwrapRightAgg(
+          p: LogicalPlan): Option[(Aggregate, Map[ExprId, Attribute], Seq[Expression])] = p match {
+        case a: Aggregate =>
+          Some((a, a.output.map(x => x.exprId -> x).toMap, Nil))
+        case SubqueryAlias(_, ch) =>
+          unwrapRightAgg(ch)
+        case Filter(fc, ch) if pureDet(fc) =>
+          unwrapRightAgg(ch).flatMap { case (a, m, preds) =>
+            if (fc.references.forall(r => m.contains(r.exprId))) {
+              val mapped = fc.transform {
+                case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+              }
+              Some((a, m, preds :+ mapped))
+            } else {
+              None
+            }
+          }
+        case Project(cols, ch) =>
+          unwrapRightAgg(ch).flatMap { case (a, m, preds) =>
+            val pairs = cols.flatMap {
+              case at: Attribute => m.get(at.exprId).map(at.exprId -> _)
+              case al @ Alias(at: Attribute, _) => m.get(at.exprId).map(al.exprId -> _)
+              case _ => None
+            }
+            if (pairs.length == cols.length) Some((a, pairs.toMap, preds)) else None
+          }
+        case _ => None
+      }
+
+      def stripNorm(e: Expression): Expression = e match {
+        case KnownFloatingPointNormalized(ch) => stripNorm(ch)
+        case NormalizeNaNAndZero(ch) => stripNorm(ch)
+        case other => other
+      }
+
+      object SplitH extends PredicateHelper {
+        def split(e: Expression): Seq[Expression] = splitConjunctivePredicates(e)
+      }
+
+      def rewriteInner(lp: LogicalPlan): LogicalPlan = lp.transformUp {
+        case j @ Join(lBranch, rBranch, Inner, Some(cond), jHint)
+            if jHint.leftHint.isEmpty && j.duplicateResolved =>
+          val foldedOpt = for {
+            (lRef, lMap, lPostPreds) <- unwrapLeftCteRef(lBranch)
+            (rExtAgg, rOutMap, rHavingPreds) <- unwrapRightAgg(rBranch)
+            if rExtAgg.groupingExpressions.isEmpty &&
+               rExtAgg.aggregateExpressions.length == 1 &&
+               rExtAgg.aggregateExpressions.head.isInstanceOf[Alias]
+            extAlias = rExtAgg.aggregateExpressions.head.asInstanceOf[Alias]
+            (isMax, rMeasIn) <- extAlias.child match {
+              case AggregateExpression(Max(a: Attribute), Complete, false, None, _) =>
+                Some((true, a))
+              case AggregateExpression(Min(a: Attribute), Complete, false, None, _) =>
+                Some((false, a))
+              case _ => None
+            }
+            (rCteId, rMidOrd) <- unwrapPureToCteOrd(rExtAgg.child)
+            if rCteId == lRef.cteId
+            measOrd <- rMidOrd.get(rMeasIn.exprId)
+            if measOrd >= 0 && measOrd < lRef.output.length
+            lMeas = lRef.output(measOrd)
+            conjs = SplitH.split(cond)
+            if conjs.length == 1
+            _ <- conjs.head match {
+              case EqualTo(lhs, rhs) =>
+                (stripNorm(lhs), stripNorm(rhs)) match {
+                  case (a: Attribute, b: Attribute)
+                      if (rOutMap.get(a.exprId).exists(_.exprId == extAlias.exprId) &&
+                          lMap.get(b.exprId).exists(_.semanticEquals(lMeas))) ||
+                         (rOutMap.get(b.exprId).exists(_.exprId == extAlias.exprId) &&
+                          lMap.get(a.exprId).exists(_.semanticEquals(lMeas))) =>
+                    Some(())
+                  case _ => None
+                }
+              case _ => None
+            }
+          } yield {
+            val nonNullBase = Filter(IsNotNull(lMeas), lRef)
+            val (sortInput, sortKeyAttr): (LogicalPlan, Attribute) = lMeas.dataType match {
+              case FloatType | DoubleType =>
+                val normAl = Alias(
+                  KnownFloatingPointNormalized(NormalizeNaNAndZero(lMeas)),
+                  "_norm_ext_key")()
+                (Project(nonNullBase.output :+ normAl, nonNullBase), normAl.toAttribute)
+              case _ =>
+                (nonNullBase, lMeas)
+            }
+            val dir = if (isMax) Descending else Ascending
+            val orderSpec = Seq(SortOrder(sortKeyAttr, dir, NullsLast, Nil))
+            val rankFn = Rank(Seq(sortKeyAttr))
+            val rnkFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)
+            val rnkAlias = Alias(
+              WindowExpression(rankFn, WindowSpecDefinition(Nil, orderSpec, rnkFrame)),
+              "_global_ext_rnk")()
+            val win = Window(Seq(rnkAlias), Nil, orderSpec, sortInput)
+            val rExtBind: Map[ExprId, Expression] = Map(extAlias.exprId -> lMeas)
+            val fullBind: Map[ExprId, Expression] = lMap ++ rOutMap.map { case (outId, sumAttr) =>
+              outId -> rExtBind(sumAttr.exprId)
+            }
+            val mappedHaving = rHavingPreds.map(_.transform {
+              case a: Attribute if rExtBind.contains(a.exprId) => rExtBind(a.exprId)
+            })
+            val postRankPreds =
+              Seq(EqualTo(rnkAlias.toAttribute, Literal(1))) ++ lPostPreds ++ mappedHaving
+            val filtered = Filter(postRankPreds.reduceLeft(And), win)
+            val projCols: Seq[NamedExpression] = j.output.map { outAttr =>
+              fullBind(outAttr.exprId) match {
+                case same: Attribute if same.exprId == outAttr.exprId => same
+                case expr =>
+                  Alias(expr, outAttr.name)(
+                    exprId = outAttr.exprId,
+                    qualifier = outAttr.qualifier,
+                    explicitMetadata = Some(outAttr.metadata))
+              }
+            }
+            Project(projCols, filtered)
+          }
+          foldedOpt.getOrElse(j)
+      }
+
+      plan match {
+        case w @ WithCTE(inner, cteDefs) =>
+          val newInner = rewriteInner(inner)
+          if (newInner eq inner) w else w.copy(plan = newInner, cteDefs = cteDefs)
+        case other =>
+          other
+      }
+    }
+  }
+
   def applySharedFactCTEMaterialization(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
@@ -1333,12 +1586,13 @@ object RapidsPipelinedExchangeUtils {
         mainRefCounts.getOrElse(cid, 0) == 1 && subRefCounts.getOrElse(cid, 0) == 1
       }
       val effectivePlan = if (hasDecorrelatable) {
-        val dec = plan match {
+        val decRaw = plan match {
           case w @ WithCTE(inner, cteDefs) =>
             val newInner = decorrelateSharedCteScalarSubqueries(inner, mainRefCounts, subRefCounts)
             if (newInner eq inner) w else w.copy(plan = newInner, cteDefs = cteDefs)
           case other => other
         }
+        val dec = foldCteExtremumSelfJoins(decRaw, defsById)
         if (dec ne plan) {
           mainRefCounts.clear()
           subRefCounts.clear()
@@ -1347,7 +1601,14 @@ object RapidsPipelinedExchangeUtils {
         }
         dec
       } else {
-        plan
+        val foldedExisting = foldCteExtremumSelfJoins(plan, defsById)
+        if (foldedExisting ne plan) {
+          mainRefCounts.clear()
+          subRefCounts.clear()
+          defsById.clear()
+          collectCTEInfo(foldedExisting, inSubquery = false)
+        }
+        foldedExisting
       }
 
       if (!mainRefCounts.values.exists(_ == 2) && !subRefCounts.values.exists(_ >= 2)) {
@@ -3887,6 +4148,471 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private[sql] def foldGroupedSelfJoinThresholds(plan: LogicalPlan): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Ascending, CurrentRow, Descending,
+      ExprId, KnownFloatingPointNormalized, MakeDecimal, NamedExpression,
+      NullsLast, PredicateHelper, Rank, RowFrame, SpecifiedWindowFrame,
+      UnboundedFollowing, UnboundedPreceding, UnscaledValue, WindowExpression,
+      WindowSpecDefinition}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Average, Complete, Count, Max, Min}
+    import org.apache.spark.sql.catalyst.optimizer.{DecimalAggregates, NormalizeNaNAndZero}
+    import org.apache.spark.sql.catalyst.plans.logical.{Expand, RebalancePartitions,
+      RepartitionByExpression, SubqueryAlias, Window, WindowGroupLimit}
+    import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, PLAN_EXPRESSION}
+    import org.apache.spark.sql.types.{DecimalType, DoubleType, FloatType}
+
+    if (!plan.containsPattern(AGGREGATE)) {
+      plan
+    } else {
+      val allowExactDoubleSum =
+        SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
+          "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled
+
+      def pureDetExpr(e: Expression): Boolean =
+        e.deterministic && !SubqueryExpression.hasSubquery(e)
+
+      def exactGroupedMeasure(e: Expression, allowDouble: Boolean): Boolean = e match {
+        case _: Attribute => true
+        case Alias(ch, _) => exactGroupedMeasure(ch, allowDouble)
+        case MakeDecimal(ch, _, _, true) => exactGroupedMeasure(ch, allowDouble)
+        case AggregateExpression(fn, Complete, false, None, _) => fn match {
+          case Count(_) => true
+          case Min(_) | Max(_) => true
+          case Average(ch, _) =>
+            ch.dataType.isInstanceOf[IntegralType] || ch.dataType.isInstanceOf[DecimalType]
+          case s: Sum =>
+            s.child match {
+              case UnscaledValue(_) => true
+              case ch =>
+                ch.dataType.isInstanceOf[IntegralType] ||
+                  ch.dataType.isInstanceOf[DecimalType] ||
+                  (allowDouble && ch.dataType == DoubleType)
+            }
+          case _ => false
+        }
+        case _ => false
+      }
+
+      def repeatableGroupedAgg(agg: Aggregate, allowDouble: Boolean): Boolean = {
+        agg.groupingExpressions.nonEmpty &&
+          agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+          agg.deterministic && !agg.containsPattern(PLAN_EXPRESSION) &&
+          agg.aggregateExpressions.forall(exactGroupedMeasure(_, allowDouble)) &&
+          !agg.child.exists {
+            case r: LogicalRelation => !r.relation.isInstanceOf[HadoopFsRelation]
+            case _: Project | _: Filter => false
+            case Join(_, _, Inner | LeftSemi, _, _) => false
+            case innerAgg: Aggregate =>
+              !innerAgg.aggregateExpressions.forall(exactGroupedMeasure(_, allowDouble = false))
+            case _ => true
+          }
+      }
+
+      def unwrapLeftGrouped(
+          p: LogicalPlan,
+          allowDouble: Boolean): Option[(
+            Aggregate,
+            Map[ExprId, Expression],
+            Seq[Expression],
+            Seq[(LogicalPlan, Expression)])] =
+        p match {
+          case a: Aggregate if repeatableGroupedAgg(a, allowDouble) =>
+            Some((a, a.output.map(x => x.exprId -> (x: Expression)).toMap, Nil, Nil))
+          case rb: RebalancePartitions =>
+            unwrapLeftGrouped(rb.child, allowDouble)
+          case rpe: RepartitionByExpression if rpe.partitionExpressions.isEmpty =>
+            unwrapLeftGrouped(rpe.child, allowDouble)
+          case SubqueryAlias(_, ch) =>
+            unwrapLeftGrouped(ch, allowDouble)
+          case Join(ch, semiRight, LeftSemi, Some(sc), jh)
+              if jh.leftHint.isEmpty && pureDetExpr(sc) &&
+                 semiRight.deterministic && !semiRight.containsPattern(PLAN_EXPRESSION) =>
+            unwrapLeftGrouped(ch, allowDouble).flatMap { case (a, m, preds, semis) =>
+              val lRefs = sc.references -- semiRight.outputSet
+              if (lRefs.nonEmpty && lRefs.forall(r => m.contains(r.exprId))) {
+                val mappedSc = sc.transform {
+                  case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                }
+                Some((a, m, preds, semis :+ ((semiRight, mappedSc))))
+              } else {
+                None
+              }
+            }
+          case Expand(Seq(row), expOut, ch)
+              if row.length == expOut.length && row.nonEmpty && row.forall(pureDetExpr) =>
+            unwrapLeftGrouped(ch, allowDouble).flatMap { case (a, m, preds, semis) =>
+              if (row.forall(_.references.forall(r => m.contains(r.exprId)))) {
+                val nextMap = expOut.zip(row).map { case (outAttr, rExpr) =>
+                  outAttr.exprId -> rExpr.transform {
+                    case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                  }
+                }.toMap
+                Some((a, nextMap, preds, semis))
+              } else {
+                None
+              }
+            }
+          case Filter(fc, ch) if pureDetExpr(fc) =>
+            unwrapLeftGrouped(ch, allowDouble).flatMap { case (a, m, preds, semis) =>
+              if (fc.references.forall(r => m.contains(r.exprId))) {
+                val mapped = fc.transform {
+                  case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                }
+                Some((a, m, preds :+ mapped, semis))
+              } else {
+                None
+              }
+            }
+          case Project(cols, ch) if cols.forall(pureDetExpr) =>
+            unwrapLeftGrouped(ch, allowDouble).flatMap { case (a, m, preds, semis) =>
+              if (cols.forall(_.references.forall(r => m.contains(r.exprId)))) {
+                val nextMap = cols.map { ne =>
+                  val body = ne match {
+                    case al: Alias => al.child
+                    case other => other
+                  }
+                  ne.exprId -> body.transform {
+                    case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+                  }
+                }.toMap
+                Some((a, nextMap, preds, semis))
+              } else {
+                None
+              }
+            }
+          case _ => None
+        }
+
+      def isAttrOrColAlias(ne: Expression): Boolean = ne match {
+        case _: Attribute | Alias(_: Attribute, _) => true
+        case _ => false
+      }
+
+      def isKeyOutputExpr(ne: NamedExpression, groupSet: AttributeSet): Boolean = ne match {
+        case a: Attribute => groupSet.contains(a)
+        case Alias(a: Attribute, _) => groupSet.contains(a)
+        case _ => false
+      }
+
+      def groupedMeasuresSignature(
+          agg: Aggregate): Option[(LogicalPlan, Seq[Attribute], Seq[Attribute])] = {
+        val groupKeys = agg.groupingExpressions.collect { case a: Attribute => a }
+        if (groupKeys.length != agg.groupingExpressions.length) {
+          None
+        } else {
+          val groupSet = AttributeSet(groupKeys)
+          val measureExprs = agg.aggregateExpressions.filterNot(isKeyOutputExpr(_, groupSet))
+          if (measureExprs.isEmpty) {
+            None
+          } else {
+            val partial = agg.copy(aggregateExpressions = measureExprs)
+            val norm = if (measureExprs.exists(_.dataType.isInstanceOf[DecimalType])) {
+              DecimalAggregates(partial)
+            } else {
+              partial
+            }
+            Some((norm.canonicalized, groupKeys, measureExprs.map(_.toAttribute)))
+          }
+        }
+      }
+
+      def findOutputAttrForGroupKey(agg: Aggregate, gKey: Attribute): Option[Attribute] = {
+        agg.aggregateExpressions.collectFirst {
+          case a: Attribute if a.exprId == gKey.exprId => a
+          case al @ Alias(a: Attribute, _) if a.exprId == gKey.exprId => al.toAttribute
+        }
+      }
+
+      def unwrapPureProjectToAttr(
+          p: LogicalPlan,
+          allowDouble: Boolean): Option[(Aggregate, Map[ExprId, Attribute])] = p match {
+        case a: Aggregate if repeatableGroupedAgg(a, allowDouble) =>
+          Some((a, a.output.map(at => at.exprId -> at).toMap))
+        case rb: RebalancePartitions =>
+          unwrapPureProjectToAttr(rb.child, allowDouble)
+        case rpe: RepartitionByExpression if rpe.partitionExpressions.isEmpty =>
+          unwrapPureProjectToAttr(rpe.child, allowDouble)
+        case SubqueryAlias(_, ch) =>
+          unwrapPureProjectToAttr(ch, allowDouble)
+        case Project(cols, ch) if cols.forall(isAttrOrColAlias) =>
+          unwrapPureProjectToAttr(ch, allowDouble).flatMap { case (a, m) =>
+            val pairs = cols.flatMap {
+              case at: Attribute => m.get(at.exprId).map(at.exprId -> _)
+              case al @ Alias(at: Attribute, _) => m.get(at.exprId).map(al.exprId -> _)
+              case _ => None
+            }
+            if (pairs.length == cols.length) Some((a, pairs.toMap)) else None
+          }
+        case _ => None
+      }
+
+      def unwrapRightOuter(
+          p: LogicalPlan): Option[(Aggregate, Map[ExprId, Attribute], Seq[Expression])] = p match {
+        case a: Aggregate =>
+          Some((a, a.output.map(x => x.exprId -> x).toMap, Nil))
+        case rb: RebalancePartitions =>
+          unwrapRightOuter(rb.child)
+        case rpe: RepartitionByExpression if rpe.partitionExpressions.isEmpty =>
+          unwrapRightOuter(rpe.child)
+        case SubqueryAlias(_, ch) =>
+          unwrapRightOuter(ch)
+        case Filter(fc, ch) if pureDetExpr(fc) =>
+          unwrapRightOuter(ch).flatMap { case (a, m, preds) =>
+            if (fc.references.forall(r => m.contains(r.exprId))) {
+              val mapped = fc.transform {
+                case x: Attribute if m.contains(x.exprId) => m(x.exprId)
+              }
+              Some((a, m, preds :+ mapped))
+            } else {
+              None
+            }
+          }
+        case Project(cols, ch) if cols.forall(isAttrOrColAlias) =>
+          unwrapRightOuter(ch).flatMap { case (a, m, preds) =>
+            val pairs = cols.flatMap {
+              case at: Attribute => m.get(at.exprId).map(at.exprId -> _)
+              case al @ Alias(at: Attribute, _) => m.get(at.exprId).map(al.exprId -> _)
+              case _ => None
+            }
+            if (pairs.length == cols.length) Some((a, pairs.toMap, preds)) else None
+          }
+        case _ => None
+      }
+
+      def stripFloatNorm(e: Expression): Expression = e match {
+        case KnownFloatingPointNormalized(ch) => stripFloatNorm(ch)
+        case NormalizeNaNAndZero(ch) => stripFloatNorm(ch)
+        case other => other
+      }
+
+      object Helper extends PredicateHelper {
+        def split(e: Expression): Seq[Expression] = splitConjunctivePredicates(e)
+      }
+
+      def tryFoldPartitioned(j: Join, cond: Expression): Option[LogicalPlan] = {
+        for {
+          (leftAgg, lMap, lPostPreds, lSemis) <- unwrapLeftGrouped(j.left, allowDouble = false)
+          (lSig, lGroupKeys, lMeasAttrs) <- groupedMeasuresSignature(leftAgg)
+          (rSumAgg, rOutMap, rHavingPreds) <- unwrapRightOuter(j.right)
+          if rSumAgg.groupingExpressions.length == 1 &&
+             rSumAgg.groupingExpressions.head.isInstanceOf[Attribute] &&
+             rSumAgg.aggregateExpressions.length == 2
+          rPartKey = rSumAgg.groupingExpressions.head.asInstanceOf[Attribute]
+          (rightAgg, rMidAttr) <- unwrapPureProjectToAttr(rSumAgg.child, allowDouble = false)
+          (rSig, rGroupKeys, rMeasAttrs) <- groupedMeasuresSignature(rightAgg)
+          if lGroupKeys.length == rGroupKeys.length &&
+             lMeasAttrs.length == rMeasAttrs.length &&
+             lSig == rSig
+          rPartAggOut <- rMidAttr.get(rPartKey.exprId)
+          partKeyIdx = rGroupKeys.indexWhere { gk =>
+            findOutputAttrForGroupKey(rightAgg, gk).exists(_.exprId == rPartAggOut.exprId)
+          }
+          if partKeyIdx >= 0
+          rawPartGroupKey = lGroupKeys(partKeyIdx)
+          lPartKey <- findOutputAttrForGroupKey(leftAgg, rawPartGroupKey)
+          if rawPartGroupKey.dataType.isInstanceOf[IntegralType] &&
+             lSemis.forall { case (semiRight, sc) =>
+               (sc.references -- semiRight.outputSet).subsetOf(AttributeSet(Seq(lPartKey)))
+             } &&
+             (lSemis.nonEmpty || leftAgg.child.exists {
+               case Join(_, _, LeftSemi, Some(jc), _) =>
+                 jc.references.exists(_.exprId == rawPartGroupKey.exprId)
+               case _ => false
+             })
+          keyExprs = rSumAgg.aggregateExpressions.filter {
+            case at: Attribute => at.exprId == rPartKey.exprId
+            case Alias(at: Attribute, _) => at.exprId == rPartKey.exprId
+            case _ => false
+          }
+          if keyExprs.length == 1
+          rGroupOutAttr = keyExprs.head.toAttribute
+          otherExprs = rSumAgg.aggregateExpressions.filterNot(_.exprId == rGroupOutAttr.exprId)
+          if otherExprs.length == 1 && otherExprs.head.isInstanceOf[Alias]
+          thrAlias = otherExprs.head.asInstanceOf[Alias]
+          aggExprs = thrAlias.child.collect { case ae: AggregateExpression => ae }
+          if aggExprs.length == 1
+          targetAggExpr = aggExprs.head
+          rMeasIn <- targetAggExpr match {
+            case AggregateExpression(fn, Complete, false, None, _) => fn match {
+              case Average(a: Attribute, _) => Some(a)
+              case Sum(a: Attribute, _) => Some(a)
+              case Min(a: Attribute) => Some(a)
+              case Max(a: Attribute) => Some(a)
+              case _ => None
+            }
+            case _ => None
+          }
+          rMeasAggOut <- rMidAttr.get(rMeasIn.exprId)
+          measIdx = rMeasAttrs.indexWhere(_.exprId == rMeasAggOut.exprId)
+          if measIdx >= 0
+          lMeas = lMeasAttrs(measIdx)
+          strippedThr = thrAlias.child.transformDown {
+            case ae: AggregateExpression if ae eq targetAggExpr => Literal(0)
+          }
+          if pureDetExpr(strippedThr) &&
+             strippedThr.references.subsetOf(AttributeSet(Seq(rPartKey)))
+          conjuncts = Helper.split(cond)
+          if conjuncts.forall(pureDetExpr)
+          eqMatches = conjuncts.flatMap {
+            case eq @ EqualTo(a: Attribute, b: Attribute) =>
+              if (rOutMap.get(a.exprId).exists(_.exprId == rGroupOutAttr.exprId) &&
+                  lMap.get(b.exprId).exists(_.semanticEquals(lPartKey))) {
+                Some(eq)
+              } else if (rOutMap.get(b.exprId).exists(_.exprId == rGroupOutAttr.exprId) &&
+                  lMap.get(a.exprId).exists(_.semanticEquals(lPartKey))) {
+                Some(eq)
+              } else {
+                None
+              }
+            case _ => None
+          }
+          if eqMatches.length == 1
+          eqPred = eqMatches.head
+          residuals = conjuncts.filterNot(_ eq eqPred)
+          if residuals.nonEmpty
+        } yield {
+          val mappedAgg = targetAggExpr.transform {
+            case a: Attribute if a.exprId == rMeasIn.exprId => lMeas
+          }.asInstanceOf[AggregateExpression]
+          val winInput = lSemis.foldLeft(leftAgg: LogicalPlan) {
+            case (acc, (semiRight, sc)) =>
+              Join(acc, semiRight, LeftSemi, Some(sc), JoinHint.NONE)
+          }
+          val frame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+          val winSpec = WindowSpecDefinition(Seq(lPartKey), Nil, frame)
+          val winAlias = Alias(WindowExpression(mappedAgg, winSpec), "_grouped_corr_win")()
+          val winPlan = Window(Seq(winAlias), Seq(lPartKey), Nil, winInput)
+          val mappedThrBody = thrAlias.child.transformDown {
+            case ae: AggregateExpression if ae eq targetAggExpr => winAlias.toAttribute
+            case a: Attribute if a.exprId == rPartKey.exprId => lPartKey
+          }
+          val thrOutAlias = Alias(mappedThrBody, thrAlias.name)(
+            exprId = thrAlias.exprId,
+            qualifier = thrAlias.qualifier,
+            explicitMetadata = thrAlias.explicitMetadata)
+          val withThr = Project(leftAgg.output :+ thrOutAlias, winPlan)
+          val rSumBind: Map[ExprId, Expression] = Map(
+            rGroupOutAttr.exprId -> lPartKey,
+            thrAlias.exprId -> thrOutAlias.toAttribute)
+          val fullBind: Map[ExprId, Expression] = lMap ++ rOutMap.map { case (outId, sumAttr) =>
+            outId -> rSumBind(sumAttr.exprId)
+          }
+          val mappedHaving = rHavingPreds.map(_.transform {
+            case a: Attribute if rSumBind.contains(a.exprId) => rSumBind(a.exprId)
+          })
+          val mappedResiduals = residuals.map(_.transform {
+            case a: Attribute if fullBind.contains(a.exprId) => fullBind(a.exprId)
+          })
+          val allPreds =
+            Seq(IsNotNull(lPartKey)) ++ lPostPreds ++ mappedHaving ++ mappedResiduals
+          val filtered = Filter(allPreds.reduceLeft(And), withThr)
+          val projCols: Seq[NamedExpression] = j.output.map { outAttr =>
+            fullBind(outAttr.exprId) match {
+              case same: Attribute if same.exprId == outAttr.exprId => same
+              case expr =>
+                Alias(expr, outAttr.name)(
+                  exprId = outAttr.exprId,
+                  qualifier = outAttr.qualifier,
+                  explicitMetadata = Some(outAttr.metadata))
+            }
+          }
+          Project(projCols, filtered)
+        }
+      }
+
+      def tryFoldGlobalExtremum(j: Join, cond: Expression): Option[LogicalPlan] = {
+        for {
+          (leftAgg, lMap, lPostPreds, lSemis) <- unwrapLeftGrouped(j.left, allowExactDoubleSum)
+          if lSemis.isEmpty
+          (lSig, _, lMeasAttrs) <- groupedMeasuresSignature(leftAgg)
+          (rExtAgg, rOutMap, rHavingPreds) <- unwrapRightOuter(j.right)
+          if rExtAgg.groupingExpressions.isEmpty &&
+             rExtAgg.aggregateExpressions.length == 1 &&
+             rExtAgg.aggregateExpressions.head.isInstanceOf[Alias]
+          extAlias = rExtAgg.aggregateExpressions.head.asInstanceOf[Alias]
+          (isMax, rMeasIn) <- extAlias.child match {
+            case AggregateExpression(Max(a: Attribute), Complete, false, None, _) =>
+              Some((true, a))
+            case AggregateExpression(Min(a: Attribute), Complete, false, None, _) =>
+              Some((false, a))
+            case _ => None
+          }
+          (rightAgg, rMidAttr) <- unwrapPureProjectToAttr(rExtAgg.child, allowExactDoubleSum)
+          (rSig, _, rMeasAttrs) <- groupedMeasuresSignature(rightAgg)
+          if lMeasAttrs.length == rMeasAttrs.length && lSig == rSig
+          rMeasAggOut <- rMidAttr.get(rMeasIn.exprId)
+          measIdx = rMeasAttrs.indexWhere(_.exprId == rMeasAggOut.exprId)
+          if measIdx >= 0
+          lMeas = lMeasAttrs(measIdx)
+          conjuncts = Helper.split(cond)
+          if conjuncts.length == 1
+          _ <- conjuncts.head match {
+            case EqualTo(lhs, rhs) =>
+              (stripFloatNorm(lhs), stripFloatNorm(rhs)) match {
+                case (a: Attribute, b: Attribute)
+                    if (rOutMap.get(a.exprId).exists(_.exprId == extAlias.exprId) &&
+                        lMap.get(b.exprId).exists(_.semanticEquals(lMeas))) ||
+                       (rOutMap.get(b.exprId).exists(_.exprId == extAlias.exprId) &&
+                        lMap.get(a.exprId).exists(_.semanticEquals(lMeas))) =>
+                  Some(())
+                case _ => None
+              }
+            case _ => None
+          }
+        } yield {
+          val nonNullBase = Filter(IsNotNull(lMeas), leftAgg)
+          val (sortInput, sortKeyAttr): (LogicalPlan, Attribute) = lMeas.dataType match {
+            case FloatType | DoubleType =>
+              val normAl = Alias(
+                KnownFloatingPointNormalized(NormalizeNaNAndZero(lMeas)),
+                "_norm_ext_key")()
+              (Project(nonNullBase.output :+ normAl, nonNullBase), normAl.toAttribute)
+            case _ =>
+              (nonNullBase, lMeas)
+          }
+          val dir = if (isMax) Descending else Ascending
+          val orderSpec = Seq(SortOrder(sortKeyAttr, dir, NullsLast, Nil))
+          val rankFn = Rank(Seq(sortKeyAttr))
+          val limited = WindowGroupLimit(Nil, orderSpec, rankFn, 1, sortInput)
+          val rnkFrame = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)
+          val rnkAlias = Alias(
+            WindowExpression(rankFn, WindowSpecDefinition(Nil, orderSpec, rnkFrame)),
+            "_global_ext_rnk")()
+          val win = Window(Seq(rnkAlias), Nil, orderSpec, limited)
+          val rExtBind: Map[ExprId, Expression] = Map(extAlias.exprId -> lMeas)
+          val fullBind: Map[ExprId, Expression] = lMap ++ rOutMap.map { case (outId, sumAttr) =>
+            outId -> rExtBind(sumAttr.exprId)
+          }
+          val mappedHaving = rHavingPreds.map(_.transform {
+            case a: Attribute if rExtBind.contains(a.exprId) => rExtBind(a.exprId)
+          })
+          val postRankPreds =
+            Seq(EqualTo(rnkAlias.toAttribute, Literal(1))) ++ lPostPreds ++ mappedHaving
+          val filtered = Filter(postRankPreds.reduceLeft(And), win)
+          val projCols: Seq[NamedExpression] = j.output.map { outAttr =>
+            fullBind(outAttr.exprId) match {
+              case same: Attribute if same.exprId == outAttr.exprId => same
+              case expr =>
+                Alias(expr, outAttr.name)(
+                  exprId = outAttr.exprId,
+                  qualifier = outAttr.qualifier,
+                  explicitMetadata = Some(outAttr.metadata))
+            }
+          }
+          Project(projCols, filtered)
+        }
+      }
+
+      plan.transformUp {
+        case j @ Join(_, _, Inner, Some(cond), jHint)
+            if jHint.leftHint.isEmpty && j.duplicateResolved =>
+          tryFoldPartitioned(j, cond)
+            .orElse(tryFoldGlobalExtremum(j, cond))
+            .getOrElse(j)
+      }
+    }
+  }
+
   private[sql] def simplifyUnmatchedRows(plan: LogicalPlan): LogicalPlan = {
     import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, BinaryComparison, BitwiseAnd, BitwiseOr, BitwiseXor, Coalesce, EqualNullSafe, EvalMode, If, In, InSet, IntegralDivide, IsNull, Multiply, Not, Or, Pmod, PredicateHelper, Remainder, Subtract}
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
@@ -5540,7 +6266,8 @@ object RapidsPipelinedExchangeUtils {
         val pruned = pruneJoinInputs(FoldRankJoins(constrained))
         val restricted = FoldCorrelatedThresholdWindow(
           restrictGroupedSummary(pruneImpliedLookupBounds(pruned)))
-        val shared = shareGroupedInputs(mergeDisjointScans(restricted))
+        val shared = foldGroupedSelfJoinThresholds(
+          shareGroupedInputs(mergeDisjointScans(restricted)))
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
         val merged = pruneAggregateKeys(groupUnionSums(fused))
@@ -9199,17 +9926,41 @@ object RapidsPipelinedExchangeUtils {
                 _.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])) =>
           val piped = ex.withPipelinedShuffle
           top.withNewChildren(Seq(piped))
-        case sort @ com.nvidia.spark.rapids.GpuSortExec(_, true,
-            ex @ GpuShuffleExchangeExec(
-              com.nvidia.spark.rapids.GpuSinglePartitioning,
-              innerChild,
-              ENSURE_REQUIREMENTS, _, false), _)
-            if sort.subqueriesAll.isEmpty &&
-              innerChild.collectLeaves().forall(l =>
-                l.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec] ||
-                  estimatedPlanBytes(l) <= BigInt(256L * 1024L * 1024L)) =>
-          val piped = ex.withPipelinedShuffle
-          sort.withNewChildren(Seq(piped))
+        case sort @ com.nvidia.spark.rapids.GpuSortExec(_, true, sortChild, _)
+            if sort.subqueriesAll.isEmpty =>
+          def canPipeSortChild(innerChild: SparkPlan): Boolean = {
+            !innerChild.exists(_.isInstanceOf[GpuShuffleExchangeExec]) && (
+              estimatedPlanBytes(innerChild) <= BigInt(256L * 1024L * 1024L) ||
+                innerChild.exists {
+                  case j: org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase =>
+                    j.joinType == org.apache.spark.sql.catalyst.plans.Inner ||
+                      j.joinType == org.apache.spark.sql.catalyst.plans.LeftSemi
+                  case _ => false
+                } ||
+                innerChild.collectLeaves().forall(l =>
+                  l.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec] ||
+                    l.isInstanceOf[ReusedExchangeExec] ||
+                    estimatedPlanBytes(l) <= BigInt(256L * 1024L * 1024L)))
+          }
+          sortChild match {
+            case ex @ GpuShuffleExchangeExec(
+                com.nvidia.spark.rapids.GpuSinglePartitioning,
+                innerChild,
+                ENSURE_REQUIREMENTS, _, false)
+                if canPipeSortChild(innerChild) =>
+              sort.withNewChildren(Seq(ex.withPipelinedShuffle))
+            case cb @ com.nvidia.spark.rapids.GpuCoalesceBatches(
+                ex @ GpuShuffleExchangeExec(
+                  com.nvidia.spark.rapids.GpuSinglePartitioning,
+                  innerChild,
+                  ENSURE_REQUIREMENTS, _, false), _)
+                if canPipeSortChild(innerChild) =>
+              val newCb = cb.withNewChildren(Seq(ex.withPipelinedShuffle))
+              newCb.copyTagsFrom(cb)
+              sort.withNewChildren(Seq(newCb))
+            case _ =>
+              plan
+          }
         case _ =>
           plan
       }
@@ -9338,7 +10089,8 @@ object RapidsPipelinedExchangeUtils {
               }
             }
             val computed = collectDemotedKeysInTree(
-              plan, singleStageCap, chainedGroupCap, reusedKeys.toSet, execution, checkSlots)
+              plan, singleStageCap, chainedGroupCap, reusedKeys.toSet, execution, checkSlots,
+              clusterSlots)
             subMemoKeyOpt.foreach { mk =>
               val demCanons = mutable.HashSet.empty[SparkPlan]
               (plan +: plan.subqueriesAll).foreach { scope =>
@@ -9625,7 +10377,8 @@ object RapidsPipelinedExchangeUtils {
       chainedGroupCap: Int,
       protectedReuseKeys: Set[Int],
       execution: Option[String],
-      checkSlots: Boolean): Set[Int] = {
+      checkSlots: Boolean,
+      clusterSlots: Int): Set[Int] = {
     val demoted = mutable.HashSet.empty[Int]
     val memory = Option.when(StreamingStageGroup.enabled(plan.conf)) {
       StreamingStageGroupPlanning.budget(plan)
@@ -9820,6 +10573,28 @@ object RapidsPipelinedExchangeUtils {
         }
       }
 
+      val isFinalMaterializedBuildSpine =
+        !plan.isInstanceOf[Exchange] &&
+          plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec]) && {
+            var allHaveMatSide = true
+            var matShuffleBytes = BigInt(0)
+            def checkJoins(n: SparkPlan): Unit = n match {
+              case sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec =>
+                matShuffleBytes += estimatedPlanBytes(sqs)
+              case _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
+              case j @ (_: com.nvidia.spark.rapids.GpuShuffledHashJoinExec |
+                        _: com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec[_]) =>
+                if (!j.children.exists(isMaterializedQueryStage)) {
+                  allHaveMatSide = false
+                }
+                j.children.foreach(checkJoins)
+              case other =>
+                other.children.foreach(checkJoins)
+            }
+            checkJoins(scopeRoot)
+            allHaveMatSide && matShuffleBytes <= BigInt(10L * 1024L * 1024L * 1024L)
+          }
+
       walk(scopeRoot, 0, 0, insideFrozen = false)
       if (edges.nonEmpty) {
         val parent = Array.tabulate(nextStageId + 1)(identity)
@@ -9973,7 +10748,12 @@ object RapidsPipelinedExchangeUtils {
           val maxJoinConsumers =
             if (prospectiveConsumers.exists(st =>
                 stageHasShuffledJoin.contains(st) && stageWidth.getOrElse(st, 1) >= 24)) {
-              1
+              if (isFinalMaterializedBuildSpine &&
+                  clusterSlots - totalConsumerTasks >= 20) {
+                MAX_JOIN_CONSUMER_STAGES_PER_GROUP
+              } else {
+                1
+              }
             } else {
               MAX_JOIN_CONSUMER_STAGES_PER_GROUP
             }
@@ -10205,8 +10985,17 @@ object RapidsPipelinedExchangeUtils {
       val cf = org.apache.spark.sql.catalyst.optimizer.ConstantFolding(
         org.apache.spark.sql.catalyst.optimizer.BooleanSimplification(ia))
       val _ = org.apache.spark.sql.catalyst.optimizer.ColumnPruning(
-        applySafeSubplanMerging(cf))
+        com.nvidia.spark.rapids.PushSelectiveDimJoinBelowFactJoinRule(
+          applySafeSubplanMerging(cf)))
       cIter += 1
     }
+    val hsSchema = org.apache.spark.sql.types.StructType(Seq(
+      org.apache.spark.sql.types.StructField("d", org.apache.spark.sql.types.DateType, true)))
+    val hsFilters = new com.nvidia.spark.rapids.parquet.HybridScanFilters(
+      hsSchema,
+      isCaseSensitive = false,
+      Array(org.apache.spark.sql.sources.LessThanOrEqual("d", 10)))
+    val _ = hsFilters.pushed
+    val _ = hsFilters.ast
   }
 }
