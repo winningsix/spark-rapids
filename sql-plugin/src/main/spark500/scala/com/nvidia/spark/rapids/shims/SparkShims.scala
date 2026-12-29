@@ -19,12 +19,17 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
+import java.nio.ByteBuffer
+
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 import org.apache.parquet.ParquetReadOptions
+import org.apache.parquet.bytes.{ByteBufferInputStream, BytesUtils}
+import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.io.InputFile
 
@@ -41,7 +46,31 @@ object SparkShimImpl extends Spark420PlusShims {
 
   override def readFilteredParquetFooter(file: InputFile): ParquetMetadata =
     withResource(file.newStream()) { stream =>
-      ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
+      def readFile(): ParquetMetadata =
+        ParquetFileReader.readFooter(file, filteredFooterOptions, stream)
+
+      val trailer = file.getLength - Integer.BYTES - MAGIC.length
+      val length = trailer - MAGIC.length
+      val footerOnly = length > 0 && length <= Int.MaxValue && {
+        stream.seek(trailer)
+        val encodedLength = BytesUtils.readIntLittleEndian(stream)
+        val magic = new Array[Byte](MAGIC.length)
+        stream.readFully(magic)
+        encodedLength == length && java.util.Arrays.equals(magic, MAGIC)
+      }
+      if (!footerOnly) {
+        readFile()
+      } else {
+        stream.seek(MAGIC.length)
+        val bytes = new Array[Byte](length.toInt)
+        stream.readFully(bytes)
+        val metadata = Util.readFileMetaData(ByteBufferInputStream.wrap(ByteBuffer.wrap(bytes)))
+        if (metadata.isSetEncryption_algorithm) {
+          readFile()
+        } else {
+          new ParquetMetadataConverter(filteredFooterOptions).fromParquetMetadata(metadata)
+        }
+      }
     }
 
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
