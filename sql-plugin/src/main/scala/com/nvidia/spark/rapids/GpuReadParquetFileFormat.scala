@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import com.nvidia.spark.rapids.parquet.{GpuParquetMultiFilePartitionReaderFactory, GpuParquetPartitionReaderFactory, GpuParquetPartitionReaderFactoryBase, GpuParquetScan, HybridScanPipeline}
+import com.nvidia.spark.rapids.parquet.{GpuParquetMultiFilePartitionReaderFactory, GpuParquetPartitionReaderFactory, GpuParquetPartitionReaderFactoryBase, GpuParquetScan, HybridBloom, HybridScanPipeline}
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.broadcast.Broadcast
@@ -29,7 +29,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
-import org.apache.spark.sql.sources.Filter
+import org.apache.spark.sql.sources.{Filter, IsNotNull, IsNull, Or}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.SerializableConfiguration
 
@@ -99,19 +99,30 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       pushedFilters: Array[Filter],
       fileScan: GpuFileSourceScanExec): PartitionReaderFactory = {
     val poolConf = ThreadPoolConfBuilder(fileScan.rapidsConf)
+    val bloom = fileScan.dataFilters.collectFirst {
+      case b: GpuBloomFilterMightContain => HybridBloom.bind(b)
+    }.orElse(fileScan.broadcastBloom)
+    // A Bloom-only probe has no translatable Spark filter. Request its key in
+    // the filter table without discarding NULL (xxhash64(NULL) has a value).
+    val filters = bloom match {
+      case Some(b) if !pushedFilters.exists(_.references.contains(b.key)) =>
+        pushedFilters :+ Or(IsNull(b.key), IsNotNull(b.key))
+      case _ => pushedFilters
+    }
     GpuParquetMultiFilePartitionReaderFactory(
       fileScan.conf,
       broadcastedConf,
       fileScan.relation.dataSchema,
       fileScan.requiredSchema,
       fileScan.readPartitionSchema,
-      pushedFilters,
+      filters,
       fileScan.rapidsConf,
       poolConf,
       fileScan.allMetrics,
       fileScan.queryUsesInputFile,
       !isDeltaParquetSource &&
-        HybridScanPipeline.multiFileReaderTypeAllowsHybrid(fileScan.rapidsConf))
+        HybridScanPipeline.multiFileReaderTypeAllowsHybrid(fileScan.rapidsConf),
+      bloom)
   }
 }
 

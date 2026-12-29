@@ -155,6 +155,7 @@ object GpuMetric extends Logging {
   val HYBRID_SCAN_OUTPUT_FILTER_TIME = "hybridScanOutputFilterTime"
   val HYBRID_SCAN_GPU_BUSY_HOST_BYTES_READ = "hybridScanGpuBusyHostBytesRead"
   val HYBRID_SCAN_BYTES_REQUESTED = "hybridScanBytesRequested"
+  val HYBRID_SCAN_FILE_IO_BYTES_READ = "hybridScanFileIOBytesRead"
   val HYBRID_SCAN_DEVICE_BYTES_READ = "hybridScanDeviceBytesRead"
   val HYBRID_SCAN_NATIVE_HOST_BYTES_READ = "hybridScanNativeHostBytesRead"
   val DELETION_VECTOR_SCATTER_TIME = "deletionVectorScatterTime"
@@ -237,6 +238,8 @@ object GpuMetric extends Logging {
     "hybrid scan bytes read to host instead of with GDS while the GPU was busy"
   val DESCRIPTION_HYBRID_SCAN_BYTES_REQUESTED = "hybrid scan data bytes requested, counting a " +
     "dictionary page fetched for pruning again with its column chunk"
+  val DESCRIPTION_HYBRID_SCAN_FILE_IO_BYTES_READ =
+    "hybrid scan coalesced bytes read through RapidsFileIO after cache lookup, excluding footers"
   val DESCRIPTION_HYBRID_SCAN_DEVICE_BYTES_READ =
     "hybrid scan bytes read to device with GDS, including alignment padding"
   val DESCRIPTION_HYBRID_SCAN_NATIVE_HOST_BYTES_READ = "hybrid scan bytes read to host with KvikIO"

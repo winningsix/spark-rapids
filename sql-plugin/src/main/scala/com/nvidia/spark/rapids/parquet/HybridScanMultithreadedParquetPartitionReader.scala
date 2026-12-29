@@ -81,7 +81,10 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
       file: PartitionedFile,
       reader: HybridScanReader,
       metrics: Map[String, GpuMetric]): HybridScanPipeline = {
-    val staged = context.scanFilters.twoStage &&
+    val staged = (context.scanFilters.twoStage ||
+      (context.canStageBloom &&
+        (!context.runtimeBloom.exists(_.isInstanceOf[BroadcastHybridBloom]) ||
+          reader.pageIndexByteRange().size() > 0))) &&
       HybridScanPipeline.stageParallelRead(new URI(file.filePath.toString()),
         reader.pageIndexByteRange().size())
     new HybridScanPipeline(context.copy(execMetrics = metrics), staged)
@@ -110,9 +113,14 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    * The footer the pool read, spillable so the pool's memory budget covers it. A result holds this
    * from the pool until the task's first decode of the file, which parses it and frees it.
    */
-  private case class PoolFooter(footer: SpillableHostBuffer) extends ReaderSource {
-    // SpillableHostBuffer.close is idempotent.
-    override def close(): Unit = footer.close()
+  private case class PoolFooter(
+      footer: SpillableHostBuffer,
+      prepacked: Option[PackedPages.Plan] = None) extends ReaderSource {
+    // SpillableHostBuffer.close and Plan.close are idempotent.
+    override def close(): Unit = {
+      prepacked.foreach(_.safeClose())
+      footer.close()
+    }
   }
 
   /**
@@ -280,12 +288,15 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         val bytesRead = fileSystemBytesRead() - startingBytesRead
         planned match {
           case None => EmptyHybridFileResult(file, bytesRead)
-          case Some((fetched, numRows)) =>
-            withResource(fetched) { _ =>
-              if (isDone) {
-                EmptyHybridFileResult(file, bytesRead)
-              } else {
-                toSpillableResult(footer, fetched, numRows, bytesRead)
+          case Some((fetched, numRows, prepacked)) =>
+            closeOnExcept(prepacked) { _ =>
+              withResource(fetched) { _ =>
+                if (isDone) {
+                  prepacked.foreach(_.safeClose())
+                  EmptyHybridFileResult(file, bytesRead)
+                } else {
+                  toSpillableResult(footer, fetched, numRows, bytesRead, prepacked)
+                }
               }
             }
         }
@@ -309,20 +320,43 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
      */
     private def planAndFetchForPool(
         footer: HostMemoryBuffer,
-        metrics: Map[String, GpuMetric]): Option[(FetchedColumnChunks, Long)] = {
+        metrics: Map[String, GpuMetric])
+        : Option[(FetchedColumnChunks, Long, Option[PackedPages.Plan])] = {
       val parsed = metrics(FILTER_TIME).ns {
         HybridScanPipeline.openReader(footer, parquetOptions,
           metrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
       }
       withResource(parsed) { reader =>
-        withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
-          val split = hybridSplit(file, metrics)
-          withResource(split.source) { _ =>
-            val filePipeline = pipelineFor(file, reader, metrics)
-            filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
-              .map { fetched =>
-                closeOnExcept(fetched)(f => (f, reader.totalRowsInRowGroups(f.rowGroups)))
+        val split = hybridSplit(file, metrics)
+        withResource(split.source) { _ =>
+          val filePipeline = pipelineFor(file, reader, metrics)
+          val fastFetchedOpt = reader match {
+            case packed: PackedPages.Reader =>
+              filePipeline.tryPlanAndFetchHostStats(split, packed)
+            case _ =>
+              None
+          }
+          val hasFilter = context.scanFilters.pushed.nonEmpty
+          val fetchedOpt = fastFetchedOpt.getOrElse {
+            withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
+              filePipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = false)
+            }
+          }
+          fetchedOpt.map { fetched =>
+            closeOnExcept(fetched) { f =>
+              val rows = reader.totalRowsInRowGroups(f.rowGroups)
+              val prepacked = reader match {
+                case packed: PackedPages.Reader
+                    if !isDone && !filePipeline.needsDictionaryPruning &&
+                       filePipeline.canPreplanPacked(hasFilter) &&
+                       f.deviceFetch.isEmpty &&
+                       filePipeline.isSingleBatch(reader, f.rowGroups) =>
+                  PackedPages.plan(packed.metadata, context.readDataSchema, f,
+                    reader.allColumnChunksByteRanges(f.rowGroups))
+                case _ => None
               }
+              (f, rows, prepacked)
+            }
           }
         }
       }
@@ -338,7 +372,8 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         footer: HostMemoryBuffer,
         fetched: FetchedColumnChunks,
         numRows: Long,
-        bytesRead: Long): HybridFileResult = {
+        bytesRead: Long,
+        prepacked: Option[PackedPages.Plan]): HybridFileResult = {
       val buffer = fetched.backing.getOrElse(
         throw new IllegalStateException("the fetched chunks do not slice one buffer"))
       val chunkOffsets = fetched.hostChunks.map(_.getAddress - buffer.getAddress)
@@ -351,7 +386,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
             SpillPriorities.ACTIVE_BATCHING_PRIORITY)) { spillBuffer =>
           val bufferAndMeta =
             SingleHMBAndMeta(Array(spillBuffer), buffer.getLength, numRows, Seq.empty)
-          HybridFileResult(file, PoolFooter(spillFooter),
+          HybridFileResult(file, PoolFooter(spillFooter, prepacked),
             Seq(HybridBatch(fetched.rowGroups, chunkOffsets, chunkSizes)),
             Array(bufferAndMeta), bytesRead)
         }
@@ -372,7 +407,26 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         val table = open.pipeline.materializeFetched(open.reader, open.ast, fetched, open.payload)
         val rest = result.batches.tail
         (table, if (rest.isEmpty) None else Some(result.copy(batches = rest)))
-      case PoolFooter(footer) => decodeFirstOfFile(result, footer)
+      case PoolFooter(footer, Some(prepacked)) =>
+        val buffer = bufferTime.ns {
+          withRetryNoSplit[HostMemoryBuffer](result.chunkBuffer.getDataHostBuffer())
+        }
+        withResource(buffer) { buf =>
+          val fetched = sliceFirstBatch(result, buf)
+          val directPipeline = new HybridScanPipeline(context, twoStage = false)
+          val hasFilter = context.scanFilters.pushed.nonEmpty
+          val tbl = directPipeline.materializePreplanned(fetched, prepacked, hasFilter, () => {
+            withResource(bufferTime.ns {
+              withRetryNoSplit[HostMemoryBuffer](footer.getDataHostBuffer())
+            }) { fb =>
+              HybridScanPipeline.openReader(fb, parquetOptions,
+                context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
+            }
+          })
+          closeOnExcept(tbl)(_ => result.readerSource.close())
+          (tbl, None)
+        }
+      case PoolFooter(footer, None) => decodeFirstOfFile(result, footer)
     }
     if (table.isEmpty && remaining.isEmpty) {
       // Nothing goes downstream, so don't hold the GPU while the next file is fetched.

@@ -673,6 +673,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           }),
           // After the drain above, so pending executions still record.
           () => HistoryHeuristics.stop(),
+          () => ParquetFooterStatsRule.clearCaches(),
           () => FileCacheLocalityManager.shutdown(),
           // Shutdown listener first to trigger cleanup for any remaining jobs
           () => Option(shuffleCleanupListener).foreach(_.shutdown()),
@@ -932,6 +933,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => GpuTimeZoneDB.shutdown(),
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
+        () => parquet.PackedPages.shutdown(),
         () => HybridScanPipeline.shutdown(),
         // Closed before the device teardown, so no reclaim starts during it, and the one in
         // flight stops at its next free, which close() waits for.

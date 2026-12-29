@@ -265,6 +265,9 @@ case class FilterToAstConverter(
   def resolvesAllColumns(filters: Array[Filter]): Boolean =
     filters.forall(FilterToAstConverter.getReferencedColumns(_).forall(columnType(_).isDefined))
 
+  private[parquet] def columnIndex(attribute: String): Option[Int] =
+    columnsByName.get(normalize(attribute)).map(_._1)
+
   /**
    * A reference to `attribute` and its type, or None if it is not a column being read. None too
    * for a name with a dot, which libcudf reads as a struct path and can resolve to a struct field.

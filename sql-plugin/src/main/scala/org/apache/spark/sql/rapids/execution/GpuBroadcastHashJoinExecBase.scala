@@ -21,16 +21,19 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.{GpuBroadcastJoinMeta, ShimBinaryExecNode}
 
 import org.apache.spark.TaskContext
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
-import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.sql.types.{IntegerType, LongType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class GpuBroadcastHashJoinMetaBase(
@@ -263,9 +266,10 @@ abstract class GpuBroadcastHashJoinExecBase(
     val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
 
     val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()
+    val buildSchema = getBroadcastPlan(buildPlan).schema
+    attachBroadcastBloomIfEligible(broadcastRelation, buildSchema)
 
     val rdd = streamedPlan.executeColumnar()
-    val buildSchema = getBroadcastPlan(buildPlan).schema
     val postProjectionAndClose = buildSidePostProjection
     // The cache needs the build and post projection keys to identify a cached build side, and uses
     // the post projection function during construction and rebuilds. We bind these without metrics,
@@ -343,6 +347,49 @@ abstract class GpuBroadcastHashJoinExecBase(
         // builtBatch will be closed in doJoin
         doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches, opTime,
           joinTime, hashBackendProvider)
+      }
+    }
+  }
+
+  private def attachBroadcastBloomIfEligible(
+      broadcastRelation: Broadcast[Any],
+      buildSchema: StructType): Unit = {
+    if ((joinType == Inner || joinType == LeftSemi) && !isNullAwareAntiJoin &&
+        buildKeys.size == 1 && streamedKeys.size == 1) {
+      (buildKeys.head, streamedKeys.head) match {
+        case (bk: Attribute, sk: Attribute)
+            if (bk.dataType == LongType || bk.dataType == IntegerType) &&
+              bk.dataType == sk.dataType =>
+          val rawBuildOut = getBroadcastPlan(buildPlan).output
+          val keyOrdinal = rawBuildOut.indexWhere(_.exprId == bk.exprId)
+          if (keyOrdinal >= 0 && keyOrdinal < buildSchema.length) {
+            def findScan(p: SparkPlan): Option[GpuFileSourceScanExec] = p match {
+              case scan: GpuFileSourceScanExec => Some(scan)
+              case c: GpuCoalesceBatches => findScan(c.child)
+              case f: GpuFilterExec => findScan(f.child)
+              case pr: GpuProjectExec if pr.output.exists(_.exprId == sk.exprId) =>
+                findScan(pr.child)
+              case _ => None
+            }
+            findScan(streamedPlan).foreach { scan =>
+              val rc = scan.rapidsConf
+              if (rc.isParquetHybridScanEnabled && rc.hybridScanTwoStageEnabled &&
+                  rc.isParquetMultiThreadReadEnabled &&
+                  scan.relation.fileFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+                  scan.output.exists(_.exprId == sk.exprId) &&
+                  sk.name.matches("[a-zA-Z_][a-zA-Z0-9_]*") &&
+                  scan.requiredSchema.length > 1 &&
+                  scan.requiredSchema.fields.count(f =>
+                    f.name == sk.name && f.dataType == sk.dataType) == 1 &&
+                  !scan.dataFilters.exists(_.isInstanceOf[GpuBloomFilterMightContain]) &&
+                  scan.broadcastBloom.isEmpty) {
+                scan.setBroadcastBloom(
+                  com.nvidia.spark.rapids.parquet.HybridBloom.fromBroadcast(
+                    sk.name, sk.dataType, broadcastRelation, buildSchema, keyOrdinal))
+              }
+            }
+          }
+        case _ =>
       }
     }
   }

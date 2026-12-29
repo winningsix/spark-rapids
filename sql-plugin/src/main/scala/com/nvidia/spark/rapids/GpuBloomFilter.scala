@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.nio.ByteBuffer
+
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, ColumnVector, Cuda, DeviceMemoryBuffer, DType,
   HostMemoryBuffer}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -81,20 +83,41 @@ object GpuBloomFilter {
   def apply(s: GpuScalar): GpuBloomFilter = {
     s.dataType match {
       case BinaryType if s.isValid =>
-        withResource(s.getBase.getListAsColumnView) { childView =>
-          require(childView.getType == DType.UINT8, s"expected UINT8 got ${childView.getType}")
-          deserialize(childView.getData)
+        s.hostBinary match {
+          case Some(bytes) if bytes.length >= COPY_CHUNK_BYTES => fromHost(bytes)
+          case _ =>
+            withResource(s.getBase.getListAsColumnView) { childView =>
+              require(childView.getType == DType.UINT8, s"expected UINT8 got ${childView.getType}")
+              deserialize(childView.getData)
+            }
         }
       case BinaryType | NullType => null
       case t => throw new IllegalArgumentException(s"Expected binary or null scalar, found $t")
     }
   }
 
-  def deserialize(data: BaseDeviceMemoryBuffer): GpuBloomFilter = {
-    val totalLen = data.getLength
-    require(totalLen >= HEADER_SIZE_V1, s"buffer too small: $totalLen")
+  // A broadcast bitmap can be 128 MiB. Avoid requesting that much contiguous pinned
+  // memory per probe task and building an intermediate device column and list scalar.
+  private val COPY_CHUNK_BYTES = 4 * 1024 * 1024
 
-    val version = readVersionFromDevice(data)
+  private[rapids] def fromHost(bytes: Array[Byte]): GpuBloomFilter = {
+    validateLength(bytes.length, ByteBuffer.wrap(bytes).getInt())
+    closeOnExcept(DeviceMemoryBuffer.allocate(bytes.length)) { device =>
+      withResource(HostMemoryBuffer.allocate(COPY_CHUNK_BYTES, false)) { staging =>
+        var offset = 0
+        while (offset < bytes.length) {
+          val size = math.min(COPY_CHUNK_BYTES, bytes.length - offset)
+          staging.setBytes(0, bytes, offset, size)
+          // The transfer must finish before reusing the staging buffer.
+          device.copyFromHostBuffer(offset, staging, 0, size)
+          offset += size
+        }
+      }
+      new GpuBloomFilter(device)
+    }
+  }
+
+  private def validateLength(totalLen: Long, version: Int): Unit = {
     val headerSize = version match {
       case 1 => HEADER_SIZE_V1
       case 2 => HEADER_SIZE_V2
@@ -106,7 +129,12 @@ object GpuBloomFilter {
     val bitBufferLen = totalLen - headerSize
     require(bitBufferLen % 8 == 0,
       s"bit buffer length ($bitBufferLen) not a multiple of 8")
+  }
 
+  def deserialize(data: BaseDeviceMemoryBuffer): GpuBloomFilter = {
+    val totalLen = data.getLength
+    require(totalLen >= HEADER_SIZE_V1, s"buffer too small: $totalLen")
+    validateLength(totalLen, readVersionFromDevice(data))
     val filterBuffer = DeviceMemoryBuffer.allocate(totalLen)
     closeOnExcept(filterBuffer) { buf =>
       buf.copyFromDeviceBufferAsync(0, data, 0, buf.getLength, Cuda.DEFAULT_STREAM)

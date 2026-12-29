@@ -19,7 +19,8 @@ package org.apache.spark.sql.rapids
 import com.nvidia.spark.rapids.{GpuColumnVector, GpuExpression, GpuExpressionsUtils, GpuScalar}
 import com.nvidia.spark.rapids.shims.{GpuScalarSubqueryShims, ShimExpression}
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, UnsafeRow}
 import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
@@ -35,6 +36,10 @@ case class GpuScalarSubquery(
     exprId: ExprId)
   extends ExecSubqueryExpression with GpuExpression with ShimExpression
     with GpuScalarSubqueryShims {
+
+  // A shared scalar (for example a struct containing a Bloom bitmap) must never be
+  // expanded into one copy per input row by common subexpression elimination.
+  override def disableTieredProjectCombine: Boolean = true
 
   override def dataType: DataType = plan.schema.fields.head.dataType
   override def children: Seq[Expression] = Seq.empty
@@ -55,7 +60,16 @@ case class GpuScalarSubquery(
     } else if (rows.length == 1) {
       assert(rows.head.numFields == 1,
         s"Expects 1 field, but got ${rows.head.numFields}; something went wrong in analysis")
-      result = rows.head.get(0, dataType)
+      // A large bitmap in the task closure is deserialized once per partition,
+      // including in downstream stages that only capture the scan through lineage.
+      // Share an immutable value instead. Merged scalar subqueries return a struct.
+      result = rows.head.get(0, dataType) match {
+        case b: Array[Byte] if b.length >= 1024 * 1024 && plan.session != null =>
+          plan.session.sparkContext.broadcast(b)
+        case r: UnsafeRow if r.getSizeInBytes >= 1024 * 1024 && plan.session != null =>
+          plan.session.sparkContext.broadcast(r.copy())
+        case other => other
+      }
     } else {
       // If there is no rows returned, the result should be null.
       result = null
@@ -71,7 +85,11 @@ case class GpuScalarSubquery(
 
   override def columnarEvalAny(batch: ColumnarBatch): Any = {
     require(updated, s"$this has not finished")
-    GpuScalar(result, dataType)
+    val value = result match {
+      case b: Broadcast[_] => b.value
+      case other => other
+    }
+    GpuScalar(value, dataType)
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {

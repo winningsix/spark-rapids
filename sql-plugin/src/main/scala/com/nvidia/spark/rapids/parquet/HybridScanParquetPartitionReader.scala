@@ -83,7 +83,13 @@ private[parquet] case class HybridScanContext(
     gdsMode: RapidsConf.GpuDirectStorageMode.Value,
     maxReadBatchSizeRows: Int,
     maxReadBatchSizeBytes: Long,
-    skipReadEstimate: Boolean)
+    skipReadEstimate: Boolean,
+    runtimeBloom: Option[HybridBloom] = None) {
+  lazy val canStageBloom: Boolean = runtimeBloom.exists { bloom =>
+    val names = scanFilters.pushed.flatMap(FilterToAstConverter.getReferencedColumns).toSet
+    names.contains(bloom.key) && readDataSchema.fieldNames.exists(n => !names.contains(n))
+  }
+}
 
 /** The part of one file a hybrid read owns: its row groups whose first byte is in the range. */
 private[parquet] case class HybridScanSplit(
@@ -215,9 +221,7 @@ private[parquet] class HybridScanPipeline(
         twoStage(reader, fetched, read)
       case None =>
         val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
-        withResource(outputAst) { o =>
-          materialize(reader, fetched, ast, o)
-        }
+        materialize(reader, fetched, ast, outputAst)
     }
   }
 
@@ -266,7 +270,25 @@ private[parquet] class HybridScanPipeline(
       if (named.table().getRowCount == 0) {
         None
       } else {
-        readPayload(reader, payload, groups, named.table(), named.columnNames(), fr.rowMask())
+        val names = named.columnNames()
+        val keys = named.table()
+        val mask = fr.rowMask()
+        context.runtimeBloom.filter(b => names.contains(b.key)) match {
+          case Some(bloom) =>
+            withResource(withRetryNoSplit[CudfColumn] {
+              bloom.probe(keys.getColumn(names.indexOf(bloom.key)))
+            }) { hits =>
+              withResource(withRetryNoSplit[Table] { keys.filter(hits) }) { selected =>
+                if (selected.getRowCount == 0) None
+                else withResource(withRetryNoSplit[CudfColumn] {
+                  HybridBloom.expand(mask, hits)
+                }) { combined =>
+                  readPayload(reader, payload, groups, selected, names, combined)
+                }
+              }
+            }
+          case None => readPayload(reader, payload, groups, keys, names, mask)
+        }
       }
     }
   }
@@ -343,6 +365,72 @@ private[parquet] class HybridScanPipeline(
         val starts = batchSizes.scanLeft(0)(_ + _)
         batchSizes.indices.toArray.safeMap { i =>
           rowGroupBatch(f, starts(i), starts(i) + batchSizes(i))
+        }
+      }
+    }
+  }
+
+  private[parquet] def isSingleBatch(
+      reader: HybridScanReader,
+      rowGroups: Array[Int]): Boolean =
+    rowGroupsPerBatch(reader, rowGroups).length == 1
+
+  private[parquet] def canPreplanPacked(hasFilter: Boolean): Boolean =
+    !twoStage && (!hasFilter || outputFilter(hasFilter).isDefined)
+
+  private[parquet] def needsDictionaryPruning: Boolean =
+    scanFilters.ast.isDefined &&
+      scanFilters.pushed.exists(FilterToAstConverter.canPruneWithDictionary)
+
+  private[parquet] def tryPlanAndFetchHostStats(
+      split: HybridScanSplit,
+      reader: PackedPages.Reader): Option[Option[FetchedColumnChunks]] = {
+    if (twoStage || scanFilters.pushed.exists(FilterToAstConverter.canPruneWithDictionary)) {
+      None
+    } else {
+      val hasPushed = scanFilters.pushed.nonEmpty
+      val preChecked: Option[(Int, Array[Int])] = metric(FILTER_TIME).ns {
+        val inSplit = rowGroupsInScope(split, reader, reader.allRowGroups())
+        if (inSplit.isEmpty || !hasPushed) {
+          Some((inSplit.length, inSplit))
+        } else {
+          PackedPages.pruneRowGroupsWithStats(
+            reader.metadata,
+            inSplit,
+            readDataSchema,
+            scanFilters.pushed,
+            scanFilters.caseSensitive).map(kept => (inSplit.length, kept))
+        }
+      }
+      preChecked.map { case (inCount, rowGroups) =>
+        addToMetric(HYBRID_SCAN_SPLITS, 1)
+        addToMetric(ROW_GROUPS_IN_INPUT, inCount)
+        if (hasPushed && inCount > 0) {
+          addToMetric(ROW_GROUPS_PRUNED_BY_STATS, inCount - rowGroups.length)
+        }
+        if (rowGroups.isEmpty || reader.totalRowsInRowGroups(rowGroups) == 0) {
+          None
+        } else {
+          addToMetric(ROW_GROUPS_FETCHED, rowGroups.length)
+          reader.setFilter(null)
+          val ranges = NvtxRegistry.HYBRID_SCAN_GET_BYTE_RANGES {
+            reader.allColumnChunksByteRanges(rowGroups)
+          }
+          addToMetric(HYBRID_SCAN_BYTES_REQUESTED, totalBytes(ranges))
+          if (useDeviceRead(split.source, ranges)) {
+            Some(new FetchedColumnChunks(rowGroups, Array.empty,
+              deviceFetch = Some(DeviceFetch(split.source, ranges))))
+          } else {
+            val layout = HybridScanPipeline.hostBufferLayout(ranges)
+            val buffer =
+              NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
+                split.source.fetchToHostBuffer(ranges, layout)
+              }
+            closeOnExcept(buffer) { _ =>
+              val hostChunks = HybridScanPipeline.sliceRanges(buffer, ranges, layout)
+              Some(new FetchedColumnChunks(rowGroups, hostChunks, Some(buffer)))
+            }
+          }
         }
       }
     }
@@ -459,15 +547,23 @@ private[parquet] class HybridScanPipeline(
       reader: HybridScanReader,
       rowGroups: Array[Int]): Array[Int] = {
     val splitEnd = split.start + split.length
-    rowGroups.filter { rowGroup =>
-      val ranges = reader.allColumnChunksByteRanges(Array(rowGroup))
-      if (ranges.isEmpty) {
-        // A row group with no column chunks has no offset to place, so give it to the first
-        // split rather than dropping it.
-        split.start == 0
-      } else {
-        val firstByte = ranges.map(_.offset()).min
-        firstByte >= split.start && firstByte < splitEnd
+    val fastOpt = reader match {
+      case pr: PackedPages.Reader =>
+        PackedPages.rowGroupsInScope(pr.metadata, split.start, splitEnd)
+      case _ =>
+        None
+    }
+    fastOpt.getOrElse {
+      rowGroups.filter { rowGroup =>
+        val ranges = reader.allColumnChunksByteRanges(Array(rowGroup))
+        if (ranges.isEmpty) {
+          // A row group with no column chunks has no offset to place, so give it to the first
+          // split rather than dropping it.
+          split.start == 0
+        } else {
+          val firstByte = ranges.map(_.offset()).min
+          firstByte >= split.start && firstByte < splitEnd
+        }
       }
     }
   }
@@ -611,24 +707,50 @@ private[parquet] class HybridScanPipeline(
    * planned may decode. Takes `fetched` and closes it as soon as it is decoded, before the output
    * filter runs.
    */
-  private def materialize(
-      reader: HybridScanReader,
+  private[parquet] def materializePreplanned(
       fetched: FetchedColumnChunks,
-      ast: Option[CompiledExpression],
-      outputAst: Option[CompiledExpression]): Option[Table] = {
+      preplanned: PackedPages.Plan,
+      hasFilter: Boolean,
+      fallbackReader: () => HybridScanReader): Option[Table] = {
+    require(!fetched.isClosed, "hybrid scan column chunks were already materialized or closed")
+    val outputAst = closeOnExcept(fetched)(_ => outputFilter(hasFilter))
+    var usedPacked = false
     val table = withResource(fetched) { f =>
-      setDecodeFilter(reader, ast)
-      decodeChunks(f)(reader.materializeAllColumns(f.rowGroups, _))
+      decodeChunks(f) { chunks =>
+        preplanned.materialize(chunks) match {
+          case Some(t) =>
+            usedPacked = true
+            t
+          case None =>
+            withResource(fallbackReader()) { r =>
+              r.materializeAllColumns(f.rowGroups, chunks)
+            }
+        }
+      }
     }
+    finishMaterialized(
+      table, if (usedPacked || scanFilters.delegatesToFastRangeFilter) None else outputAst)
+  }
+
+  private def finishMaterialized(
+      table: Table,
+      outputAst: Option[AstExpression]): Option[Table] = {
     val filtered = closeOnExcept(table) { t =>
       // Before the output filter, which references columns by index.
       checkDecodedSchema(t)
-      outputAst.flatMap { compiled =>
-        // The decoded table outlives each attempt, so a retry filters it again.
-        withRetryNoSplit[Option[Table]] {
-          NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_OUTPUT_FILTER,
-              metric(HYBRID_SCAN_OUTPUT_FILTER_TIME)) {
-            applyOutputFilter(t, compiled)
+      outputAst.flatMap { expr =>
+        if (scanFilters.canSkipOutputMask(t.getRowCount, filterKeepThreshold)(
+            i => t.getColumn(i).getNullCount)) {
+          None
+        } else {
+          withResource(HybridScanPipeline.compileFilter(expr)) { compiled =>
+            // The decoded table outlives each attempt, so a retry filters it again.
+            withRetryNoSplit[Option[Table]] {
+              NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_OUTPUT_FILTER,
+                  metric(HYBRID_SCAN_OUTPUT_FILTER_TIME)) {
+                applyOutputFilter(t, compiled)
+              }
+            }
           }
         }
       }
@@ -656,6 +778,41 @@ private[parquet] class HybridScanPipeline(
       execMetrics(NUM_OUTPUT_BATCHES) += 1
       Some(materialized)
     }
+  }
+
+  private def materialize(
+      reader: HybridScanReader,
+      fetched: FetchedColumnChunks,
+      ast: Option[CompiledExpression],
+      outputAst: Option[AstExpression]): Option[Table] = {
+    var usedPacked = false
+    val table = withResource(fetched) { f =>
+      setDecodeFilter(reader, ast)
+      f.deviceFetch match {
+        case Some(_) =>
+          decodeChunks(f)(reader.materializeAllColumns(f.rowGroups, _))
+        case None =>
+          val plan = reader match {
+            case packed: PackedPages.Reader if ast.isEmpty || outputAst.isDefined =>
+              PackedPages.plan(packed.metadata, readDataSchema, f,
+                reader.allColumnChunksByteRanges(f.rowGroups))
+            case _ => None
+          }
+          withResource(plan) { p =>
+            decodeChunks(f) { chunks =>
+              p.flatMap(_.materialize(chunks)) match {
+                case Some(t) =>
+                  usedPacked = true
+                  t
+                case None =>
+                  reader.materializeAllColumns(f.rowGroups, chunks)
+              }
+            }
+          }
+      }
+    }
+    finishMaterialized(
+      table, if (usedPacked || scanFilters.delegatesToFastRangeFilter) None else outputAst)
   }
 
   /**
@@ -761,9 +918,9 @@ private[parquet] class HybridScanPipeline(
    * Both forms push the same conjuncts: which ones convert does not depend on how a column is
    * referenced.
    */
-  private def outputFilter(hasFilter: Boolean): Option[CompiledExpression] = {
+  private def outputFilter(hasFilter: Boolean): Option[AstExpression] = {
     if (filtersOnOutput(hasFilter)) {
-      scanFilters.outputAst.map(HybridScanPipeline.compileFilter)
+      scanFilters.outputAst
     } else {
       None
     }
@@ -838,7 +995,7 @@ object HybridScanPipeline extends Logging {
       parquetOptions: ParquetOptions,
       parseTime: GpuMetric): HybridScanReader = {
     NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_PARSE_FOOTER, parseTime) {
-      new HybridScanReader(footer, parquetOptions)
+      PackedPages.open(footer, parquetOptions)
     }
   }
 
@@ -1413,6 +1570,8 @@ class HybridScanFilters(
   def this(readDataSchema: StructType, isCaseSensitive: Boolean, filters: Array[Filter]) =
     this(readDataSchema, isCaseSensitive, filters, false)
 
+  private[parquet] def caseSensitive: Boolean = isCaseSensitive
+
   private val byName = FilterToAstConverter(readDataSchema, isCaseSensitive,
     useColumnNames = true)
 
@@ -1457,6 +1616,46 @@ class HybridScanFilters(
   def pushed: Array[Filter] = split._1
 
   def residual: Array[Filter] = split._2
+
+  private[parquet] lazy val onlyNullChecks: Boolean =
+    pushed.nonEmpty && pushed.forall(_.isInstanceOf[org.apache.spark.sql.sources.IsNotNull])
+
+  /**
+   * True when every pushed conjunct is a null check or scalar range/equality comparison on an
+   * integral, date, or double column handled in a single fused kernel by `GpuFilter` /
+   * `ExactReduction.rangeMask` directly above the scan (which also projects out predicate-only
+   * columns before gathering). Skipping redundant AST evaluation and full-width gather inside
+   * `finishMaterialized` avoids filtering and gathering every surviving batch twice.
+   */
+  private[parquet] lazy val delegatesToFastRangeFilter: Boolean = {
+    import org.apache.spark.sql.sources._
+    def fastCol(name: String): Boolean = byName.columnType(name).exists {
+      case ByteType | ShortType | IntegerType | LongType | DateType | DoubleType => true
+      case _ => false
+    }
+    com.nvidia.spark.rapids.ExactReduction.kernel.isDefined &&
+      pushed.nonEmpty && pushed.forall {
+        case IsNotNull(c) => fastCol(c)
+        case EqualTo(c, _) => fastCol(c)
+        case LessThan(c, _) => fastCol(c)
+        case LessThanOrEqual(c, _) => fastCol(c)
+        case GreaterThan(c, _) => fastCol(c)
+        case GreaterThanOrEqual(c, _) => fastCol(c)
+        case _ => false
+      }
+  }
+
+  private lazy val nullCheckColumns = pushed.collect {
+    case org.apache.spark.sql.sources.IsNotNull(name) => byName.columnIndex(name).get
+  }.distinct
+
+  // Each rejected row contains at least one null in a checked column. Overlapping
+  // nulls only make this bound more conservative. Spark rechecks the entire filter.
+  private[parquet] def canSkipOutputMask(rows: Long, threshold: Double)(
+      nullCount: Int => Long): Boolean = {
+    onlyNullChecks && rows > 0 &&
+      (rows - nullCheckColumns.iterator.map(nullCount).sum).toDouble / rows > threshold
+  }
 
   /** `pushed`'s AST, referencing columns by name, for the reader to prune and filter with. */
   @transient lazy val ast: Option[AstExpression] = byName.pushedAst(pushed)
