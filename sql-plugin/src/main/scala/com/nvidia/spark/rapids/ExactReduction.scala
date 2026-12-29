@@ -20,7 +20,7 @@ import java.io.IOException
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, StandardCopyOption}
 
-import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, DType}
+import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, DType, HostMemoryBuffer}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
@@ -780,15 +780,42 @@ private[rapids] class ExactPlan(kernel: ExactReduction, keyTypes: Array[DataType
 
   private def buildAggColumns(
       rows: Array[Array[Long]]): Array[SparkColumnVector] = {
-    (0 until nAgg).toArray.safeMap[SparkColumnVector] { index =>
-      val pos = 2 + index / ExactReduction.FieldsPerTerm * 4
-      index % ExactReduction.FieldsPerTerm match {
-        case 0 | 1 => GpuColumnVector.from(ColumnVector.fromLongs(
-          rows.map(_(1)): _*), LongType)
-        case 5 => GpuColumnVector.from(ColumnVector.fromDoubles(
-          rows.map(r => java.lang.Double.longBitsToDouble(r(pos + 3))): _*), DoubleType)
-        case d => GpuColumnVector.from(ColumnVector.fromLongs(
-          rows.map(_(pos + d - 2)): _*), LongType)
+    val numGroups = rows.length
+    val colBytes = numGroups.toLong * java.lang.Long.BYTES
+    val strideBytes = (colBytes + 63L) & ~63L
+    val totalBytes = strideBytes * nAgg
+    val devBuf = withResource(HostMemoryBuffer.allocate(totalBytes, false)) { hmb =>
+      var colIdx = 0
+      while (colIdx < nAgg) {
+        val baseOff = colIdx * strideBytes
+        val pos = 2 + (colIdx / ExactReduction.FieldsPerTerm) * 4
+        val rem = colIdx % ExactReduction.FieldsPerTerm
+        var r = 0
+        while (r < numGroups) {
+          val v = rem match {
+            case 0 | 1 => rows(r)(1)
+            case 5 => rows(r)(pos + 3)
+            case d => rows(r)(pos + d - 2)
+          }
+          hmb.setLong(baseOff + r.toLong * java.lang.Long.BYTES, v)
+          r += 1
+        }
+        colIdx += 1
+      }
+      closeOnExcept(DeviceMemoryBuffer.allocate(totalBytes)) { dmb =>
+        dmb.copyFromHostBuffer(hmb)
+        dmb
+      }
+    }
+    withResource(devBuf) { dmb =>
+      (0 until nAgg).toArray.safeMap[SparkColumnVector] { index =>
+        val isDbl = (index % ExactReduction.FieldsPerTerm) == 5
+        val dt = if (isDbl) DType.FLOAT64 else DType.INT64
+        val sparkDt = if (isDbl) DoubleType else LongType
+        val cv = closeOnExcept(dmb.slice(index * strideBytes, colBytes)) { slice =>
+          new ColumnVector(dt, numGroups, java.util.Optional.of(Long.box(0L)), slice, null, null)
+        }
+        GpuColumnVector.from(cv, sparkDt)
       }
     }
   }

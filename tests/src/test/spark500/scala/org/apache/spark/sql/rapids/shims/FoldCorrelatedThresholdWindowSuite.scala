@@ -290,4 +290,68 @@ class FoldCorrelatedThresholdWindowSuite extends AnyFunSuite {
       prev.foreach(SparkSession.setActiveSession)
     }
   }
+
+  test(
+    "preAggregateLeftOuterJoinCounts preserves nulls, duplicate left keys, and zero-null count") {
+    val dir = Files.createTempDirectory("lo-preagg-suite")
+    var enabled = false
+    val prev = SparkSession.getActiveSession
+    val spark = SparkSession.builder()
+      .master("local[2]")
+      .appName("PreAggregateLeftOuterJoinCountsSuite")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.cbo.enabled", "true")
+      .config("spark.sql.shuffle.partitions", "2")
+      .withExtensions { ext =>
+        ext.injectResolutionRule(s => ParquetFooterStatsRule(s))
+        ext.injectPreCBORule(_ => (p: LogicalPlan) =>
+          if (enabled) RapidsPipelinedExchangeUtils.preAggregateLeftOuterJoinCounts(p, 0L) else p)
+      }
+      .getOrCreate()
+    try {
+      import spark.implicits._
+      val leftPath = dir.resolve("cust").toString
+      val rightPath = dir.resolve("ord").toString
+      Seq(
+        (Some(1L), "g1"),
+        (Some(1L), "g1"),
+        (Some(2L), "g2"),
+        (Some(3L), "g3"),
+        (None, "gnull"))
+        .toDF("c_key", "c_grp")
+        .coalesce(1).write.mode("overwrite").parquet(leftPath)
+      Seq(
+        (Some(1L), 100L, Some(10L), "ok"),
+        (Some(1L), 101L, None, "ok"),
+        (Some(1L), 102L, Some(12L), "special"),
+        (Some(2L), 200L, None, "ok"),
+        (None, 300L, Some(30L), "ok"))
+        .toDF("o_ckey", "o_okey_nonnull", "o_nullable_val", "o_comment")
+        .coalesce(1).write.mode("overwrite").parquet(rightPath)
+
+      ParquetFooterStatsRule.clearCaches()
+      RapidsPipelinedExchangeUtils.warmupSessionPlan(spark)
+      spark.read.parquet(leftPath).createOrReplaceTempView("l_tbl")
+      spark.read.parquet(rightPath).createOrReplaceTempView("r_tbl")
+
+      val sqlText =
+        """SELECT c_key, c_grp, count(o_okey_nonnull) AS c1, count(o_nullable_val) AS c2
+          |FROM l_tbl LEFT OUTER JOIN r_tbl
+          |  ON c_key = o_ckey AND o_comment <> 'special'
+          |GROUP BY c_key, c_grp
+          |ORDER BY c_grp""".stripMargin
+
+      enabled = false
+      val expected = spark.sql(sqlText).collect().map(_.toSeq).toSeq
+      enabled = true
+      val dfOpt = spark.sql(sqlText)
+      val optPlan = dfOpt.queryExecution.optimizedPlan
+      assert(optPlan.toString.contains("_pre_lo_cnt_"), optPlan)
+      assert(dfOpt.collect().map(_.toSeq).toSeq == expected)
+    } finally {
+      ParquetFooterStatsRule.clearCaches()
+      spark.stop()
+      prev.foreach(SparkSession.setActiveSession)
+    }
+  }
 }

@@ -67,6 +67,7 @@ case class ParquetFooterStatsRule(session: SparkSession)
     if (plan.isStreaming) {
       plan
     } else {
+      maybeWarmSessionPlanningAsync(session)
       val seen = enrichFixedPointCache.get()
       if (seen.containsKey(plan)) {
         plan
@@ -163,6 +164,8 @@ object ParquetFooterStatsRule extends Logging {
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
   private val nonUniqueSampleCols =
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
+  private val zeroNullColCache =
+    new ConcurrentHashMap[(String, String), java.lang.Boolean]()
   private val disjointColCache =
     new ConcurrentHashMap[(String, String, DataType), java.lang.Boolean]()
   private val inFlightStats =
@@ -176,6 +179,7 @@ object ParquetFooterStatsRule extends Logging {
       java.util.concurrent.CompletableFuture[java.lang.Boolean]]()
   private val prewarmSubmittedRoots =
     new ConcurrentHashMap[String, java.lang.Boolean]()
+  private val sessionPlanWarmed = new java.util.concurrent.atomic.AtomicBoolean(false)
   private val MAX_DENSE_PK_ROWS: Long = 32000000L
   private val MAX_EAGER_PREWARM_STATS_BYTES: Long = 1024L * 1024L * 1024L
   private val MAX_EAGER_PREWARM_PK_ROWS: Long = 15000000L
@@ -191,11 +195,13 @@ object ParquetFooterStatsRule extends Logging {
     denseUniqueRangeCache.clear()
     verifiedUniqueColCache.clear()
     nonUniqueSampleCols.clear()
+    zeroNullColCache.clear()
     disjointColCache.clear()
     inFlightStats.clear()
     inFlightDenseUnique.clear()
     inFlightGenUnique.clear()
     prewarmSubmittedRoots.clear()
+    sessionPlanWarmed.set(false)
   }
 
   def lookupOrComputeDisjoint(
@@ -2338,6 +2344,81 @@ object ParquetFooterStatsRule extends Logging {
         t
       }
     })
+
+  def hasVerifiedZeroNulls(
+      fs: HadoopFsRelation,
+      colName: String): Boolean = {
+    if (!fs.fileFormat.isInstanceOf[ParquetFileFormat] || fs.partitionSchema.nonEmpty) {
+      false
+    } else {
+      val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+      if (rootKey.isEmpty) {
+        false
+      } else {
+        val cKey = (rootKey, colName)
+        val cached = zeroNullColCache.get(cKey)
+        if (cached != null) {
+          cached.booleanValue()
+        } else if (java.lang.Boolean.TRUE == verifiedUniqueColCache.get(cKey) ||
+            Option(denseUniqueRangeCache.get(cKey)).exists(_.isDefined)) {
+          zeroNullColCache.putIfAbsent(cKey, java.lang.Boolean.TRUE)
+          true
+        } else if (Option(statsCache.get(rootKey))
+            .flatMap(_.colStats.get(colName))
+            .flatMap(_.nullCount)
+            .exists(_ > 0)) {
+          zeroNullColCache.putIfAbsent(cKey, java.lang.Boolean.FALSE)
+          false
+        } else {
+          val allFiles = fs.location.inputFiles
+          val res = allFiles.nonEmpty && allFiles.length <= 512 && {
+            try {
+              val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+              java.util.Arrays.stream(allFiles).parallel().allMatch(
+                new java.util.function.Predicate[String] {
+                  override def test(uri: String): Boolean = {
+                    try {
+                      val meta = getOrReadUnfilteredFooter(new Path(uri), hadoopConf)
+                      meta != null && meta.getBlocks.asScala.forall { blk =>
+                        blk.getRowCount == 0L || blk.getColumns.asScala.exists { cm =>
+                          val pa = cm.getPath.toArray
+                          pa.length == 1 && pa(0) == colName && {
+                            val st = cm.getStatistics
+                            st != null && st.isNumNullsSet && st.getNumNulls == 0L
+                          }
+                        }
+                      }
+                    } catch {
+                      case NonFatal(_) => false
+                    }
+                  }
+                })
+            } catch {
+              case NonFatal(_) => false
+            }
+          }
+          zeroNullColCache.putIfAbsent(cKey, java.lang.Boolean.valueOf(res))
+          res
+        }
+      }
+    }
+  }
+
+  private def maybeWarmSessionPlanningAsync(session: SparkSession): Unit = {
+    if (session != null &&
+        !session.sparkContext.isLocal &&
+        sessionPlanWarmed.compareAndSet(false, true)) {
+      prewarmExecutor.submit(new Runnable {
+        override def run(): Unit = {
+          try {
+            com.nvidia.spark.rapids.shims.SparkShimImpl.warmupSessionPlan(session)
+          } catch {
+            case NonFatal(_) =>
+          }
+        }
+      })
+    }
+  }
 
   private def prewarmInnerRelationsAsync(session: SparkSession, plan: LogicalPlan): Unit = {
     if (session != null && !session.sparkContext.isLocal) {

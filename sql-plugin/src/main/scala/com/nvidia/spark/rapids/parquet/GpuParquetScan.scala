@@ -917,16 +917,51 @@ protected case class GpuParquetFileFilterHandler(
             Right(readAndSimpleFilterFooter(inputFile, file, filePath))
         }
       }
+      var alreadyClippedToSchema = false
       val footerEither: Either[ParquetFileInfoWithBlockMeta, ParquetMetadata] = try {
         if (canCacheProjectedFooter) {
           var earlyLeft: Option[ParquetFileInfoWithBlockMeta] = None
-          val cached = DimensionCache.projectedFooter(
-              filePath, readDataSchema, isCaseSensitive) {
-            readFooterUncached() match {
-              case Right(pm) => pm
-              case Left(info) =>
-                earlyLeft = Some(info)
-                null
+          val cached = if (!readUseFieldId &&
+              GpuParquetFileFilterHandler.useNativeFooterReader(footerReader, readDataSchema)) {
+            val (meta, preClipped) = DimensionCache.projectedFooterFromFull(
+              filePath, readDataSchema, isCaseSensitive, returnNullStructIfAllFieldsMissing)({
+              val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
+              val fullMeta = withResource(ParquetFooterUtils.getFooterBuffer(
+                  inputFile, metrics,
+                  ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { hmb =>
+                NvtxRegistry.PARQUET_READ_FILTERED_FOOTER {
+                  GpuParquetUtilsShims.readFilteredFooter(new HMBInputFile(hmb))
+                }
+              }
+              val blks = fullMeta.getBlocks
+              var rowOff = 0L
+              var idx = 0
+              while (idx < blks.size()) {
+                val blk = blks.get(idx)
+                GpuParquetUtilsShims.setRowIndexOffset(blk, rowOff)
+                rowOff += blk.getRowCount
+                idx += 1
+              }
+              fullMeta
+            })({
+              readFooterUncached() match {
+                case Right(pm) => pm
+                case Left(info) =>
+                  earlyLeft = Some(info)
+                  null
+              }
+            })
+            alreadyClippedToSchema = preClipped && earlyLeft.isEmpty
+            meta
+          } else {
+            DimensionCache.projectedFooter(
+                filePath, readDataSchema, isCaseSensitive) {
+              readFooterUncached() match {
+                case Right(pm) => pm
+                case Left(info) =>
+                  earlyLeft = Some(info)
+                  null
+              }
             }
           }
           earlyLeft.toLeft(cached)
@@ -971,6 +1006,7 @@ protected case class GpuParquetFileFilterHandler(
               StatisticsFilter.canDrop(pred, blk.getColumns)
             }.asJava
           } else {
+            alreadyClippedToSchema = false
             ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
             //noinspection ScalaDeprecation
             withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
@@ -985,19 +1021,26 @@ protected case class GpuParquetFileFilterHandler(
 
       val (clipped, clippedSchema) =
         NvtxRegistry.PARQUET_CLIP_SCHEMA {
-          val clippedSchema = ParquetSchemaUtils.clipParquetSchema(
-            fileSchema, readDataSchema, isCaseSensitive, readUseFieldId,
-            returnNullStructIfAllFieldsMissing)
-          // Check if the read schema is compatible with the file schema.
-          checkSchemaCompat(clippedSchema, readDataSchema,
-            (t: Type, d: DataType) => throwTypeIncompatibleError(t, d, file.filePath.toString()),
-            isCaseSensitive, readUseFieldId)
-          val clipped = if (canCacheProjectedFooter) {
-            GpuParquetUtils.clipBlocksToSchema(clippedSchema, blocks)
+          if (alreadyClippedToSchema) {
+            checkSchemaCompat(fileSchema, readDataSchema,
+              (t: Type, d: DataType) => throwTypeIncompatibleError(t, d, file.filePath.toString()),
+              isCaseSensitive, readUseFieldId)
+            (blocks.asScala.toSeq, fileSchema)
           } else {
-            GpuParquetUtils.clipScanBlocksInPlace(clippedSchema, blocks)
+            val clippedSchema = ParquetSchemaUtils.clipParquetSchema(
+              fileSchema, readDataSchema, isCaseSensitive, readUseFieldId,
+              returnNullStructIfAllFieldsMissing)
+            // Check if the read schema is compatible with the file schema.
+            checkSchemaCompat(clippedSchema, readDataSchema,
+              (t: Type, d: DataType) => throwTypeIncompatibleError(t, d, file.filePath.toString()),
+              isCaseSensitive, readUseFieldId)
+            val clipped = if (canCacheProjectedFooter) {
+              GpuParquetUtils.clipBlocksToSchema(clippedSchema, blocks)
+            } else {
+              GpuParquetUtils.clipScanBlocksInPlace(clippedSchema, blocks)
+            }
+            (clipped, clippedSchema)
           }
-          (clipped, clippedSchema)
         }
       val hasDateTimeInReadSchema = DataTypeUtils.hasDateOrTimestampType(readDataSchema)
       val dateRebaseModeForThisFile = DateTimeRebaseUtils.datetimeRebaseMode(

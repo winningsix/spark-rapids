@@ -603,6 +603,7 @@ case class GpuFileSourceScanExec(
       val openCostInBytes = settings.filesOpenCostInBytes
       val minPartNum = settings.filesMinPartitionNum.getOrElse(
         fsRelation.sparkSession.sparkContext.defaultParallelism)
+      val isSingleTaskBroadcast = getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isDefined
       val canCacheUnpartitioned = fsRelation.partitionSchema.isEmpty &&
         partitionFilters.isEmpty &&
         optionalBucketSet.isEmpty &&
@@ -610,14 +611,16 @@ case class GpuFileSourceScanExec(
         requiredPartitionSchema.forall(_.isEmpty) &&
         !queryUsesInputFile &&
         historyKey.isEmpty &&
-        getTagValue(GpuFileSourceScanExec.singleTaskBroadcast).isEmpty &&
         fsRelation.location.isInstanceOf[InMemoryFileIndex]
       val narrowRowBytes = 4 * java.lang.Long.BYTES
       val batchBytes = rapidsConf.gpuTargetBatchSizeBytes
-      val isWideUcxParquet = !queryUsesInputFile &&
+      val isWideUcxParquet = !isSingleTaskBroadcast &&
+        !queryUsesInputFile &&
         requiredSchema.defaultSize > narrowRowBytes &&
         gpuFormat.isInstanceOf[GpuReadParquetFileFormat] &&
         PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(rapidsConf)
+      val splitCacheModeKey =
+        if (isSingleTaskBroadcast) -2L else if (isWideUcxParquet) batchBytes else -1L
       val cachedOpt = if (canCacheUnpartitioned) {
         val inMem = fsRelation.location.asInstanceOf[InMemoryFileIndex]
         GpuFileSourceScanExec.lookupCachedUnpartitionedSplits(
@@ -625,7 +628,7 @@ case class GpuFileSourceScanExec(
           settings.filesMaxPartitionBytes,
           minPartNum,
           openCostInBytes,
-          if (isWideUcxParquet) batchBytes else -1L)
+          splitCacheModeKey)
       } else {
         None
       }
@@ -684,7 +687,7 @@ case class GpuFileSourceScanExec(
               settings.filesMaxPartitionBytes,
               minPartNum,
               openCostInBytes,
-              if (isWideUcxParquet) batchBytes else -1L,
+              splitCacheModeKey,
               builtParts,
               driverMetrics.getOrElse("numFiles", 0L),
               driverMetrics.getOrElse("filesSize", 0L))
@@ -921,40 +924,53 @@ object GpuFileSourceScanExec {
           inMem, maxPartBytes, minPartNum, openCostInBytes, -1L).isDefined
         val wideHit = !isUcx || lookupCachedUnpartitionedSplits(
           inMem, maxPartBytes, minPartNum, openCostInBytes, batchBytes).isDefined
-        if (!narrowHit || !wideHit) {
+        val singleTaskCand = inMem.sizeInBytes <= 64L * 1024L * 1024L
+        val singleHit = !singleTaskCand || lookupCachedUnpartitionedSplits(
+          inMem, maxPartBytes, minPartNum, openCostInBytes, -2L).isDefined
+        if (!narrowHit || !wideHit || !singleHit) {
           val selected = inMem.listFiles(Nil, Nil).toArray
           val listedBytes = selected.iterator.map(_.files.iterator.map(_.getLen).sum).sum
           val numFiles = selected.iterator.map(_.files.size.toLong).sum
-          val baseMax = FilePartition.maxSplitBytes(session, selected)
-          val learned = ScanSplitHeuristic.learnedFileSplit(None, session, listedBytes, baseMax)
-          val maxSplitBytes =
-            if (learned < maxPartBytes &&
-                !rapidsConf.isParquetPerFileReadEnabled &&
-                inMem.rootPaths.forall(_.toUri.getScheme == "file") &&
-                isUcx) {
-              localScanBudget(learned, listedBytes, numFiles.toInt, openCostInBytes, maxPartBytes)
-            } else {
-              learned
+          if (!narrowHit || !wideHit) {
+            val baseMax = FilePartition.maxSplitBytes(session, selected)
+            val learned = ScanSplitHeuristic.learnedFileSplit(None, session, listedBytes, baseMax)
+            val maxSplitBytes =
+              if (learned < maxPartBytes &&
+                  !rapidsConf.isParquetPerFileReadEnabled &&
+                  inMem.rootPaths.forall(_.toUri.getScheme == "file") &&
+                  isUcx) {
+                localScanBudget(learned, listedBytes, numFiles.toInt, openCostInBytes, maxPartBytes)
+              } else {
+                learned
+              }
+            val splitFiles = FilePartitionShims.splitFiles(selected, fsRelation, maxSplitBytes)
+            if (!narrowHit) {
+              val narrowParts = FilePartitionShims.getFilePartitions(
+                fsRelation, splitFiles, maxSplitBytes)
+              storeCachedUnpartitionedSplits(
+                inMem, maxPartBytes, minPartNum, openCostInBytes, -1L,
+                narrowParts, numFiles, listedBytes)
             }
-          val splitFiles = FilePartitionShims.splitFiles(selected, fsRelation, maxSplitBytes)
-          if (!narrowHit) {
-            val narrowParts = FilePartitionShims.getFilePartitions(
-              fsRelation, splitFiles, maxSplitBytes)
-            storeCachedUnpartitionedSplits(
-              inMem, maxPartBytes, minPartNum, openCostInBytes, -1L,
-              narrowParts, numFiles, listedBytes)
+            if (!wideHit) {
+              val widePackBytes = if (maxSplitBytes > batchBytes) {
+                math.max(maxSplitBytes / 2, batchBytes)
+              } else {
+                maxSplitBytes
+              }
+              val wideParts = FilePartitionShims.getFilePartitions(
+                fsRelation, splitFiles, widePackBytes)
+              storeCachedUnpartitionedSplits(
+                inMem, maxPartBytes, minPartNum, openCostInBytes, batchBytes,
+                wideParts, numFiles, listedBytes)
+            }
           }
-          if (!wideHit) {
-            val widePackBytes = if (maxSplitBytes > batchBytes) {
-              math.max(maxSplitBytes / 2, batchBytes)
-            } else {
-              maxSplitBytes
-            }
-            val wideParts = FilePartitionShims.getFilePartitions(
-              fsRelation, splitFiles, widePackBytes)
+          if (!singleHit) {
+            val singleSplits = FilePartitionShims.splitFiles(selected, fsRelation, maxPartBytes)
+            val singleParts = FilePartitionShims.getFilePartitions(
+              fsRelation, singleSplits, maxPartBytes)
             storeCachedUnpartitionedSplits(
-              inMem, maxPartBytes, minPartNum, openCostInBytes, batchBytes,
-              wideParts, numFiles, listedBytes)
+              inMem, maxPartBytes, minPartNum, openCostInBytes, -2L,
+              singleParts, numFiles, listedBytes)
           }
         }
       case _ =>

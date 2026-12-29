@@ -42,21 +42,48 @@ __device__ uint32_t load32(uint8_t const* p)
   return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24);
 }
 
-// Accept only a single RLE definition run covering the entire optional page.
+// Accept one or more non-null RLE definition runs covering the entire optional page.
 __device__ int prefix(page p)
 {
   if (p.bytes < 6) return 0;
-  auto len = load32(p.src);
-  if (len < 2 || len > 6 || len + 4 > p.bytes || p.src[3 + len] != 1) return 0;
-  unsigned run = unsigned(p.rows) * 2;
-  for (int i = 0; i < len - 1; ++i) {
-    if (p.src[4 + i] != ((run & 127) | (i + 2 < len ? 128 : 0))) return 0;
-    run >>= 7;
+  uint32_t const len = load32(p.src);
+  if (len < 2 || len > 64 || len + 4 > uint32_t(p.bytes)) return 0;
+  int pos = 4;
+  int const end = 4 + int(len);
+  int rem = p.rows;
+  while (pos < end && rem > 0) {
+    uint32_t header = 0;
+    int shift = 0;
+    uint8_t b = 0;
+    do {
+      if (pos >= end || shift >= 28) return 0;
+      b = p.src[pos++];
+      header |= uint32_t(b & 127) << shift;
+      shift += 7;
+    } while (b & 128);
+    if ((header & 1u) != 0u) return 0;
+    uint32_t const run = header >> 1;
+    if (run == 0 || run > uint32_t(rem) || pos >= end || p.src[pos++] != 1) return 0;
+    rem -= int(run);
   }
-  return run == 0 ? 4 + len : 0;
+  return (pos == end && rem == 0) ? end : 0;
 }
 
-__global__ void unpack(page const* pages, int count, int* bad)
+__device__ inline void store_value(uint8_t* dst, uint8_t const* src, int width)
+{
+  if (width == 8 && ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 7) == 0) {
+    *reinterpret_cast<uint64_t*>(dst) = *reinterpret_cast<uint64_t const*>(src);
+  } else if (width == 4 &&
+             ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 3) == 0) {
+    *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<uint32_t const*>(src);
+  } else {
+    auto* words = reinterpret_cast<uint32_t*>(dst);
+    words[0] = load32(src);
+    if (width == 8) words[1] = load32(src + 4);
+  }
+}
+
+__global__ void unpack_plain(page const* pages, int count, int* bad)
 {
   int lo = 0, hi = count;
   while (hi - lo > 1) {
@@ -68,50 +95,184 @@ __global__ void unpack(page const* pages, int count, int* bad)
   int start = (blockIdx.x - p.first) * tile;
   int n = min(tile, p.rows - start);
   int off = prefix(p);
-  if (!off || off >= p.bytes) {
-    if (!threadIdx.x) atomicExch(bad, 1);
-    return;
-  }
-  int bits = 0;
-  if (p.dict) {
-    bits = p.src[off++];
-    int groups = (n + 7) / 8;
-    off += (start / tile) * (1 + 63 * bits);
-    int end = off + 1 + groups * bits;
-    if (bits < 1 || bits > 24 || end > p.bytes ||
-        (start + n == p.rows && end != p.bytes) || p.src[off++] != 2 * groups + 1) {
-      if (!threadIdx.x) atomicExch(bad, 1);
-      return;
-    }
-  } else if (int64_t(p.rows) * p.width != p.bytes - off) {
+  if (!off || off >= p.bytes || int64_t(p.rows) * p.width != p.bytes - off) {
     if (!threadIdx.x) atomicExch(bad, 1);
     return;
   }
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    auto src = p.src + off;
-    if (p.dict) {
-      // Each decompressed page has at least four bytes of addressable tail padding.
-      auto idx = (load32(src + (i * bits / 8)) >> (i * bits % 8)) & ((1u << bits) - 1);
-      if (idx >= p.entries) {
+    auto const src = p.src + off + size_t(start + i) * p.width;
+    auto* dst = p.dst + size_t(start + i) * p.width;
+    store_value(dst, src, p.width);
+  }
+}
+
+__global__ void unpack_dict(page const* pages, int count, int* bad)
+{
+  constexpr int batch_cap = 256;
+  __shared__ int s_row_end[batch_cap + 1];
+  __shared__ int s_src_off[batch_cap];
+  __shared__ uint32_t s_meta[batch_cap];
+  __shared__ int s_batch_n;
+  __shared__ int s_bits;
+  __shared__ int s_pos;
+  __shared__ int s_row;
+  __shared__ int s_state;  // 0 = more batches, 1 = done, -1 = error
+
+  if (blockIdx.x >= unsigned(count)) return;
+  page const p = pages[blockIdx.x];
+
+  if (threadIdx.x == 0) {
+    int const off = prefix(p);
+    if (!off || off >= p.bytes || p.entries <= 0) {
+      atomicExch(bad, 1);
+      s_state = -1;
+    } else {
+      int const bits = p.src[off];
+      if (bits == 0) {
+        if (off + 1 == p.bytes) {
+          s_bits = 0;
+          s_pos = p.bytes;
+          s_row = p.rows;
+          s_row_end[0] = 0;
+          s_row_end[1] = p.rows;
+          s_src_off[0] = 0;
+          s_meta[0] = 0u;
+          s_batch_n = 1;
+          s_state = 1;
+        } else {
+          s_bits = 0;
+          s_pos = off + 1;
+          s_row = 0;
+          s_state = 0;
+        }
+      } else if (bits < 1 || bits > 24) {
         atomicExch(bad, 1);
-        continue;
+        s_state = -1;
+      } else {
+        s_bits = bits;
+        s_pos = off + 1;
+        s_row = 0;
+        s_state = 0;
       }
-      src = p.dict + idx * p.width;
-    } else {
-      src += (start + i) * p.width;
     }
-    // Dictionary values start on the scratch allocation boundary. Plain
-    // pages can also be aligned, depending on the definition run length.
-    auto dst = p.dst + (start + i) * p.width;
-    if (p.width == 8 && (reinterpret_cast<uintptr_t>(src) & 7) == 0) {
-      *reinterpret_cast<uint64_t*>(dst) = *reinterpret_cast<uint64_t const*>(src);
-    } else if (p.width == 4 && (reinterpret_cast<uintptr_t>(src) & 3) == 0) {
-      *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<uint32_t const*>(src);
-    } else {
-      auto words = reinterpret_cast<uint32_t*>(dst);
-      words[0] = load32(src);
-      if (p.width == 8) words[1] = load32(src + 4);
+  }
+  __syncthreads();
+  if (s_state == -1) return;
+
+  while (true) {
+    if (s_state == 0) {
+      if (threadIdx.x == 0) {
+        int pos = s_pos;
+        int row = s_row;
+        int const bits = s_bits;
+        int const val_bytes = (bits + 7) >> 3;
+        uint32_t const max_mask = bits == 0 ? 0u : ((1u << bits) - 1u);
+        int bn = 0;
+        s_row_end[0] = row;
+        bool err = false;
+        while (bn < batch_cap && pos < p.bytes && row < p.rows) {
+          uint32_t header = 0;
+          int shift = 0;
+          uint8_t b = 0;
+          do {
+            if (pos >= p.bytes || shift >= 28) {
+              err = true;
+              break;
+            }
+            b = p.src[pos++];
+            header |= uint32_t(b & 127) << shift;
+            shift += 7;
+          } while (b & 128);
+          if (err) break;
+          uint32_t const run = header >> 1;
+          if (run == 0) {
+            err = true;
+            break;
+          }
+          if (header & 1u) {
+            int const rem = p.rows - row;
+            if (bits == 0 || run > uint32_t((rem + 7) / 8) ||
+                int64_t(run) * bits > p.bytes - pos) {
+              err = true;
+              break;
+            }
+            int const take = min(rem, int(run * 8u));
+            s_src_off[bn] = pos;
+            s_meta[bn] = 0x80000000u;
+            row += take;
+            pos += int(run) * bits;
+            s_row_end[++bn] = row;
+          } else {
+            if (run > uint32_t(p.rows - row) || pos + val_bytes > p.bytes) {
+              err = true;
+              break;
+            }
+            uint32_t idx = 0u;
+            if (val_bytes > 0) idx = p.src[pos];
+            if (val_bytes > 1) idx |= uint32_t(p.src[pos + 1]) << 8;
+            if (val_bytes > 2) idx |= uint32_t(p.src[pos + 2]) << 16;
+            if (idx >= uint32_t(p.entries) || idx > max_mask) {
+              err = true;
+              break;
+            }
+            s_src_off[bn] = 0;
+            s_meta[bn] = idx;
+            row += int(run);
+            pos += val_bytes;
+            s_row_end[++bn] = row;
+          }
+        }
+        if (!err && (pos >= p.bytes || row >= p.rows)) {
+          if (pos != p.bytes || row != p.rows) err = true;
+        }
+        if (err) {
+          atomicExch(bad, 1);
+          s_state = -1;
+        } else {
+          s_pos = pos;
+          s_row = row;
+          s_batch_n = bn;
+          if (pos == p.bytes && row == p.rows) s_state = 1;
+        }
+      }
+      __syncthreads();
+      if (s_state == -1) return;
     }
+
+    int const bn = s_batch_n;
+    if (bn > 0) {
+      int const row_lo = s_row_end[0];
+      int const row_hi = s_row_end[bn];
+      int const bits = s_bits;
+      uint32_t const mask = bits == 0 ? 0u : ((1u << bits) - 1u);
+      int cur = 0;
+      for (int r = row_lo + int(threadIdx.x); r < row_hi; r += int(blockDim.x)) {
+        int lo = cur, hi = bn;
+        while (hi - lo > 1) {
+          int const mid = (lo + hi) >> 1;
+          if (s_row_end[mid] <= r) lo = mid;
+          else hi = mid;
+        }
+        cur = lo;
+        uint32_t const meta = s_meta[lo];
+        uint32_t idx;
+        if (meta & 0x80000000u) {
+          int const i_in_run = r - s_row_end[lo];
+          int const bit_pos = i_in_run * bits;
+          // Each decompressed page has at least four bytes of addressable tail padding.
+          idx = (load32(p.src + s_src_off[lo] + (bit_pos >> 3)) >> (bit_pos & 7)) & mask;
+          if (idx >= uint32_t(p.entries)) {
+            atomicExch(bad, 1);
+            continue;
+          }
+        } else {
+          idx = meta;
+        }
+        store_value(p.dst + size_t(r) * p.width, p.dict + size_t(idx) * p.width, p.width);
+      }
+    }
+    __syncthreads();
+    if (s_state == 1) break;
   }
 }
 
@@ -131,7 +292,7 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
   // destination, element width, value count and dictionary page index (-1 for plain).
   constexpr int fields = 7;
   int n = env->GetArrayLength(input) / fields;
-  if (n < 1 || n > 8192) return false;
+  if (n < 1 || n > 32768) return false;
   std::vector<jlong> args(n * fields);
   env->GetLongArrayRegion(input, 0, args.size(), args.data());
   if (env->ExceptionCheck()) return false;
@@ -144,7 +305,8 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     return base + old;
   };
   auto arrays = reinterpret_cast<size_t*>(reserve(n * 4 * sizeof(size_t)));
-  auto device_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
+  auto device_plain_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
+  auto device_dict_pages = reinterpret_cast<page*>(reserve(n * sizeof(page)));
   auto bad = reinterpret_cast<int*>(reserve(sizeof(int)));
   size_t const h2d_bytes = offset;
   auto actual = reinterpret_cast<size_t*>(reserve(n * sizeof(size_t)));
@@ -153,11 +315,14 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
   if (h2d_stage.size() < h2d_bytes) h2d_stage.resize(h2d_bytes);
   std::memset(h2d_stage.data(), 0, h2d_bytes);
   auto* buffers = reinterpret_cast<size_t*>(h2d_stage.data());
-  auto* host_pages = reinterpret_cast<page*>(
-    h2d_stage.data() + (reinterpret_cast<uint8_t*>(device_pages) - base));
-  int page_count = 0;
+  auto* host_plain_pages = reinterpret_cast<page*>(
+    h2d_stage.data() + (reinterpret_cast<uint8_t*>(device_plain_pages) - base));
+  auto* host_dict_pages = reinterpret_cast<page*>(
+    h2d_stage.data() + (reinterpret_cast<uint8_t*>(device_dict_pages) - base));
+  int plain_count = 0;
+  int dict_count = 0;
   size_t largest = 0, total = 0;
-  int blocks = 0;
+  int plain_blocks = 0;
   for (int i = 0; i < n; ++i) {
     auto a = args.data() + i * fields;
     if (a[1] <= 0 || a[2] <= 0 || a[2] > (1 << 24) || a[5] <= 0 || a[5] > (1 << 24) ||
@@ -174,18 +339,25 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
       if (a[2] != a[4] * a[5]) return false;
       continue;
     }
-    auto dict = a[6] < 0 ? nullptr : args.data() + a[6] * fields;
-    if (dict && (dict[3] || dict[4] != a[4])) return false;
-    host_pages[page_count++] = {ptr, reinterpret_cast<uint8_t*>(a[3]),
-      dict ? reinterpret_cast<uint8_t*>(buffers[3 * n + a[6]]) : nullptr,
-      dict ? int(dict[5]) : 0, int(a[4]), int(a[5]), int(a[2]), blocks};
-    blocks += (a[5] + tile - 1) / tile;
+    if (a[6] < 0) {
+      host_plain_pages[plain_count++] = {ptr, reinterpret_cast<uint8_t*>(a[3]),
+        nullptr, 0, int(a[4]), int(a[5]), int(a[2]), plain_blocks};
+      plain_blocks += (a[5] + tile - 1) / tile;
+    } else {
+      auto dict = args.data() + a[6] * fields;
+      if (dict[3] || dict[4] != a[4]) return false;
+      host_dict_pages[dict_count++] = {ptr, reinterpret_cast<uint8_t*>(a[3]),
+        reinterpret_cast<uint8_t*>(buffers[3 * n + a[6]]),
+        int(dict[5]), int(a[4]), int(a[5]), int(a[2]), 0};
+    }
   }
   auto opts = nvcompBatchedSnappyDecompressDefaultOpts;
   opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
   size_t temp = 0;
-  if (!blocks || nvcompBatchedSnappyDecompressGetTempSizeAsync(n, largest, opts, &temp, total)
-      != nvcompSuccess || temp > capacity - offset) return false;
+  if ((!plain_blocks && !dict_count) ||
+      nvcompBatchedSnappyDecompressGetTempSizeAsync(n, largest, opts, &temp, total) !=
+        nvcompSuccess ||
+      temp > capacity - offset) return false;
   auto check = [&](cudaError_t error) {
     if (error == cudaSuccess) return true;
     env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), cudaGetErrorString(error));
@@ -200,7 +372,12 @@ Java_com_nvidia_spark_rapids_parquet_PackedPages_decode(
     return false;
   }
   validate<<<(n + 127) / 128, 128, 0, stream>>>(arrays + 2 * n, actual, status, n, bad);
-  unpack<<<blocks, 256, 0, stream>>>(device_pages, page_count, bad);
+  if (plain_blocks > 0) {
+    unpack_plain<<<plain_blocks, 256, 0, stream>>>(device_plain_pages, plain_count, bad);
+  }
+  if (dict_count > 0) {
+    unpack_dict<<<dict_count, 512, 0, stream>>>(device_dict_pages, dict_count, bad);
+  }
   int failed = 1;
   return check(cudaGetLastError()) &&
     check(cudaMemcpyAsync(&failed, bad, sizeof(int), cudaMemcpyDeviceToHost, stream)) &&

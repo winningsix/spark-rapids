@@ -120,6 +120,9 @@ object DimensionCache {
 
   private val footers =
     new java.util.concurrent.ConcurrentHashMap[FileId, Array[Byte]](MaxFooterEntries)
+  private val fullFooters =
+    new java.util.concurrent.ConcurrentHashMap[
+      FileId, org.apache.parquet.hadoop.metadata.ParquetMetadata](MaxFooterEntries)
   private case class ProjectedFooterKey(
       id: FileId, schema: StructType, caseSensitive: Boolean)
   private val projectedFooters =
@@ -149,6 +152,72 @@ object DimensionCache {
             projectedFooters.putIfAbsent(key, parsed)
           }
           parsed
+        }
+    }
+  }
+
+  private[parquet] def projectedFooterFromFull(
+      path: Path,
+      schema: StructType,
+      caseSensitive: Boolean,
+      returnNullStructIfAllFieldsMissing: Boolean)(
+      readFull: => org.apache.parquet.hadoop.metadata.ParquetMetadata)(
+      readFallback: => org.apache.parquet.hadoop.metadata.ParquetMetadata)
+      : (org.apache.parquet.hadoop.metadata.ParquetMetadata, Boolean) = {
+    identify(path) match {
+      case None =>
+        (readFallback, false)
+      case Some(id) =>
+        val key = ProjectedFooterKey(id, schema, caseSensitive)
+        val hit = projectedFooters.get(key)
+        if (hit != null) {
+          (hit, true)
+        } else {
+          var full = fullFooters.get(id)
+          if (full == null) {
+            val parsedFull = readFull
+            if (parsedFull != null) {
+              if (fullFooters.size() < MaxFooterEntries) {
+                val prev = fullFooters.putIfAbsent(id, parsedFull)
+                full = if (prev != null) prev else parsedFull
+              } else {
+                full = parsedFull
+              }
+            }
+          }
+          if (full == null) {
+            val fb = readFallback
+            if (fb != null && projectedFooters.size() < MaxFooterEntries * 4) {
+              projectedFooters.putIfAbsent(key, fb)
+            }
+            (fb, false)
+          } else {
+            val clippedSchema = ParquetSchemaUtils.clipParquetSchema(
+              full.getFileMetaData.getSchema,
+              schema,
+              caseSensitive,
+              useFieldId = false,
+              returnNullStructIfAllFieldsMissing)
+            if (clippedSchema.getFieldCount <= 0) {
+              val fb = readFallback
+              if (fb != null && projectedFooters.size() < MaxFooterEntries * 4) {
+                projectedFooters.putIfAbsent(key, fb)
+              }
+              (fb, false)
+            } else {
+              val clippedBlocks = GpuParquetUtils.clipBlocksToSchema(
+                clippedSchema, full.getBlocks)
+              val fmd = full.getFileMetaData
+              val projMeta = new org.apache.parquet.hadoop.metadata.ParquetMetadata(
+                new org.apache.parquet.hadoop.metadata.FileMetaData(
+                  clippedSchema, fmd.getKeyValueMetaData, fmd.getCreatedBy),
+                java.util.Arrays.asList(clippedBlocks: _*))
+              if (projectedFooters.size() < MaxFooterEntries * 4) {
+                projectedFooters.putIfAbsent(key, projMeta)
+              }
+              (projMeta, true)
+            }
+          }
         }
     }
   }
@@ -253,6 +322,7 @@ object DimensionCache {
   def shutdown(): Unit = {
     batches.clear()
     footers.clear()
+    fullFooters.clear()
     projectedFooters.clear()
   }
 }

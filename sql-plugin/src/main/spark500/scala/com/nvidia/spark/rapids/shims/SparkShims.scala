@@ -97,4 +97,8 @@ object SparkShimImpl extends Spark420PlusShims {
   override def warmupDriverOverrides(): Unit = {
     RapidsPipelinedExchangeUtils.warmupDriverOverrides()
   }
+
+  override def warmupSessionPlan(session: org.apache.spark.sql.SparkSession): Unit = {
+    RapidsPipelinedExchangeUtils.warmupSessionPlan(session)
+  }
 }

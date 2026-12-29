@@ -154,4 +154,61 @@ class PackedPagesSuite extends AnyFunSuite {
     assert(decode(header = 4).isEmpty)
     assert(decode(requestedName = "other").isEmpty)
   }
+
+  test("decode numeric dictionary page with mixed RLE repeat and bit-packed literal runs") {
+    assume(getClass.getResource("/libpacked_pages_trusted.so") != null)
+    val buf = new ByteArrayOutputStream()
+    val dict = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putLong(-3L).putLong(9L)
+    val compDict = Snappy.compress(dict.array())
+    Util.writePageHeader(new PageHeader(PageType.DICTIONARY_PAGE, 16, compDict.length)
+      .setDictionary_page_header(new DictionaryPageHeader(2, Encoding.PLAIN)), buf)
+    buf.write(compDict)
+    val dataOff = 4L + buf.size()
+    // 509 non-null rows, 1-bit dictionary: RLE of id 1 for 501 rows + 8 alternating literal ids.
+    val rleAndLit = Array[Byte](3, 0, 0, 0, 0xfa.toByte, 7, 1, 1,
+      0xea.toByte, 7, 1, 3, 0xaa.toByte)
+    val compData = Snappy.compress(rleAndLit)
+    val enc = Encoding.RLE_DICTIONARY
+    Util.writePageHeader(new PageHeader(PageType.DATA_PAGE, rleAndLit.length, compData.length)
+      .setData_page_header(new DataPageHeader(509, enc, Encoding.RLE, Encoding.RLE)), buf)
+    buf.write(compData)
+    val colMeta = new ColumnMetaData(Type.INT64, Arrays.asList(Encoding.PLAIN, enc),
+      Arrays.asList("key"), CompressionCodec.SNAPPY, 509, rleAndLit.length + 16,
+      buf.size(), dataOff).setDictionary_page_offset(4L)
+    val chunks = Arrays.asList(new ColumnChunk(4L).setMeta_data(colMeta))
+    val fields = Arrays.asList(
+      new SchemaElement("schema").setNum_children(1),
+      new SchemaElement("key").setType(Type.INT64)
+        .setRepetition_type(FieldRepetitionType.OPTIONAL))
+    val md = new FileMetaData(1, fields, 509, Arrays.asList(new RowGroup(chunks, buf.size(), 509)))
+    val metaOut = new ByteArrayOutputStream()
+    Util.writeFileMetaData(md, metaOut)
+    val rawChunk = buf.toByteArray
+    val schema = StructType(Seq(StructField("key", LongType)))
+    val ranges = Array(new ByteRange(4L, rawChunk.length))
+    val decoded = withRetryNoSplit[Option[Seq[Long]]] {
+      val host = HostMemoryBuffer.allocate(rawChunk.length)
+      withResource(new FetchedColumnChunks(Array(0), Array(host))) { fetched =>
+        host.setBytes(0, rawChunk, 0, rawChunk.length)
+        withResource(PackedPages.plan(metaOut.toByteArray, schema, fetched, ranges)) { planOpt =>
+          planOpt.flatMap { plan =>
+            withResource(DeviceMemoryBuffer.allocate(host.getLength)) { dev =>
+              dev.copyFromHostBuffer(host)
+              plan.materialize(Array(dev)).map { tbl =>
+                withResource(tbl) { t =>
+                  withResource(t.getColumn(0).copyToHost()) { hCol =>
+                    (0 until t.getRowCount.toInt).map(i => hCol.getLong(i))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    val expected = (0 until 509).map { i =>
+      if (i < 501) 9L else if ((i - 501) % 2 == 0) -3L else 9L
+    }
+    assert(decoded.contains(expected))
+  }
 }

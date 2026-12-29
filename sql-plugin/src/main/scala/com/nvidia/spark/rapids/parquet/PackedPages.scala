@@ -413,18 +413,28 @@ private[rapids] object PackedPages {
         sliceUnitOffsets(k, 1).foreach(_.safeClose())
       }
       val rawPage = Array[Byte](2, 0, 0, 0, 2, 1, 0, 0, 0, 0)
+      val rawDict = Array[Byte](7, 0, 0, 0)
+      val rawDictData = Array[Byte](2, 0, 0, 0, 2, 1, 1, 2, 0)
       val compPage = Snappy.compress(rawPage)
-      withResource(DeviceMemoryBuffer.allocate(compPage.length)) { compDev =>
+      val compDict = Snappy.compress(rawDict)
+      val compDictData = Snappy.compress(rawDictData)
+      val totalCompLen = compPage.length + compDict.length + compDictData.length
+      withResource(DeviceMemoryBuffer.allocate(totalCompLen)) { compDev =>
         compDev.copyFromHostBuffer(
-          withResource(HostMemoryBuffer.allocate(compPage.length, false)) { hb =>
+          withResource(HostMemoryBuffer.allocate(totalCompLen, false)) { hb =>
             hb.setBytes(0, compPage, 0, compPage.length)
+            hb.setBytes(compPage.length, compDict, 0, compDict.length)
+            hb.setBytes(compPage.length + compDict.length, compDictData, 0, compDictData.length)
             hb
           })
-        withResource(DeviceMemoryBuffer.allocate(16L)) { outDev =>
+        withResource(DeviceMemoryBuffer.allocate(32L)) { outDev =>
           withResource(DeviceMemoryBuffer.allocate(1L << 20)) { scrDev =>
+            val baseAddr = compDev.getAddress
             val args = Array[Long](
-              compDev.getAddress, compPage.length, rawPage.length,
-              outDev.getAddress, 4L, 1L, -1L)
+              baseAddr, compPage.length, rawPage.length, outDev.getAddress, 4L, 1L, -1L,
+              baseAddr + compPage.length, compDict.length, rawDict.length, 0L, 4L, 1L, -1L,
+              baseAddr + compPage.length + compDict.length, compDictData.length,
+              rawDictData.length, outDev.getAddress + 8L, 4L, 1L, 1L)
             val _ = k.decode(
               Cuda.DEFAULT_STREAM.getStream, scrDev.getAddress, scrDev.getLength, args)
           }
@@ -587,50 +597,51 @@ private[rapids] object PackedPages {
 
     // A one-byte dictionary needs neither a size pass nor a variable-length gather.
     // The index allocation becomes the final character buffer.
-    def materialize(k: PackedPages): ColumnVector = if (directAscii && values.nonEmpty) {
-      sliceUnitOffsets(k, rows) match {
-        case Some(sharedOffsets) =>
-          closeOnExcept(sharedOffsets) { offsets =>
+    def materialize(k: PackedPages, stream: Cuda.Stream): ColumnVector =
+      if (directAscii && values.nonEmpty) {
+        sliceUnitOffsets(k, rows) match {
+          case Some(sharedOffsets) =>
+            closeOnExcept(sharedOffsets) { offsets =>
+              closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
+                chars.copyFromHostBufferAsync(0, ids, offset, rows, stream)
+                new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
+                  chars, null, offsets)
+              }
+            }
+          case None =>
             closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
-              chars.copyFromHostBuffer(0, ids, offset, rows)
-              new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
-                chars, null, offsets)
+              closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
+                chars.copyFromHostBufferAsync(0, ids, offset, rows, stream)
+                k.initOffsets(stream.getStream, offsets.getAddress, rows)
+                new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
+                  chars, null, offsets)
+              }
             }
-          }
-        case None =>
-          closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
-            closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
-              chars.copyFromHostBuffer(0, ids, offset, rows)
-              k.initOffsets(Cuda.DEFAULT_STREAM.getStream, offsets.getAddress, rows)
-              new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
-                chars, null, offsets)
-            }
-          }
-      }
-    } else if (values.forall(_.length == 1)) {
-      closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
-        closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
-          chars.copyFromHostBuffer(0, ids, offset, rows)
-          k.unpackBytes(Cuda.DEFAULT_STREAM.getStream, chars.getAddress, offsets.getAddress,
-            rows, values.map(_(0)).toArray)
-          new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
-            chars, null, offsets)
         }
-      }
-    } else {
-      withResource(ColumnVector.fromUTF8Strings(values.toArray: _*)) { dict =>
-        withResource(new Table(dict)) { table =>
-          val indices = closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { device =>
-            device.copyFromHostBuffer(0, ids, offset, rows)
-            new ColumnVector(DType.UINT8, rows, java.util.Optional.of(Long.box(0L)),
-              device, null, null)
+      } else if (values.forall(_.length == 1)) {
+        closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { chars =>
+          closeOnExcept(DeviceMemoryBuffer.allocate((rows + 1L) * Integer.BYTES)) { offsets =>
+            chars.copyFromHostBufferAsync(0, ids, offset, rows, stream)
+            k.unpackBytes(stream.getStream, chars.getAddress, offsets.getAddress,
+              rows, values.map(_(0)).toArray)
+            new ColumnVector(DType.STRING, rows, java.util.Optional.of(Long.box(0L)),
+              chars, null, offsets)
           }
-          withResource(indices) { map =>
-            withResource(table.gather(map))(_.getColumn(0).incRefCount())
+        }
+      } else {
+        withResource(ColumnVector.fromUTF8Strings(values.toArray: _*)) { dict =>
+          withResource(new Table(dict)) { table =>
+            val indices = closeOnExcept(DeviceMemoryBuffer.allocate(rows)) { device =>
+              device.copyFromHostBufferAsync(0, ids, offset, rows, stream)
+              new ColumnVector(DType.UINT8, rows, java.util.Optional.of(Long.box(0L)),
+                device, null, null)
+            }
+            withResource(indices) { map =>
+              withResource(table.gather(map))(_.getColumn(0).incRefCount())
+            }
           }
         }
       }
-    }
   }
 
   class Plan private[PackedPages](types: Array[DType], rows: Long, pages: Array[Page],
@@ -638,7 +649,7 @@ private[rapids] object PackedPages {
       host: Option[HostMemoryBuffer]) extends AutoCloseable {
     override def close(): Unit = host.foreach(_.safeClose())
     // Include page padding, pointer arrays, descriptors and decompressor workspace.
-    private val scratchSize = pages.map(p => p.size.toLong + 512).sum + (1 << 20)
+    private val scratchSize = pages.map(p => p.size.toLong + 512).sum + (4 << 20)
     def materialize(chunks: Array[DeviceMemoryBuffer]): Option[Table] = {
       val numeric = types.indices.filterNot(strings.contains).toArray
       val outputs = numeric.safeMap(i =>
@@ -666,18 +677,24 @@ private[rapids] object PackedPages {
           args(base + 6) = p.dictionary
           pi += 1
         }
+        val stream = Cuda.DEFAULT_STREAM
         val ok = withResource(DeviceMemoryBuffer.allocate(scratchSize)) { scratch =>
-          kernel.decode(Cuda.DEFAULT_STREAM.getStream, scratch.getAddress, scratchSize, args)
+          kernel.decode(stream.getStream, scratch.getAddress, scratchSize, args)
         }
         if (ok) {
           val cols = types.indices.toArray.safeMap { i =>
-            if (strings.contains(i)) strings(i).materialize(kernel)
+            if (strings.contains(i)) strings(i).materialize(kernel, stream)
             else closeOnExcept(byColumn(i).slice(0, byColumn(i).getLength)) { data =>
               new ColumnVector(types(i), rows, java.util.Optional.of(Long.box(0L)),
                 data, null, null)
             }
           }
-          withResource(cols)(_ => Some(new Table(cols: _*)))
+          withResource(cols) { _ =>
+            if (strings.nonEmpty) {
+              stream.sync()
+            }
+            Some(new Table(cols: _*))
+          }
         } else None
       }
     }
@@ -730,7 +747,7 @@ private[rapids] object PackedPages {
       val size = h.uncompressed_page_size
       val compressed = h.compressed_page_size
       require(size > 0 && size <= (1 << 24) && compressed > 0 &&
-        pos + compressed <= chunkLen && !h.isSetCrc && pages.size < 8192)
+        pos + compressed <= chunkLen && !h.isSetCrc && pages.size < 32768)
       // This optional library is for trusted Snappy streams only. Check the declared
       // expansion before handing nvCOMP the output allocation.
       require(readSnappyLength(chunkAddr + pos, compressed) == size)
@@ -849,31 +866,16 @@ private[rapids] object PackedPages {
                 }
               }
               val dataPages = dataPagesBuf.toArray
-              if (dataPages.length <= 2 || rows < 524288L) {
-                dataPages.foreach { p =>
-                  val (rm, cb) = dictRemapByPage(p.dictionary)
-                  val ok = withScratchBuffer(p.size) { temp =>
-                    strings(p.column).expandDataPage(
-                      p, fetched.hostChunks(p.chunk), k, temp, rm, cb)
-                  }
-                  require(ok)
+              var di = 0
+              while (di < dataPages.length) {
+                val p = dataPages(di)
+                val (rm, cb) = dictRemapByPage(p.dictionary)
+                val ok = withScratchBuffer(p.size) { temp =>
+                  strings(p.column).expandDataPage(
+                    p, fetched.hostChunks(p.chunk), k, temp, rm, cb)
                 }
-              } else {
-                val okAll = java.util.stream.IntStream.range(0, dataPages.length)
-                  .parallel()
-                  .allMatch { di =>
-                    try {
-                      val p = dataPages(di)
-                      val (rm, cb) = dictRemapByPage(p.dictionary)
-                      withScratchBuffer(p.size) { temp =>
-                        strings(p.column).expandDataPage(
-                          p, fetched.hostChunks(p.chunk), k, temp, rm, cb)
-                      }
-                    } catch {
-                      case scala.util.control.NonFatal(_) => false
-                    }
-                  }
-                require(okAll)
+                require(ok)
+                di += 1
               }
               strings.values.foreach { s =>
                 require(rows * s.values.map(_.length).max <= Int.MaxValue)

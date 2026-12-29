@@ -6269,7 +6269,8 @@ object RapidsPipelinedExchangeUtils {
         val shared = foldGroupedSelfJoinThresholds(
           shareGroupedInputs(mergeDisjointScans(restricted)))
         // Try scan sharing before combining shuffles across distinct sources.
-        val fused = FuseScalarAggregates(deferWideLookup(simplifyUnmatchedRows(shared)))
+        val fused = FuseScalarAggregates(
+          deferWideLookup(preAggregateLeftOuterJoinCounts(simplifyUnmatchedRows(shared))))
         val merged = pruneAggregateKeys(groupUnionSums(fused))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
@@ -6843,19 +6844,43 @@ object RapidsPipelinedExchangeUtils {
         !rConf.useShuffledSymmetricHashJoin) {
       plan
     } else {
-      val maxStreamBuildBytes = BigInt(1024L * 1024L * 1024L)
-      def hasMaterializedStageOnly(node: SparkPlan): Boolean = node match {
+      val maxWideStreamBuildBytes = BigInt(24L * 1024L * 1024L * 1024L)
+      val maxNarrowStreamBuildBytes = BigInt(4L * 1024L * 1024L * 1024L)
+      def materializedShuffleBytes(node: SparkPlan): Option[BigInt] = node match {
         case sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec =>
-          sqs.isMaterialized && {
+          if (sqs.isMaterialized) {
             val sz = sqs.getRuntimeStatistics.sizeInBytes
-            sz >= 0 && sz <= maxStreamBuildBytes
+            if (sz >= 0 && sz < MAX_REASONABLE_SCAN_BYTES) Some(sz) else None
+          } else {
+            None
           }
         case bqs: org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec =>
-          bqs.isMaterialized
-        case _: Exchange => false
-        case u: SparkPlan if u.children.size == 1 =>
-          hasMaterializedStageOnly(u.children.head)
-        case _ => false
+          if (bqs.isMaterialized) Some(BigInt(0)) else None
+        case ReusedExchangeExec(_, child) =>
+          materializedShuffleBytes(child)
+        case _: Exchange =>
+          None
+        case leaf if leaf.children.isEmpty =>
+          None
+        case other =>
+          var sum = BigInt(0)
+          var ok = true
+          val it = other.children.iterator
+          while (ok && it.hasNext) {
+            materializedShuffleBytes(it.next()) match {
+              case Some(b) => sum += b
+              case None => ok = false
+            }
+          }
+          if (ok) Some(sum) else None
+      }
+      def hasMaterializedStageOnly(node: SparkPlan): Boolean = {
+        val cap = if (node.outputPartitioning.numPartitions >= 16) {
+          maxWideStreamBuildBytes
+        } else {
+          maxNarrowStreamBuildBytes
+        }
+        materializedShuffleBytes(node).exists(_ <= cap)
       }
 
       def chooseSymmetricBuildSide(lChild: SparkPlan, rChild: SparkPlan) = {
@@ -6908,20 +6933,27 @@ object RapidsPipelinedExchangeUtils {
           shj.copyTagsFrom(smj)
           shj
         case shj @ ShuffledHashJoinExec(
-            lk, rk, Inner, curBuild, _, lChild, rChild, false)
+            lk, rk, jType @ (Inner | LeftOuter | RightOuter | LeftSemi | LeftAnti),
+            curBuild, _, lChild, rChild, false)
             if lk.nonEmpty &&
                lChild.outputPartitioning.numPartitions <= 64 &&
                rChild.outputPartitioning.numPartitions <= 64 &&
-               com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec
-                 .useSizedJoin(rConf, Inner, lk, rk) =>
+               (jType == LeftSemi || jType == LeftAnti ||
+                 com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec
+                   .useSizedJoin(rConf, jType, lk, rk)) =>
           val lMat = hasMaterializedStageOnly(lChild)
           val rMat = hasMaterializedStageOnly(rChild)
-          val wantBuild = if (lMat && !rMat) {
-            BuildLeft
-          } else if (rMat && !lMat) {
-            BuildRight
-          } else {
-            curBuild
+          val wantBuild = jType match {
+            case Inner =>
+              if (lMat && !rMat) BuildLeft
+              else if (rMat && !lMat) BuildRight
+              else curBuild
+            case LeftOuter | LeftSemi | LeftAnti =>
+              if (rMat && !lMat) BuildRight else curBuild
+            case RightOuter =>
+              if (lMat && !rMat) BuildLeft else curBuild
+            case _ =>
+              curBuild
           }
           if (wantBuild == curBuild) {
             shj
@@ -10576,6 +10608,7 @@ object RapidsPipelinedExchangeUtils {
       val isFinalMaterializedBuildSpine =
         !plan.isInstanceOf[Exchange] &&
           plan.exists(_.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec]) && {
+            var seenShuffledJoin = false
             var allHaveMatSide = true
             var matShuffleBytes = BigInt(0)
             def checkJoins(n: SparkPlan): Unit = n match {
@@ -10584,6 +10617,7 @@ object RapidsPipelinedExchangeUtils {
               case _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
               case j @ (_: com.nvidia.spark.rapids.GpuShuffledHashJoinExec |
                         _: com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec[_]) =>
+                seenShuffledJoin = true
                 if (!j.children.exists(isMaterializedQueryStage)) {
                   allHaveMatSide = false
                 }
@@ -10592,7 +10626,8 @@ object RapidsPipelinedExchangeUtils {
                 other.children.foreach(checkJoins)
             }
             checkJoins(scopeRoot)
-            allHaveMatSide && matShuffleBytes <= BigInt(10L * 1024L * 1024L * 1024L)
+            seenShuffledJoin && allHaveMatSide &&
+              matShuffleBytes <= BigInt(10L * 1024L * 1024L * 1024L)
           }
 
       walk(scopeRoot, 0, 0, insideFrozen = false)
@@ -10997,5 +11032,240 @@ object RapidsPipelinedExchangeUtils {
       Array(org.apache.spark.sql.sources.LessThanOrEqual("d", 10)))
     val _ = hsFilters.pushed
     val _ = hsFilters.ast
+  }
+
+  private[sql] def preAggregateLeftOuterJoinCounts(
+      plan: LogicalPlan,
+      minPreAggRightBytes: Long = 64L * 1024L * 1024L): LogicalPlan = {
+    import org.apache.spark.sql.catalyst.expressions.{Coalesce, NamedExpression}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count}
+    import org.apache.spark.sql.catalyst.plans.LeftOuter
+    import org.apache.spark.sql.catalyst.plans.logical.SubqueryAlias
+    import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN}
+
+    if (!plan.containsPattern(AGGREGATE) || !plan.containsPattern(JOIN)) {
+      plan
+    } else {
+      def splitConj(e: Expression): Seq[Expression] = e match {
+        case And(l, r) => splitConj(l) ++ splitConj(r)
+        case other => Seq(other)
+      }
+
+      def unwrapSubqueryAlias(lp: LogicalPlan): LogicalPlan = lp match {
+        case SubqueryAlias(_, ch) => unwrapSubqueryAlias(ch)
+        case Project(ps, ch) if ps.forall(_.isInstanceOf[Attribute]) => unwrapSubqueryAlias(ch)
+        case other => other
+      }
+
+      def rightParquetBytes(lp: LogicalPlan): Long = {
+        var total = 0L
+        lp.foreach {
+          case lr: LogicalRelation =>
+            lr.relation match {
+              case fs: HadoopFsRelation if fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
+                total += math.max(0L, fs.location.sizeInBytes)
+              case _ =>
+            }
+          case _ =>
+        }
+        total
+      }
+
+      def extractLeftOuterJoin(
+          lp: LogicalPlan): Option[(LogicalPlan, LogicalPlan, Expression)] = lp match {
+        case Join(l, r, LeftOuter, Some(cond), JoinHint.NONE) =>
+          Some((l, r, cond))
+        case Project(projList, Join(l, r, LeftOuter, Some(cond), JoinHint.NONE))
+            if projList.forall(_.isInstanceOf[Attribute]) =>
+          Some((l, r, cond))
+        case _ =>
+          None
+      }
+
+      plan.transformUp {
+        case agg @ Aggregate(groupExprs, aggExprs, child, None)
+            if groupExprs.nonEmpty && aggExprs.nonEmpty =>
+          extractLeftOuterJoin(child).flatMap { case (left, right, cond) =>
+            val lSet = left.outputSet
+            val rSet = right.outputSet
+            val rightCore = unwrapSubqueryAlias(right)
+            if (lSet.intersect(rSet).nonEmpty ||
+                rightCore.isInstanceOf[Aggregate] ||
+                !groupExprs.forall(g => g.deterministic && g.references.subsetOf(lSet)) ||
+                rightParquetBytes(right) < minPreAggRightBytes) {
+              None
+            } else {
+              val conjs = splitConj(cond)
+              val equiPairs = mutable.ArrayBuffer.empty[(Attribute, Attribute)]
+              val rPreds = mutable.ArrayBuffer.empty[Expression]
+              var condValid = conjs.nonEmpty
+              val cIt = conjs.iterator
+              while (condValid && cIt.hasNext) {
+                cIt.next() match {
+                  case EqualTo(x: Attribute, y: Attribute) if x.dataType == y.dataType =>
+                    if (lSet.contains(x) && rSet.contains(y)) {
+                      equiPairs += ((x, y))
+                    } else if (lSet.contains(y) && rSet.contains(x)) {
+                      equiPairs += ((y, x))
+                    } else {
+                      condValid = false
+                    }
+                  case rOnly
+                      if rOnly.deterministic &&
+                         rOnly.references.nonEmpty &&
+                         rOnly.references.subsetOf(rSet) =>
+                    rPreds += rOnly
+                  case _ =>
+                    condValid = false
+                }
+              }
+              if (!condValid || equiPairs.isEmpty) {
+                None
+              } else {
+                val allAggExprs = aggExprs.flatMap(_.collect {
+                  case ae: AggregateExpression => ae
+                })
+                val validCounts = allAggExprs.nonEmpty && allAggExprs.forall {
+                  case AggregateExpression(Count(children), Complete, false, None, _) =>
+                    children.nonEmpty &&
+                      children.forall(ch => ch.deterministic && ch.references.subsetOf(rSet))
+                  case _ =>
+                    false
+                }
+                def nonAggRefsOnlyLeft(e: Expression): Boolean = e match {
+                  case _: AggregateExpression => true
+                  case a: Attribute => lSet.contains(a)
+                  case other => other.children.forall(nonAggRefsOnlyLeft)
+                }
+                if (!validCounts || !aggExprs.forall(nonAggRefsOnlyLeft)) {
+                  None
+                } else {
+                  def hasProfitableMultiplicity(
+                      keys: Seq[Attribute],
+                      node: LogicalPlan): Boolean = {
+                    if (minPreAggRightBytes <= 0L) {
+                      true
+                    } else {
+                      var relOpt: Option[LogicalRelation] = None
+                      node.foreach {
+                        case lr: LogicalRelation if relOpt.isEmpty => relOpt = Some(lr)
+                        case _ =>
+                      }
+                      relOpt.flatMap(_.stats.rowCount).exists { rows =>
+                        val rel = relOpt.get
+                        val ndvProd = keys.foldLeft(Option(BigInt(1))) { (accOpt, k) =>
+                          for {
+                            acc <- accOpt
+                            cs <- rel.stats.attributeStats.get(k)
+                            dc <- cs.distinctCount
+                            if dc > 0
+                          } yield acc * dc
+                        }
+                        rows >= 100000 && ndvProd.exists(ndv =>
+                          ndv <= 4000000 && rows >= ndv * 16)
+                      }
+                    }
+                  }
+
+                  val rKeys = equiPairs.map(_._2).distinct.toSeq
+                  if (!hasProfitableMultiplicity(rKeys, right)) {
+                    None
+                  } else {
+                    def isRightProvenNonNull(attr: Attribute, node: LogicalPlan): Boolean =
+                      node match {
+                        case SubqueryAlias(_, ch) => isRightProvenNonNull(attr, ch)
+                        case Filter(_, ch) => isRightProvenNonNull(attr, ch)
+                        case Project(ps, ch) =>
+                          ps.collectFirst {
+                            case a: Attribute if a.exprId == attr.exprId => a
+                            case al @ Alias(inner: Attribute, _) if al.exprId == attr.exprId =>
+                              inner
+                          }.exists(isRightProvenNonNull(_, ch))
+                        case lr: LogicalRelation =>
+                          lr.output.exists(_.exprId == attr.exprId) && (lr.relation match {
+                            case fs: HadoopFsRelation =>
+                              com.nvidia.spark.rapids.ParquetFooterStatsRule
+                                .hasVerifiedZeroNulls(fs, attr.name)
+                            case _ => false
+                          })
+                        case _ => false
+                      }
+
+                    val rightFilters = rKeys.map(IsNotNull) ++ rPreds
+                    val filteredRight = Filter(rightFilters.reduceLeft(And), right)
+                    val preCntByCanon = mutable.LinkedHashMap.empty[Expression, Alias]
+                    allAggExprs.foreach { ae =>
+                      val cnt = ae.aggregateFunction.asInstanceOf[Count]
+                      val canon = cnt.canonicalized
+                      if (!preCntByCanon.contains(canon)) {
+                        val effChildren = cnt.children match {
+                          case Seq(a: Attribute) if isRightProvenNonNull(a, right) =>
+                            Seq(Literal(1))
+                          case otherChildren =>
+                            otherChildren
+                        }
+                        preCntByCanon.put(
+                          canon,
+                          Alias(
+                            Count(effChildren).toAggregateExpression(),
+                            s"_pre_lo_cnt_${preCntByCanon.size}")())
+                      }
+                    }
+                    val preCntAliases = preCntByCanon.values.toSeq
+                    val rightAgg = Aggregate(rKeys, rKeys ++ preCntAliases, filteredRight)
+                    val equiCond = equiPairs
+                      .map { case (lk, rk) => EqualTo(lk, rk): Expression }
+                      .reduceLeft(And)
+                    val newJoin = Join(left, rightAgg, LeftOuter, Some(equiCond), JoinHint.NONE)
+                    val rewrittenAggExprs = aggExprs.map { ne =>
+                      ne.transformDown {
+                        case ae @ AggregateExpression(cnt: Count, Complete, false, None, _) =>
+                          val preAttr = preCntByCanon(cnt.canonicalized).toAttribute
+                          val sumExpr = Sum(
+                            Coalesce(Seq(preAttr, Literal(0L)))).toAggregateExpression()
+                          val _ = ae
+                          Coalesce(Seq(sumExpr, Literal(0L)))
+                      }.asInstanceOf[NamedExpression]
+                    }
+                    Some(Aggregate(groupExprs, rewrittenAggExprs, newJoin))
+                  }
+                }
+              }
+            }
+          }.getOrElse(agg)
+      }
+    }
+  }
+
+  def warmupSessionPlan(session: org.apache.spark.sql.SparkSession): Unit = {
+    val sql =
+      """WITH t AS (
+        |  SELECT CAST(id AS BIGINT) AS k,
+        |         CAST(CASE WHEN id % 2 = 0 THEN 'A' ELSE 'B' END AS STRING) AS g,
+        |         CAST(id * 1.25 AS DOUBLE) AS v,
+        |         CAST(id * 1.50 AS DECIMAL(7,2)) AS m,
+        |         DATE '1998-01-01' AS d
+        |  FROM RANGE(0, 16)
+        |)
+        |SELECT a.g,
+        |       SUM(a.v),
+        |       AVG(a.v),
+        |       SUM(a.v * (1.0 - a.v)),
+        |       SUM(a.m),
+        |       COUNT(a.k),
+        |       COUNT(1)
+        |FROM t a JOIN t b ON a.k = b.k
+        |WHERE a.d <= DATE '1998-09-02'
+        |  AND a.g IN ('A', 'B')
+        |  AND a.v >= (SELECT AVG(x.v) FROM t x WHERE x.g = a.g)
+        |GROUP BY a.g
+        |ORDER BY a.g DESC
+        |LIMIT 10""".stripMargin
+
+    session.withActive {
+      val parsed = session.sessionState.sqlParser.parsePlan(sql)
+      val qe = session.sessionState.executePlan(parsed)
+      val _ = qe.executedPlan
+    }
   }
 }

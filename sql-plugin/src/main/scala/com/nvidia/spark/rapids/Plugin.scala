@@ -887,9 +887,17 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
               Arm.withResource(new ai.rapids.cudf.Table(cv)) { tbl =>
                 Arm.withResource(tbl.groupBy(0).aggregate(
                   ai.rapids.cudf.GroupByAggregation.sum().onColumn(0))) { _ => }
+                Arm.withResource(tbl.orderBy(ai.rapids.cudf.OrderByArg.asc(0))) { _ => }
                 Arm.withResource(new ai.rapids.cudf.HashJoin(tbl, false)) { hj =>
                   Arm.withResource(tbl.innerJoinGatherMaps(hj)) { _ => }
                 }
+              }
+              Arm.withResource(
+                ai.rapids.cudf.ColumnVector.fromDecimals(
+                  java.math.BigDecimal.valueOf(123, 2),
+                  java.math.BigDecimal.valueOf(456, 2))) { decVec =>
+                Arm.withResource(
+                  com.nvidia.spark.rapids.shims.DecimalMultiply128(decVec, decVec, -2)) { _ => }
               }
             }
             if (pluginContext.executorID() != "driver") {
@@ -899,10 +907,114 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
               }
               ExactReduction.warmupDevice()
               ExactReduction.warmupShuffleManager()
-              val _ = Class.forName(
-                "com.nvidia.spark.rapids.parquet.GpuParquetMultiFilePartitionReaderFactory")
-              val _ = Class.forName(
-                "com.nvidia.spark.rapids.parquet.HybridScanMultithreadedParquetPartitionReader")
+              val warmClasses = Array(
+                "com.nvidia.spark.rapids.parquet.GpuParquetMultiFilePartitionReaderFactory",
+                "com.nvidia.spark.rapids.parquet.HybridScanMultithreadedParquetPartitionReader",
+                "com.nvidia.spark.rapids.GpuDataSourceRDD",
+                "com.nvidia.spark.rapids.GpuDataSourceRDDPartition",
+                "com.nvidia.spark.rapids.GpuTieredProject",
+                "com.nvidia.spark.rapids.GpuBoundReference",
+                "com.nvidia.spark.rapids.GpuLiteral",
+                "com.nvidia.spark.rapids.GpuCast",
+                "com.nvidia.spark.rapids.GpuAlias",
+                "com.nvidia.spark.rapids.GpuNativeExpression",
+                "com.nvidia.spark.rapids.MultiplyNativeOp$",
+                "com.nvidia.spark.rapids.DecimalMultiplyNativeOp$",
+                "com.nvidia.spark.rapids.RoundNativeOp",
+                "com.nvidia.spark.rapids.LocalGpuMetric",
+                "com.nvidia.spark.rapids.NoopMetric$",
+                "org.apache.spark.sql.rapids.GpuMultiply",
+                "org.apache.spark.sql.rapids.GpuAdd",
+                "org.apache.spark.sql.rapids.GpuSubtract",
+                "org.apache.spark.sql.rapids.GpuAnd",
+                "org.apache.spark.sql.rapids.GpuOr",
+                "com.nvidia.spark.rapids.GpuIsNotNull",
+                "org.apache.spark.sql.rapids.GpuEqualTo",
+                "org.apache.spark.sql.rapids.GpuLessThan",
+                "org.apache.spark.sql.rapids.GpuLessThanOrEqual",
+                "org.apache.spark.sql.rapids.GpuGreaterThan",
+                "org.apache.spark.sql.rapids.GpuGreaterThanOrEqual",
+                "org.apache.spark.sql.rapids.GpuAbs",
+                "org.apache.spark.sql.rapids.GpuIf",
+                "org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression",
+                "org.apache.spark.sql.rapids.aggregate.GpuBasicSum",
+                "org.apache.spark.sql.rapids.aggregate.GpuCount",
+                "org.apache.spark.sql.catalyst.expressions.AttributeReference",
+                "org.apache.spark.sql.catalyst.expressions.ExprId",
+                "org.apache.spark.sql.execution.datasources.FilePartition",
+                "org.apache.spark.sql.execution.datasources.PartitionedFile",
+                "org.apache.spark.sql.types.StructType",
+                "org.apache.spark.sql.types.StructField")
+              val cl = getClass.getClassLoader
+              var wcIdx = 0
+              while (wcIdx < warmClasses.length) {
+                try {
+                  val c = Class.forName(warmClasses(wcIdx), true, cl)
+                  val _ = java.io.ObjectStreamClass.lookupAny(c)
+                } catch {
+                  case _: Throwable =>
+                }
+                wcIdx += 1
+              }
+              try {
+                val origin = org.apache.spark.sql.catalyst.trees.Origin()
+                val sampleAttr = org.apache.spark.sql.catalyst.expressions.AttributeReference(
+                  "w", org.apache.spark.sql.types.DoubleType, nullable = true)()
+                val sampleLit = GpuLiteral(1.0, org.apache.spark.sql.types.DoubleType)
+                val sampleSub = org.apache.spark.sql.rapids.GpuSubtract(
+                  sampleLit, sampleAttr, failOnError = false)(origin)
+                val sampleMul = GpuNativeExpression(
+                  org.apache.spark.sql.rapids.GpuMultiply(
+                    sampleAttr, sampleSub, failOnError = false)(origin),
+                  MultiplyNativeOp)
+                val sampleCast = GpuCast(
+                  sampleMul, org.apache.spark.sql.types.IntegerType)(origin)
+                val samplePred = org.apache.spark.sql.rapids.GpuAnd(
+                  GpuIsNotNull(sampleAttr),
+                  org.apache.spark.sql.rapids.GpuLessThanOrEqual(sampleAttr, sampleLit))
+                val sampleAgg = org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression(
+                  org.apache.spark.sql.rapids.aggregate.GpuBasicSum(
+                    sampleMul, org.apache.spark.sql.types.DoubleType, true),
+                  org.apache.spark.sql.catalyst.expressions.aggregate.Partial,
+                  isDistinct = false,
+                  filter = None,
+                  resultId = org.apache.spark.sql.catalyst.expressions.NamedExpression.newExprId)
+                val sampleCnt = org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression(
+                  org.apache.spark.sql.rapids.aggregate.GpuCount(Seq(sampleAttr)),
+                  org.apache.spark.sql.catalyst.expressions.aggregate.Partial,
+                  isDistinct = false,
+                  filter = None,
+                  resultId = org.apache.spark.sql.catalyst.expressions.NamedExpression.newExprId)
+                val sampleProj = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+                  Seq(sampleAttr, sampleLit, sampleCast, samplePred),
+                  Seq(sampleAttr),
+                  new org.apache.spark.sql.internal.SQLConf)
+                val samplePayload: Array[AnyRef] = Array(
+                  sampleProj,
+                  sampleAgg,
+                  sampleCnt,
+                  new LocalGpuMetric,
+                  NoopMetric,
+                  List(sampleAttr, sampleLit),
+                  Vector(sampleCast, samplePred),
+                  Map("a" -> NoopMetric, "b" -> new LocalGpuMetric),
+                  Set(1, 2, 3),
+                  (sampleAttr, sampleLit, samplePred))
+                val bos = new java.io.ByteArrayOutputStream(8192)
+                Arm.withResource(new java.io.ObjectOutputStream(bos)) { oos =>
+                  oos.writeObject(samplePayload)
+                }
+                Arm.withResource(
+                  new java.io.ObjectInputStream(
+                    new java.io.ByteArrayInputStream(bos.toByteArray))) { ois =>
+                  val _ = ois.readObject()
+                }
+                val _ = org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+                  .generate(Seq(org.apache.spark.sql.catalyst.expressions.BoundReference(
+                    0, org.apache.spark.sql.types.LongType, nullable = true)))
+              } catch {
+                case _: Throwable =>
+              }
               Arm.withResource(ai.rapids.cudf.ColumnVector.fromLongs(1L, 2L)) { lcol =>
                 Arm.withResource(ai.rapids.cudf.ColumnVector.fromStrings("a", "b")) { scol =>
                   Arm.withResource(new ai.rapids.cudf.Table(lcol, scol)) { wTbl =>

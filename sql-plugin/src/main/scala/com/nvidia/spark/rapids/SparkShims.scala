@@ -254,6 +254,10 @@ trait SparkShims {
 
   def warmupDriverOverrides(): Unit = ()
 
+  def warmupSessionPlan(session: org.apache.spark.sql.SparkSession): Unit = {
+    val _ = session
+  }
+
   /**
    * Handle regexp_replace inconsistency from https://issues.apache.org/jira/browse/SPARK-39107
    */

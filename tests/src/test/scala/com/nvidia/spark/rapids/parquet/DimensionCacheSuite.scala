@@ -168,4 +168,77 @@ class DimensionCacheSuite extends AnyFunSuite {
       footerBytes, rgs, new StructType().add("s", StringType),
       Array(EqualTo("s", "x")), isCaseSensitive = true).isEmpty)
   }
+
+  test("projectedFooterFromFull reuses full footer across distinct projected schemas") {
+    import java.util.{Arrays, Collections}
+    import org.apache.hadoop.fs.Path
+    import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath,
+      CompressionCodecName, FileMetaData, ParquetMetadata}
+    import org.apache.parquet.schema.{MessageType, MessageTypeParser, PrimitiveType, Types}
+    import org.apache.spark.sql.types.{LongType, StringType}
+
+    val tmp = Files.createTempFile("full-footer-cache", ".parquet")
+    try {
+      Files.write(tmp, Array[Byte](1, 2, 3, 4))
+      val hPath = new Path(tmp.toUri)
+      val fullSchema: MessageType = MessageTypeParser.parseMessageType(
+        "message spark_schema { optional int32 a; optional int64 b; }")
+      val blk = new BlockMetaData()
+      blk.setRowCount(10L)
+      val encs = new java.util.HashSet[org.apache.parquet.column.Encoding]()
+      encs.add(org.apache.parquet.column.Encoding.PLAIN)
+      blk.addColumn(ColumnChunkMetaData.get(
+        ColumnPath.get("a"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("a"),
+        CompressionCodecName.SNAPPY, null, encs, null, 4L, 4L, 10L, 40L, 40L))
+      blk.addColumn(ColumnChunkMetaData.get(
+        ColumnPath.get("b"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("b"),
+        CompressionCodecName.SNAPPY, null, encs, null, 44L, 44L, 10L, 80L, 80L))
+      val fullMeta = new ParquetMetadata(
+        new FileMetaData(fullSchema, Collections.emptyMap[String, String](), "test"),
+        Arrays.asList(blk))
+
+      var fullReads = 0
+      var fbReads = 0
+      val (p1, c1) = DimensionCache.projectedFooterFromFull(
+        hPath, new StructType().add("a", IntegerType),
+        caseSensitive = true, returnNullStructIfAllFieldsMissing = false)({
+        fullReads += 1
+        fullMeta
+      })({
+        fbReads += 1
+        fullMeta
+      })
+      assert(c1 && fullReads == 1 && fbReads == 0)
+      assert(p1.getFileMetaData.getSchema.getFieldCount == 1)
+      assert(p1.getBlocks.get(0).getColumns.size() == 1)
+
+      val (p2, c2) = DimensionCache.projectedFooterFromFull(
+        hPath, new StructType().add("b", LongType),
+        caseSensitive = true, returnNullStructIfAllFieldsMissing = false)({
+        fullReads += 1
+        fullMeta
+      })({
+        fbReads += 1
+        fullMeta
+      })
+      assert(c2 && fullReads == 1 && fbReads == 0)
+      assert(p2.getFileMetaData.getSchema.getFieldName(0) == "b")
+
+      val (_, c3) = DimensionCache.projectedFooterFromFull(
+        hPath, new StructType().add("missing", StringType),
+        caseSensitive = true, returnNullStructIfAllFieldsMissing = false)({
+        fullReads += 1
+        fullMeta
+      })({
+        fbReads += 1
+        fullMeta
+      })
+      assert(!c3 && fullReads == 1 && fbReads == 1)
+    } finally {
+      DimensionCache.shutdown()
+      Files.deleteIfExists(tmp)
+    }
+  }
 }
