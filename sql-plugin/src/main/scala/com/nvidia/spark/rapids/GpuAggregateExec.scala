@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCount, GpuAggregateExpression, GpuBloomFilterAggregate, GpuCount}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -397,13 +397,20 @@ class AggHelper(
   for (aggExp <- aggregateExpressions) {
     val aggFn = aggExp.aggregateFunction
     if ((aggExp.mode == Partial || aggExp.mode == Complete) && !forceMerge) {
-      val ordinals = (ix until ix + aggFn.updateAggregates.length)
-      aggOrdinals ++= ordinals
-      ix += ordinals.length
       val updateAggs = aggFn.updateAggregates
+      aggFn match {
+        // A grouped count of a non-null constant needs only the group size. Reuse
+        // a key ordinal so the projection needn't fill a column with the literal.
+        case GpuCount(Seq(GpuLiteral(value, _)), _) if value != null &&
+            groupingOrdinals.nonEmpty && !aggExp.isDistinct =>
+          aggOrdinals += groupingOrdinals.head
+        case _ =>
+          aggOrdinals ++= (ix until ix + updateAggs.length)
+          ix += updateAggs.length
+          preStep ++= aggFn.inputProjection
+      }
       postStepDataTypes ++= updateAggs.map(_.dataType)
       cudfAggregates ++= updateAggs
-      preStep ++= aggFn.inputProjection
       postStep ++= aggFn.postUpdate
       postStepAttr ++= aggFn.postUpdateAttr
     } else {
@@ -429,9 +436,19 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(preStep.toList, preStepAttributes.toList, 
       conf, metrics)
 
+  private[rapids] def exactPlan: Option[ExactPlan] = {
+    if (forceMerge || doSortAgg) None
+    else ExactReduction.plan(inputAttributes, groupingExpressions, aggregateExpressions,
+      conf, metrics)
+  }
+
   // a bound expression that is applied after the cuDF aggregate
   private val postStepBound =
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
+
+  // Aggregate output is already spillable at ACTIVE_BATCHING_PRIORITY. An identity
+  // projection can transfer ownership without unspilling and registering it again.
+  private val identityPostStep = postStepBound.isIdentity(postStepDataTypes.size)
 
   /**
    * Apply the "pre" step: preMerge for merge, or pass-through in the update case
@@ -443,11 +460,14 @@ class AggHelper(
   def preProcess(
       toAggregateBatch: ColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val inputBatch = SpillableColumnarBatch(toAggregateBatch,
-      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-
     val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
-      preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      if (preStepBound.referencesOnly) {
+        withResource(toAggregateBatch)(preStepBound.project)
+      } else {
+        val inputBatch = SpillableColumnarBatch(toAggregateBatch,
+          SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      }
     }
     SpillableColumnarBatch(
       projectedCb,
@@ -548,6 +568,8 @@ class AggHelper(
           .build()
 
         val cudfAggsOnColumn = cudfAggregates.zip(aggOrdinals).map {
+          case (_: CudfCount, ord) if ord < groupingOrdinals.length =>
+            cudf.GroupByAggregation.count(cudf.NullPolicy.INCLUDE).onColumn(groupingOrdinals.head)
           case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
         }
 
@@ -576,19 +598,23 @@ class AggHelper(
   def postProcess(
       aggregatedSpillable: SpillableColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
-      postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+    if (identityPostStep) {
+      aggregatedSpillable
+    } else {
+      val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
+        postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+      }
+      SpillableColumnarBatch(
+        postProcessed,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
-    SpillableColumnarBatch(
-      postProcessed,
-      SpillPriorities.ACTIVE_BATCHING_PRIORITY)
   }
 
   def postProcess(input: Iterator[SpillableColumnarBatch],
       metrics: GpuHashAggregateMetrics): Iterator[SpillableColumnarBatch] = {
     val computeAggTime = metrics.computeAggTime
     val opTime = metrics.opTime
-    input.map { aggregated =>
+    if (identityPostStep) input else input.map { aggregated =>
       NvtxIdWithMetrics(NvtxRegistry.POST_PROCESS_AGG, computeAggTime, opTime) {
         val postProcessed = postStepBound.projectAndCloseWithRetrySingleBatch(aggregated)
         SpillableColumnarBatch(
@@ -726,13 +752,49 @@ object GpuAggregateIterator extends Logging {
 object GpuAggFirstPassIterator {
   def apply(cbIter: Iterator[ColumnarBatch],
       aggHelper: AggHelper,
-      metrics: GpuHashAggregateMetrics
+      metrics: GpuHashAggregateMetrics,
+      splitOnFallback: Boolean = false
   ): Iterator[SpillableColumnarBatch] = {
-    val preprocessProjectIter = cbIter.map { cb =>
-      val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+    def regular(input: Iterator[ColumnarBatch],
+        helper: AggHelper = aggHelper): Iterator[SpillableColumnarBatch] = {
+      val splitIter = if (splitOnFallback) {
+        new PreProjectSplitIterator(input, helper.preStepBound, metrics.opTime,
+          metrics.numPreSplits)
+      } else {
+        input
+      }
+      val projected = splitIter.map { cb =>
+        val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        helper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+      }
+      computeAggregateWithoutPreprocessAndClose(metrics, projected, helper)
     }
-    computeAggregateWithoutPreprocessAndClose(metrics, preprocessProjectIter, aggHelper)
+
+    aggHelper.exactPlan match {
+      case None => regular(cbIter)
+      case Some(candidate) => cbIter.flatMap { cb =>
+        // For small inputs the fixed cost of returning the partial buffers dominates.
+        if (cb.numRows() < 64 * 1024) {
+          regular(Iterator.single(cb))
+        } else {
+          val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+          withResource(sb) { batch =>
+            val fused = NvtxIdWithMetrics(NvtxRegistry.COMPUTE_AGGREGATE,
+                metrics.computeAggTime, metrics.opTime) {
+              withRetryNoSplit(batch.incRefCount()) { attempt =>
+                withResource(attempt.getColumnarBatch())(candidate.compute)
+              }
+            }
+            fused match {
+              case Some(result) =>
+                metrics.numAggOps += 1
+                Iterator.single(result)
+              case None => regular(Iterator.single(batch.getColumnarBatch()))
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -942,19 +1004,41 @@ class GpuMergeAggregateIterator(
 
       // Handle reduction-only aggregation
       if (isReductionOnly) {
-        val batches = ArrayBuffer[SpillableColumnarBatch]()
-        while (firstPassIter.hasNext) {
-          batches += firstPassIter.next()
-        }
-
-        if (batches.isEmpty || batches.forall(_.numRows() == 0)) {
-          hasReductionOnlyBatch = false
-          return generateEmptyReductionBatch()
+        // A partial Bloom filter can be 128 MiB even though it has just one row.
+        // Fold intermediate buffers before their concatenation exceeds the cuDF
+        // binary offset limit. Only the final projection evaluates the aggregates.
+        val limit = if (aggregateExpressions.exists(
+            _.aggregateFunction.isInstanceOf[GpuBloomFilterAggregate])) {
+          math.min(configuredTargetBatchSize, 1L << 30)
         } else {
+          Long.MaxValue
+        }
+        val batches = ArrayBuffer[SpillableColumnarBatch]()
+        def merge(): SpillableColumnarBatch = {
+          // concatenateAndMergeWithRetry owns its inputs even when it fails.
+          val inputs = batches.clone()
+          batches.clear()
+          AggregateUtils.concatenateAndMergeWithRetry(inputs, metrics, concatAndMergeHelper)
+        }
+        return withResource(batches) { _ =>
+          var bytes = 0L
+          while (firstPassIter.hasNext) {
+            if (batches.size >= 2 && firstPassIter.head.sizeInBytes > limit - bytes) {
+              val partial = merge()
+              batches += partial
+              bytes = partial.sizeInBytes
+            }
+            val next = firstPassIter.next()
+            batches += next
+            bytes += next.sizeInBytes
+          }
+
           hasReductionOnlyBatch = false
-          val concat =
-            AggregateUtils.concatenateAndMergeWithRetry(batches, metrics, concatAndMergeHelper)
-          return withRetryNoSplit(concat)(_.getColumnarBatch())
+          if (batches.isEmpty || batches.forall(_.numRows() == 0)) {
+            generateEmptyReductionBatch()
+          } else {
+            withRetryNoSplit(merge())(_.getColumnarBatch())
+          }
         }
       }
 
@@ -2119,8 +2203,6 @@ case class GpuHashAggregateExec(
     val modeInfo = AggregateModeInfo(uniqueModes)
     val targetBatchSize = configuredTargetBatchSize
 
-    val rdd = child.executeColumnar()
-
     val localForcePre = forceSinglePassAgg
     val localAllowPre = allowSinglePassAgg
     val expectedOrdering = expectedChildOrderingIfNeeded
@@ -2131,17 +2213,223 @@ case class GpuHashAggregateExec(
     val boundGroupExprs = GpuBindReferences.bindGpuReferencesTiered(groupingExprs,
       inputAttrs, conf, allMetrics)
 
-    rdd.mapPartitions { cbIter =>
-      val postBoundReferences = GpuAggFinalPassIterator.setupReferences(groupingExprs,
-        aggregateExprs, aggregateAttrs, resultExprs, modeInfo, allMetrics)
+    val fusedFilterOpt = if (!localForcePre && !alreadySorted &&
+        modeInfo.uniqueModes == Seq(Partial) && allowNonFullyAggregatedOutput &&
+        (groupingExprs.isEmpty || groupingExprs.forall(_.dataType == StringType)) &&
+        ExactReduction.canPlanPartial(inputAttrs, groupingExprs, aggregateExprs)) {
+      val afterCoalesce = child match {
+        case GpuCoalesceBatches(inner, _) => inner
+        case other => other
+      }
+      val (afterProj, projOrdOpt) = afterCoalesce match {
+        case p: GpuProjectExec =>
+          val pb = GpuBindReferences.bindGpuReferencesTiered(
+            p.projectList, p.child.output, conf, p.allMetrics)
+          if (pb.referencesOnly) {
+            val ords = (0 until pb.outputExprs.length).flatMap(pb.getPassThroughIndex)
+            if (ords.length == pb.outputExprs.length) {
+              (p.child, Some(ords.toArray))
+            } else {
+              (afterCoalesce, None)
+            }
+          } else {
+            (afterCoalesce, None)
+          }
+        case other =>
+          (other, None)
+      }
+      afterProj match {
+        case f: GpuFilterExecBase
+            if (afterProj eq afterCoalesce) || projOrdOpt.isDefined =>
+          val cond = f.condition
+          if (cond.deterministic && !cond.exists(_.isInstanceOf[GpuNondeterministic])) {
+            val boundCond = GpuBindReferences.bindGpuReferencesTiered(
+              Seq(GpuFilter.simplifyCondition(cond)), f.child.output, conf, f.allMetrics)
+            import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan,
+              GpuGreaterThanOrEqual, GpuLessThan, GpuLessThanOrEqual, GpuOr}
+            val rangePredOpt = boundCond.rangePredicate.collect {
+              case expr @ (_: GpuAnd | _: GpuOr | _: GpuInSet | _: GpuEqualTo |
+                  _: GpuGreaterThan | _: GpuGreaterThanOrEqual |
+                  _: GpuLessThan | _: GpuLessThanOrEqual) => expr
+            }
+            val selOpt = f.selectedColumnsOpt.map { cols =>
+              GpuBindReferences.bindGpuReferencesTiered(cols, f.child.output, conf, f.allMetrics)
+            }
+            val baseOrdsOpt = selOpt match {
+              case Some(s) if s.referencesOnly =>
+                val ords = (0 until s.outputExprs.length).flatMap(s.getPassThroughIndex)
+                if (ords.length == s.outputExprs.length) Some(ords.toArray) else None
+              case None =>
+                Some(f.child.output.indices.toArray)
+              case _ =>
+                None
+            }
+            for {
+              rangePred <- rangePredOpt
+              baseOrds <- baseOrdsOpt
+              outOrds = projOrdOpt.map(_.map(baseOrds)).getOrElse(baseOrds)
+              if outOrds.length == inputAttrs.length
+            } yield {
+              val fRows = f.gpuLongMetric(NUM_OUTPUT_ROWS)
+              val fBatches = f.gpuLongMetric(NUM_OUTPUT_BATCHES)
+              val fOpTime = f.gpuLongMetric(OP_TIME_LEGACY)
+              (f.child, boundCond, rangePred, selOpt, projOrdOpt, outOrds, fRows, fBatches, fOpTime)
+            }
+          } else {
+            None
+          }
+        case _ =>
+          None
+      }
+    } else {
+      None
+    }
 
-      new DynamicGpuPartialAggregateIterator(cbIter, inputAttrs, groupingExprs,
-        boundGroupExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,
-        localEstimatedPreProcessGrowth, alreadySorted, expectedOrdering,
-        postBoundReferences, targetBatchSize, aggMetrics, conf,
-        localForcePre, localAllowPre, allowNonFullyAggregatedOutput, skipAggPassReductionRatio,
-        allMetrics
-      )
+    fusedFilterOpt match {
+      case Some((rawPlan, boundCond, rangePred, selOpt, projOrdOpt, outOrds,
+          fRows, fBatches, fOpTime)) =>
+        val rawRdd = rawPlan.executeColumnar()
+        val localAllMetrics = allMetrics
+        val localAllowNonFull = allowNonFullyAggregatedOutput
+        val localSkipRatio = skipAggPassReductionRatio
+        rawRdd.mapPartitions { rawIter =>
+          val execConf = SQLConf.get
+          val postBoundReferences = GpuAggFinalPassIterator.setupReferences(groupingExprs,
+            aggregateExprs, aggregateAttrs, resultExprs, modeInfo, localAllMetrics)
+          def fallbackFilteredIter(src: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
+            val filtered = src.flatMap { b =>
+              GpuFilter.filterAndClose(b, boundCond, fRows, fBatches, fOpTime, selOpt)
+            }
+            projOrdOpt match {
+              case Some(pOrds) =>
+                filtered.map { fb =>
+                  withResource(fb) { b =>
+                    val cols = pOrds.safeMap[org.apache.spark.sql.vectorized.ColumnVector] { idx =>
+                      b.column(idx).asInstanceOf[GpuColumnVector].incRefCount()
+                    }
+                    new ColumnarBatch(cols, b.numRows())
+                  }
+                }
+              case None =>
+                filtered
+            }
+          }
+          ExactReduction.plan(inputAttrs, groupingExprs, aggregateExprs,
+              execConf, localAllMetrics) match {
+            case None =>
+              new DynamicGpuPartialAggregateIterator(fallbackFilteredIter(rawIter),
+                inputAttrs, groupingExprs, boundGroupExprs, aggregateExprs, aggregateAttrs,
+                resultExprs, modeInfo, localEstimatedPreProcessGrowth, alreadySorted,
+                expectedOrdering, postBoundReferences, targetBatchSize, aggMetrics, execConf,
+                localForcePre, localAllowPre, localAllowNonFull, localSkipRatio, localAllMetrics)
+            case Some(exactPlan) =>
+              val aggHelper = new AggHelper(inputAttrs, groupingExprs, aggregateExprs,
+                forceMerge = false, execConf, isSorted = false, localAllMetrics)
+              val localInputRowsMetrics = new LocalGpuMetric
+              def regularFallback(rawBatch: ColumnarBatch): Iterator[SpillableColumnarBatch] = {
+                val filteredProj = fallbackFilteredIter(Iterator.single(rawBatch)).filter { b =>
+                  if (!groupingExprs.isEmpty || b.numRows() > 0) {
+                    localInputRowsMetrics += b.numRows()
+                    true
+                  } else {
+                    withResource(b)(_ => false)
+                  }
+                }
+                val splitIter = new PreProjectSplitIterator(
+                  filteredProj, aggHelper.preStepBound, aggMetrics.opTime, aggMetrics.numPreSplits)
+                val projected = splitIter.map { cb =>
+                  val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+                  aggHelper.preStepBound.projectAndCloseWithRetrySingleBatch(sb)
+                }
+                GpuAggregateIterator.computeAggregateWithoutPreprocessAndClose(
+                  aggMetrics, projected, aggHelper)
+              }
+              val firstPassIter: Iterator[SpillableColumnarBatch] = rawIter.flatMap { rawBatch =>
+                val n = rawBatch.numRows()
+                if (n <= 0) {
+                  withResource(rawBatch)(_ => Iterator.empty)
+                } else if (n < 64 * 1024) {
+                  regularFallback(rawBatch)
+                } else {
+                  val rawSb = SpillableColumnarBatch(
+                    rawBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+                  withResource(rawSb) { sb =>
+                    val fastAttempt = withRetryNoSplit(sb.incRefCount()) { attempt =>
+                      withResource(attempt.getColumnarBatch()) { cb =>
+                        val nullPass = boundCond.exprTiers match {
+                          case Seq(Seq(expr)) => GpuFilter.passesNullChecks(expr, cb)
+                          case _ => false
+                        }
+                        def reduceWith(maskOpt: Option[cudf.ColumnVector]) = {
+                          val cols =
+                            outOrds.safeMap[org.apache.spark.sql.vectorized.ColumnVector] { ord =>
+                              cb.column(ord).asInstanceOf[GpuColumnVector].incRefCount()
+                            }
+                          withResource(new ColumnarBatch(cols, cb.numRows())) { projCb =>
+                            NvtxIdWithMetrics(NvtxRegistry.COMPUTE_AGGREGATE,
+                                aggMetrics.computeAggTime, aggMetrics.opTime) {
+                              exactPlan.computeWithMask(projCb, maskOpt)
+                            }
+                          }
+                        }
+                        if (nullPass) {
+                          reduceWith(None)
+                        } else {
+                          ExactReduction.rangeMask(rangePred, cb) match {
+                            case None => None
+                            case Some((mask, _)) =>
+                              withResource(mask)(m => reduceWith(Some(m)))
+                          }
+                        }
+                      }
+                    }
+                    fastAttempt match {
+                      case Some(Some(partialSb)) =>
+                        localInputRowsMetrics += n
+                        fBatches += 1
+                        aggMetrics.numAggOps += 1
+                        Iterator.single(partialSb)
+                      case Some(None) =>
+                        fBatches += 1
+                        Iterator.empty
+                      case None =>
+                        regularFallback(sb.getColumnarBatch())
+                    }
+                  }
+                }
+              }
+              val mergeIter = new GpuMergeAggregateIterator(
+                new CloseableBufferedIterator(firstPassIter),
+                inputAttrs,
+                groupingExprs,
+                aggregateExprs,
+                aggregateAttrs,
+                resultExprs,
+                modeInfo,
+                aggMetrics,
+                targetBatchSize,
+                execConf,
+                localAllowNonFull,
+                localSkipRatio,
+                localInputRowsMetrics,
+                localAllMetrics)
+              GpuAggFinalPassIterator.makeIter(mergeIter, postBoundReferences, aggMetrics)
+          }
+        }
+      case None =>
+        val rdd = child.executeColumnar()
+        rdd.mapPartitions { cbIter =>
+          val postBoundReferences = GpuAggFinalPassIterator.setupReferences(groupingExprs,
+            aggregateExprs, aggregateAttrs, resultExprs, modeInfo, allMetrics)
+
+          new DynamicGpuPartialAggregateIterator(cbIter, inputAttrs, groupingExprs,
+            boundGroupExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,
+            localEstimatedPreProcessGrowth, alreadySorted, expectedOrdering,
+            postBoundReferences, targetBatchSize, aggMetrics, conf,
+            localForcePre, localAllowPre, allowNonFullyAggregatedOutput, skipAggPassReductionRatio,
+            allMetrics
+          )
+        }
     }
   }
 
@@ -2326,10 +2614,13 @@ class DynamicGpuPartialAggregateIterator(
     } else {
       inputIter
     }
-    // We still want to split the input, because the heuristic may not be perfect and
-    //  this is relatively light weight
-    val splitInputIter = new PreProjectSplitIterator(nonEmptyInputIter,
-      preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
+    val deferSplit = preProcessAggHelper.exactPlan.isDefined
+    val splitInputIter = if (deferSplit) {
+      nonEmptyInputIter
+    } else {
+      new PreProjectSplitIterator(nonEmptyInputIter,
+        preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
+    }
 
     val localInputRowsMetrics = new LocalGpuMetric
 
@@ -2339,7 +2630,8 @@ class DynamicGpuPartialAggregateIterator(
         cb
       }),
       preProcessAggHelper,
-      metrics)
+      metrics,
+      splitOnFallback = deferSplit)
 
     val mergeIter = new GpuMergeAggregateIterator(
       new CloseableBufferedIterator(firstPassIter),
@@ -2366,7 +2658,10 @@ class DynamicGpuPartialAggregateIterator(
       val preProcessAggHelper = new AggHelper(
         inputAttrs, groupingExprs, aggregateExprs,
         forceMerge = false, isSorted = true, conf = conf, metrics = allMetrics)
-      val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg) {
+      val hasExactFastPath = !forceSinglePassAgg && !alreadySorted &&
+        ExactReduction.plan(inputAttrs, groupingExprs, aggregateExprs,
+          conf, allMetrics).isDefined
+      val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg && !hasExactFastPath) {
         if (forceSinglePassAgg || alreadySorted) {
           (cbIter, true)
         } else {
