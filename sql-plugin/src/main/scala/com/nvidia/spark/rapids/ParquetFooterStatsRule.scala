@@ -25,12 +25,15 @@ import scala.collection.mutable
 import scala.language.existentials
 import scala.util.control.NonFatal
 
+import com.nvidia.spark.rapids.shims.SparkShimImpl
+import com.nvidia.spark.rapids.shims.parquet.ParquetKeyReaderFactory
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
 import org.apache.parquet.column.impl.ColumnReaderImpl
-import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.io.{InputFile, LocalInputFile}
 import org.apache.parquet.io.api.{Binary, PrimitiveConverter}
 
 import org.apache.spark.internal.Logging
@@ -128,7 +131,48 @@ object ParquetFooterStatsRule extends Logging {
   private val LOW_CARDINALITY_RATIO_DIVISOR: Int = 4
   private val HIGH_CARDINALITY_RUN_RATIO: Double = 0.85
 
+  private def runParallel[A, B](items: Seq[A], maxThreads: Int)(fn: A => B): Seq[B] = {
+    if (items.isEmpty) {
+      Seq.empty
+    } else if (items.size == 1 || maxThreads <= 1) {
+      items.map(fn)
+    } else {
+      val cl = Option(Thread.currentThread().getContextClassLoader)
+        .getOrElse(getClass.getClassLoader)
+      val nThreads = math.max(1, math.min(items.size, maxThreads))
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(
+        nThreads,
+        new java.util.concurrent.ThreadFactory {
+          private val seq = new java.util.concurrent.atomic.AtomicInteger(0)
+          override def newThread(r: Runnable): Thread = {
+            val t = new Thread(r, s"parquet-footer-stats-${seq.getAndIncrement()}")
+            t.setDaemon(true)
+            t.setContextClassLoader(cl)
+            t
+          }
+        })
+      try {
+        val futures = items.map { item =>
+          pool.submit(new java.util.concurrent.Callable[B] {
+            override def call(): B = fn(item)
+          })
+        }
+        futures.map { f =>
+          try {
+            f.get()
+          } catch {
+            case e: java.util.concurrent.ExecutionException if e.getCause != null =>
+              throw e.getCause
+          }
+        }
+      } finally {
+        pool.shutdownNow()
+      }
+    }
+  }
+
   private val statsCache = new ConcurrentHashMap[String, CatalogStatistics]()
+  private val unfilteredFooterCache = new ConcurrentHashMap[String, ParquetMetadata]()
   private val boundsCache = new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
   private val denseUniqueRangeCache =
     new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
@@ -136,6 +180,64 @@ object ParquetFooterStatsRule extends Logging {
     new ConcurrentHashMap[(String, String), java.lang.Boolean]()
   private val MAX_DENSE_PK_ROWS: Long = 32000000L
   private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
+
+  def clearCaches(): Unit = {
+    statsCache.clear()
+    unfilteredFooterCache.clear()
+    boundsCache.clear()
+    denseUniqueRangeCache.clear()
+    verifiedUniqueColCache.clear()
+  }
+
+  private def toInputFile(p: Path, hadoopConf: Configuration): InputFile = {
+    val uri = p.toUri
+    if (uri.getScheme == "file" && (uri.getAuthority == null || uri.getAuthority.isEmpty)) {
+      new LocalInputFile(java.nio.file.Paths.get(uri))
+    } else {
+      HadoopInputFile.fromPath(p, hadoopConf)
+    }
+  }
+
+  private def localImmutableFooterKey(p: Path): Option[String] = {
+    try {
+      val uri = p.toUri
+      if (uri.getScheme == "file" && (uri.getAuthority == null || uri.getAuthority.isEmpty)) {
+        val nioPath = java.nio.file.Paths.get(uri)
+        val attrs = java.nio.file.Files.readAttributes(
+          nioPath, classOf[java.nio.file.attribute.BasicFileAttributes])
+        if (attrs.isRegularFile && attrs.size() > 0L) {
+          val fileKey = Option(attrs.fileKey()).map(_.toString).getOrElse("")
+          Some(s"${nioPath.toString}|${attrs.size()}|${attrs.lastModifiedTime().toMillis}|$fileKey")
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    } catch {
+      case NonFatal(_) => None
+    }
+  }
+
+  private def getOrReadUnfilteredFooter(
+      p: Path,
+      hadoopConf: Configuration): ParquetMetadata = {
+    localImmutableFooterKey(p) match {
+      case Some(cacheKey) =>
+        val hit = unfilteredFooterCache.get(cacheKey)
+        if (hit != null) {
+          hit
+        } else {
+          val meta = SparkShimImpl.readFilteredParquetFooter(toInputFile(p, hadoopConf))
+          if (unfilteredFooterCache.size() < 8192) {
+            unfilteredFooterCache.putIfAbsent(cacheKey, meta)
+          }
+          meta
+        }
+      case None =>
+        SparkShimImpl.readFilteredParquetFooter(toInputFile(p, hadoopConf))
+    }
+  }
 
   def makeMinimalFkFilter(
       keepSide: LogicalPlan,
@@ -183,14 +285,17 @@ object ParquetFooterStatsRule extends Logging {
     } else {
       try {
         val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-        val pathsQueue = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long)]()
+        hadoopConf.setClassLoader(
+          Option(Thread.currentThread().getContextClassLoader).getOrElse(getClass.getClassLoader))
+        val keyReaders = new ParquetKeyReaderFactory
+        val pathsQueue =
+          new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, ParquetMetadata)]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
-        java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
+        runParallel(allFiles.toSeq, 32) { fileStr =>
           if (okFooters.get()) {
             val p = new Path(fileStr)
-            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            val meta = getOrReadUnfilteredFooter(p, hadoopConf)
             var fRows = 0L
             meta.getBlocks.asScala.foreach { blk =>
               fRows += blk.getRowCount
@@ -206,7 +311,7 @@ object ParquetFooterStatsRule extends Logging {
                   okFooters.set(false)
               }
             }
-            if (fRows > 0L) pathsQueue.add((p, fRows))
+            if (fRows > 0L) pathsQueue.add((p, fRows, meta))
           }
         }
 
@@ -226,8 +331,9 @@ object ParquetFooterStatsRule extends Logging {
           val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
           val insertedTotal = new java.util.concurrent.atomic.AtomicLong(0L)
 
-          pathsQueue.parallelStream().forEach { entry =>
+          runParallel(entries, 32) { entry =>
             val path = entry._1
+            val meta = entry._3
             if (validData.get()) {
               val localPairs = new Array[Long](8192)
               var localCount = 0
@@ -263,8 +369,7 @@ object ParquetFooterStatsRule extends Logging {
                 }
               }
 
-              val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-              Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+              Arm.withResource(keyReaders.open(toInputFile(path, hadoopConf), meta)) { reader =>
                 val fullSchema = reader.getFooter.getFileMetaData.getSchema
                 val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
                 val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
@@ -379,14 +484,17 @@ object ParquetFooterStatsRule extends Logging {
     } else {
       try {
         val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-        val footerMeta = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, Long, Long)]()
+        hadoopConf.setClassLoader(
+          Option(Thread.currentThread().getContextClassLoader).getOrElse(getClass.getClassLoader))
+        val keyReaders = new ParquetKeyReaderFactory
+        val footerMeta = new java.util.concurrent.ConcurrentLinkedQueue[
+          (Path, Long, Long, Long, ParquetMetadata)]()
         val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
 
-        java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
+        runParallel(allFiles.toSeq, 32) { fileStr =>
           if (okFooters.get()) {
             val p = new Path(fileStr)
-            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
-            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            val meta = getOrReadUnfilteredFooter(p, hadoopConf)
             var fRows = 0L
             var fMin = Long.MaxValue
             var fMax = Long.MinValue
@@ -419,7 +527,7 @@ object ParquetFooterStatsRule extends Logging {
               }
             }
             if (fRows > 0L) {
-              footerMeta.add((p, fRows, fMin, fMax))
+              footerMeta.add((p, fRows, fMin, fMax, meta))
             }
           }
         }
@@ -440,13 +548,13 @@ object ParquetFooterStatsRule extends Logging {
             val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
             val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
 
-            footerMeta.parallelStream().forEach { entry =>
+            runParallel(entries, 32) { entry =>
               val path = entry._1
+              val meta = entry._5
               if (validData.get()) {
                 val localBits = new java.util.BitSet(spanInt)
                 var localCount = 0L
-                val inFile = HadoopInputFile.fromPath(path, hadoopConf)
-                Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+                Arm.withResource(keyReaders.open(toInputFile(path, hadoopConf), meta)) { reader =>
                   val fullSchema = reader.getFooter.getFileMetaData.getSchema
                   val createdBy =
                     VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
@@ -603,6 +711,8 @@ object ParquetFooterStatsRule extends Logging {
       } else {
         try {
           val hadoopConf = session.sessionState.newHadoopConfWithOptions(fs.options)
+          hadoopConf.setClassLoader(
+            Option(Thread.currentThread().getContextClassLoader).getOrElse(getClass.getClassLoader))
           val computed = computeStatsFromParquet(hadoopConf, fs)
           computed.foreach(s => statsCache.putIfAbsent(rootKey, s))
           computed
@@ -633,23 +743,16 @@ object ParquetFooterStatsRule extends Logging {
       val scaleFiles: Double = allFiles.length.toDouble / selectedFiles.size.toDouble
       val fieldsByName = fs.dataSchema.fields.map(f => f.name -> new ColAcc(f)).toMap
 
-      val footerList = new java.util.concurrent.ConcurrentLinkedQueue[
-        (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata)]()
-      java.util.Arrays.stream(selectedFiles.toArray[String]).parallel().forEach(
-        new java.util.function.Consumer[String] {
-          override def accept(uri: String): Unit = {
-            try {
-              val p = new Path(uri)
-              val inputFile = HadoopInputFile.fromPath(p, hadoopConf)
-              Arm.withResource(ParquetFileReader.open(inputFile)) { r =>
-                footerList.add((p, r.getFooter))
-              }
-            } catch {
-              case NonFatal(_) =>
-            }
-          }
-        })
-      val footers = footerList.asScala.toSeq
+      val footers = runParallel(selectedFiles, 32) { uri =>
+        try {
+          val p = new Path(uri)
+          Some((p, getOrReadUnfilteredFooter(p, hadoopConf)))
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"ParquetFooterStatsRule failed reading footer $uri", e)
+            None
+        }
+      }.flatten
 
       if (footers.isEmpty) {
         None
@@ -682,7 +785,7 @@ object ParquetFooterStatsRule extends Logging {
         val totalRows = BigInt(totalRowsLong)
 
         // Sample dictionary size or first MAX_SAMPLE_VALUES values from the first non-empty file
-        sampleFirstRowGroup(hadoopConf, footers.head._1, fieldsByName)
+        sampleFirstRowGroup(hadoopConf, footers.head._1, footers.head._2, fieldsByName)
 
         var rowWidthSum = 8L
         val colStatsMap = mutable.HashMap.empty[String, CatalogColumnStat]
@@ -803,10 +906,11 @@ object ParquetFooterStatsRule extends Logging {
   private def sampleFirstRowGroup(
       hadoopConf: Configuration,
       firstPath: Path,
+      firstMeta: ParquetMetadata,
       fieldsByName: Map[String, ColAcc]): Unit = {
     try {
-      val inputFile = HadoopInputFile.fromPath(firstPath, hadoopConf)
-      Arm.withResource(ParquetFileReader.open(inputFile)) { reader =>
+      val keyReaders = new ParquetKeyReaderFactory
+      Arm.withResource(keyReaders.open(toInputFile(firstPath, hadoopConf), firstMeta)) { reader =>
         val schema = reader.getFooter.getFileMetaData.getSchema
         val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
         val pages = reader.readNextRowGroup()
