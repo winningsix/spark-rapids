@@ -267,8 +267,11 @@ object RapidsStreamingChunkController {
     }
   }
 
-  private[shuffle] def usePinnedStaging(tls: String): Boolean =
-    tls.split(",").exists(_.trim == "srd") && !tls.startsWith("^")
+  private[shuffle] def usePinnedStaging(tls: String): Boolean = {
+    val parts = tls.split(",").map(_.trim).filter(_.nonEmpty)
+    !tls.startsWith("^") && (parts.contains("srd") ||
+      (parts.nonEmpty && !parts.contains("cuda_ipc")))
+  }
 
   final val CHUNK_ALIGNMENT_BYTES = 256L
   private[shuffle] final val SRD_SLICE_BYTES = 16L << 20

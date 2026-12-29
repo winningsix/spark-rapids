@@ -78,6 +78,41 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .checkValue(_ > 0, "must be positive")
       .createWithDefault(2)
 
+  val PIPELINED_SHUFFLE_SKIP_PURE_SINK_AND_BLOCKING_SORT_ENABLED =
+    conf("spark.cudf.sql.pipelinedShuffle.skipPureSinkAndBlockingSort.enabled")
+      .doc("Keep shuffle boundaries non-pipelined when the immediate consumer stage only " +
+        "writes to storage without intervening compute-heavy joins, aggregations, or " +
+        "selective filters, or immediately enters a full-partition blocking sort.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
+  val PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED =
+    conf("spark.cudf.sql.pipelinedShuffle.multicastReuse.enabled")
+      .doc("Allow shared shuffle exchanges referenced multiple times to use in-memory " +
+        "streaming multicast or sequential replay instead of materializing once for reuse.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val PIPELINED_SHUFFLE_LOW_PERMIT_SINGLE_GPU_GUARD_ENABLED =
+    conf("spark.cudf.sql.pipelinedShuffle.lowPermitSingleGpuGuard.enabled")
+      .doc("Limit streaming stage groups on a single-GPU executor with concurrentGpuTasks <= 2 " +
+        "to at most one pipelined shuffle hop so producer and consumer tasks do not starve " +
+        "the GPU semaphore.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
+  val PIPELINED_SHUFFLE_MAX_PURE_PRODUCERS_PER_EXECUTOR =
+    conf("spark.cudf.sql.pipelinedShuffle.maxPureProducersPerExecutor")
+      .doc("Optional cap on concurrent pure producer tasks per executor for wide pipelined " +
+        "shuffles. When unset, scales proportionally with executor task slot capacity.")
+      .internal()
+      .integerConf
+      .checkValue(_ > 0, "must be positive")
+      .createOptional
+
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +

@@ -22,6 +22,8 @@ package org.apache.spark.sql.execution.exchange
 
 import scala.collection.mutable
 
+import com.nvidia.spark.rapids.RapidsConf
+
 import org.apache.spark.{PipelinedShuffleDependency, SparkEnv}
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
@@ -116,6 +118,9 @@ private[sql] object StreamingExchangeReuse {
   }
 
   def defer(plan: SparkPlan): SparkPlan = {
+    if (!RapidsConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.get(plan.conf)) {
+      return plan
+    }
     // All candidates are multi-partition ENSURE_REQUIREMENTS hashes. AQE cannot
     // decide whether to coalesce them until it has map statistics. Never hide a
     // potential shuffle stage (including a private HAVING aggregate) from that rule.
@@ -194,7 +199,11 @@ private[sql] object StreamingExchangeReuse {
       } else None
       val sequential = probe.isDefined
       val key = group.head._1.canonicalized
-      val complete = !cached(key) && occurrences(key) == group.size
+      val materializedTag = group.exists { case (s, _) =>
+        s.logicalLink.exists(_.getTagValue(EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE)
+          .contains(true))
+      }
+      val complete = !cached(key) && !materializedTag && occurrences(key) == group.size
       val multicast = scopes.size == 1 && !broadcasts.contains(scopes.head) &&
         (allowReplay || group.size == 2)
       if (complete && (sequential || multicast)) {

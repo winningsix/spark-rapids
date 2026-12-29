@@ -38,46 +38,48 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.RapidsUcxPeerInfo
 
 /**
- * Direct JUCX direct tag-matching GPU-to-GPU streaming exchange communicator:
- *
- * 1. Pre-registers contiguous `CudaMemoryBuffer` (`cudaMalloc`) send and receive slab regions
- *    via `UcpContext.memoryMap`. Unlike `cudaMallocAsync` (`RMM ASYNC` pool) pointers where
- *    `cudaIpcGetMemHandle` fails with `cudaErrorInvalidValue`, raw `cudaMalloc` slabs succeed
- *    with `cuda_ipc` P2P DMA and hit `UCX_CUDA_IPC_CACHE` with only 2 IPC handles per peer for
- *    the lifetime of the executor.
- * 2. Offloads all CUDA D2D coalescing (`Cuda.multiBufferCopyAsync`), RMM receive allocation, and
- *    stream synchronization onto dedicated non-blocking CUDA prep threads (`Cuda.Stream(true)`),
- *    keeping the JUCX progress loop 100% non-blocking.
- * 3. Releases receive slabs back to the pool within microseconds of DMA completion by staging
- *    into a single contiguous RMM `DeviceMemoryBuffer` sliced zero-copy across chunks, preventing
- *    slab starvation across arbitrary partition counts.
+ * Tag-matched streaming exchange. A peer sends metadata first and waits for one NEXT
+ * per posted data slice. Both directions use disjoint slots in a single long-lived
+ * CUDA IPC allocation (host staging for SRD). Only the progress thread operates the
+ * slot windows. Prep threads fence copies before returning slots or posting sends.
  */
 class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   extends RapidsUcxTransportBridge with Logging {
 
   import RapidsUcxStreamingCommunicator._
 
+  private val useWakeup: Boolean = rapidsConf.shuffleUcxUseWakeup
+
   private val context: UcpContext = {
     val params = new UcpParams()
       .requestTagFeature()
       .requestAmFeature()
-      .requestWakeupFeature()
+    if (useWakeup) params.requestWakeupFeature()
     new UcpContext(params)
   }
 
   // CUDA IPC/copy can advertise CUDA support even when the SRD lane only accepts host data.
-  private val pinnedTransport =
-    RapidsStreamingChunkController.usePinnedStaging(sys.env.getOrElse("UCX_TLS", ""))
+  private val tlsEnv = sys.env.getOrElse("UCX_TLS", "")
+  private val pinnedTransport = RapidsStreamingChunkController.usePinnedStaging(tlsEnv)
+  private val strictSrdStaging =
+    !tlsEnv.startsWith("^") && tlsEnv.split(",").exists(_.trim == "srd")
+  private val usePeerErrorMode = {
+    val parts = tlsEnv.split(",").map(_.trim).filter(_.nonEmpty)
+    parts.isEmpty || tlsEnv.startsWith("^") ||
+      parts.exists(t => t == "srd" || t == "ib" || t == "rc" || t == "dc" || t.contains("mlx"))
+  }
   private val hasCudaTransport = !pinnedTransport &&
     UcsConstants.MEMORY_TYPE.isMemTypeSupported(
       context.getMemoryTypesMask, UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_CUDA)
 
   private val worker: UcpWorker = {
     val wp = new UcpWorkerParams()
-      .requestWakeupTagSend()
-      .requestWakeupTagRecv()
-      .requestWakeupTX()
-      .requestWakeupRX()
+    if (useWakeup) {
+      wp.requestWakeupTagSend()
+        .requestWakeupTagRecv()
+        .requestWakeupTX()
+        .requestWakeupRX()
+    }
     context.newWorker(wp)
   }
 
@@ -102,7 +104,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     maxPeerInFlightChunks = MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE)
   private val waitingSends = new ArrayDeque[RapidsUcxServerStream]()
   private val registeredUcpMem = new ConcurrentLinkedQueue[UcpMemory]()
-  private val deferredCanceledHostBuffers = new ConcurrentLinkedQueue[HostMemoryBuffer]()
   private val createdStreams = new ConcurrentLinkedQueue[Cuda.Stream]()
   private var listener: UcpListener = _
   private var boundPort: Int = -1
@@ -120,15 +121,23 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   }
 
   private val progressExecutor = makeGpuThreadPool("rapids-ucx-communicator", 1)
-  private val sendPrepExecutor = makeGpuThreadPool("rapids-ucx-send-prep", 3)
-  private val recvPrepExecutor = makeGpuThreadPool("rapids-ucx-recv-prep", 3)
+  private val sendPrepExecutor = makeGpuThreadPool("rapids-ucx-send-prep", 6)
+  private val recvPrepExecutor = makeGpuThreadPool("rapids-ucx-recv-prep", 6)
 
   private val sliceBytes = RapidsStreamingChunkController.SRD_SLICE_BYTES
-  private val poolBytes = 512L << 20
+  private val poolBytes =
+    if (Cuda.memGetInfo().total < (16L << 30)) 64L << 20
+    else if (Cuda.memGetInfo().total >= (80L << 30)) 1024L << 20
+    else 512L << 20
   private val slots = (poolBytes / sliceBytes).toInt
   private val sendWindow = new RapidsStreamingChunkController.StagingWindow(slots)
   private val recvWindow = new RapidsStreamingChunkController.StagingWindow(slots)
   private var pinnedRegion: HostMemoryBuffer = _
+  private var cudaRegion: CudaMemoryBuffer = _
+  private def regionAddress: Long =
+    if (hasCudaTransport) cudaRegion.getAddress else pinnedRegion.getAddress
+  private def dataParams: UcpRequestParams =
+    if (hasCudaTransport) cudaReqParams else hostReqParams
   private val dmaStream = ThreadLocal.withInitial[Cuda.Stream](() => {
     val stream = new Cuda.Stream(true)
     createdStreams.add(stream)
@@ -148,212 +157,37 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  private lazy val (slabBytes, sendSlabsCount, recvSlabsCount): (Long, Int, Int) = {
-    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-    val totalBytes = try {
-      Cuda.memGetInfo().total
-    } catch {
-      case NonFatal(_) => 0L
-    }
-    if (totalBytes >= 16L * 1024L * 1024L * 1024L) {
-      (DEFAULT_SLAB_BYTES, DEFAULT_SEND_SLABS_LARGE_GPU, DEFAULT_RECV_SLABS_LARGE_GPU)
-    } else {
-      (SMALL_GPU_SLAB_BYTES, DEFAULT_SLABS_SMALL_GPU, DEFAULT_SLABS_SMALL_GPU)
-    }
-  }
-
-  private def registerCudaRegionWithUcx(region: CudaMemoryBuffer): Unit = {
-    def doMap(): Unit = {
+  // Called once on the progress thread, before peers can send an OPEN.
+  private def initializeRegion(): Unit = {
+    if (hasCudaTransport && cudaRegion == null) {
+      cudaRegion = CudaMemoryBuffer.allocate(2L * poolBytes)
+      val params = new UcpMemMapParams()
+        .setAddress(cudaRegion.getAddress)
+        .setLength(cudaRegion.getLength)
+        .setMemoryType(UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_CUDA)
       try {
-        val mmapParam = new UcpMemMapParams()
-          .setAddress(region.getAddress)
-          .setLength(region.getLength)
-          .setMemoryType(UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_CUDA)
-        val mem = context.memoryMap(mmapParam)
-        registeredUcpMem.add(mem)
+        registeredUcpMem.add(context.memoryMap(params))
       } catch {
-        case NonFatal(e) =>
-          logWarning("RapidsUcxStreamingCommunicator UcpContext.memoryMap failed " +
-            "(continuing with IPC)", e)
+        case NonFatal(e) => logWarning("Using CUDA IPC without UCX pre-registration", e)
+      }
+    } else if (!hasCudaTransport && pinnedRegion == null) {
+      pinnedRegion = Option(PinnedMemoryPool.tryAllocate(2L * poolBytes)).getOrElse {
+        if (strictSrdStaging) throw new IllegalStateException("Insufficient pinned SRD staging")
+        HostMemoryBuffer.allocate(2L * poolBytes, false)
+      }
+      val params = new UcpMemMapParams()
+        .setAddress(pinnedRegion.getAddress)
+        .setLength(pinnedRegion.getLength)
+        .setMemoryType(UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_HOST)
+      try {
+        registeredUcpMem.add(context.memoryMap(params))
+      } catch {
+        case NonFatal(e) => logWarning("Using host staging without UCX pre-registration", e)
       }
     }
-    if (Thread.currentThread() eq progressThreadRef) {
-      doMap()
-    } else {
-      val latch = new CountDownLatch(1)
-      enqueueWork(() => {
-        try {
-          doMap()
-        } finally {
-          latch.countDown()
-        }
-      })
-      latch.await(15, TimeUnit.SECONDS)
-    }
+    logInfo(s"UCX staging: CUDA=$hasCudaTransport, $slots x $sliceBytes bytes per direction")
   }
 
-  private final class CudaSlabPool(
-      poolName: String,
-      numSlabs: Int,
-      dispatchExecutor: ExecutorService) {
-    private val initLock = new Object()
-    private val poolLock = new Object()
-    @volatile private var initialized = false
-    private var closed = false
-    private var backingRegion: CudaMemoryBuffer = _
-    private var allSlices: Array[CudaMemoryBuffer] = Array.empty
-    private val freeSlabs = new ArrayDeque[CudaMemoryBuffer]()
-
-    private def ensureInitialized(): Boolean = {
-      if (initialized) {
-        true
-      } else {
-        initLock.synchronized {
-          if (initialized) {
-            true
-          } else if (!running) {
-            false
-          } else {
-            GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-            val totalLen = slabBytes * numSlabs
-            val region = CudaMemoryBuffer.allocate(totalLen)
-            registerCudaRegionWithUcx(region)
-            val slices = new Array[CudaMemoryBuffer](numSlabs)
-            var i = 0
-            while (i < numSlabs) {
-              slices(i) = region.slice(i.toLong * slabBytes, slabBytes)
-              i += 1
-            }
-            poolLock.synchronized {
-              if (closed) {
-                slices.foreach(_.close())
-                region.close()
-                false
-              } else {
-                backingRegion = region
-                allSlices = slices
-                var j = 0
-                while (j < slices.length) {
-                  freeSlabs.addLast(slices(j))
-                  j += 1
-                }
-                initialized = true
-                logInfo(s"RapidsUcxStreamingCommunicator initialized $poolName pool: " +
-                  s"$numSlabs x ${slabBytes / (1024 * 1024)} MiB cudaMalloc IPC slabs")
-                true
-              }
-            }
-          }
-        }
-      }
-    }
-
-    /**
-     * Acquire a pre-mapped immortal `cuda_ipc` slab if one is immediately available, or invoke
-     * `onOverflowHost()` so overflow traffic uses pageable host SHM without ever calling runtime
-     * `cudaMalloc`/`cudaFree` (which would invalidate UCX's `cuda_ipc` address cache).
-     */
-    def acquirePooledOrHostOverflow(
-        neededBytes: Long,
-        onAcquiredSlab: CudaMemoryBuffer => Unit,
-        onOverflowHost: () => Unit,
-        onClosed: () => Unit): Unit = {
-      dispatchExecutor.execute(() => {
-        val ok = try {
-          ensureInitialized()
-        } catch {
-          case NonFatal(e) =>
-            logWarning(s"Failed initializing $poolName slab pool", e)
-            false
-        }
-        if (!ok) {
-          onClosed()
-        } else {
-          var pooledSlab: CudaMemoryBuffer = null
-          var closedNow = false
-          poolLock.synchronized {
-            if (closed || !running) {
-              closedNow = true
-            } else if (neededBytes <= slabBytes && !freeSlabs.isEmpty) {
-              pooledSlab = freeSlabs.removeFirst()
-            }
-          }
-          if (closedNow) {
-            onClosed()
-          } else if (pooledSlab != null) {
-            try {
-              onAcquiredSlab(pooledSlab)
-            } catch {
-              case NonFatal(e) =>
-                release(pooledSlab)
-                logWarning(s"Error in $poolName pooled slab callback", e)
-                onClosed()
-            }
-          } else {
-            try {
-              onOverflowHost()
-            } catch {
-              case NonFatal(e) =>
-                logWarning(s"Error in $poolName host overflow callback", e)
-                onClosed()
-            }
-          }
-        }
-      })
-    }
-
-    def release(slab: CudaMemoryBuffer): Unit = {
-      poolLock.synchronized {
-        if (!closed) {
-          freeSlabs.addLast(slab)
-          poolLock.notifyAll()
-        }
-      }
-    }
-
-    def closeAndFree(): Unit = {
-      var slicesToClose: Array[CudaMemoryBuffer] = Array.empty
-      var regionToClose: CudaMemoryBuffer = null
-      poolLock.synchronized {
-        if (!closed) {
-          closed = true
-          freeSlabs.clear()
-          slicesToClose = allSlices
-          allSlices = Array.empty
-          regionToClose = backingRegion
-          backingRegion = null
-          poolLock.notifyAll()
-        }
-      }
-      if (slicesToClose.nonEmpty || regionToClose != null) {
-        GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-        slicesToClose.foreach { s =>
-          try {
-            s.close()
-          } catch {
-            case NonFatal(_) =>
-          }
-        }
-        if (regionToClose != null) {
-          try {
-            regionToClose.close()
-          } catch {
-            case NonFatal(_) =>
-          }
-        }
-      }
-    }
-  }
-
-  private val sendSlabPool = new CudaSlabPool("cuda-send", sendSlabsCount, sendPrepExecutor)
-  private val recvSlabPool = new CudaSlabPool("cuda-recv", recvSlabsCount, recvPrepExecutor)
-
-  /**
-   * Per-shuffle concurrency gate on `rapids-ucx-communicator-0` bounding active `AM_BATCH_NEXT`
-   * transfers per `shuffleId` to `MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE = 4`. Across <= 2 heavy
-   * shuffles and 3 remote peers, active transfers never exceed the pre-mapped slab pools
-   * (`0` runtime `cudaMalloc`/`cudaFree` barriers) and upstream shuffles cannot starve downstream.
-   */
   private final class ShuffleFetchGate(val maxInFlight: Int) {
     private var inFlight: Int = 0
     private val waiters = new ArrayDeque[RapidsUcxClientStream]()
@@ -398,14 +232,23 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   enqueueWork(() => registerStreamOpenAmHandler())
   progressExecutor.execute(() => runProgressLoop())
 
-  private def enqueueWork(r: Runnable): Unit = {
-    if (running) {
-      workQueue.offer(r)
+  private def signalProgress(): Unit = {
+    if (useWakeup) {
       try {
         worker.signal()
       } catch {
         case NonFatal(_) =>
       }
+    } else {
+      val t = progressThreadRef
+      if (t != null) java.util.concurrent.locks.LockSupport.unpark(t)
+    }
+  }
+
+  private def enqueueWork(r: Runnable): Unit = {
+    if (running) {
+      workQueue.offer(r)
+      signalProgress()
     }
   }
 
@@ -427,8 +270,10 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         if (running && workQueue.isEmpty) {
           if (activeStreams.get() > 0) {
             Thread.onSpinWait()
-          } else {
+          } else if (useWakeup) {
             worker.waitForEvents()
+          } else {
+            java.util.concurrent.locks.LockSupport.parkNanos(200000L)
           }
         }
       } catch {
@@ -449,21 +294,16 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       var err: Throwable = null
       enqueueWork(() => {
         try {
-          if (pinnedTransport && pinnedRegion == null) {
-            pinnedRegion = Option(PinnedMemoryPool.tryAllocate(2L * poolBytes)).getOrElse {
-              throw new IllegalStateException("SRD requires 512 MiB pinned per direction")
-            }
-            logInfo(s"SRD staging enabled with $slots pinned slots per direction")
-          }
+          initializeRegion()
           val resolvedHost = if (bindHost == null || bindHost.isEmpty) "0.0.0.0" else bindHost
           val lp = new UcpListenerParams()
             .setSockAddr(new InetSocketAddress(resolvedHost, 0))
             .setConnectionHandler((connReq: UcpConnectionRequest) => {
-              val ep = worker.newEndpoint(
-                new UcpEndpointParams()
-                  .setConnectionRequest(connReq)
-                  .setPeerErrorHandlingMode()
-                  .setErrorHandler(endpointErrorHandler))
+              val epParams = new UcpEndpointParams().setConnectionRequest(connReq)
+              if (usePeerErrorMode) {
+                epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
+              }
+              val ep = worker.newEndpoint(epParams)
               acceptedEndpoints.add(ep)
             })
           listener = worker.newListener(lp)
@@ -495,11 +335,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       enqueueWork(() => {
         try {
           outboundEndpoints.computeIfAbsent(peer.peerIndex, _ => {
-            worker.newEndpoint(
-              new UcpEndpointParams()
-                .setSocketAddress(new InetSocketAddress(peer.host, peer.ucxPort))
-                .setPeerErrorHandlingMode()
-                .setErrorHandler(endpointErrorHandler))
+            val epParams = new UcpEndpointParams()
+              .setSocketAddress(new InetSocketAddress(peer.host, peer.ucxPort))
+            if (usePeerErrorMode) {
+              epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
+            }
+            worker.newEndpoint(epParams)
           })
         } catch {
           case NonFatal(e) =>
@@ -559,7 +400,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
             val srv = serverStreams.get(streamToken)
             if (srv != null) srv.onClientRequestNextOnWorker()
-          } else if (pinnedTransport && headerSize == 16L) {
+          } else if (headerSize == 16L) {
             val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
             val srv = serverStreams.get(streamToken)
             if (srv != null) srv.cancelStagedStream()
@@ -594,28 +435,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       exchangeQueue)
     src.start()
     src
-  }
-
-  private def releaseSendCudaBuf(buf: CudaMemoryBuffer, isPooled: Boolean): Unit = {
-    if (buf != null) {
-      if (isPooled) {
-        sendSlabPool.release(buf)
-      } else {
-        GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-        buf.close()
-      }
-    }
-  }
-
-  private def releaseRecvCudaBuf(buf: CudaMemoryBuffer, isPooled: Boolean): Unit = {
-    if (buf != null) {
-      if (isPooled) {
-        recvSlabPool.release(buf)
-      } else {
-        GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-        buf.close()
-      }
-    }
   }
 
   private def allocateDeviceBufferOrNone(bytes: Long): Option[DeviceMemoryBuffer] = {
@@ -664,7 +483,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       requestNextFromQueue()
     }
 
-    // In pinned mode each posted receive sends one NEXT credit. Sending metadata first
+    // Each posted receive sends one NEXT credit. Sending metadata first
     // avoids tying up every send slot behind peers that have no receive credits.
     private var nextSlice: () => Unit = _
     private var stagedBatch: RapidsPacketBatch = _
@@ -812,8 +631,9 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       if (alignedTotalBytes == 0L) {
         batch.closeAll()
         enqueueWork(() => sendZeroDataFrameOnWorker(metaBuf, frameLen, currentSeq, isEnd))
-      } else if (pinnedTransport) {
-        metaBuf.putInt(4, baseFlags | FLAG_PINNED_SLICES)
+      } else {
+        val transportFlag = if (hasCudaTransport) FLAG_CUDA_SLICES else FLAG_PINNED_SLICES
+        metaBuf.putInt(4, baseFlags | transportFlag)
         enqueueWork(() => {
           if (closed.get()) {
             batch.closeAll()
@@ -821,44 +641,14 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             stagedBatch = batch
             val slices = RapidsStreamingChunkController.computeSliceRanges(
               alignedTotalBytes, sliceBytes)
-            nextSlice = () => sendPinnedSlice(offsets, slices, currentSeq, isEnd)
+            nextSlice = () => sendSlice(offsets, slices, currentSeq, isEnd)
             sendZeroDataFrameOnWorker(metaBuf, frameLen, currentSeq, isEnd, metadataOnly = true)
           }
-        })
-      } else if (hasCudaTransport) {
-        sendSlabPool.acquirePooledOrHostOverflow(
-          neededBytes = alignedTotalBytes,
-          onAcquiredSlab = { cudaSlab =>
-            stageIntoCudaAndSend(
-              batch,
-              offsets,
-              alignedTotalBytes,
-              metaBuf,
-              frameLen,
-              currentSeq,
-              isEnd,
-              cudaSlab,
-              isPooled = true)
-          },
-          onOverflowHost = () => {
-            metaBuf.putInt(4, baseFlags | FLAG_HOST_STAGED)
-            stageIntoHostAndSend(
-              batch, offsets, alignedTotalBytes, metaBuf, frameLen, currentSeq, isEnd)
-          },
-          onClosed = () => {
-            batch.closeAll()
-            finishStream()
-          })
-      } else {
-        metaBuf.putInt(4, baseFlags | FLAG_HOST_STAGED)
-        sendPrepExecutor.execute(() => {
-          stageIntoHostAndSend(
-            batch, offsets, alignedTotalBytes, metaBuf, frameLen, currentSeq, isEnd)
         })
       }
     }
 
-    private def sendPinnedSlice(
+    private def sendSlice(
         offsets: Array[Long],
         slices: Iterator[StreamingSliceRange],
         seq: Int,
@@ -880,24 +670,29 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           }
           sendPrepExecutor.execute(() => {
             try {
-              withResource(pinnedRegion.slice(start, range.length)) { host =>
-                copyAndFence { stream =>
-                  batch.packets.indices.foreach { i =>
-                    val packet = batch.packets(i)
-                    val from = math.max(offsets(i), range.offset)
-                    val to = math.min(offsets(i) + packet.dataSize, range.offset + range.length)
-                    if (offsets(i) >= 0 && from < to) {
-                      val len = to - from
-                      if (packet.currentDevBuf != null) {
-                        withResource(packet.currentDevBuf.slice(from - offsets(i), len)) { src =>
-                          withResource(host.slice(from - range.offset, len)) { dst =>
-                            dst.copyFromDeviceBufferAsync(src, stream)
-                          }
+              copyAndFence { stream =>
+                batch.packets.indices.foreach { i =>
+                  val packet = batch.packets(i)
+                  val from = math.max(offsets(i), range.offset)
+                  val to = math.min(offsets(i) + packet.dataSize, range.offset + range.length)
+                  if (offsets(i) >= 0 && from < to) {
+                    val len = to - from
+                    val src = from - offsets(i)
+                    val dst = start + (from - range.offset)
+                    val dev = packet.currentDevBuf
+                    if (hasCudaTransport && dev != null) {
+                      cudaRegion.copyFromDeviceBufferAsync(dst, dev, src, len, stream)
+                    } else if (hasCudaTransport) {
+                      cudaRegion.copyFromHostBufferAsync(
+                        dst, packet.currentHostBuf, src, len, stream)
+                    } else if (dev != null) {
+                      withResource(dev.slice(src, len)) { db =>
+                        withResource(pinnedRegion.slice(dst, len)) { hb =>
+                          hb.copyFromDeviceBufferAsync(db, stream)
                         }
-                      } else {
-                        host.copyFromHostBuffer(from - range.offset, packet.currentHostBuf,
-                          from - offsets(i), len)
                       }
+                    } else {
+                      pinnedRegion.copyFromHostBuffer(dst, packet.currentHostBuf, src, len)
                     }
                   }
                 }
@@ -910,10 +705,10 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
                     batch.closeAll()
                   } else {
                     stagedBatch = batch
-                    nextSlice = () => sendPinnedSlice(offsets, slices, seq, isEnd)
+                    nextSlice = () => sendSlice(offsets, slices, seq, isEnd)
                   }
                   try {
-                    endpoint.sendTaggedNonBlocking(pinnedRegion.getAddress + start, range.length,
+                    endpoint.sendTaggedNonBlocking(regionAddress + start, range.length,
                       makeTag(streamToken, OP_DATA, seq), new UcxCallback {
                         override def onSuccess(request: UcpRequest): Unit = {
                           sendWindow.release(slot)
@@ -923,142 +718,21 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
                           sendWindow.release(slot)
                           finishStream()
                         }
-                      }, hostReqParams)
+                      }, dataParams)
                   } catch {
                     case NonFatal(e) =>
                       sendWindow.release(slot)
                       finishStream()
-                      logWarning("SRD send failed", e)
+                      logWarning("UCX slice send failed", e)
                   }
                 }
               })
             } catch {
               case e @ (_: OutOfMemoryError | NonFatal(_)) =>
-                logWarning("SRD D2H failed", e)
+                logWarning("UCX slice send copy failed", e)
                 enqueueWork(() => abort())
             }
           })
-        }
-      }
-    }
-
-    private def stageIntoCudaAndSend(
-        batch: RapidsPacketBatch,
-        offsets: Array[Long],
-        alignedTotalBytes: Long,
-        metaBuf: ByteBuffer,
-        frameLen: Int,
-        currentSeq: Int,
-        isEnd: Boolean,
-        targetBuf: CudaMemoryBuffer,
-        isPooled: Boolean): Unit = {
-      if (closed.get() || !running) {
-        batch.closeAll()
-        releaseSendCudaBuf(targetBuf, isPooled)
-        finishStream()
-      } else {
-        try {
-          GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-          val stream = Cuda.DEFAULT_STREAM
-          val pkts = batch.packets
-          var devCount = 0
-          var lastDevIdx = -1
-          var idx = 0
-          while (idx < pkts.length) {
-            if (pkts(idx).currentDevBuf != null && pkts(idx).dataSize > 0L) {
-              devCount += 1
-              lastDevIdx = idx
-            }
-            idx += 1
-          }
-          if (devCount == 1) {
-            val p = pkts(lastDevIdx)
-            targetBuf.copyFromDeviceBufferAsync(
-              offsets(lastDevIdx), p.currentDevBuf, 0L, p.dataSize, stream)
-          } else if (devCount > 1) {
-            val dstAddrs = new Array[Long](devCount)
-            val srcAddrs = new Array[Long](devCount)
-            val sizes = new Array[Long](devCount)
-            var pos = 0
-            var k = 0
-            while (k < pkts.length) {
-              val p = pkts(k)
-              val db = p.currentDevBuf
-              if (db != null && p.dataSize > 0L) {
-                dstAddrs(pos) = targetBuf.getAddress + offsets(k)
-                srcAddrs(pos) = db.getAddress
-                sizes(pos) = p.dataSize
-                pos += 1
-              }
-              k += 1
-            }
-            Cuda.multiBufferCopyAsync(dstAddrs, srcAddrs, sizes, stream)
-          }
-          var hIdx = 0
-          while (hIdx < pkts.length) {
-            val p = pkts(hIdx)
-            val hb = p.currentHostBuf
-            if (hb != null && p.dataSize > 0L) {
-              targetBuf.copyFromHostBufferAsync(offsets(hIdx), hb, 0L, p.dataSize, stream)
-            }
-            hIdx += 1
-          }
-          stream.sync()
-          batch.closeAll()
-          enqueueWork(() =>
-            sendCudaFrameOnWorker(
-              metaBuf, frameLen, targetBuf, isPooled, alignedTotalBytes, currentSeq, isEnd))
-        } catch {
-          case NonFatal(e) =>
-            batch.closeAll()
-            releaseSendCudaBuf(targetBuf, isPooled)
-            finishStream()
-            logWarning(s"RapidsUcxServerStream CUDA stage failed for shuffle=$shuffleId", e)
-        }
-      }
-    }
-
-    private def stageIntoHostAndSend(
-        batch: RapidsPacketBatch,
-        offsets: Array[Long],
-        alignedTotalBytes: Long,
-        metaBuf: ByteBuffer,
-        frameLen: Int,
-        currentSeq: Int,
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        batch.closeAll()
-        finishStream()
-      } else {
-        try {
-          GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-          val stream = Cuda.DEFAULT_STREAM
-          val pkts = batch.packets
-          val hostStage = closeOnExcept(HostMemoryBuffer.allocate(alignedTotalBytes, false)) { h =>
-            var k = 0
-            while (k < pkts.length) {
-              val p = pkts(k)
-              if (p.currentDevBuf != null && p.dataSize > 0L) {
-                withResource(h.slice(offsets(k), p.dataSize)) { hs =>
-                  hs.copyFromDeviceBuffer(p.currentDevBuf, stream)
-                }
-              } else if (p.currentHostBuf != null && p.dataSize > 0L) {
-                h.copyFromHostBuffer(offsets(k), p.currentHostBuf, 0L, p.dataSize)
-              }
-              k += 1
-            }
-            stream.sync()
-            h
-          }
-          batch.closeAll()
-          enqueueWork(() =>
-            sendHostFrameOnWorker(
-              metaBuf, frameLen, hostStage, alignedTotalBytes, currentSeq, isEnd))
-        } catch {
-          case NonFatal(e) =>
-            batch.closeAll()
-            finishStream()
-            logWarning(s"RapidsUcxServerStream host stage failed for shuffle=$shuffleId", e)
         }
       }
     }
@@ -1097,136 +771,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
-    private def sendCudaFrameOnWorker(
-        metaBuf: ByteBuffer,
-        frameLen: Int,
-        cudaBuf: CudaMemoryBuffer,
-        isPooled: Boolean,
-        alignedTotalBytes: Long,
-        currentSeq: Int,
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        releaseSendCudaBuf(cudaBuf, isPooled)
-        finishStream()
-      } else {
-        try {
-          val remainingSends = new AtomicInteger(2)
-          def completeOne(failed: Boolean): Unit = {
-            if (failed) {
-              finishStream()
-            }
-            if (remainingSends.decrementAndGet() == 0 && !closed.get()) {
-              onCurrentSendCompletedOnWorker(isEnd)
-            }
-          }
-
-          val metaTag = makeTag(streamToken, OP_META, currentSeq)
-          endpoint.sendTaggedNonBlocking(
-            UcxUtils.getAddress(metaBuf),
-            frameLen.toLong,
-            metaTag,
-            new UcxCallback {
-              private val pinnedMeta = metaBuf
-              override def onSuccess(request: UcpRequest): Unit = {
-                if (pinnedMeta != null) {
-                  completeOne(failed = false)
-                }
-              }
-              override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-                completeOne(failed = true)
-              }
-            },
-            hostReqParams)
-
-          val dataTag = makeTag(streamToken, OP_DATA, currentSeq)
-          endpoint.sendTaggedNonBlocking(
-            cudaBuf.getAddress,
-            alignedTotalBytes,
-            dataTag,
-            new UcxCallback {
-              override def onSuccess(request: UcpRequest): Unit = {
-                releaseSendCudaBuf(cudaBuf, isPooled)
-                completeOne(failed = false)
-              }
-              override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-                releaseSendCudaBuf(cudaBuf, isPooled)
-                completeOne(failed = true)
-              }
-            },
-            cudaReqParams)
-        } catch {
-          case NonFatal(e) =>
-            releaseSendCudaBuf(cudaBuf, isPooled)
-            finishStream()
-            logWarning(s"RapidsUcxServerStream UCX tag send failed for shuffle=$shuffleId", e)
-        }
-      }
-    }
-
-    private def sendHostFrameOnWorker(
-        metaBuf: ByteBuffer,
-        frameLen: Int,
-        hostStage: HostMemoryBuffer,
-        alignedTotalBytes: Long,
-        currentSeq: Int,
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        hostStage.close()
-        finishStream()
-      } else {
-        try {
-          val remainingSends = new AtomicInteger(2)
-          def completeOne(failed: Boolean): Unit = {
-            if (failed) {
-              finishStream()
-            }
-            if (remainingSends.decrementAndGet() == 0 && !closed.get()) {
-              onCurrentSendCompletedOnWorker(isEnd)
-            }
-          }
-
-          val metaTag = makeTag(streamToken, OP_META, currentSeq)
-          endpoint.sendTaggedNonBlocking(
-            UcxUtils.getAddress(metaBuf),
-            frameLen.toLong,
-            metaTag,
-            new UcxCallback {
-              private val pinnedMeta = metaBuf
-              override def onSuccess(request: UcpRequest): Unit = {
-                if (pinnedMeta != null) {
-                  completeOne(failed = false)
-                }
-              }
-              override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-                completeOne(failed = true)
-              }
-            },
-            hostReqParams)
-
-          val dataTag = makeTag(streamToken, OP_DATA, currentSeq)
-          endpoint.sendTaggedNonBlocking(
-            hostStage.getAddress,
-            alignedTotalBytes,
-            dataTag,
-            new UcxCallback {
-              private val pinnedHost = hostStage
-              override def onSuccess(request: UcpRequest): Unit = {
-                pinnedHost.close()
-                completeOne(failed = false)
-              }
-              override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-                pinnedHost.close()
-                completeOne(failed = true)
-              }
-            },
-            hostReqParams)
-        } catch {
-          case NonFatal(_) =>
-            hostStage.close()
-            finishStream()
-        }
-      }
-    }
   }
 
   private final case class ChunkMetaSpec(
@@ -1261,8 +805,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     private var pendingSpecs: Array[ChunkMetaSpec] = _
     private var pendingTotalBytes: Long = 0L
     private var pendingAtEnd: Boolean = false
-    private var pendingPinned = false
-    private var pendingHostStaged: Boolean = false
     private var pendingCreditReserved: Boolean = false
 
     def start(): Unit = {
@@ -1277,7 +819,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         pendingSpecs = null
         pendingTotalBytes = 0L
         pendingAtEnd = false
-        pendingHostStaged = false
         exchangeQueue.releaseReservedReceive(bytes)
       }
     }
@@ -1449,7 +990,13 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             return
           }
           val isEnd = (flags & FLAG_AT_END) != 0
-          val isHostStaged = (flags & FLAG_HOST_STAGED) != 0
+          val expected = if (hasCudaTransport) FLAG_CUDA_SLICES else FLAG_PINNED_SLICES
+          if (totalDataBytes > 0 && (flags & ~FLAG_AT_END) != expected) {
+            exchangeQueue.fail("Incompatible UCX staging mode or protocol on peer")
+            cancelStagedSend()
+            finishSource()
+            return
+          }
           val specs = new Array[ChunkMetaSpec](numChunks)
           var i = 0
           while (i < numChunks) {
@@ -1484,8 +1031,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
             pendingSpecs = specs
             pendingTotalBytes = totalDataBytes
             pendingAtEnd = isEnd
-            pendingPinned = (flags & FLAG_PINNED_SLICES) != 0
-            pendingHostStaged = isHostStaged
             tryStartDataReceive()
           }
         }
@@ -1510,39 +1055,14 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           } else {
             holdsFetchGateOnWorker = true
             pendingCreditReserved = false
-            phase = PHASE_ACQUIRE_SLAB
+            phase = PHASE_WAIT_SLOT
             val specs = pendingSpecs
             val isEnd = pendingAtEnd
-            val hostStaged = pendingHostStaged
             pendingSpecs = null
             pendingTotalBytes = 0L
             pendingAtEnd = false
-            pendingHostStaged = false
 
-            if (pendingPinned != pinnedTransport) {
-              exchangeQueue.releaseReservedReceive(dataSize)
-              exchangeQueue.fail("Inconsistent SRD staging settings on UCX peers")
-              finishSource()
-            } else if (pendingPinned) {
-              receivePinnedFrame(dataSize, specs, isEnd)
-            } else if (hasCudaTransport && !hostStaged) {
-              recvSlabPool.acquirePooledOrHostOverflow(
-                neededBytes = dataSize,
-                onAcquiredSlab = { recvSlab =>
-                  enqueueWork(() =>
-                    postCudaDataRecvOnWorker(recvSlab, isPooled = true, dataSize, specs, isEnd))
-                },
-                onOverflowHost = () => {
-                  enqueueWork(() => postHostStagedRecvOnWorker(dataSize, specs, isEnd))
-                },
-                onClosed = () => {
-                  exchangeQueue.releaseReservedReceive(dataSize)
-                  exchangeQueue.fail(s"Rapids UCX recv buffer acquire failed ($dataSize bytes)")
-                  finishSource()
-                })
-            } else {
-              postHostStagedRecvOnWorker(dataSize, specs, isEnd)
-            }
+            receiveFrame(dataSize, specs, isEnd)
           }
         }
       }
@@ -1592,125 +1112,18 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
     }
 
-    private def postCudaDataRecvOnWorker(
-        cudaBuf: CudaMemoryBuffer,
-        isPooled: Boolean,
-        dataSize: Long,
-        specs: Array[ChunkMetaSpec],
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        releaseRecvCudaBuf(cudaBuf, isPooled)
-        exchangeQueue.releaseReservedReceive(dataSize)
-        finishSource()
-      } else {
-        phase = PHASE_RECV_DATA
-        val currentSeq = wireSeq
-        val dataTag = makeTag(streamToken, OP_DATA, currentSeq)
-        activeReq = worker.recvTaggedNonBlocking(
-          cudaBuf.getAddress,
-          dataSize,
-          dataTag,
-          TAG_MASK_FULL,
-          new UcxCallback {
-            override def onSuccess(request: UcpRequest): Unit = {
-              activeReq = null
-              wireSeq += 1
-              if (closed.get() || !running) {
-                releaseRecvCudaBuf(cudaBuf, isPooled)
-                exchangeQueue.releaseReservedReceive(dataSize)
-                finishSource()
-              } else {
-                phase = PHASE_MATERIALIZE
-                recvPrepExecutor.execute(() =>
-                  materializeReceivedSlab(cudaBuf, isPooled, dataSize, specs, isEnd))
-              }
-            }
-            override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-              activeReq = null
-              releaseRecvCudaBuf(cudaBuf, isPooled)
-              exchangeQueue.releaseReservedReceive(dataSize)
-              if (!closed.get() && ucsStatus != UcsConstants.STATUS.UCS_ERR_CANCELED) {
-                exchangeQueue.fail(
-                  s"Rapids UCX data recv from $peer failed ($ucsStatus): $errorMsg")
-              }
-              finishSource()
-            }
-          },
-          cudaReqParams)
-      }
-    }
-
-    private def materializeReceivedSlab(
-        cudaBuf: CudaMemoryBuffer,
-        isPooled: Boolean,
-        dataSize: Long,
-        specs: Array[ChunkMetaSpec],
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        releaseRecvCudaBuf(cudaBuf, isPooled)
-        exchangeQueue.releaseReservedReceive(dataSize)
-        finishSource()
-      } else {
-        var slabReleased = false
-        try {
-          GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-          val stream = Cuda.DEFAULT_STREAM
-          val pkts = allocateDeviceBufferOrNone(dataSize) match {
-            case Some(dst) =>
-              val rmmBuf = closeOnExcept(dst) { d =>
-                d.copyFromDeviceBufferAsync(0L, cudaBuf, 0L, dataSize, stream)
-                stream.sync()
-                d
-              }
-              releaseRecvCudaBuf(cudaBuf, isPooled)
-              slabReleased = true
-              unpackSuperBuffer(rmmBuf, specs)
-            case None =>
-              val hostFallback = closeOnExcept(HostMemoryBuffer.allocate(dataSize, false)) { hb =>
-                withResource(cudaBuf.slice(0L, dataSize)) { cudaSlice =>
-                  hb.copyFromDeviceBufferAsync(cudaSlice, stream)
-                }
-                stream.sync()
-                hb
-              }
-              releaseRecvCudaBuf(cudaBuf, isPooled)
-              slabReleased = true
-              unpackHostSuperBuffer(hostFallback, specs)
-          }
-          val markDone = isEnd && endDelivered.compareAndSet(false, true)
-          exchangeQueue.enqueueBatch(pkts, markDone, dataSize)
-          enqueueWork(() => {
-            releaseFetchGateIfHeldOnWorker()
-            if (isEnd) {
-              finishSource()
-            } else {
-              postNextMetadataIfReady()
-            }
-          })
-        } catch {
-          case e @ (_: OutOfMemoryError | NonFatal(_)) =>
-            if (!slabReleased) {
-              releaseRecvCudaBuf(cudaBuf, isPooled)
-            }
-            exchangeQueue.releaseReservedReceive(dataSize)
-            if (!closed.get()) {
-              exchangeQueue.fail(
-                s"Rapids UCX receive materialization failed: ${e.getMessage}")
-            }
-            finishSource()
-        }
-      }
-    }
-
-    private def receivePinnedFrame(
+    private def receiveFrame(
         size: Long,
         specs: Array[ChunkMetaSpec],
         isEnd: Boolean): Unit = {
       val slices = RapidsStreamingChunkController.computeSliceRanges(size, sliceBytes)
+      // These destinations belong to the consumer. UCX only sees the fixed ring.
       var destination: DeviceMemoryBuffer = null
+      var hostDestination: HostMemoryBuffer = null
 
       def fail(reason: String): Unit = {
         if (destination != null) withResource(destination)(_ => ())
+        if (hostDestination != null) withResource(hostDestination)(_ => ())
         exchangeQueue.releaseReservedReceive(size)
         if (!closed.get()) {
           cancelStagedSend()
@@ -1727,56 +1140,78 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           fail(reason)
         }
         if (closed.get() || !running) {
-          abort("SRD receive closed")
+          abort("UCX slice receive closed")
         } else {
           phase = PHASE_RECV_DATA
           try {
-            activeReq = worker.recvTaggedNonBlocking(pinnedRegion.getAddress + start, range.length,
+            activeReq = worker.recvTaggedNonBlocking(regionAddress + start, range.length,
               makeTag(streamToken, OP_DATA, wireSeq), TAG_MASK_FULL, new UcxCallback {
                 override def onError(status: Int, message: String): Unit = {
                   activeReq = null
-                  abort(s"SRD receive failed ($status) $message")
+                  abort(s"UCX slice receive failed ($status) $message")
                 }
                 override def onSuccess(request: UcpRequest): Unit = {
                   activeReq = null
                   phase = PHASE_MATERIALIZE
                   recvPrepExecutor.execute(() => {
                     try {
-                      if (destination == null) destination = DeviceMemoryBuffer.allocate(size)
+                      if (range.offset == 0) {
+                        destination = allocateDeviceBufferOrNone(size).orNull
+                        if (destination == null) {
+                          hostDestination = HostMemoryBuffer.allocate(size, false)
+                        }
+                      }
                       copyAndFence { stream =>
-                        destination.copyFromHostBufferAsync(range.offset, pinnedRegion,
-                          start, range.length, stream)
+                        if (hasCudaTransport && destination != null) {
+                          destination.copyFromDeviceBufferAsync(range.offset, cudaRegion,
+                            start, range.length, stream)
+                        } else if (destination != null) {
+                          destination.copyFromHostBufferAsync(range.offset, pinnedRegion,
+                            start, range.length, stream)
+                        } else if (hasCudaTransport) {
+                          withResource(cudaRegion.slice(start, range.length)) { db =>
+                            withResource(hostDestination.slice(range.offset, range.length)) { hb =>
+                              hb.copyFromDeviceBufferAsync(db, stream)
+                            }
+                          }
+                        } else {
+                          hostDestination.copyFromHostBuffer(range.offset, pinnedRegion,
+                            start, range.length)
+                        }
                       }
                       enqueueWork(() => {
                         recvWindow.release(slot)
                         if (closed.get()) {
-                          fail("SRD receive cancelled")
+                          fail("UCX slice receive cancelled")
                         } else if (slices.hasNext) {
                           post()
                         } else {
                           wireSeq += 1
                           val data = destination
+                          val host = hostDestination
                           destination = null
+                          hostDestination = null
                           try {
-                            val packets = unpackSuperBuffer(data, specs)
+                            val packets = if (data != null) unpackSuperBuffer(data, specs)
+                              else unpackHostSuperBuffer(host, specs)
                             exchangeQueue.enqueueBatch(packets,
                               isEnd && endDelivered.compareAndSet(false, true), size)
                             releaseFetchGateIfHeldOnWorker()
                             if (isEnd) finishSource() else postNextMetadataIfReady()
                           } catch {
-                            case NonFatal(e) => fail(s"SRD unpack failed: ${e.getMessage}")
+                            case NonFatal(e) => fail(s"UCX slice unpack failed: ${e.getMessage}")
                           }
                         }
                       })
                     } catch {
                       case e @ (_: OutOfMemoryError | NonFatal(_)) =>
-                        enqueueWork(() => abort(s"SRD H2D failed: ${e.getMessage}"))
+                        enqueueWork(() => abort(s"UCX slice receive copy failed: ${e.getMessage}"))
                     }
                   })
                 }
-              }, hostReqParams)
+              }, dataParams)
           } catch {
-            case NonFatal(e) => abort(s"SRD receive failed: ${e.getMessage}")
+            case NonFatal(e) => abort(s"UCX slice receive failed: ${e.getMessage}")
           }
           if (!closed.get() && !sendBatchNextRequest(outboundEndpoints.get(peer.peerIndex))) {
             if (activeReq != null) worker.cancelRequest(activeReq)
@@ -1784,91 +1219,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         }
       }
       post()
-    }
-
-    private def postHostStagedRecvOnWorker(
-        dataSize: Long,
-        specs: Array[ChunkMetaSpec],
-        isEnd: Boolean): Unit = {
-      if (closed.get() || !running) {
-        exchangeQueue.releaseReservedReceive(dataSize)
-        finishSource()
-      } else {
-        phase = PHASE_RECV_DATA
-        val currentSeq = wireSeq
-        val dataTag = makeTag(streamToken, OP_DATA, currentSeq)
-        val hostStage = HostMemoryBuffer.allocate(dataSize, false)
-        activeReq = worker.recvTaggedNonBlocking(
-          hostStage.getAddress,
-          dataSize,
-          dataTag,
-          TAG_MASK_FULL,
-          new UcxCallback {
-            private val pinnedHost = hostStage
-            override def onSuccess(request: UcpRequest): Unit = {
-              activeReq = null
-              wireSeq += 1
-              if (closed.get() || !running) {
-                pinnedHost.close()
-                exchangeQueue.releaseReservedReceive(dataSize)
-                finishSource()
-              } else {
-                phase = PHASE_MATERIALIZE
-                recvPrepExecutor.execute(() => {
-                  withResource(pinnedHost) { h =>
-                    try {
-                      GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-                      val stream = Cuda.DEFAULT_STREAM
-                      val pkts = allocateDeviceBufferOrNone(dataSize) match {
-                        case Some(dst) =>
-                          val rmmBuf = closeOnExcept(dst) { d =>
-                            d.copyFromHostBufferAsync(h, stream)
-                            stream.sync()
-                            d
-                          }
-                          unpackSuperBuffer(rmmBuf, specs)
-                        case None =>
-                          h.incRefCount()
-                          unpackHostSuperBuffer(h, specs)
-                      }
-                      val markDone = isEnd && endDelivered.compareAndSet(false, true)
-                      exchangeQueue.enqueueBatch(pkts, markDone, dataSize)
-                      enqueueWork(() => {
-                        releaseFetchGateIfHeldOnWorker()
-                        if (isEnd) {
-                          finishSource()
-                        } else {
-                          postNextMetadataIfReady()
-                        }
-                      })
-                    } catch {
-                      case e @ (_: OutOfMemoryError | NonFatal(_)) =>
-                        exchangeQueue.releaseReservedReceive(dataSize)
-                        exchangeQueue.fail(
-                          s"Rapids UCX staged H2D failed: ${e.getMessage}")
-                        finishSource()
-                    }
-                  }
-                })
-              }
-            }
-            override def onError(ucsStatus: Int, errorMsg: String): Unit = {
-              activeReq = null
-              if (ucsStatus == UcsConstants.STATUS.UCS_ERR_CANCELED) {
-                deferredCanceledHostBuffers.add(pinnedHost)
-              } else {
-                pinnedHost.close()
-              }
-              exchangeQueue.releaseReservedReceive(dataSize)
-              if (!closed.get() && ucsStatus != UcsConstants.STATUS.UCS_ERR_CANCELED) {
-                exchangeQueue.fail(
-                  s"Rapids UCX staged recv from $peer failed ($ucsStatus): $errorMsg")
-              }
-              finishSource()
-            }
-          },
-          hostReqParams)
-      }
     }
 
     override def resumeFromBackpressure(): Unit = {
@@ -1891,7 +1241,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     // from a normal eight-byte NEXT, without reusing an in-flight header buffer.
     private def cancelStagedSend(): Unit = {
       val ep = outboundEndpoints.get(peer.peerIndex)
-      if (pinnedTransport && handshakeSent && ep != null && running) {
+      if (handshakeSent && ep != null && running) {
         val header = ByteBuffer.allocateDirect(16).putLong(streamToken).putLong(0L)
         header.flip()
         try {
@@ -1900,10 +1250,10 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
               private val retained = header
               override def onSuccess(request: UcpRequest): Unit = retained.clear()
               override def onError(status: Int, message: String): Unit =
-                logWarning(s"SRD cancel failed ($status) $message")
+                logWarning(s"UCX slice cancel failed ($status) $message")
             }, hostReqParams)
         } catch {
-          case NonFatal(e) => logWarning("SRD cancel failed", e)
+          case NonFatal(e) => logWarning("UCX slice cancel failed", e)
         }
       }
     }
@@ -2022,34 +1372,21 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   override def close(): Unit = {
     if (running) {
       running = false
-      try {
-        worker.signal()
-      } catch {
-        case NonFatal(_) =>
-      }
+      signalProgress()
       progressExecutor.shutdown()
       progressExecutor.awaitTermination(2, TimeUnit.SECONDS)
       sendPrepExecutor.shutdown()
       recvPrepExecutor.shutdown()
       sendPrepExecutor.awaitTermination(2, TimeUnit.SECONDS)
       recvPrepExecutor.awaitTermination(2, TimeUnit.SECONDS)
-      if (pinnedRegion != null && progressExecutor.isTerminated &&
-          sendPrepExecutor.isTerminated && recvPrepExecutor.isTerminated) {
-        withResource(pinnedRegion)(_ => ())
-        pinnedRegion = null
-      }
-      sendSlabPool.closeAndFree()
-      recvSlabPool.closeAndFree()
-      var hb = deferredCanceledHostBuffers.poll()
-      while (hb != null) {
-        try {
-          hb.close()
-        } catch {
-          case NonFatal(_) =>
-        }
-        hb = deferredCanceledHostBuffers.poll()
+      if (!progressExecutor.isTerminated || !sendPrepExecutor.isTerminated ||
+          !recvPrepExecutor.isTerminated) {
+        logWarning("Retaining UCX staging buffers while workers are still using them")
+        return
       }
       GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+      if (pinnedRegion != null) pinnedRegion.close()
+      if (cudaRegion != null) cudaRegion.close()
       var s = createdStreams.poll()
       while (s != null) {
         try {
@@ -2068,15 +1405,10 @@ object RapidsUcxStreamingCommunicator {
   private val AM_BATCH_NEXT: Int = 8
   private val MAGIC: Int = 0x12345678
   private val FLAG_AT_END: Int = 1
-  private val FLAG_HOST_STAGED: Int = 2
+  private val FLAG_CUDA_SLICES: Int = 8
   private val FLAG_PINNED_SLICES: Int = 4
   private val MAX_META_FRAME_BYTES: Int = 256 * 1024
 
-  private val DEFAULT_SLAB_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES
-  private val DEFAULT_SEND_SLABS_LARGE_GPU: Int = 36
-  private val DEFAULT_RECV_SLABS_LARGE_GPU: Int = 24
-  private val SMALL_GPU_SLAB_BYTES: Long = 8L * 1024L * 1024L
-  private val DEFAULT_SLABS_SMALL_GPU: Int = 8
   private val MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE: Int = 12
 
   private val OP_META: Long = 1L
@@ -2086,7 +1418,7 @@ object RapidsUcxStreamingCommunicator {
   private val PHASE_IDLE_PAUSED: Int = 0
   private val PHASE_RECV_META: Int = 1
   private val PHASE_WAIT_CREDIT: Int = 2
-  private val PHASE_ACQUIRE_SLAB: Int = 3
+  private val PHASE_WAIT_SLOT: Int = 3
   private val PHASE_RECV_DATA: Int = 4
   private val PHASE_MATERIALIZE: Int = 5
   private val PHASE_CLOSED: Int = 6

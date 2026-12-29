@@ -2240,6 +2240,16 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
     }
   }
 
+  // Late UCX readers can hold the full staging reservation until their slot opens.
+  // Bypass host admission in this case, using the bounded spill bounce buffers.
+  private[rapids] def stageOnDisk(buffer: DeviceMemoryBuffer): SpillableHostBufferHandle = {
+    val handle = new SpillableHostBufferHandle(buffer.getLength)
+    withResource(new SpillableHostBufferHandleBuilderForDisk(handle)) { builder =>
+      builder.copyNext(buffer, buffer.getLength, Cuda.DEFAULT_STREAM)
+      builder.build
+    }
+  }
+
   private class SpillableHostBufferHandleBuilderForDisk(
     var handle: SpillableHostBufferHandle)
       extends SpillableHostBufferHandleBuilder {

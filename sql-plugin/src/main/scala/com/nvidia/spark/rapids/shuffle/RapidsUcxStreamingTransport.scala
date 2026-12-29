@@ -29,8 +29,9 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.spill.{SpillableHostBufferHandle, SpillFramework}
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.RapidsUcxPeerInfo
 import org.apache.spark.sql.types.DataType
@@ -56,9 +57,25 @@ final class RapidsUcxPacket(
 
   def currentDevBuf: DeviceMemoryBuffer = _devBuf
 
-  def currentHostBuf: HostMemoryBuffer = _hostBuf
+  // A disk packet is single-use. Materialize only after dequeue, when the local
+  // reader or UCX send worker owns the packet, outside the queue monitor.
+  private var disk: SpillableHostBufferHandle = _
 
-  def hasPayload: Boolean = dataSize > 0L && (_devBuf != null || _hostBuf != null)
+  private[shuffle] def stageOnDisk(): Unit = {
+    disk = SpillFramework.stores.hostStore.stageOnDisk(_devBuf)
+    withResource(_devBuf) { _ => _devBuf = null }
+  }
+
+  private[shuffle] def residentSize: Long = if (disk == null) dataSize else 0L
+
+  def currentHostBuf: HostMemoryBuffer = {
+    if (disk != null && _hostBuf == null) {
+      _hostBuf = disk.materialize()
+    }
+    _hostBuf
+  }
+
+  def hasPayload: Boolean = dataSize > 0L && (_devBuf != null || _hostBuf != null || disk != null)
 
   def deviceDataSize: Long = if (isInProcess || _devBuf != null) dataSize else 0L
 
@@ -70,7 +87,7 @@ final class RapidsUcxPacket(
       true
     } else if (_devBuf != null) {
       false
-    } else if (_hostBuf != null) {
+    } else if (_hostBuf != null || disk != null) {
       true
     } else {
       tableMeta != null && tableMeta.packedMetaAsByteBuffer() != null
@@ -93,7 +110,7 @@ final class RapidsUcxPacket(
 
   def retainCopy(): RapidsUcxPacket = {
     val d = _devBuf
-    val h = _hostBuf
+    val h = currentHostBuf
     if (isInProcess) {
       // SpillableColumnarBatch reference counts are not atomic. Replay readers can
       // release their independent references concurrently with queue cleanup.
@@ -124,7 +141,7 @@ final class RapidsUcxPacket(
         } else {
           GpuCompressedColumnVector.from(_devBuf, tableMeta)
         }
-      } else if (_hostBuf != null) {
+      } else if (currentHostBuf != null) {
         RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
           withResource(DeviceMemoryBuffer.allocate(dataSize)) { dBuf =>
             dBuf.copyFromHostBuffer(_hostBuf)
@@ -162,6 +179,9 @@ final class RapidsUcxPacket(
       if (_devBuf != null) {
         _devBuf.close()
         _devBuf = null
+      }
+      if (disk != null) {
+        withResource(disk) { _ => disk = null }
       }
       if (_hostBuf != null) {
         _hostBuf.close()
@@ -353,7 +373,7 @@ trait RapidsBatchCallback {
  * Per-destination queue inside `RapidsUcxOutputQueue`, mirroring Velox/Rapids `UcxDestinationQueue`
  * with work-conserving adaptive super-packet coalescing:
  * - When a consumer stream is ready (`requestBatch`), immediately dispatches all currently
- *   queued chunks (1 or more, up to `MAX_BATCH_BYTES = 32 MiB`, `MAX_BATCH_CHUNKS = 128`,
+ *   queued chunks (1 or more, up to `MAX_BATCH_BYTES = 16 MiB`, `MAX_BATCH_CHUNKS = 128`,
  *   `MAX_META_PAYLOAD_BYTES = 192 KiB`) with zero artificial latency barrier.
  * - While an in-flight UCX DMA is active, new map slices naturally accumulate in the queue and
  *   coalesce into multi-megabyte super-packets on the next `requestBatch`.
@@ -400,7 +420,7 @@ final class RapidsUcxDestinationQueue(partition: Int) {
       retainedPrefixBytes += (prev + pkt.dataSize)
     } else {
       singleUseQueue.addLast(pkt)
-      singleUseUnreadBytes += pkt.dataSize
+      singleUseUnreadBytes += pkt.residentSize
     }
     val freedDevBytes = drainWaiters(toFire)
     if (hostTee != null) {
@@ -461,7 +481,7 @@ final class RapidsUcxDestinationQueue(partition: Int) {
           val packet = if (useDestructive) {
             val p = singleUseQueue.removeFirst()
             freed += p.deviceDataSize
-            singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - p.dataSize)
+            singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - p.residentSize)
             p
           } else head.retainCopy()
           builder.offer(StreamingPayloadChunk(packet.dataSize, packet.serializedMeta, packet)) {
@@ -531,7 +551,7 @@ final class RapidsUcxDestinationQueue(partition: Int) {
 }
 
 object RapidsUcxDestinationQueue {
-  val MAX_BATCH_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES
+  val MAX_BATCH_BYTES: Long = RapidsStreamingChunkController.SRD_SLICE_BYTES
   val MAX_BATCH_CHUNKS: Int = 128
   val MAX_META_PAYLOAD_BYTES: Int = 192 * 1024
 
@@ -611,7 +631,9 @@ final class RapidsUcxOutputQueue(
     !closed && !publishedNoMoreData && activeLocalWriters > 0 && expectedPartitions >= 16
 
   @inline private def currentPureProducerLimit: Int = {
-    if (RapidsUcxOutputQueueManager.activeWideShuffleCount >= 2) 4 else 8
+    RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(
+      Option(SparkEnv.get).map(_.conf),
+      RapidsUcxOutputQueueManager.activeWideShuffleCount)
   }
 
   private def tryAcquireAdaptiveProducer(): Boolean = producerGateLock.synchronized {
@@ -691,9 +713,11 @@ final class RapidsUcxOutputQueue(
       hostBudget: Long = Long.MaxValue,
       tee: Boolean = false,
       deviceBudget: Long = Long.MaxValue,
-      fenceDeviceWrites: Boolean = false): Unit = {
+      fenceDeviceWrites: Boolean = false,
+      spillLateReaders: Boolean = false): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
     require(!tee || (!isSingleUse && hostBudget != Long.MaxValue))
+    var directToDisk = false
     var deviceReservation = 0L
     var hostReservation = 0L
     lock.synchronized {
@@ -729,7 +753,12 @@ final class RapidsUcxOutputQueue(
             queues.iterator.map(_.residentBytes).sum - queuedBytes
           }
           if (hostReservation > hostBudget - resident - pendingHostBytes) {
-            throw new PipelinedGroupLostException(shuffleId, "host staging budget exhausted")
+            if (spillLateReaders && isSingleUse && !retainForReplay && !tee) {
+              directToDisk = true
+              hostReservation = 0L
+            } else {
+              throw new PipelinedGroupLostException(shuffleId, "host staging budget exhausted")
+            }
           }
         }
         pendingDeviceBytes += deviceReservation
@@ -742,7 +771,9 @@ final class RapidsUcxOutputQueue(
         packets.foreach(p => history += p.retainCopy())
         RapidsUcxPacket.spillBatchToHost(history)
       }
-      if (toSpill.nonEmpty) {
+      if (directToDisk) {
+        toSpill.foreach(_.stageOnDisk())
+      } else if (toSpill.nonEmpty) {
         // Pageable D2H can block a producer on every partition. Prefer the bounded
         // pinned pool for transient overflow, not for long-lived replay history.
         RapidsUcxPacket.spillBatchToHost(toSpill, if (isSingleUse) Some(shuffleId) else None)
@@ -893,6 +924,47 @@ final class RapidsUcxOutputQueue(
 
 object RapidsUcxOutputQueueManager extends Logging {
   val DEFAULT_MAX_OUTPUT_BUFFER_BYTES: Long = 1536L * 1024L * 1024L
+
+  private val LocalMasterCoresRegex = """local\[(\d+)(?:,\s*\d+)?\]""".r
+
+  def executorTaskSlotCapacity(conf: SparkConf): Int = {
+    val taskCpus = math.max(1, conf.getInt("spark.task.cpus", 1))
+    val cores = conf.getOption("spark.executor.cores")
+      .flatMap(s => scala.util.Try(s.trim.toInt).toOption)
+      .filter(_ > 0)
+      .getOrElse {
+        conf.get("spark.master", "") match {
+          case LocalMasterCoresRegex(n) =>
+            val parsed = scala.util.Try(n.toInt)
+              .getOrElse(Runtime.getRuntime.availableProcessors())
+            math.max(1, parsed)
+          case _ =>
+            math.max(1, Runtime.getRuntime.availableProcessors())
+        }
+      }
+    math.max(1, cores / taskCpus)
+  }
+
+  def maxPureProducersPerExecutor(
+      confOpt: Option[SparkConf],
+      activeWideShuffles: Int): Int = {
+    val configuredOpt = confOpt.flatMap { conf =>
+      RapidsConf.getOption(conf, RapidsConf.PIPELINED_SHUFFLE_MAX_PURE_PRODUCERS_PER_EXECUTOR.key)
+        .flatMap(s => scala.util.Try(s.trim.toInt).toOption)
+        .filter(_ > 0)
+    }
+    configuredOpt match {
+      case Some(explicitCap) =>
+        if (activeWideShuffles >= 2) math.max(1, (explicitCap + 1) / 2) else explicitCap
+      case None =>
+        val slots = confOpt.map(executorTaskSlotCapacity).getOrElse(8)
+        if (activeWideShuffles >= 2) {
+          math.max(4, slots / 2)
+        } else {
+          math.max(8, (slots * 3) / 4)
+        }
+    }
+  }
 
   private val queues = new ConcurrentHashMap[Int, RapidsUcxOutputQueue]()
   private val completedShuffles = new ConcurrentHashMap[Int, Integer]()

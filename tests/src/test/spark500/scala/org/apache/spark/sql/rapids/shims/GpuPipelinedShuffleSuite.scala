@@ -291,6 +291,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
       .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
       .set("spark.sql.autoBroadcastJoinThreshold", "-1")
       .set("spark.sql.exchange.reuse", "true")
+      .set(RapidsConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key, "true")
       .set(StreamingStageGroup.Enabled, "true")
     withCustomSession(conf) { spark =>
       val dir = Files.createTempDirectory(tmpRoot, "diamond")
@@ -984,6 +985,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
   private def driverlessConf: SparkConf =
     baseGpuConf("local[16]")
       // Keep the chained probe within one tenant's half of the test RMM pool.
+      .set("spark.rapids.sql.concurrentGpuTasks", "4")
       .set("spark.rapids.sql.batchSizeBytes", "268435456")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
@@ -1341,6 +1343,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
     val dir = Files.createTempDirectory(tmpRoot, "window-groups")
     // Strict distribution needs two concurrent 16-reader stages plus producers.
     val conf = baseGpuConf("local[44]")
+      .set("spark.rapids.sql.concurrentGpuTasks", "4")
       .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
       .set("spark.shuffle.manager.incremental",
         "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
@@ -3128,6 +3131,7 @@ class GpuPipelinedShuffleSuite extends AnyFunSuite with AdaptiveSparkPlanHelper 
         .set("spark.shuffle.manager.incremental",
           "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
         .set("spark.rapids.shuffle.mode", "UCX")
+        .set("spark.rapids.sql.concurrentGpuTasks", "4")
         .set("spark.rapids.sql.batchSizeBytes", "65536")
         .set("spark.sql.shuffle.partitions", "1")
         .set("spark.sql.shuffle.distributedPipelined.enabled", "true")

@@ -45,7 +45,8 @@ private[spark] object StreamingStageGroup {
 private[spark] case class StreamingStageGroup(
     keys: Set[Int], upstreamDepth: Int, hostBytesPerExchange: Long, leafBatchBytes: Long,
     localReaders: Int = 1, exchangeReuse: Boolean = false,
-    capacity: Int = 1) {
+    capacity: Int = 1, readerWaves: Boolean = false,
+    buildReuseKeys: Set[Int] = Set.empty) {
   val stageCount: Int = keys.size + 1
 
   // Local scans already have UCX credit backpressure. Only remote reads need

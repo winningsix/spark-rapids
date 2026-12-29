@@ -27,21 +27,162 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.{GpuBringBackToHost, GpuBuildLeft, GpuColumnarToRowExec, GpuExec, GpuRowToColumnarExec, HostColumnarToGpu, RapidsConf, RapidsMeta}
 
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
-import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, Coalesce, EqualTo, EvalMode, IsNotNull, Literal, NumericEvalContext, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, JoinHint, LeafNode, LocalLimit, LogicalPlan, Project, Sort, SubqueryAlias}
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{QueryStageSchedulingPolicy, ReadyExchangeRef, StageDeferral, StageWaveContext, WaveRef}
-import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, StreamingExchangeReuse, StreamingStageGroupBudget, StreamingStageGroupPlanning}
+import org.apache.spark.sql.execution.exchange.{Exchange, PipelinedExchangePlacementPolicy,
+  RapidsPipelinedExchangeUtils, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike,
+  StreamingExchangeReuse, StreamingStageGroupBudget, StreamingStageGroupPlanning}
 import org.apache.spark.sql.execution.joins.HashJoin
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.GpuHashJoin
+import org.apache.spark.sql.types.IntegralType
 
 /** Opt in alongside SQLExecPlugin on Spark builds providing both policy interfaces. */
 class RapidsSparkSqlExtensionPolicies extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit = {
+    extensions.injectPreCBORule(_ => StableAggregateLimit)
+    val decimalRules = new java.util.WeakHashMap[SparkSession, GpuDecimalBoundsNarrowing]()
+    extensions.injectPreCBORule { session =>
+      decimalRules.synchronized {
+        decimalRules.computeIfAbsent(session, _ => new GpuDecimalBoundsNarrowing)
+      }
+    }
+    extensions.injectOptimizerRule(_ => LeftOuterCountPushdown)
+    extensions.injectRuntimeOptimizerRule(_ => GpuRuntimeBroadcast)
+    if (RapidsSparkSqlExtensionPolicies.hasStagePolicySpi) {
+      OptionalPolicySpiRegistration.register(extensions)
+    }
+  }
+}
+
+private object RapidsSparkSqlExtensionPolicies {
+  lazy val hasStagePolicySpi: Boolean = try {
+    val _ = Class.forName("org.apache.spark.sql.execution.adaptive.QueryStageSchedulingPolicy")
+    val _ = Class.forName(
+      "org.apache.spark.sql.execution.exchange.PipelinedExchangePlacementPolicy")
+    classOf[SparkSessionExtensions].getMethods.exists(
+      _.getName == "injectQueryStageSchedulingPolicy")
+  } catch {
+    case _: ClassNotFoundException => false
+  }
+}
+
+private object OptionalPolicySpiRegistration {
+  def register(extensions: SparkSessionExtensions): Unit = {
     extensions.injectQueryStageSchedulingPolicy(_ => new GpuStageSchedulingAndPlacementPolicy)
     extensions.injectPipelinedExchangePlacementPolicy(_ => new GpuStageSchedulingAndPlacementPolicy)
+  }
+}
+
+/**
+ * Push non-distinct `COUNT(rightCol)` below a single-key integral `LEFT OUTER JOIN` before
+ * shuffling the right relation: `COUNT(rCol)` over `L LEFT OUTER JOIN R ON lk = rk` equals
+ * `SUM(COALESCE(pre_cnt, 0L))` over `L LEFT OUTER JOIN (SELECT rk, COUNT(rCol) AS pre_cnt
+ * FROM R WHERE rk IS NOT NULL GROUP BY rk) ON lk = rk` for arbitrary multisets `L` and `R`.
+ */
+private[shims] object LeftOuterCountPushdown extends Rule[LogicalPlan] {
+  private def simpleRightScanTree(p: LogicalPlan): Boolean = p match {
+    case _: LeafNode => p.deterministic
+    case Filter(c, child) => c.deterministic && simpleRightScanTree(child)
+    case Project(list, child) =>
+      list.forall(e => e.deterministic && e.isInstanceOf[Attribute]) && simpleRightScanTree(child)
+    case SubqueryAlias(_, child) => simpleRightScanTree(child)
+    case _ => false
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming) return plan
+    plan.transformUp {
+      case agg @ Aggregate(groupExprs, aggExprs, child, None)
+          if groupExprs.nonEmpty && aggExprs.nonEmpty =>
+        val joinOpt: Option[(Join, Option[Project])] = child match {
+          case j: Join => Some((j, None))
+          case p @ Project(projList, j: Join)
+              if projList.forall(_.isInstanceOf[Attribute]) => Some((j, Some(p)))
+          case _ => None
+        }
+        joinOpt match {
+          case Some((j @ Join(left, right, LeftOuter, Some(EqualTo(a: Attribute, b: Attribute)),
+              JoinHint.NONE), projOpt))
+              if a.dataType.isInstanceOf[IntegralType] && a.dataType == b.dataType &&
+                simpleRightScanTree(right) &&
+                groupExprs.forall(g => g.deterministic && g.references.subsetOf(left.outputSet)) =>
+            val keyPair =
+              if (left.outputSet.contains(a) && right.outputSet.contains(b)) Some((a, b))
+              else if (left.outputSet.contains(b) && right.outputSet.contains(a)) Some((b, a))
+              else None
+            val countTargets = aggExprs.collect {
+              case al @ Alias(AggregateExpression(Count(Seq(col: Attribute)),
+                  Complete, false, None, _), _)
+                  if right.outputSet.contains(col) =>
+                (al, col)
+            }
+            val otherExprsOk = aggExprs.forall {
+              case al: Alias if countTargets.exists(_._1.exprId == al.exprId) => true
+              case ne => ne.deterministic && ne.references.subsetOf(left.outputSet) &&
+                !ne.exists(_.isInstanceOf[AggregateExpression])
+            }
+            (keyPair, countTargets) match {
+              case (Some((lk, rk)), Seq((targetAlias, rCol))) if otherExprsOk =>
+                val preCnt = Alias(Count(rCol).toAggregateExpression(), "__rapids_pre_cnt")()
+                val nullablePreCnt = preCnt.toAttribute.withNullability(true)
+                val rightAgg =
+                  Aggregate(Seq(rk), Seq(rk, preCnt), Filter(IsNotNull(rk), right), None)
+                val newJoin = j.copy(right = rightAgg, condition = Some(EqualTo(lk, rk)))
+                val newChild = projOpt match {
+                  case Some(p) =>
+                    val kept = p.projectList.filter(ne => left.outputSet.contains(ne.toAttribute))
+                    p.copy(projectList = kept :+ nullablePreCnt, child = newJoin)
+                  case None => newJoin
+                }
+                val sumFn = Sum(Coalesce(Seq(nullablePreCnt, Literal(0L))),
+                  NumericEvalContext(EvalMode.LEGACY))
+                val sumExpr = Coalesce(Seq(
+                  AggregateExpression(sumFn, Complete, isDistinct = false), Literal(0L)))
+                val newAggExprs = aggExprs.map {
+                  case al: Alias if al.exprId == targetAlias.exprId =>
+                    Alias(sumExpr, al.name)(exprId = al.exprId, qualifier = al.qualifier,
+                      explicitMetadata = al.explicitMetadata,
+                      nonInheritableMetadataKeys = al.nonInheritableMetadataKeys)
+                  case other => other
+                }
+                agg.copy(aggregateExpressions = newAggExprs, child = newChild)
+              case _ => agg
+            }
+          case _ => agg
+        }
+    }
+  }
+}
+
+/**
+ * Resolve exact sort-key ties deterministically at a top-level grouped limit by appending
+ * remaining integral grouping attributes in ascending order without altering any SQL prefix order.
+ */
+private[shims] object StableAggregateLimit extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = plan match {
+    case g @ GlobalLimit(_, l @ LocalLimit(_, s @ Sort(order, true, a: Aggregate, _)))
+        if !g.isStreaming && order.nonEmpty && order.forall(o =>
+          o.child.isInstanceOf[Attribute] &&
+            a.output.exists(_.semanticEquals(o.child))) =>
+      val keys = a.output.filter { col =>
+        col.dataType.isInstanceOf[IntegralType] &&
+          a.groupingExpressions.exists(_.semanticEquals(col)) &&
+          !order.exists(_.child.semanticEquals(col))
+      }
+      if (keys.isEmpty) plan else {
+        val stable = s.copy(order = order ++ keys.map(SortOrder(_, Ascending)))
+        g.copy(child = l.copy(child = stable))
+      }
+    case _ => plan
   }
 }
 
@@ -106,7 +247,8 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
   override def canPipelineExchange(exchange: ShuffleExchangeLike, plan: SparkPlan,
       isAdaptive: Boolean, conf: SQLConf): Boolean = {
     !enabled(conf) || (!fallback(exchange) &&
-      !crossesBoundary(exchange.child, exchange.isInstanceOf[GpuExec]))
+      !crossesBoundary(exchange.child, exchange.isInstanceOf[GpuExec]) &&
+      !RapidsPipelinedExchangeUtils.isBlockedByPureSinkOrImmediateSort(exchange, plan, conf))
   }
 
   override def selectSubgroupBarrierIds(candidateIds: Set[Int], plan: SparkPlan,
@@ -118,11 +260,17 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
       // Keep Spark's build frontiers and canPipelineExchange checks, but let
       // capConnectedPipelinedGroups budget each UCX wave after GPU conversion. A cut
       // here would also discard every nested probe below a materialized build.
-      if (conf.coalesceShufflePartitionsEnabled) {
+      val windowBarriers = if (conf.coalesceShufflePartitionsEnabled) {
         StreamingExchangeReuse.windowReuseBarriers(plan).intersect(candidateIds)
       } else {
-        Set.empty
+        Set.empty[Int]
       }
+      val reuseBarriers = if (!RapidsConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.get(conf)) {
+        RapidsPipelinedExchangeUtils.sharedExchangePlanIds(plan).intersect(candidateIds)
+      } else {
+        Set.empty[Int]
+      }
+      windowBarriers ++ reuseBarriers
     } else {
       val sc = plan.session.sparkContext
       val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)

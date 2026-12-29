@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin, StreamingReplayOwner, StreamingStageGroupRecovery}
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBaseWithMetrics, ShuffledBatchRDD}
-import org.apache.spark.sql.rapids.shims.{GpuPipelinedShuffleDependency, StreamingStageGroup}
+import org.apache.spark.sql.rapids.shims.{GpuPipelinedShuffleDependency, RapidsPipelinedShuffleInternalManager, StreamingStageGroup}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class GpuShuffleExchangeExec(
@@ -92,7 +92,11 @@ case class GpuShuffleExchangeExec(
     // Recovery must use the membership accepted at allocation, not a stale plan annotation.
     streamingStageGroup = dependency match {
       case d: GpuPipelinedShuffleDependency[_, _, _] =>
-        streamingStageGroup.foreach(d.setStreamingStageGroup)
+        streamingStageGroup.foreach { g =>
+          d.setStreamingStageGroup(g)
+          RapidsPipelinedShuffleInternalManager.bindShuffleReuseKey(
+            dependency.shuffleId, pipelinedReuseKey, g.buildReuseKeys)
+        }
         d.streamingStageGroup
       case _ => None
     }
