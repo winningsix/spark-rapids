@@ -123,6 +123,10 @@ object DimensionCache {
   private val fullFooters =
     new java.util.concurrent.ConcurrentHashMap[
       FileId, org.apache.parquet.hadoop.metadata.ParquetMetadata](MaxFooterEntries)
+  private val inFlightFullFooters =
+    new java.util.concurrent.ConcurrentHashMap[
+      FileId,
+      java.util.concurrent.CompletableFuture[org.apache.parquet.hadoop.metadata.ParquetMetadata]]()
   private case class ProjectedFooterKey(
       id: FileId, schema: StructType, caseSensitive: Boolean)
   private val projectedFooters =
@@ -175,14 +179,38 @@ object DimensionCache {
         } else {
           var full = fullFooters.get(id)
           if (full == null) {
-            val parsedFull = readFull
-            if (parsedFull != null) {
-              if (fullFooters.size() < MaxFooterEntries) {
-                val prev = fullFooters.putIfAbsent(id, parsedFull)
-                full = if (prev != null) prev else parsedFull
-              } else {
-                full = parsedFull
+            var owner = false
+            val fut = inFlightFullFooters.computeIfAbsent(
+              id,
+              new java.util.function.Function[
+                FileId,
+                java.util.concurrent.CompletableFuture[
+                  org.apache.parquet.hadoop.metadata.ParquetMetadata]] {
+                override def apply(k: FileId) = {
+                  owner = true
+                  new java.util.concurrent.CompletableFuture[
+                    org.apache.parquet.hadoop.metadata.ParquetMetadata]()
+                }
+              })
+            if (owner) {
+              try {
+                val parsedFull = readFull
+                if (parsedFull != null && fullFooters.size() < MaxFooterEntries) {
+                  val prev = fullFooters.putIfAbsent(id, parsedFull)
+                  full = if (prev != null) prev else parsedFull
+                } else {
+                  full = parsedFull
+                }
+                fut.complete(full)
+              } catch {
+                case t: Throwable =>
+                  fut.completeExceptionally(t)
+                  throw t
+              } finally {
+                inFlightFullFooters.remove(id, fut)
               }
+            } else {
+              full = fut.join()
             }
           }
           if (full == null) {

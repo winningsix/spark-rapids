@@ -241,4 +241,68 @@ class DimensionCacheSuite extends AnyFunSuite {
       Files.deleteIfExists(tmp)
     }
   }
+
+  test("projectedFooterFromFull deduplicates concurrent full-footer parses") {
+    import java.util.{Arrays, Collections}
+    import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+    import java.util.concurrent.atomic.AtomicInteger
+    import org.apache.hadoop.fs.Path
+    import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath,
+      CompressionCodecName, FileMetaData, ParquetMetadata}
+    import org.apache.parquet.schema.{MessageType, MessageTypeParser, PrimitiveType, Types}
+    import org.apache.spark.sql.types.LongType
+
+    val tmp = Files.createTempFile("full-footer-singleflight", ".parquet")
+    val pool = Executors.newFixedThreadPool(8)
+    try {
+      Files.write(tmp, Array[Byte](9, 8, 7, 6))
+      val hPath = new Path(tmp.toUri)
+      val fullSchema: MessageType = MessageTypeParser.parseMessageType(
+        "message spark_schema { optional int32 a; optional int64 b; }")
+      val blk = new BlockMetaData()
+      blk.setRowCount(5L)
+      val encs = new java.util.HashSet[org.apache.parquet.column.Encoding]()
+      encs.add(org.apache.parquet.column.Encoding.PLAIN)
+      blk.addColumn(ColumnChunkMetaData.get(
+        ColumnPath.get("a"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("a"),
+        CompressionCodecName.SNAPPY, null, encs, null, 4L, 4L, 5L, 20L, 20L))
+      blk.addColumn(ColumnChunkMetaData.get(
+        ColumnPath.get("b"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("b"),
+        CompressionCodecName.SNAPPY, null, encs, null, 24L, 24L, 5L, 40L, 40L))
+      val fullMeta = new ParquetMetadata(
+        new FileMetaData(fullSchema, Collections.emptyMap[String, String](), "test"),
+        Arrays.asList(blk))
+
+      val fullReads = new AtomicInteger(0)
+      val startGate = new CountDownLatch(1)
+      val tasks = (0 until 8).map { i =>
+        val schema = if (i % 2 == 0) {
+          new StructType().add("a", IntegerType)
+        } else {
+          new StructType().add("b", LongType)
+        }
+        pool.submit(new java.util.concurrent.Callable[Boolean] {
+          override def call(): Boolean = {
+            startGate.await(5, TimeUnit.SECONDS)
+            val (_, ok) = DimensionCache.projectedFooterFromFull(
+              hPath, schema, caseSensitive = true, returnNullStructIfAllFieldsMissing = false)({
+              fullReads.incrementAndGet()
+              Thread.sleep(25L)
+              fullMeta
+            })(fullMeta)
+            ok
+          }
+        })
+      }
+      startGate.countDown()
+      assert(tasks.forall(_.get(10, TimeUnit.SECONDS)))
+      assert(fullReads.get() == 1)
+    } finally {
+      pool.shutdownNow()
+      DimensionCache.shutdown()
+      Files.deleteIfExists(tmp)
+    }
+  }
 }

@@ -6271,7 +6271,8 @@ object RapidsPipelinedExchangeUtils {
         // Try scan sharing before combining shuffles across distinct sources.
         val fused = FuseScalarAggregates(
           deferWideLookup(preAggregateLeftOuterJoinCounts(simplifyUnmatchedRows(shared))))
-        val merged = pruneAggregateKeys(groupUnionSums(fused))
+        val merged = com.nvidia.spark.rapids.ReassociateCoKeyedThreeWayInnerJoinRule(
+          pruneAggregateKeys(groupUnionSums(fused)))
         if (SQLConf.get.getConfString("spark.cudf.sql.optimizer.integralAccumulation.enabled",
             "false").toBoolean && new RapidsConf(SQLConf.get).isFloatAggEnabled) {
           IntegralAccumulation(merged)
@@ -8271,7 +8272,33 @@ object RapidsPipelinedExchangeUtils {
               !shared.contains(s.pipelinedReuseKey) &&
               s.outputPartitioning.isInstanceOf[HashPartitioning] =>
             val hp = s.outputPartitioning.asInstanceOf[HashPartitioning]
-            val width = smallStageWidth(estimatedPlanBytes(s.child), hp.numPartitions)
+            val rawBytes = estimatedPlanBytes(s.child)
+            val effBytes = s.child match {
+              case pAgg: HashAggregateExec
+                  if !pAgg.isStreaming && pAgg.groupingExpressions.size == 1 =>
+                pAgg.groupingExpressions.head match {
+                  case cntAttr: Attribute =>
+                    pAgg.child match {
+                      case fAgg: HashAggregateExec
+                          if !fAgg.isStreaming &&
+                             fAgg.resultExpressions.exists {
+                               case al @ Alias(ae: AggregateExpression, _)
+                                   if al.exprId == cntAttr.exprId =>
+                                 ae.aggregateFunction.isInstanceOf[
+                                   org.apache.spark.sql.catalyst.expressions.aggregate.Count]
+                               case _ => false
+                             } =>
+                        val inBytes = estimatedPlanBytes(fAgg.child)
+                        val maxDistinctCounts =
+                          BigInt(math.sqrt(math.max(1.0, inBytes.toDouble / 4.0)).toLong + 2L)
+                        rawBytes.min(maxDistinctCounts * 32)
+                      case _ => rawBytes
+                    }
+                  case _ => rawBytes
+                }
+              case _ => rawBytes
+            }
+            val width = smallStageWidth(effBytes, hp.numPartitions)
             if (width < hp.numPartitions) {
               val updated = s.copy(outputPartitioning = hp.copy(numPartitions = width))
               updated.copyTagsFrom(s)
@@ -9273,54 +9300,86 @@ object RapidsPipelinedExchangeUtils {
     // Partition partial groups by a subset of their keys when this also satisfies
     // the final aggregate. Keep the window's local sort and its exact distribution.
     def alignGroups(sort: SortExec, window: WindowExec): SparkPlan = sort.child match {
-      case ShuffleExchangeExec(h: HashPartitioning, f: HashAggregateExec,
+      case outer @ ShuffleExchangeExec(h: HashPartitioning, f: HashAggregateExec,
           ENSURE_REQUIREMENTS, None, true)
           if !f.isStreaming && f.aggregateExpressions.forall(_.mode == Final) &&
+            !reused(outer) &&
             h.expressions == window.partitionSpec &&
-            h.expressions.size < f.groupingExpressions.size &&
-            h.satisfies(f.requiredChildDistribution.head) && h.expressions.forall {
-              case key: Attribute =>
-                f.groupingExpressions.exists(_.semanticEquals(key)) &&
-                  f.resultExpressions.exists {
-                    case a: Attribute => a.semanticEquals(key)
-                    case _ => false
-                  }
-              case _ => false
-            } =>
+            h.expressions.nonEmpty &&
+            h.expressions.size < f.groupingExpressions.size =>
         f.child match {
           case lower @ ShuffleExchangeExec(g: HashPartitioning, p: HashAggregateExec,
               ENSURE_REQUIREMENTS, None, true)
               if g.numPartitions == h.numPartitions && g.expressions == f.groupingExpressions &&
                 g.expressions == p.groupingExpressions && !p.isStreaming &&
+                !reused(lower) &&
                 p.aggregateExpressions.forall(_.mode == Partial) =>
-            val target = if (h.numPartitions > 4) {
-              lookupWidth(p).filter(_ < h.numPartitions)
-                .map(n => h.copy(numPartitions = n)).getOrElse(h)
+            val groupById = f.groupingExpressions.collect {
+              case a: Attribute => a.exprId -> a
+            }.toMap
+            val outToGroup = f.resultExpressions.flatMap {
+              case a: Attribute if groupById.contains(a.exprId) =>
+                Some(a.exprId -> groupById(a.exprId))
+              case al @ Alias(inner: Attribute, _) if groupById.contains(inner.exprId) =>
+                Some(al.exprId -> groupById(inner.exprId))
+              case _ => None
+            }.toMap
+            val mappedInnerKeys = h.expressions.flatMap {
+              case key: Attribute => outToGroup.get(key.exprId)
+              case _ => None
+            }.distinct
+            val maxSingleKeyBytes = BigInt(8L * 1024L * 1024L * 1024L)
+            val skewSafe = mappedInnerKeys.size >= 2 ||
+              estimatedPlanBytes(p.child) <= maxSingleKeyBytes
+            if (mappedInnerKeys.size == h.expressions.size && skewSafe) {
+              val targetParts = if (h.numPartitions > 4) {
+                lookupWidth(p).filter(_ < h.numPartitions).getOrElse(h.numPartitions)
+              } else {
+                h.numPartitions
+              }
+              val target = HashPartitioning(mappedInnerKeys, targetParts)
+              val aligned = lower.copy(outputPartitioning = target)
+              aligned.copyTagsFrom(lower)
+              aligned.copyPipelinedTransportStateFrom(lower)
+              val candidate = sort.withNewChildren(Seq(f.withNewChildren(Seq(aligned))))
+              if (ValidateRequirements.validate(window.withNewChildren(Seq(candidate)))) {
+                candidate
+              } else {
+                sort
+              }
             } else {
-              h
+              sort
             }
-            val aligned = lower.copy(outputPartitioning = target)
-            aligned.copyTagsFrom(lower)
-            aligned.copyPipelinedTransportStateFrom(lower)
-            sort.withNewChildren(Seq(f.withNewChildren(Seq(aligned))))
           case _ => sort
         }
       case _ => sort
     }
 
-    def terminalWindow(node: SparkPlan): SparkPlan = node match {
-      case _: FilterExec | _: ProjectExec => node.mapChildren(terminalWindow)
-      case w: WindowExec if w.partitionSpec.nonEmpty && w.orderSpec.isEmpty =>
-        w.child match {
-          case s: SortExec if !s.global => w.withNewChildren(Seq(alignGroups(s, w)))
-          case _ => w
+    def alignAllWindows(root: SparkPlan): SparkPlan = {
+      if (root.isInstanceOf[Exchange] || root.exists(_.isInstanceOf[ReusedExchangeExec])) {
+        root
+      } else {
+        var changed = false
+        val cand = root.transformUp {
+          case w: WindowExec if w.partitionSpec.nonEmpty =>
+            w.child match {
+              case s: SortExec if !s.global =>
+                val ns = alignGroups(s, w)
+                if (ns ne s) {
+                  changed = true
+                  w.withNewChildren(Seq(ns))
+                } else {
+                  w
+                }
+              case _ => w
+            }
         }
-      case _ => node
+        if (changed && ValidateRequirements.validate(cand)) cand else root
+      }
     }
 
     def alignWindow(top: TakeOrderedAndProjectExec): SparkPlan = {
-      if (top.exists(_.isInstanceOf[ReusedExchangeExec])) top
-      else top.mapChildren(terminalWindow)
+      alignAllWindows(top)
     }
 
     def smallLookup(child: SparkPlan, keys: Seq[Expression],
@@ -9526,7 +9585,7 @@ object RapidsPipelinedExchangeUtils {
             if (ValidateRequirements.validate(candidate)) candidate else sort
           case _ => sort
         }
-      case _ => plan
+      case _ => alignAllWindows(plan)
     }
   }
 
@@ -9947,17 +10006,41 @@ object RapidsPipelinedExchangeUtils {
         Thread.currentThread().getName.startsWith("subquery")) {
       plan
     } else {
+      def isCompletedSubquery(b: SparkPlan): Boolean = b match {
+        case ReusedSubqueryExec(inner) => isCompletedSubquery(inner)
+        case SubqueryExec(
+            _, aqe: org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec, _) =>
+          aqe.isFinalPlan
+        case _ => false
+      }
+      def canPipeTopNChild(top: com.nvidia.spark.rapids.GpuTopN,
+          innerTop: com.nvidia.spark.rapids.GpuTopN): Boolean = {
+        top.subqueriesAll.forall(isCompletedSubquery) &&
+          (top.subqueriesAll.isEmpty ||
+            !innerTop.exists(_.isInstanceOf[GpuShuffleExchangeExec]))
+      }
       plan match {
-        case top @ com.nvidia.spark.rapids.GpuTopN(limit, _, _,
-            ex @ GpuShuffleExchangeExec(
-              com.nvidia.spark.rapids.GpuSinglePartitioning,
-              innerTop: com.nvidia.spark.rapids.GpuTopN,
-              ENSURE_REQUIREMENTS, _, false), _)
-            if limit > 0 && (top.subqueriesAll.isEmpty ||
-              innerTop.collectLeaves().forall(
-                _.isInstanceOf[org.apache.spark.sql.execution.adaptive.QueryStageExec])) =>
-          val piped = ex.withPipelinedShuffle
-          top.withNewChildren(Seq(piped))
+        case top @ com.nvidia.spark.rapids.GpuTopN(limit, _, _, topChild, _)
+            if limit > 0 =>
+          topChild match {
+            case ex @ GpuShuffleExchangeExec(
+                com.nvidia.spark.rapids.GpuSinglePartitioning,
+                innerTop: com.nvidia.spark.rapids.GpuTopN,
+                ENSURE_REQUIREMENTS, _, false)
+                if canPipeTopNChild(top, innerTop) =>
+              top.withNewChildren(Seq(ex.withPipelinedShuffle))
+            case cb @ com.nvidia.spark.rapids.GpuCoalesceBatches(
+                ex @ GpuShuffleExchangeExec(
+                  com.nvidia.spark.rapids.GpuSinglePartitioning,
+                  innerTop: com.nvidia.spark.rapids.GpuTopN,
+                  ENSURE_REQUIREMENTS, _, false), _)
+                if canPipeTopNChild(top, innerTop) =>
+              val newCb = cb.withNewChildren(Seq(ex.withPipelinedShuffle))
+              newCb.copyTagsFrom(cb)
+              top.withNewChildren(Seq(newCb))
+            case _ =>
+              plan
+          }
         case sort @ com.nvidia.spark.rapids.GpuSortExec(_, true, sortChild, _)
             if sort.subqueriesAll.isEmpty =>
           def canPipeSortChild(innerChild: SparkPlan): Boolean = {
@@ -10487,6 +10570,7 @@ object RapidsPipelinedExchangeUtils {
               smallKeys.foreach(demoted += _)
             }
             if (smallCanBc &&
+                (!plan.conf.adaptiveExecutionEnabled || plan.isInstanceOf[Exchange]) &&
                 aqeBcastCandidateCap > 0 &&
                 !isMaterializedQueryStage(smallPlan) &&
                 !joinedStages(smallPlan) && !joinedStages(largePlan) &&
@@ -11140,6 +11224,26 @@ object RapidsPipelinedExchangeUtils {
                 if (!validCounts || !aggExprs.forall(nonAggRefsOnlyLeft)) {
                   None
                 } else {
+                  def isRightProvenNonNull(attr: Attribute, node: LogicalPlan): Boolean =
+                    node match {
+                      case SubqueryAlias(_, ch) => isRightProvenNonNull(attr, ch)
+                      case Filter(_, ch) => isRightProvenNonNull(attr, ch)
+                      case Project(ps, ch) =>
+                        ps.collectFirst {
+                          case a: Attribute if a.exprId == attr.exprId => a
+                          case al @ Alias(inner: Attribute, _) if al.exprId == attr.exprId =>
+                            inner
+                        }.exists(isRightProvenNonNull(_, ch))
+                      case lr: LogicalRelation =>
+                        lr.output.exists(_.exprId == attr.exprId) && (lr.relation match {
+                          case fs: HadoopFsRelation =>
+                            com.nvidia.spark.rapids.ParquetFooterStatsRule
+                              .hasVerifiedZeroNulls(fs, attr.name)
+                          case _ => false
+                        })
+                      case _ => false
+                    }
+
                   def hasProfitableMultiplicity(
                       keys: Seq[Attribute],
                       node: LogicalPlan): Boolean = {
@@ -11169,27 +11273,31 @@ object RapidsPipelinedExchangeUtils {
 
                   val rKeys = equiPairs.map(_._2).distinct.toSeq
                   if (!hasProfitableMultiplicity(rKeys, right)) {
-                    None
+                    val primaryRk = rKeys.head
+                    var replacedToJoinKey = false
+                    val keySubstAggExprs = aggExprs.map { ne =>
+                      ne.transformDown {
+                        case ae @ AggregateExpression(
+                              Count(Seq(a: Attribute)), Complete, false, None, _)
+                            if a.exprId != primaryRk.exprId &&
+                               rSet.contains(a) &&
+                               isRightProvenNonNull(a, right) =>
+                          replacedToJoinKey = true
+                          ae.copy(aggregateFunction = Count(Seq(primaryRk)))
+                      }.asInstanceOf[NamedExpression]
+                    }
+                    if (!replacedToJoinKey) {
+                      None
+                    } else {
+                      val neededFromChild =
+                        (groupExprs.flatMap(_.references) ++
+                          keySubstAggExprs.flatMap(_.references)).distinct
+                      val baseJoin = Join(left, right, LeftOuter, Some(cond), JoinHint.NONE)
+                      Some(agg.copy(
+                        aggregateExpressions = keySubstAggExprs,
+                        child = Project(neededFromChild, baseJoin)))
+                    }
                   } else {
-                    def isRightProvenNonNull(attr: Attribute, node: LogicalPlan): Boolean =
-                      node match {
-                        case SubqueryAlias(_, ch) => isRightProvenNonNull(attr, ch)
-                        case Filter(_, ch) => isRightProvenNonNull(attr, ch)
-                        case Project(ps, ch) =>
-                          ps.collectFirst {
-                            case a: Attribute if a.exprId == attr.exprId => a
-                            case al @ Alias(inner: Attribute, _) if al.exprId == attr.exprId =>
-                              inner
-                          }.exists(isRightProvenNonNull(_, ch))
-                        case lr: LogicalRelation =>
-                          lr.output.exists(_.exprId == attr.exprId) && (lr.relation match {
-                            case fs: HadoopFsRelation =>
-                              com.nvidia.spark.rapids.ParquetFooterStatsRule
-                                .hasVerifiedZeroNulls(fs, attr.name)
-                            case _ => false
-                          })
-                        case _ => false
-                      }
 
                     val rightFilters = rKeys.map(IsNotNull) ++ rPreds
                     val filteredRight = Filter(rightFilters.reduceLeft(And), right)

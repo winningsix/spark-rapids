@@ -211,4 +211,91 @@ class PackedPagesSuite extends AnyFunSuite {
     }
     assert(decoded.contains(expected))
   }
+
+  test("zero-bit single-entry string dictionary with multi-run defs decodes alongside numeric") {
+    val numBuf = new ByteArrayOutputStream()
+    val numPayload = ByteBuffer.allocate(4 + 2 + 4 * 8).order(ByteOrder.LITTLE_ENDIAN)
+    numPayload.putInt(2).put((4 << 1).toByte).put(1.toByte)
+    numPayload.putLong(10L).putLong(20L).putLong(30L).putLong(40L)
+    val compNum = Snappy.compress(numPayload.array())
+    Util.writePageHeader(new PageHeader(PageType.DATA_PAGE, numPayload.capacity(), compNum.length)
+      .setData_page_header(new DataPageHeader(4, Encoding.PLAIN, Encoding.RLE, Encoding.RLE)),
+      numBuf)
+    numBuf.write(compNum)
+    val rawNum = numBuf.toByteArray
+
+    val strBuf = new ByteArrayOutputStream()
+    val strDict = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+      .putInt(2).put('O'.toByte).put('K'.toByte)
+    val compStrDict = Snappy.compress(strDict.array())
+    Util.writePageHeader(new PageHeader(PageType.DICTIONARY_PAGE, 6, compStrDict.length)
+      .setDictionary_page_header(new DictionaryPageHeader(1, Encoding.PLAIN)), strBuf)
+    strBuf.write(compStrDict)
+    val strOff = 4L + rawNum.length
+    val strDataOff = strOff + strBuf.size()
+    // Two non-null definition runs (2 rows + 2 rows) followed by bitWidth = 0.
+    val zeroBitPage = Array[Byte](4, 0, 0, 0, 4, 1, 4, 1, 0)
+    val compStrData = Snappy.compress(zeroBitPage)
+    Util.writePageHeader(
+      new PageHeader(PageType.DATA_PAGE, zeroBitPage.length, compStrData.length)
+        .setData_page_header(
+          new DataPageHeader(4, Encoding.RLE_DICTIONARY, Encoding.RLE, Encoding.RLE)),
+      strBuf)
+    strBuf.write(compStrData)
+    val rawStr = strBuf.toByteArray
+
+    val c0 = new ColumnMetaData(Type.INT64, Arrays.asList(Encoding.PLAIN),
+      Arrays.asList("k"), CompressionCodec.SNAPPY, 4, numPayload.capacity(),
+      rawNum.length, 4L)
+    val c1 = new ColumnMetaData(
+      Type.BYTE_ARRAY, Arrays.asList(Encoding.PLAIN, Encoding.RLE_DICTIONARY),
+      Arrays.asList("tag"), CompressionCodec.SNAPPY, 4, 6 + zeroBitPage.length,
+      rawStr.length, strDataOff).setDictionary_page_offset(strOff)
+    val chunks = Arrays.asList(
+      new ColumnChunk(4L).setMeta_data(c0),
+      new ColumnChunk(strOff).setMeta_data(c1))
+    val fields = Arrays.asList(
+      new SchemaElement("schema").setNum_children(2),
+      new SchemaElement("k").setType(Type.INT64)
+        .setRepetition_type(FieldRepetitionType.OPTIONAL),
+      new SchemaElement("tag").setType(Type.BYTE_ARRAY)
+        .setConverted_type(org.apache.parquet.format.ConvertedType.UTF8)
+        .setRepetition_type(FieldRepetitionType.OPTIONAL))
+    val md = new FileMetaData(
+      1, fields, 4, Arrays.asList(new RowGroup(chunks, rawNum.length + rawStr.length, 4)))
+    val metaOut = new ByteArrayOutputStream()
+    Util.writeFileMetaData(md, metaOut)
+    val schema = StructType(Seq(StructField("k", LongType), StructField("tag", StringType)))
+    val ranges = Array(new ByteRange(4L, rawNum.length), new ByteRange(strOff, rawStr.length))
+
+    val decoded = withRetryNoSplit[Option[(Seq[Long], Seq[String])]] {
+      val h0 = HostMemoryBuffer.allocate(rawNum.length)
+      val h1 = com.nvidia.spark.rapids.Arm.closeOnExcept(h0)(
+        _ => HostMemoryBuffer.allocate(rawStr.length))
+      withResource(new FetchedColumnChunks(Array(0), Array(h0, h1))) { fetched =>
+        h0.setBytes(0, rawNum, 0, rawNum.length)
+        h1.setBytes(0, rawStr, 0, rawStr.length)
+        withResource(PackedPages.plan(metaOut.toByteArray, schema, fetched, ranges)) { planOpt =>
+          planOpt.flatMap { plan =>
+            withResource(DeviceMemoryBuffer.allocate(h0.getLength)) { d0 =>
+              withResource(DeviceMemoryBuffer.allocate(h1.getLength)) { d1 =>
+                d0.copyFromHostBuffer(h0)
+                d1.copyFromHostBuffer(h1)
+                plan.materialize(Array(d0, d1)).map { tbl =>
+                  withResource(tbl) { t =>
+                    withResource(t.getColumn(0).copyToHost()) { hk =>
+                      withResource(t.getColumn(1).copyToHost()) { hs =>
+                        ((0L until 4L).map(hk.getLong), (0L until 4L).map(hs.getJavaString))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    assert(decoded.contains((Seq(10L, 20L, 30L, 40L), Seq("OK", "OK", "OK", "OK"))))
+  }
 }

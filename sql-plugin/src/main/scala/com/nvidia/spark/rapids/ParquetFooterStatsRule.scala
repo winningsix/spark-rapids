@@ -3228,7 +3228,14 @@ object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
       } else if (!plan.containsPattern(PLAN_EXPRESSION) &&
           !plan.containsPattern(UNION) &&
           plan.exists(_.isInstanceOf[LogicalQueryStage]) &&
-          !plan.exists(_.isInstanceOf[LogicalRelation])) {
+          !plan.exists {
+            case lr: LogicalRelation =>
+              lr.relation match {
+                case fs: HadoopFsRelation => fs.location.sizeInBytes <= MAX_SNOWFLAKE_MID_DIM_BYTES
+                case _ => true
+              }
+            case _ => false
+          }) {
         if (seen.size() >= 64) seen.clear()
         seen.put(plan, java.lang.Boolean.TRUE)
         plan
@@ -4610,7 +4617,8 @@ object ReassociateCoKeyedThreeWayInnerJoinRule extends Rule[LogicalPlan] {
             for {
               abPairs <- extractAttrEquiPairs(cInner, a.outputSet, b.outputSet)
               acPairs <- extractAttrEquiPairs(cOuter, a.outputSet, rightC.outputSet)
-              if abPairs.size == acPairs.size &&
+              if abPairs.size >= 2 &&
+                 abPairs.size == acPairs.size &&
                  abPairs.map(_._1.exprId).toSet == acPairs.map(_._1.exprId).toSet &&
                  jOuter.outputSet.subsetOf(a.outputSet ++ b.outputSet ++ rightC.outputSet)
               bytesA = totalParquetBytes(a)
@@ -4619,7 +4627,7 @@ object ReassociateCoKeyedThreeWayInnerJoinRule extends Rule[LogicalPlan] {
               if bytesA >= MIN_LARGEST_FACT_BYTES &&
                  bytesB >= MIN_SMALLER_FACT_BYTES &&
                  bytesC >= MIN_SMALLER_FACT_BYTES &&
-                 bytesA >= (math.max(bytesB, bytesC) * 3L) / 2L
+                 bytesA >= (math.max(bytesB, bytesC) * 5L) / 4L
             } yield {
               val acByA = acPairs.map { case (ak, ck) => ak.exprId -> ck }.toMap
               val bcCond = abPairs.map { case (ak, bk) =>

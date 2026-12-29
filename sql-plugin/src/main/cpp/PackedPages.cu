@@ -37,36 +37,41 @@ struct page {
   int first;
 };
 
-__device__ uint32_t load32(uint8_t const* p)
+__host__ __device__ inline uint32_t load32(uint8_t const* p)
 {
   return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24);
 }
 
 // Accept one or more non-null RLE definition runs covering the entire optional page.
-__device__ int prefix(page p)
+__host__ __device__ inline int prefix_bytes(uint8_t const* src, int bytes, int rows)
 {
-  if (p.bytes < 6) return 0;
-  uint32_t const len = load32(p.src);
-  if (len < 2 || len > 64 || len + 4 > uint32_t(p.bytes)) return 0;
+  if (bytes < 6) return 0;
+  uint32_t const len = load32(src);
+  if (len < 2 || len > 64 || len + 4 > uint32_t(bytes)) return 0;
   int pos = 4;
   int const end = 4 + int(len);
-  int rem = p.rows;
+  int rem = rows;
   while (pos < end && rem > 0) {
     uint32_t header = 0;
     int shift = 0;
     uint8_t b = 0;
     do {
       if (pos >= end || shift >= 28) return 0;
-      b = p.src[pos++];
+      b = src[pos++];
       header |= uint32_t(b & 127) << shift;
       shift += 7;
     } while (b & 128);
     if ((header & 1u) != 0u) return 0;
     uint32_t const run = header >> 1;
-    if (run == 0 || run > uint32_t(rem) || pos >= end || p.src[pos++] != 1) return 0;
+    if (run == 0 || run > uint32_t(rem) || pos >= end || src[pos++] != 1) return 0;
     rem -= int(run);
   }
   return (pos == end && rem == 0) ? end : 0;
+}
+
+__device__ inline int prefix(page p)
+{
+  return prefix_bytes(p.src, p.bytes, p.rows);
 }
 
 __device__ inline void store_value(uint8_t* dst, uint8_t const* src, int width)
@@ -391,18 +396,15 @@ namespace {
 __attribute__((target("bmi2")))
 bool expand_ids(uint8_t const* data, int size, uint8_t* out, int n, int base, int entries)
 {
-  if (size < 7) return false;
-  auto len = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
-             (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
-  if (len < 2 || len > 6 || len + 5 > size || data[len + 3] != 1) return false;
-  unsigned defs = n * 2;
-  for (int i = 0; i < len - 1; ++i) {
-    if (data[4 + i] != ((defs & 127) | (i + 2 < len ? 128 : 0))) return false;
-    defs >>= 7;
-  }
-  int pos = 4 + len;
+  int pos = prefix_bytes(data, size, n);
+  if (!pos || pos >= size) return false;
   int bits = data[pos++];
-  if (defs || bits < 1 || bits > 8) return false;
+  if (bits == 0) {
+    if (pos != size || entries < 1) return false;
+    std::fill_n(out, n, uint8_t(base));
+    return true;
+  }
+  if (bits < 1 || bits > 8) return false;
   unsigned mask = (1u << bits) - 1;
   while (pos < size && n > 0) {
     unsigned header = 0;
@@ -466,18 +468,15 @@ __attribute__((target("ssse3,bmi2")))
 bool expand_ids_remap(uint8_t const* data, int size, uint8_t* out, int n,
                       uint8_t const* remap, int entries)
 {
-  if (size < 7) return false;
-  auto len = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
-             (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
-  if (len < 2 || len > 6 || len + 5 > size || data[len + 3] != 1) return false;
-  unsigned defs = n * 2;
-  for (int i = 0; i < len - 1; ++i) {
-    if (data[4 + i] != ((defs & 127) | (i + 2 < len ? 128 : 0))) return false;
-    defs >>= 7;
-  }
-  int pos = 4 + len;
+  int pos = prefix_bytes(data, size, n);
+  if (!pos || pos >= size) return false;
   int bits = data[pos++];
-  if (defs || bits < 1 || bits > 8) return false;
+  if (bits == 0) {
+    if (pos != size || entries < 1) return false;
+    std::fill_n(out, n, remap[0]);
+    return true;
+  }
+  if (bits < 1 || bits > 8) return false;
   unsigned mask = (1u << bits) - 1;
   __m128i const remap_vec = _mm_loadu_si128(reinterpret_cast<__m128i const*>(remap));
   while (pos < size && n > 0) {

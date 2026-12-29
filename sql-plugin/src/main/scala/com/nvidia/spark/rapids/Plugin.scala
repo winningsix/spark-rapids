@@ -944,7 +944,32 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
                 "org.apache.spark.sql.execution.datasources.FilePartition",
                 "org.apache.spark.sql.execution.datasources.PartitionedFile",
                 "org.apache.spark.sql.types.StructType",
-                "org.apache.spark.sql.types.StructField")
+                "org.apache.spark.sql.types.StructField",
+                "com.nvidia.spark.rapids.GpuProjectExec",
+                "com.nvidia.spark.rapids.GpuFilterExec",
+                "com.nvidia.spark.rapids.GpuFilterProjectExec",
+                "com.nvidia.spark.rapids.GpuCoalesceBatches",
+                "com.nvidia.spark.rapids.TargetSize",
+                "com.nvidia.spark.rapids.GpuHashAggregateExec",
+                "com.nvidia.spark.rapids.AggregateModeInfo",
+                "com.nvidia.spark.rapids.DynamicGpuPartialAggregateIterator",
+                "com.nvidia.spark.rapids.GpuMergeAggregateIterator",
+                "com.nvidia.spark.rapids.GpuSortExec",
+                "com.nvidia.spark.rapids.OutOfCoreSort$",
+                "com.nvidia.spark.rapids.GpuTopN",
+                "com.nvidia.spark.rapids.GpuShuffledSymmetricHashJoin",
+                "com.nvidia.spark.rapids.GpuShuffledHashJoinExec",
+                "com.nvidia.spark.rapids.GpuExpandExec",
+                "com.nvidia.spark.rapids.GpuWindowExec",
+                "com.nvidia.spark.rapids.parquet.HybridScanContext",
+                "com.nvidia.spark.rapids.parquet.ParquetScanFilters",
+                "com.nvidia.spark.rapids.parquet.GpuParquetFileFilterHandler$",
+                "org.apache.spark.sql.rapids.execution.GpuBroadcastExchangeExecBase",
+                "org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExec",
+                "org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch",
+                "org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase",
+                "org.apache.spark.sql.rapids.shims.StreamingStageGroupRDD",
+                "org.apache.spark.sql.execution.joins.UnsafeHashedRelation")
               val cl = getClass.getClassLoader
               var wcIdx = 0
               while (wcIdx < warmClasses.length) {
@@ -1120,9 +1145,10 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
               if (capturedEnv != null && org.apache.spark.SparkEnv.get == null) {
                 org.apache.spark.SparkEnv.set(capturedEnv)
               }
+              GpuDeviceManager.getDeviceId().foreach(ai.rapids.cudf.Cuda.setDevice)
               var attempts = 0
               var done = false
-              while (!done && attempts < 300) {
+              while (!done && attempts < 1200) {
                 if (org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
                     .isPipelinedShuffleManagerReady()) {
                   org.apache.spark.sql.rapids.shims.PipelinedShuffleShims

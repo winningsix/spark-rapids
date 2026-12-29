@@ -1439,36 +1439,48 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
         t.setDaemon(true)
         t.start()
       }
-    } else if (!registeredExecutor.get() && startedBgRegister.compareAndSet(false, true)) {
-      val capturedEnv = SparkEnv.get
-      val t = new Thread("rapids-rapids-ucx-exec-register") {
-        override def run(): Unit = {
-          if (capturedEnv != null && SparkEnv.get == null) {
-            SparkEnv.set(capturedEnv)
-          }
-          var attempts = 0
-          while (!registeredExecutor.get() && attempts < 600) {
-            try {
-              val e = SparkEnv.get
-              if (e != null && e.blockManager != null && e.blockManager.blockManagerId != null) {
-                ensureExecutorRegistered()
-              }
-            } catch {
-              case NonFatal(_) =>
+    } else if (!registeredExecutor.get()) {
+      val eNow = SparkEnv.get
+      if (eNow != null && eNow.blockManager != null && eNow.blockManager.blockManagerId != null) {
+        try {
+          GpuDeviceManager.getDeviceId().foreach(ai.rapids.cudf.Cuda.setDevice)
+          ensureExecutorRegistered()
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+      if (!registeredExecutor.get() && startedBgRegister.compareAndSet(false, true)) {
+        val capturedEnv = SparkEnv.get
+        val t = new Thread("rapids-rapids-ucx-exec-register") {
+          override def run(): Unit = {
+            if (capturedEnv != null && SparkEnv.get == null) {
+              SparkEnv.set(capturedEnv)
             }
-            if (!registeredExecutor.get()) {
-              attempts += 1
+            GpuDeviceManager.getDeviceId().foreach(ai.rapids.cudf.Cuda.setDevice)
+            var attempts = 0
+            while (!registeredExecutor.get() && attempts < 1200) {
               try {
-                Thread.sleep(15L)
+                val e = SparkEnv.get
+                if (e != null && e.blockManager != null && e.blockManager.blockManagerId != null) {
+                  ensureExecutorRegistered()
+                }
               } catch {
-                case _: InterruptedException => attempts = 600
+                case NonFatal(_) =>
+              }
+              if (!registeredExecutor.get()) {
+                attempts += 1
+                try {
+                  Thread.sleep(10L)
+                } catch {
+                  case _: InterruptedException => attempts = 1200
+                }
               }
             }
           }
         }
+        t.setDaemon(true)
+        t.start()
       }
-      t.setDaemon(true)
-      t.start()
     }
   }
 
