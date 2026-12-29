@@ -71,7 +71,7 @@ trait GpuPartitioning extends Partitioning with Serializable {
 
   def usesGPUShuffle: Boolean = forceGpuShuffle || (!forceHostSerialized && _useGPUShuffle)
 
-  def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing
+  def usesKudoGPUSlicing: Boolean = !forceGpuShuffle && _useKudoGPUSlicing
 
   def usesMultiThreadedShuffle: Boolean = !forceHostSerialized && _useMultiThreadedShuffle
 

@@ -25,24 +25,30 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuDeviceManager, GpuShuffledHashJoinExec, GpuShuffledSizedHashJoinExec, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuCoalesceBatches,
+  GpuDeviceManager, GpuShuffleCoalesceExec, GpuShuffledHashJoinExec,
+  GpuShuffledSizedHashJoinExec, RapidsConf, TargetSize}
 import com.nvidia.spark.rapids.shims.GpuRangePartitioning
-import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue, RapidsUcxOutputQueueManager}
+import com.nvidia.spark.rapids.shuffle.{PipelinedGroupLostException, RapidsUcxExchangeQueue,
+  RapidsUcxOutputQueueManager}
 
 import org.apache.spark.{MapOutputStatistics, SparkEnv}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.scheduler.{Pool, TaskSetManager}
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
-import org.apache.spark.sql.execution.adaptive.QueryStageExec
-import org.apache.spark.sql.rapids.RapidsPipelinedShuffleManagerLike
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec,
+  ResultQueryStageExec}
+import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
 import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.shims.{RapidsPipelinedShuffleInternalManager, StreamingStageGroup}
 import org.apache.spark.util.Utils
 
 private[sql] case class StreamingStageGroupBudget(
-    device: Long, host: Long, batch: Long, executors: Int) {
-  private val MaxChainedBuilds = 2
+    device: Long, host: Long, batch: Long, executors: Int,
+    maxConsumerStages: Int = Int.MaxValue,
+    maxExchanges: Int = Int.MaxValue) {
+  private val MaxChainedBuilds = if (device >= (16L << 30)) 4 else 2
 
   // One input and one output per active stage, a build batch per join, plus channel
   // residency. Bound the prediction by the data available, not total scan volume.
@@ -57,7 +63,8 @@ private[sql] case class StreamingStageGroupBudget(
       exchanges + BigInt(RapidsUcxExchangeQueue.DefaultCreditBytes) * readers
     val scratch = (BigInt(batch) * 2).max(observedDevice) * (exchanges + 1)
     val staging = BigInt(batch).max(observedHost) * exchanges
-    !overlapping && scratch + BigInt(batch) * builds + channels.min(bytes) <= device &&
+    exchanges <= maxExchanges && buildsPerStage.size <= maxConsumerStages && !overlapping &&
+      scratch + BigInt(batch) * builds + channels.min(bytes) <= device &&
       staging + staging.min(bytes) <= host
   }
 }
@@ -98,6 +105,46 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
     Option(property(SQLExecution.EXECUTION_ROOT_ID_KEY))
       .orElse(Option(property(SQLExecution.EXECUTION_ID_KEY)))
 
+  def readerWaves(plan: SparkPlan): Boolean = {
+    val conf = plan.conf
+    StreamingStageGroup.enabled(conf) && conf.adaptiveExecutionEnabled &&
+      conf.pipelinedShuffleFullPlanAQEEnabled &&
+      conf.getConfString("spark.sql.shuffle.pipelined.nestedProbe.enabled", "false").toBoolean &&
+      SparkEnv.get.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike] &&
+      !SparkEnv.get.conf.getBoolean("spark.shuffle.streaming.groupAdmission.enabled", false) &&
+      RapidsPipelinedShuffleInternalManager.readerWaves
+  }
+
+  private[sql] def effectiveConcurrentGpuTasks(conf: RapidsConf): Int = {
+    val base = conf.concurrentGpuTasks.map(_.intValue()).getOrElse {
+      val totalMemory = GpuDeviceManager.getMemorySize
+      if (totalMemory > 0) {
+        math.max(1, math.min(4, (totalMemory / (4L * conf.gpuTargetBatchSizeBytes)).toInt))
+      } else {
+        2
+      }
+    }
+    val maxCap = conf.maxConcurrentGpuTasks.intValue()
+    if (maxCap > 0) math.min(base, maxCap) else base
+  }
+
+  private[sql] def isLowPermitSingleExecutor(plan: SparkPlan, conf: RapidsConf): Boolean = {
+    val nestedWaves =
+      plan.conf.getConfString("spark.sql.shuffle.pipelined.nestedProbe.enabled", "false")
+        .toBoolean && readerWaves(plan)
+    !nestedWaves &&
+      RapidsConf.PIPELINED_SHUFFLE_LOW_PERMIT_SINGLE_GPU_GUARD_ENABLED.get(plan.conf) && {
+        val executors = Option(SparkEnv.get).map { env =>
+          if (plan.session != null && plan.session.sparkContext.isLocal) {
+            1
+          } else {
+            math.max(1, env.conf.getInt("spark.executor.instances", 1))
+          }
+        }.getOrElse(1)
+        executors <= 1 && effectiveConcurrentGpuTasks(conf) <= 2
+      }
+  }
+
   def budget(plan: SparkPlan): StreamingStageGroupBudget = {
     val conf = new RapidsConf(plan.conf)
     val batch = conf.gpuTargetBatchSizeBytes
@@ -107,32 +154,74 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
     val device = conf.rmmExactAlloc.orElse(capacity.map(_._1))
       .orElse(Option(GpuDeviceManager.getMemorySize).filter(_ > 0))
       .getOrElse(batch * 4 * conf.concurrentGpuTasks.fold(2)(_.intValue()))
-    val host = (capacity.map(_._2).toSeq ++ Seq(conf.multiThreadReadMemoryLimit,
-      conf.asyncReadMaxInFlightHostMemoryBytes) ++ conf.offHeapLimit)
-      .filter(_ > 0).minOption.getOrElse(math.max(conf.pinnedPoolSize, device))
+    val configured = RapidsPipelinedShuffleInternalManager.shuffleHostBytes(conf, device)
+    val asyncKey = RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key
+    val withAsyncCap =
+      if (plan.conf.getConfString(asyncKey, null) != null ||
+          plan.conf.getConfString(asyncKey.replace("cudf", "rapids"), null) != null) {
+        math.min(configured, conf.asyncReadMaxInFlightHostMemoryBytes)
+      } else {
+        configured
+      }
+    val host = capacity.map(_._2).filter(_ > 0).fold(withAsyncCap)(math.min(_, withAsyncCap))
     // The placement SPI also runs with Spark's native manager, which has no UCX tenants.
     val groups = SparkEnv.get.pipelinedShuffleManager match {
       case _: RapidsPipelinedShuffleManagerLike =>
         RapidsPipelinedShuffleInternalManager.groupCapacity.limit
       case _ => 1
     }
-    StreamingStageGroupBudget(device / groups, host / groups, batch,
-      math.max(1, SparkEnv.get.conf.getInt("spark.executor.instances", 1)))
+    val executors = Option(SparkEnv.get).map { env =>
+      if (plan.session != null && plan.session.sparkContext.isLocal) {
+        1
+      } else {
+        math.max(1, env.conf.getInt("spark.executor.instances", 1))
+      }
+    }.getOrElse(1)
+    val lowPermit = isLowPermitSingleExecutor(plan, conf)
+    val maxConsumerStages = if (lowPermit) 1 else Int.MaxValue
+    val maxExchanges = if (lowPermit && !readerWaves(plan)) 1 else Int.MaxValue
+    StreamingStageGroupBudget(
+      device / groups, host / groups, batch, executors, maxConsumerStages, maxExchanges)
   }
 
   def demote(plan: SparkPlan, keys: Set[Int]): SparkPlan = {
     if (keys.isEmpty) {
       plan
     } else {
+      plan match {
+        case aqe: AdaptiveSparkPlanExec if aqe.isFinalPlan =>
+          return demote(aqe.executedPlan, keys)
+        case rqs: ResultQueryStageExec =>
+          val inner = demote(rqs.plan, keys)
+          return if (inner eq rqs.plan) rqs else rqs.copy(plan = inner)
+        case _ =>
+      }
+      val rapidsConf = new RapidsConf(plan.conf)
+      val needHostCoalesce =
+        !rapidsConf.isUCXShuffleManagerMode || !GpuShuffleEnv.useGPUShuffle(rapidsConf)
+      val targetBytes = rapidsConf.gpuTargetBatchSizeBytes
       val regular = mutable.HashMap.empty[Int, Exchange]
-      val direct = plan.transformUp {
+      def isDemotedChild(node: SparkPlan): Boolean = node match {
+        case g: GpuShuffleExchangeExec => regular.contains(g.pipelinedReuseKey)
+        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) =>
+          regular.contains(g.pipelinedReuseKey)
+        case _ => false
+      }
+      val direct = plan.transformUpWithSubqueries {
         case g: GpuShuffleExchangeExec if g.pipelined && keys(g.pipelinedReuseKey) =>
-          regular.getOrElseUpdate(g.pipelinedReuseKey, {
+          val ex = regular.getOrElseUpdate(g.pipelinedReuseKey, {
             val fresh = g.copy(pipelined = false)(g.outputPartitioning)
             fresh.copyTagsFrom(g)
             fresh.setPipelinedReuseKey(g.pipelinedReuseKey)
             fresh
           })
+          if (needHostCoalesce && !(g eq plan)) {
+            val sc = GpuShuffleCoalesceExec(ex, targetBytes)
+            sc.copyTagsFrom(g)
+            sc
+          } else {
+            ex
+          }
         case s: ShuffleExchangeExec if s.pipelined && keys(s.pipelinedReuseKey) =>
           regular.getOrElseUpdate(s.pipelinedReuseKey, {
             val fresh = s.copy(pipelined = false)
@@ -140,13 +229,67 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
             fresh
           })
       }
-      direct.transformUp {
+      val rewired = direct.transformUpWithSubqueries {
         case r @ ReusedExchangeExec(_, g: GpuShuffleExchangeExec)
             if regular.contains(g.pipelinedReuseKey) =>
-          r.copy(child = regular(g.pipelinedReuseKey))
+          val rc = r.copy(child = regular(g.pipelinedReuseKey))
+          rc.copyTagsFrom(r)
+          if (needHostCoalesce && !(r eq plan)) {
+            val sc = GpuShuffleCoalesceExec(rc, targetBytes)
+            sc.copyTagsFrom(r)
+            sc
+          } else {
+            rc
+          }
         case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec)
             if regular.contains(s.pipelinedReuseKey) =>
-          r.copy(child = regular(s.pipelinedReuseKey))
+          val rc = r.copy(child = regular(s.pipelinedReuseKey))
+          rc.copyTagsFrom(r)
+          rc
+      }
+      if (!needHostCoalesce || regular.isEmpty) {
+        rewired
+      } else {
+        val collapsed = rewired.transformUpWithSubqueries {
+          case GpuShuffleCoalesceExec(inner: GpuShuffleCoalesceExec, _) =>
+            inner
+          case cb @ GpuCoalesceBatches(sc: GpuShuffleCoalesceExec, _: TargetSize) =>
+            sc.copyTagsFrom(cb)
+            sc
+        }
+        collapsed.transformUpWithSubqueries {
+          case j: GpuShuffledSizedHashJoinExec[_] =>
+            val newChildren = Seq(j.left, j.right).map {
+              case GpuCoalesceBatches(GpuShuffleCoalesceExec(c, _), _) if isDemotedChild(c) => c
+              case GpuShuffleCoalesceExec(c, _) if isDemotedChild(c) => c
+              case other => other
+            }
+            if ((newChildren.head eq j.left) && (newChildren(1) eq j.right)) {
+              j
+            } else {
+              val updated = j.withNewChildren(newChildren)
+              updated.copyTagsFrom(j)
+              updated
+            }
+          case x @ GpuShuffledHashJoinExec(
+              _, _, _, buildSide, _,
+              left: GpuShuffleCoalesceExec,
+              GpuCoalesceBatches(GpuShuffleCoalesceExec(rc, _), _), _, _)
+              if buildSide == GpuBuildRight && rapidsConf.shuffledHashJoinOptimizeShuffle &&
+                isDemotedChild(rc) =>
+            val updated = x.withNewChildren(Seq(left, rc))
+            updated.copyTagsFrom(x)
+            updated
+          case x @ GpuShuffledHashJoinExec(
+              _, _, _, buildSide, _,
+              GpuCoalesceBatches(GpuShuffleCoalesceExec(lc, _), _),
+              right: GpuShuffleCoalesceExec, _, _)
+              if buildSide == GpuBuildLeft && rapidsConf.shuffledHashJoinOptimizeShuffle &&
+                isDemotedChild(lc) =>
+            val updated = x.withNewChildren(Seq(lc, right))
+            updated.copyTagsFrom(x)
+            updated
+        }
       }
     }
   }
@@ -163,6 +306,7 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
   // wave. Reserve peak slots across that boundary, not the sum of successive waves.
   // Keep the group watermark independent of slot reuse.
   private[sql] def demand(plan: SparkPlan): (Int, Long) = {
+    val waves = readerWaves(plan)
     val groups = mutable.Set.empty[Set[Int]]
     val producers = mutable.Set.empty[Int]
     case class Slots(active: Long, peak: Long)
@@ -185,12 +329,24 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
           val child = stage(g.child, input(g))
           branches += child.peak
           active += child.active
+        case j @ (_: GpuShuffledHashJoinExec | _: GpuShuffledSizedHashJoinExec[_]) if waves =>
+          var maxChildActive = 0L
+          j.children.foreach { c =>
+            val before = active
+            visit(c)
+            val delta = active - before
+            active = before
+            maxChildActive = math.max(maxChildActive, delta)
+          }
+          active += maxChildActive
         case e: Exchange => prefixes += stage(e.child).peak
         case other => other.children.foreach(visit)
       }
       visit(root)
-      // Zipped join inputs share a reader task. Only leaf producers can run in waves.
-      if (readers > 0) active += math.max(readers, root.outputPartitioning.numPartitions)
+      // Reserve one initial reader per active stage. Spark schedules later partitions
+      // from executor-owned output, preserving producer progress on each executor.
+      if (readers > 0 && waves) active += 1L
+      else if (readers > 0) active += math.max(readers, root.outputPartitioning.numPartitions)
       Slots(active, math.max(active, math.max(prefixes, branches)))
     }
     val slots = stage(plan)
@@ -262,9 +418,33 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
         .isInstanceOf[RapidsPipelinedShuffleManagerLike]) &&
         plan.exists { case g: GpuShuffleExchangeExec => g.pipelined; case _ => false }) {
       val limits = budget(plan)
+      def immediatePipeKeys(node: SparkPlan): Seq[Int] = node match {
+        case _: QueryStageExec | _: BroadcastExchangeLike => Nil
+        case g: GpuShuffleExchangeExec => if (g.pipelined) Seq(g.pipelinedReuseKey) else Nil
+        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) =>
+          if (g.pipelined) Seq(g.pipelinedReuseKey) else Nil
+        case _: Exchange => Nil
+        case other => other.children.flatMap(immediatePipeKeys)
+      }
+      def subtreePipeKeys(node: SparkPlan): Set[Int] = {
+        val acc = mutable.HashSet.empty[Int]
+        def walkSub(n: SparkPlan): Unit = n match {
+          case _: QueryStageExec | _: BroadcastExchangeLike =>
+          case g: GpuShuffleExchangeExec if g.pipelined =>
+            acc += g.pipelinedReuseKey
+            walkSub(g.child)
+          case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
+            acc += g.pipelinedReuseKey
+          case _: Exchange =>
+          case other => other.children.foreach(walkSub)
+        }
+        walkSub(node)
+        acc.toSet
+      }
       def component(root: SparkPlan): Unit = {
         val members = mutable.ArrayBuffer.empty[(GpuShuffleExchangeExec, Int, Int)]
         val leaves = mutable.HashSet.empty[Int]
+        val joins = mutable.ArrayBuffer.empty[SparkPlan]
         def visit(node: SparkPlan, depth: Int, reader: Int): Unit = node match {
           case _: QueryStageExec =>
           case j: GpuDriverlessBroadcastHashJoinExec =>
@@ -289,23 +469,114 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
           case e: Exchange => component(e.child)
           // Only a zipped join guarantees that the same task opens all its inputs.
           case j @ (_: GpuShuffledHashJoinExec | _: GpuShuffledSizedHashJoinExec[_]) =>
+            joins += j
             j.children.foreach(visit(_, depth, reader))
           case other if other.children.size == 1 => visit(other.children.head, depth, reader)
           case other => other.children.foreach(c => visit(c, depth, c.id))
         }
         visit(root, 0, -1)
         val keys = members.iterator.map(_._1.pipelinedReuseKey).toSet
+        val upstreamByKey = members.groupBy(_._1.pipelinedReuseKey).map { case (k, occs) =>
+          k -> subtreePipeKeys(occs.head._1.child)
+        }
+        val precedes = mutable.HashMap.empty[Int, mutable.HashSet[Int]]
+        upstreamByKey.foreach { case (k, ups) =>
+          ups.foreach(u => precedes.getOrElseUpdate(u, mutable.HashSet.empty) += k)
+        }
+        def reaches(src: Int, dst: Int): Boolean = {
+          if (src == dst) true
+          else {
+            val seen = mutable.HashSet[Int](src)
+            val q = mutable.Queue[Int](src)
+            var hit = false
+            while (q.nonEmpty && !hit) {
+              val cur = q.dequeue()
+              precedes.get(cur).foreach(_.foreach { nxt =>
+                if (nxt == dst) hit = true
+                else if (seen.add(nxt)) q.enqueue(nxt)
+              })
+            }
+            hit
+          }
+        }
+        val joinSides = mutable.HashMap.empty[Int, (SparkPlan, SparkPlan)]
+        joins.foreach {
+          case shj: GpuShuffledHashJoinExec =>
+            val (bPlan, sPlan) =
+              if (shj.buildSide == GpuBuildRight) (shj.right, shj.left) else (shj.left, shj.right)
+            if (immediatePipeKeys(bPlan).nonEmpty && immediatePipeKeys(sPlan).nonEmpty) {
+              joinSides(shj.id) = (bPlan, sPlan)
+            }
+          case sym: GpuShuffledSizedHashJoinExec[_] =>
+            val preferRight = sym.joinType match {
+              case org.apache.spark.sql.catalyst.plans.LeftOuter |
+                   org.apache.spark.sql.catalyst.plans.LeftExistence(_) => true
+              case org.apache.spark.sql.catalyst.plans.RightOuter => false
+              case _ =>
+                RapidsPipelinedExchangeUtils.estimatedSubtreeBytes(sym.right) <=
+                  RapidsPipelinedExchangeUtils.estimatedSubtreeBytes(sym.left)
+            }
+            val side = if (preferRight) GpuBuildRight else GpuBuildLeft
+            val (bPlan, sPlan) = if (preferRight) (sym.right, sym.left) else (sym.left, sym.right)
+            if (immediatePipeKeys(bPlan).nonEmpty && immediatePipeKeys(sPlan).nonEmpty) {
+              sym.setPreferredStreamBuildSide(side)
+              joinSides(sym.id) = (bPlan, sPlan)
+            }
+          case _ =>
+        }
+        val occByKey = members.groupBy(_._1.pipelinedReuseKey).map { case (k, occs) =>
+          k -> occs.head._1
+        }
+        def probeSpineLeaves(node: SparkPlan, visitedKeys: Set[Int] = Set.empty): Set[Int] =
+          node match {
+            case _: QueryStageExec | _: BroadcastExchangeLike => Set.empty
+            case g: GpuShuffleExchangeExec if g.pipelined =>
+              val k = g.pipelinedReuseKey
+              if (leaves.contains(k)) Set(k)
+              else if (visitedKeys.contains(k)) Set.empty
+              else probeSpineLeaves(g.child, visitedKeys + k)
+            case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
+              val k = g.pipelinedReuseKey
+              if (leaves.contains(k)) Set(k)
+              else if (visitedKeys.contains(k)) Set.empty
+              else occByKey.get(k).map(ex => probeSpineLeaves(ex.child, visitedKeys + k))
+                .getOrElse(Set.empty)
+            case _: Exchange => Set.empty
+            case j @ (_: GpuShuffledHashJoinExec | _: GpuShuffledSizedHashJoinExec[_]) =>
+              joinSides.get(j.id) match {
+                case Some((_, subStream)) => probeSpineLeaves(subStream, visitedKeys)
+                case None => j.children.flatMap(probeSpineLeaves(_, visitedKeys)).toSet
+              }
+            case other => other.children.flatMap(probeSpineLeaves(_, visitedKeys)).toSet
+          }
+        val buildBlockersByKey = mutable.HashMap.empty[Int, mutable.HashSet[Int]]
+        joins.foreach { j =>
+          joinSides.get(j.id).foreach { case (bPlan, sPlan) =>
+            val bKeys = immediatePipeKeys(bPlan).distinct
+            val bSub = subtreePipeKeys(bPlan)
+            val pLeaves = probeSpineLeaves(sPlan).filterNot(bSub.contains).toSeq
+            pLeaves.foreach { pk =>
+              bKeys.filter(bk => bk != pk && !reaches(pk, bk)).foreach { bk =>
+                precedes.getOrElseUpdate(bk, mutable.HashSet.empty) += pk
+                buildBlockersByKey.getOrElseUpdate(pk, mutable.HashSet.empty) += bk
+              }
+            }
+          }
+        }
+        val waves = readerWaves(plan)
         members.groupBy(_._1.pipelinedReuseKey).values.foreach { occurrences =>
+          val key = occurrences.head._1.pipelinedReuseKey
           val depth = occurrences.map(_._2).max
-          val leafBatch = if (leaves.contains(occurrences.head._1.pipelinedReuseKey)) {
+          val leafBatch = if (leaves.contains(key)) {
             limits.batch
           } else 0L
           val localReaders = if (occurrences.forall(_._3 == occurrences.head._3)) {
             occurrences.size
           } else 1
+          val blockers = buildBlockersByKey.get(key).map(_.toSet).getOrElse(Set.empty)
           val group = StreamingStageGroup(keys, depth, limits.host / 2 / keys.size, leafBatch,
             localReaders, occurrences.size > 1 || occurrences.head._1.replayOwner.nonEmpty,
-            RapidsPipelinedShuffleInternalManager.groupCapacity.limit)
+            RapidsPipelinedShuffleInternalManager.groupCapacity.limit, waves, blockers)
           occurrences.foreach { case (g, _, _) => g.streamingStageGroup = Some(group) }
         }
       }

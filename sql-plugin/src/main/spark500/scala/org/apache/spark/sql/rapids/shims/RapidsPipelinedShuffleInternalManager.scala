@@ -103,7 +103,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
     val activeJobEpochs = mutable.HashSet.empty[Int]
     val createdAtMs: Long = System.currentTimeMillis()
     var hadAnyEpoch: Boolean = false
-    var broadcastedAllDone: Boolean = numMaps == 0
+    @volatile var broadcastedAllDone: Boolean = numMaps == 0
 
     def allMappersDone: Boolean = completedMappers.cardinality() >= numMaps
 
@@ -126,6 +126,9 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       val context: RpcCallContext)
 
   private val shuffles = new ConcurrentHashMap[Int, ShuffleControlState]()
+  private val shuffleIdByReuseKey = new ConcurrentHashMap[Int, Integer]()
+  private val buildReuseKeysByShuffleId = new ConcurrentHashMap[Int, Array[Int]]()
+  @volatile private var onAllMappersDoneRevive: () => Unit = () => ()
   private val jobToShuffles = new ConcurrentHashMap[Int, mutable.HashSet[Int]]()
   private val execToShuffles = new ConcurrentHashMap[Long, mutable.HashSet[Int]]()
   private val executorEndpoints = new ConcurrentHashMap[String, RpcEndpointRef]()
@@ -133,6 +136,47 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   private val waitingMetaQueries = new ArrayBuffer[PendingRapidsMetaQuery]()
   private val nextPeerIdx = new AtomicInteger(1)
   private val capacities = mutable.HashMap.empty[String, (Long, Long)]
+
+  def setOnAllMappersDoneRevive(fn: () => Unit): Unit = {
+    onAllMappersDoneRevive = fn
+  }
+
+  def bindReuseKey(shuffleId: Int, reuseKey: Int, buildReuseKeys: Set[Int]): Unit = {
+    shuffleIdByReuseKey.put(reuseKey, Integer.valueOf(shuffleId))
+    if (buildReuseKeys.nonEmpty) {
+      buildReuseKeysByShuffleId.put(shuffleId, buildReuseKeys.toArray)
+    }
+  }
+
+  // Scheduler lock is held. Never acquire the coordinator monitor here.
+  def pendingOutput(id: Int): Boolean = {
+    val state = shuffles.get(id)
+    state != null && !state.broadcastedAllDone
+  }
+
+  private val emptyIntArray = Array.emptyIntArray
+
+  def buildBlockerShuffleIds(shuffleId: Int): Array[Int] = {
+    val bKeys = buildReuseKeysByShuffleId.get(shuffleId)
+    if (bKeys == null || bKeys.isEmpty) {
+      emptyIntArray
+    } else {
+      val resolved = new Array[Int](bKeys.length)
+      var n = 0
+      var i = 0
+      while (i < bKeys.length) {
+        val bSid = shuffleIdByReuseKey.get(bKeys(i))
+        if (bSid != null && bSid.intValue() != shuffleId) {
+          resolved(n) = bSid.intValue()
+          n += 1
+        }
+        i += 1
+      }
+      if (n == 0) emptyIntArray
+      else if (n == resolved.length) resolved
+      else java.util.Arrays.copyOf(resolved, n)
+    }
+  }
 
   def streamingStageGroupCapacity: Option[(Long, Long)] = synchronized {
     capacities.valuesIterator.reduceOption { (a, b) =>
@@ -187,6 +231,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
     if (notifyDoneParts >= 0) {
       RapidsUcxOutputQueueManager.markAllMappersDone(shuffleId, notifyDoneParts)
       broadcastAllMappersDoneToExecutors(shuffleId, notifyDoneParts)
+      onAllMappersDoneRevive()
     }
   }
 
@@ -265,6 +310,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       }
     }
     toCleanup.foreach { sid =>
+      buildReuseKeysByShuffleId.remove(sid)
       localCleanup(sid)
       broadcastCleanupToExecutors(sid)
     }
@@ -284,6 +330,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       }
     }
     toCleanup.foreach { sid =>
+      buildReuseKeysByShuffleId.remove(sid)
       localCleanup(sid)
       broadcastCleanupToExecutors(sid)
     }
@@ -301,6 +348,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       }
       shuffles.remove(shuffleId) != null
     }
+    buildReuseKeysByShuffleId.remove(shuffleId)
     localCleanup(shuffleId)
     broadcastCleanupToExecutors(shuffleId)
     existed
@@ -532,6 +580,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     isPureProducer: Boolean,
     hostBudget: Long,
     hostTee: Boolean,
+    readerWaves: Boolean,
     context: TaskContext,
     metricsReporter: ShuffleWriteMetricsReporter,
     localBlockManagerId: BlockManagerId,
@@ -598,7 +647,8 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
         if (pendingIds.nonEmpty) {
           outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse,
             hostBudget, hostTee, StreamingStageGroupAdmission.deviceBudget(context)
-              .getOrElse(Long.MaxValue), fenceDeviceWrites = localTypes.isEmpty)
+              .getOrElse(Long.MaxValue), fenceDeviceWrites = localTypes.isEmpty,
+            spillLateReaders = readerWaves)
           pendingIds.clear()
           pendingPkts.clear()
           if (enforceBackpressure) {
@@ -1040,7 +1090,9 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           }
           val reply = rawDriverCoordinatorRef.askSync[RegisterRapidsUcxExecutorReply](
             RegisterRapidsUcxExecutor(env.executorId, bmId.host, execUcxPort, cleanupRef,
-              GpuDeviceManager.getMemorySize, new RapidsConf(env.conf).multiThreadReadMemoryLimit))
+              GpuDeviceManager.getMemorySize,
+              RapidsPipelinedShuffleInternalManager.shuffleHostBytes(rapidsConf,
+                GpuDeviceManager.getMemorySize)))
           bridge.foreach(_.setLocalPeerIndex(reply.assignedPeerIndex))
           reply.existingPeers.foreach { peer =>
             if (peer.executorId != env.executorId) {
@@ -1189,6 +1241,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           ucxHandle.isPureProducer,
           dep.queueBudget,
           hostTee,
+          dep.streamingStageGroup.exists(_.readerWaves),
           context,
           metrics,
           env.blockManager.blockManagerId,
@@ -1289,12 +1342,57 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
     driverCoordinatorEndpoint.foreach(_.updateReplayLeases(shuffleId, replayLeases))
   }
 
+  // Older Spark builds have no reader-wave scheduler. Keep their gang admission.
+  private lazy val readerWaves: Boolean = driverCoordinatorEndpoint.exists { endpoint =>
+    org.apache.spark.SparkContext.getActive.exists { sc =>
+      val scheduler = sc.taskScheduler
+      val reviveOpt = scheduler.getClass.getMethods.find(m =>
+        m.getName == "reviveResidentOffers" && m.getParameterCount == 0)
+      reviveOpt.foreach { rm =>
+        endpoint.setOnAllMappersDoneRevive(() => rm.invoke(scheduler))
+      }
+      val hook2 = scheduler.getClass.getMethods.find(m =>
+        m.getName == "installResidentShuffleWaves" &&
+          m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]], classOf[Function1[_, _]]))
+      hook2 match {
+        case Some(m2) =>
+          m2.invoke(
+            scheduler,
+            (id: Int) => endpoint.pendingOutput(id),
+            (id: Int) => endpoint.buildBlockerShuffleIds(id))
+          true
+        case None =>
+          val hook1 = scheduler.getClass.getMethods.find(m =>
+            m.getName == "installResidentShuffleWaves" &&
+              m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]]))
+          hook1.foreach(_.invoke(scheduler, (id: Int) => endpoint.pendingOutput(id)))
+          hook1.isDefined
+      }
+    }
+  }
+
+  private[shims] def bindDriverShuffleReuseKey(
+      shuffleId: Int, reuseKey: Int, buildReuseKeys: Set[Int]): Unit = {
+    driverCoordinatorEndpoint.foreach(_.bindReuseKey(shuffleId, reuseKey, buildReuseKeys))
+  }
+
   private[shims] def activeDriverConsumerTaskDemand: Int = {
     driverCoordinatorEndpoint.map(_.activeConsumerTaskDemand).getOrElse(0)
   }
 }
 
 object RapidsPipelinedShuffleInternalManager {
+  private[spark] def shuffleHostBytes(conf: RapidsConf, fallback: Long): Long = {
+    val pools = BigInt(conf.pageablePoolSize) + conf.pinnedPoolSize
+    val limit = conf.offHeapLimit.filter(_ > 0L)
+    if (pools > 0) pools.min(BigInt(limit.getOrElse(Long.MaxValue))).toLong
+    else limit.getOrElse(fallback)
+  }
+
+  private[spark] def readerWaves: Boolean =
+    SparkEnv.get.pipelinedShuffleManager.asInstanceOf[RapidsPipelinedShuffleManagerBase]
+      .getRealImpl.asInstanceOf[RapidsPipelinedShuffleInternalManager].readerWaves
+
   private[spark] def groupCapacity: StreamingGroupCapacity =
     SparkEnv.get.pipelinedShuffleManager.asInstanceOf[RapidsPipelinedShuffleManagerBase]
       .getRealImpl.asInstanceOf[RapidsPipelinedShuffleInternalManager].groupCapacity
@@ -1305,6 +1403,15 @@ object RapidsPipelinedShuffleInternalManager {
     }.collect {
       case internal: RapidsPipelinedShuffleInternalManager => internal
     }.flatMap(_.driverCoordinatorEndpoint).flatMap(_.streamingStageGroupCapacity)
+  }
+
+  def bindShuffleReuseKey(shuffleId: Int, reuseKey: Int, buildReuseKeys: Set[Int]): Unit = {
+    Option(SparkEnv.get).flatMap(e => Option(e.pipelinedShuffleManager)).collect {
+      case mgr: RapidsPipelinedShuffleManagerBase => mgr.getRealImpl
+    }.collect {
+      case internal: RapidsPipelinedShuffleInternalManager =>
+        internal.bindDriverShuffleReuseKey(shuffleId, reuseKey, buildReuseKeys)
+    }
   }
 
   def notifyReplayLeases(

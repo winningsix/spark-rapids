@@ -27,7 +27,7 @@ import scala.util.control.NonFatal
 import com.google.common.util.concurrent.Uninterruptibles
 import com.nvidia.spark.rapids.{Arm, GpuMetric, GpuSemaphore, RapidsConf, TaskRegistryTracker}
 import com.nvidia.spark.rapids.jni.RmmSpark
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{EtagSource, FileStatus}
 import org.apache.parquet.column.statistics.LongStatistics
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
@@ -52,8 +52,9 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPipelinedShuffleManagerLike}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.types.{ByteType, DataType, DoubleType, LongType, StringType}
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, DoubleType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.ThreadUtils
 
 object PipelinedShuffleShims {
   def reducer(spec: ShufflePartitionSpec): Option[Int] = spec match {
@@ -198,54 +199,109 @@ object PipelinedShuffleShims {
     }
   }
 
+  private case class RangeObjectId(path: String, length: Long, etag: String)
+  private case class RangeSnapshot(files: Vector[RangeObjectId], keyName: String)
+  private val separateRangeCache =
+    new java.util.LinkedHashMap[RangeSnapshot, java.lang.Boolean](32, 0.75f, true) {
+      override def removeEldestEntry(
+          e: java.util.Map.Entry[RangeSnapshot, java.lang.Boolean]): Boolean = size() > 32
+    }
+
+  private[shims] def resolveSeparateRanges(files: Vector[FileStatus], keyName: String)
+      (compute: => Boolean): Boolean = {
+    val ids = files.collect {
+      case f: EtagSource if f.getPath.toUri.getScheme == "s3a" &&
+          Option(f.getEtag).exists(_.nonEmpty) =>
+        RangeObjectId(f.getPath.toString, f.getLen, f.getEtag)
+    }
+    if (ids.isEmpty || ids.size != files.size || ids.size > 4096) {
+      compute
+    } else {
+      val key = RangeSnapshot(ids, keyName)
+      val cached = separateRangeCache.synchronized(separateRangeCache.get(key))
+      if (cached != null) {
+        cached.booleanValue()
+      } else {
+        val value = compute
+        separateRangeCache.synchronized {
+          separateRangeCache.put(key, java.lang.Boolean.valueOf(value))
+        }
+        value
+      }
+    }
+  }
+
   // Spark splits a Parquet scan only between row groups. Disjoint closed
   // intervals for a non-null key therefore imply partition-local groups.
-  // Do not cache this proof by path or use sampled catalog statistics.
+  // Cache on S3 only when every object carries a non-empty immutable ETag + length.
   private def separateRanges(fs: HadoopFsRelation, key: Attribute): Boolean = {
-    val files = fs.location.inputFiles
-    val maxFooters = 128
-    if (files.isEmpty || files.length > maxFooters || !files.forall(_.startsWith("file:")) ||
-        files.distinct.length != files.length ||
-        fs.sparkSession.sessionState.conf.parquetFieldIdReadEnabled ||
+    val maxFooters = 4096
+    if (fs.sparkSession.sessionState.conf.parquetFieldIdReadEnabled ||
         fs.dataSchema.fields.count(_.name.equalsIgnoreCase(key.name)) != 1 ||
         !fs.dataSchema.fields.exists(f => f.name == key.name && f.dataType == LongType)) {
       false
-    } else {
-      val intervals = new java.util.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
-      val conf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
-      try {
-        val complete = java.util.Arrays.stream(files).parallel().allMatch { file =>
-          val input = HadoopInputFile.fromPath(new Path(file), conf)
-          Arm.withResource(ParquetFileReader.open(input)) { reader =>
-            val footer = reader.getFooter
-            val schema = footer.getFileMetaData.getSchema
-            val field = schema.getType(schema.getFieldIndex(key.name)).asPrimitiveType()
-            schema.getFields.asScala.count(_.getName.equalsIgnoreCase(key.name)) == 1 &&
-              field.getLogicalTypeAnnotation == null &&
-              field.getPrimitiveTypeName == PrimitiveTypeName.INT64 &&
-              footer.getBlocks.asScala.forall { block =>
-                block.getColumns.asScala.find(_.getPath.toArray.sameElements(Array(key.name)))
-                  .exists { column =>
-                    column.getStatistics match {
-                      case stats: LongStatistics if stats.hasNonNullValue &&
-                          stats.isNumNullsSet && stats.getNumNulls == 0 &&
-                          column.getValueCount == block.getRowCount =>
-                        intervals.add((stats.getMin, stats.getMax))
-                      case _ => false
+    } else try {
+      val statuses = fs.location.listFiles(Nil, Nil).iterator.flatMap(_.files)
+        .map(_.fileStatus).toVector
+      val paths = statuses.map(_.getPath.toString)
+      val supportedScheme = statuses.nonEmpty && statuses.forall { s =>
+        val scheme = s.getPath.toUri.getScheme
+        scheme == "file" || scheme == "s3a"
+      }
+      if (!supportedScheme || statuses.size > maxFooters || paths.distinct.size != paths.size) {
+        false
+      } else {
+        resolveSeparateRanges(statuses, key.name) {
+          val conf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+          conf.setClassLoader(
+            Option(Thread.currentThread().getContextClassLoader).getOrElse(getClass.getClassLoader))
+          val remote = statuses.forall(_.getPath.toUri.getScheme == "s3a")
+          val threads = if (remote) 128 else 16
+          def checkFile(status: FileStatus): Option[Seq[(Long, Long)]] = {
+            val input = HadoopInputFile.fromStatus(status, conf)
+            Arm.withResource(ParquetFileReader.open(input)) { reader =>
+              val footer = reader.getFooter
+              val schema = footer.getFileMetaData.getSchema
+              val field = schema.getType(schema.getFieldIndex(key.name)).asPrimitiveType()
+              if (schema.getFields.asScala.count(_.getName.equalsIgnoreCase(key.name)) != 1 ||
+                  field.getLogicalTypeAnnotation != null ||
+                  field.getPrimitiveTypeName != PrimitiveTypeName.INT64) {
+                None
+              } else {
+                val blockRanges = footer.getBlocks.asScala.map { block =>
+                  block.getColumns.asScala.find(_.getPath.toArray.sameElements(Array(key.name)))
+                    .flatMap { column =>
+                      column.getStatistics match {
+                        case stats: LongStatistics if stats.hasNonNullValue &&
+                            stats.isNumNullsSet && stats.getNumNulls == 0 &&
+                            column.getValueCount == block.getRowCount =>
+                          Some((stats.getMin, stats.getMax))
+                        case _ => None
+                      }
                     }
-                  }
+                }
+                if (blockRanges.forall(_.isDefined)) Some(blockRanges.flatten.toSeq) else None
               }
+            }
+          }
+          val fileResults = statuses.iterator.grouped(if (remote) 512 else 128).flatMap { batch =>
+            if (batch.size == 1) batch.map(checkFile)
+            else ThreadUtils.parmap(batch, "separateRanges", threads.min(batch.size))(checkFile)
+          }.toVector
+          if (!fileResults.forall(_.isDefined)) {
+            false
+          } else {
+            val sorted = fileResults.iterator.flatMap(_.get).toSeq.sortBy(_._1)
+            sorted.size > 1 && sorted.sliding(2).forall { pair =>
+              val (lo, hi) = pair.head
+              val (nextLo, nextHi) = pair.last
+              lo <= hi && hi < nextLo && nextLo <= nextHi
+            }
           }
         }
-        complete && intervals.size > 1 && intervals.asScala.toSeq.sortBy(_._1)
-          .sliding(2).forall { pair =>
-            val (lo, hi) = pair.head
-            val (nextLo, nextHi) = pair.last
-            lo <= hi && hi < nextLo && nextLo <= nextHi
-          }
-      } catch {
-        case NonFatal(_) => false
       }
+    } catch {
+      case NonFatal(_) => false
     }
   }
 
@@ -453,9 +509,12 @@ object PipelinedShuffleShims {
   def localGroups(plan: LogicalPlan, conf: RapidsConf,
       prepare: LogicalPlan => SparkPlan): Option[SparkPlan] = {
     def source(node: LogicalPlan, key: Attribute): Option[HadoopFsRelation] = node match {
-      case Project(cols, child) if cols.forall(_.isInstanceOf[Attribute]) &&
-          cols.exists(_.semanticEquals(key)) => source(child, key)
-      case Filter(_, child) => source(child, key)
+      case Project(cols, child) if cols.forall(_.deterministic) &&
+          cols.exists {
+            case a: Attribute => a.semanticEquals(key)
+            case _ => false
+          } => source(child, key)
+      case Filter(cond, child) if cond.deterministic => source(child, key)
       case lr: LogicalRelation if lr.output.exists(a =>
           a.semanticEquals(key) && a.name == key.name) => lr.relation match {
         case fs: HadoopFsRelation if fs.location.isInstanceOf[InMemoryFileIndex] &&
@@ -473,7 +532,8 @@ object PipelinedShuffleShims {
               case AggregateExpression(_: Min | _: Max | _: Count, Complete, false, None, _) =>
                 true
               case AggregateExpression(sum: Sum, Complete, false, None, _) =>
-                sum.dataType == LongType || sum.dataType == DoubleType
+                sum.dataType == LongType || sum.dataType == DoubleType ||
+                  sum.dataType.isInstanceOf[DecimalType]
               case _ => false
             } && isUcxPipelinedShuffleAvailable(conf) &&
             Aggregate.supportsHashAggregate(
