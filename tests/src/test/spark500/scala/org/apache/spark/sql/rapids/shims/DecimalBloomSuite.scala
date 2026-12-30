@@ -328,6 +328,38 @@ class DecimalBloomSuite extends AnyFunSuite {
           case _: com.nvidia.spark.rapids.GpuShuffleCoalesceExec => true
         }.contains(true))
       }
+
+      // Verify foldable non-literal BloomFilterAggregate expressions and > 1 GiB numBits clamp
+      // stay 100% on GPU without falling back to CPU ObjectHashAggregate
+      spark.conf.set(
+        org.apache.spark.sql.internal.SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key,
+        (2L << 30).toString)
+      val rawInput = spark.read.parquet(loL).queryExecution.analyzed
+      val kAttr = rawInput.output.head
+      val foldableAgg = new BloomFilterAggregate(
+        new XxHash64(Seq(kAttr)),
+        Multiply(Literal(500L), Literal(2L)),
+        Literal(2L << 30)).toAggregateExpression()
+      val bloomPlan = Aggregate(Nil, Seq(Alias(foldableAgg, "bf")()), rawInput)
+      val bloomDf = Dataset.ofRows(
+        spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession], bloomPlan)
+      val bloomBytes = bloomDf.head().getAs[Array[Byte]](0)
+      assert(bloomBytes != null && bloomBytes.nonEmpty)
+      val execBloomPlan = bloomDf.queryExecution.executedPlan.toString
+      assert(execBloomPlan.contains("GpuHashAggregate") &&
+        !execBloomPlan.contains("ObjectHashAggregate"), execBloomPlan)
+
+      // Verify DriverlessBroadcast preserves standard broadcast + BroadcastHybridBloom on small
+      // builds probing an unbloomed multi-column two-stage HybridScan Parquet table
+      spark.conf.set("spark.cudf.sql.driverlessBroadcast.enabled", "true")
+      spark.conf.set("spark.cudf.sql.format.parquet.hybridScan.twoStage.enabled", "true")
+      val drvBhjDf = spark.sql(
+        "SELECT /*+ BROADCAST(dim_tbl) */ k, v FROM probe_tbl JOIN dim_tbl ON k = dk")
+      assert(drvBhjDf.collect().length == 0)
+      val drvScans = drvBhjDf.queryExecution.executedPlan.collect {
+        case s: GpuFileSourceScanExec => s
+      }
+      assert(drvScans.find(_.output.exists(_.name == "v")).get.broadcastBloom.isDefined)
     }
   }
 }

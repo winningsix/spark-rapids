@@ -38,6 +38,10 @@ import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 private[execution] object DriverlessBroadcastEligibility {
   private val estimatedBuildBytes = TreeNodeTag[BigInt]("driverlessEstimatedBuildBytes")
 
+  private[execution] def buildEstimateOf(exchange: GpuBroadcastExchangeExec): Option[BigInt] =
+    exchange.getTagValue(estimatedBuildBytes)
+      .orElse(exchange.child.logicalLink.map(_.stats.sizeInBytes))
+
   def preserveBuildEstimate(cpu: BroadcastExchangeExec, gpu: GpuBroadcastExchangeExec): Unit = {
     // GPU conversion and canonicalization need not retain the child's logical link.
     cpu.child.logicalLink.foreach { logical =>
@@ -203,10 +207,12 @@ private[execution] object DriverlessBroadcastEligibility {
             }
             planRejection.orElse {
               if (!join.conf.adaptiveExecutionEnabled &&
-                  build.getTagValue(estimatedBuildBytes)
-                    .orElse(build.child.logicalLink.map(_.stats.sizeInBytes)).exists(_ >=
+                  buildEstimateOf(build).exists(_ >=
                     BroadcastExchangeShims.getMaxBroadcastTableBytes(join.conf))) {
                 Some("estimated build exceeds the standard broadcast byte limit")
+              } else if (GpuDriverlessBroadcastHashJoinExec.prefersStandardBroadcast(
+                  join, Some(build))) {
+                Some("standard broadcast preserves two-stage HybridScan Bloom filter")
               } else None
             }
           case None => Some("no eligible driverless build exchange")

@@ -20,12 +20,17 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims.parquet
 
+import java.nio.file.Paths
+
 import com.nvidia.spark.rapids.Arm
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.ParquetReadOptions
 import org.apache.parquet.conf.HadoopParquetConfiguration
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
-import org.apache.parquet.io.InputFile
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.io.{InputFile, LocalInputFile}
 
 // Scope the default Hadoop configuration once per JVM. Each reader closes its
 // codec factory, so workers still build independent ParquetReadOptions instances.
@@ -34,6 +39,15 @@ private[rapids] object ParquetKeyReaderFactory {
 
   def warmup(): Unit = {
     val _ = sharedDefaults
+  }
+
+  def toInputFile(p: Path, hadoopConf: Configuration): InputFile = {
+    val uri = p.toUri
+    if (uri.getScheme == "file" && (uri.getAuthority == null || uri.getAuthority.isEmpty)) {
+      new LocalInputFile(Paths.get(uri))
+    } else {
+      HadoopInputFile.fromPath(p, hadoopConf)
+    }
   }
 }
 

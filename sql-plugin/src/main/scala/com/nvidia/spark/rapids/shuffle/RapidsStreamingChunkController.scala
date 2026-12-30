@@ -275,6 +275,7 @@ object RapidsStreamingChunkController {
 
   final val CHUNK_ALIGNMENT_BYTES = 256L
   private[shuffle] final val SRD_SLICE_BYTES = 16L << 20
+  final val DEFAULT_MIN_COALESCE_FRAME_BYTES = 16L << 20
   final val DEFAULT_MAX_CHUNK_BYTES = 32L << 20
   final val FRAME_FORMAT_VERSION: Byte = 1
   final val FRAME_HEADER_BYTES = 20 + java.lang.Byte.BYTES // format version

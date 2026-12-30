@@ -128,7 +128,7 @@ private[shims] final class UcxPartitionFanout(
       throw new PipelinedGroupLostException(shuffleId, "receiver replay budget exhausted")
     }
     try {
-      if (localFanout && packet.currentDevBuf != null) {
+      if (localFanout && packet.currentDevBuf != null && packet.dataSize >= (16L << 20)) {
         val buffer = packet.currentDevBuf
         buffer.incRefCount()
         val handle = closeOnExcept(buffer)(b => SpillableDeviceBufferHandle(b))

@@ -32,8 +32,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.parquet.VersionParser
 import org.apache.parquet.column.impl.ColumnReaderImpl
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
-import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.parquet.io.{InputFile, LocalInputFile}
+import org.apache.parquet.io.InputFile
 import org.apache.parquet.io.api.{Binary, PrimitiveConverter}
 
 import org.apache.spark.internal.Logging
@@ -189,14 +188,8 @@ object ParquetFooterStatsRule extends Logging {
     verifiedUniqueColCache.clear()
   }
 
-  private def toInputFile(p: Path, hadoopConf: Configuration): InputFile = {
-    val uri = p.toUri
-    if (uri.getScheme == "file" && (uri.getAuthority == null || uri.getAuthority.isEmpty)) {
-      new LocalInputFile(java.nio.file.Paths.get(uri))
-    } else {
-      HadoopInputFile.fromPath(p, hadoopConf)
-    }
-  }
+  private def toInputFile(p: Path, hadoopConf: Configuration): InputFile =
+    ParquetKeyReaderFactory.toInputFile(p, hadoopConf)
 
   private def localImmutableFooterKey(p: Path): Option[String] = {
     try {

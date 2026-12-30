@@ -541,6 +541,8 @@ object GpuShuffleExchangeExecBase {
     val detachChannelRecords = isPipelined &&
       PipelinedShuffleShims.pipelinedShuffleRequiresDetachedRecords
     val localSerializer = if (detachChannelRecords) Some(serializer) else None
+    val mapCoalesceTargetBytes: Long =
+      math.min(512L << 20, RapidsConf.GPU_BATCH_SIZE_BYTES.get(SQLConf.get))
     val isIndeterminate = isRoundRobin && newPartitioning.numPartitions > 1 && !isPipelined
     val roundRobinRetryGuard = if (isIndeterminate) Some(new GpuRoundRobinShuffleRetry) else None
     val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = newRdd.withScope {
@@ -579,6 +581,39 @@ object GpuShuffleExchangeExecBase {
               // Get a non-empty batch or the last batch. So still need to
               // check if it is empty for the later case.
               if (batch.numRows > 0) {
+                if (isPipelined && useGPUShuffle && !useRangeInputBatching &&
+                    sparkTypes.nonEmpty && iter.hasNext) {
+                  val maxRows = 33554432L
+                  var curBytes = GpuColumnVector.getTotalDeviceMemoryUsed(batch)
+                  var curRows = batch.numRows.toLong
+                  if (curBytes < mapCoalesceTargetBytes && curRows < maxRows) {
+                    val buf = scala.collection.mutable.ArrayBuffer[ColumnarBatch](batch)
+                    try {
+                      while (curBytes < mapCoalesceTargetBytes &&
+                          curRows < maxRows && iter.hasNext) {
+                        val nxt = iter.next()
+                        if (nxt.numRows == 0) {
+                          nxt.close()
+                        } else {
+                          buf += nxt
+                          curBytes += GpuColumnVector.getTotalDeviceMemoryUsed(nxt)
+                          curRows += nxt.numRows
+                        }
+                      }
+                      batch = if (buf.length == 1) {
+                        buf.head
+                      } else {
+                        val arr = buf.toArray
+                        buf.clear()
+                        ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(arr, sparkTypes)
+                      }
+                    } catch {
+                      case t: Throwable =>
+                        buf.safeClose(t)
+                        throw t
+                    }
+                  }
+                }
                 val spillableBatch = SpillableColumnarBatch(batch,
                     ACTIVE_ON_DECK_PRIORITY)
                 partitionedIter = withRetry(spillableBatch,

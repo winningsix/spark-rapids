@@ -59,13 +59,17 @@ class HybridCountingIO(options: JMap[String, String]) extends RapidsFileIO {
 }
 
 class HybridScanTwoStageSuite extends SparkQueryCompareTestSuite {
-  test("only unindexed local files keep payload in the parallel fetch") {
+  test("only unindexed local files and unindexed FileCache reads keep payload in parallel fetch") {
     import HybridScanPipeline.stageParallelRead
     val local = new java.net.URI("file:///data.parquet")
+    val remote = new java.net.URI("s3a://bucket/data.parquet")
     assert(!stageParallelRead(local, 0L))
     assert(stageParallelRead(local, 128L))
-    assert(stageParallelRead(new java.net.URI("s3a://bucket/data.parquet"), 0L))
+    assert(stageParallelRead(remote, 0L))
+    assert(!stageParallelRead(remote, 0L, fileCacheEnabled = true))
+    assert(stageParallelRead(remote, 128L, fileCacheEnabled = true))
     assert(stageParallelRead(new java.net.URI("/data.parquet"), 0L))
+    assert(!stageParallelRead(new java.net.URI("/data.parquet"), 0L, fileCacheEnabled = true))
   }
 
   for (mode <- Seq("PERFILE", "MULTITHREADED"); clustered <- Seq(true, false)) {
@@ -140,6 +144,35 @@ class HybridScanTwoStageSuite extends SparkQueryCompareTestSuite {
         val all = run(true, "k >= -1")
         assert(all._1.size == 20000 && all._4 == payloadRanges.size)
       }
+    }
+  }
+
+  test("MULTITHREADED FileCache HybridScan preserves CPU parity") {
+    withTempPath { dir =>
+      var expected: List[Row] = Nil
+      withCpuSparkSession { spark =>
+        spark.range(0, 8000, 1, 2).selectExpr(
+          "sha2(cast(id as string), 256) AS payload",
+          "id AS k")
+          .write.option("parquet.block.size", 65536).option("parquet.page.size", 4096)
+          .option("parquet.enable.dictionary", false).parquet(dir.getPath)
+        expected = spark.read.parquet(dir.getPath)
+          .filter("k >= 100 AND k < 500").select("k", "payload")
+          .collect().toList.sortBy(_.getLong(0))
+      }
+      val conf = new SparkConf()
+        .set(RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key, "true")
+        .set(RapidsConf.PARQUET_HYBRID_SCAN_TWO_STAGE_ENABLED.key, "true")
+        .set(RapidsConf.TEST_PARQUET_HYBRID_SCAN_FAIL_ON_FALLBACK.key, "true")
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "MULTITHREADED")
+        .set(RapidsConf.CHUNKED_READER.key, "false")
+        .set("spark.cudf.filecache.enabled", "true")
+      withGpuSparkSession({ spark =>
+        val actual = spark.read.parquet(dir.getPath)
+          .filter("k >= 100 AND k < 500").select("k", "payload")
+          .collect().toList.sortBy(_.getLong(0))
+        assert(actual == expected && actual.size == 400)
+      }, conf)
     }
   }
 }

@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 import scala.collection.mutable.HashMap
 
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.filecache.FileCacheLocalityManager
+import com.nvidia.spark.rapids.filecache.{FileCacheConf, FileCacheLocalityManager}
 import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitObservingReaderFactory,
   SplitTotals}
 import com.nvidia.spark.rapids.shims.{GpuDataSourceRDD, PartitionedFileUtilsShim, SparkShimImpl, StaticPartitionShims}
@@ -647,15 +647,24 @@ case class GpuFileSourceScanExec(
       logInfo(s"Planning scan with bin packing, max size: $packBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
       val cacheExecs = activeFileCacheExecutorLocations()
-      if (cacheExecs.nonEmpty) {
+      if (cacheExecs.nonEmpty && splitFiles.nonEmpty) {
+        val rankByPath = fsRelation.location.inputFiles.sorted.zipWithIndex.toMap
+        val strideBytes = if (rankByPath.size >= cacheExecs.size * 2) {
+          1L << 30
+        } else {
+          math.max(1L, packBytes)
+        }
+        def ownerIdx(pf: PartitionedFile): Int = {
+          val pStr = pf.filePath.toString
+          val rank = rankByPath.getOrElse(pStr,
+            math.abs(scala.util.hashing.MurmurHash3.stringHash(pStr)))
+          val blockIdx = (pf.start / strideBytes).toInt
+          Math.floorMod(rank + blockIdx, cacheExecs.size)
+        }
         val perExec = Array.tabulate(cacheExecs.size) { idx =>
           val loc = Array(cacheExecs(idx))
-          val tagged = splitFiles.filter { pf =>
-            val h = scala.util.hashing.MurmurHash3.mix(
-              scala.util.hashing.MurmurHash3.stringHash(pf.filePath.toString),
-              (pf.start >>> 30).toInt)
-            math.floorMod(h, cacheExecs.size) == idx
-          }.map(pf => PartitionedFileUtilsShim.withNewLocations(pf, loc ++ pf.locations))
+          val tagged = splitFiles.filter(pf => ownerIdx(pf) == idx)
+            .map(pf => PartitionedFileUtilsShim.withNewLocations(pf, loc ++ pf.locations))
           FilePartitionShims.getFilePartitions(fsRelation, tagged, packBytes)
         }
         val maxLen = perExec.map(_.length).foldLeft(0)(math.max)
@@ -670,9 +679,10 @@ case class GpuFileSourceScanExec(
   }
 
   private def activeFileCacheExecutorLocations(): IndexedSeq[String] = {
-    val fileCacheOn =
-      relation.sparkSession.sparkContext.conf.getBoolean("spark.cudf.filecache.enabled", false)
-    if (!fileCacheOn) {
+    val fileCacheOn = FileCacheConf.FILECACHE_ENABLED.get(conf) ||
+      RapidsConf.getOption(relation.sparkSession.sparkContext.conf,
+        FileCacheConf.FILECACHE_ENABLED.key).exists(_.trim.equalsIgnoreCase("true"))
+    if (!fileCacheOn || relation.sparkSession.sparkContext.isLocal) {
       IndexedSeq.empty
     } else {
       Option(org.apache.spark.SparkEnv.get).flatMap(e => Option(e.blockManager)).toSeq
@@ -721,15 +731,22 @@ case class GpuFileSourceScanExec(
     }.getOrElse(partitions)
 
     val cacheExecs = activeFileCacheExecutorLocations()
+    val rankByPath = if (cacheExecs.nonEmpty) {
+      relation.location.inputFiles.sorted.zipWithIndex.toMap
+    } else {
+      Map.empty[String, Int]
+    }
     val locatedPartitions = prunedPartitions.map { partition =>
       val newFiles = FilePartitionShims.getFiles(partition).map { partFile =>
-        if (cacheExecs.nonEmpty) {
-          val h = scala.util.hashing.MurmurHash3.mix(
-            scala.util.hashing.MurmurHash3.stringHash(partFile.filePath.toString),
-            (partFile.start >>> 30).toInt)
-          val ownerLoc = cacheExecs(math.floorMod(h, cacheExecs.size))
-          if (partFile.locations.headOption.contains(ownerLoc)) partFile
-          else PartitionedFileUtilsShim.withNewLocations(partFile,
+        if (partFile.locations.headOption.exists(_.startsWith("executor_"))) {
+          partFile
+        } else if (cacheExecs.nonEmpty) {
+          val pStr = partFile.filePath.toString
+          val rank = rankByPath.getOrElse(pStr,
+            math.abs(scala.util.hashing.MurmurHash3.stringHash(pStr)))
+          val ownerLoc = cacheExecs(
+            Math.floorMod(rank + (partFile.start >>> 30).toInt, cacheExecs.size))
+          PartitionedFileUtilsShim.withNewLocations(partFile,
             Array(ownerLoc) ++ partFile.locations.filterNot(_ == ownerLoc))
         } else {
           val cacheLocations =

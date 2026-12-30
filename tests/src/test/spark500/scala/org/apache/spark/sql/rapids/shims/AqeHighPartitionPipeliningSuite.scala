@@ -383,4 +383,83 @@ class AqeHighPartitionPipeliningSuite extends AnyFunSuite with AdaptiveSparkPlan
       Utils.deleteRecursively(root.toFile)
     }
   }
+
+  test("RapidsUcxDestinationQueue holds sub-threshold fragments until threshold or writer flush") {
+    val shuffleId = 990205
+    val out = RapidsUcxOutputQueueManager.getOrCreate(shuffleId, 1)
+    try {
+      val received = scala.collection.mutable.ArrayBuffer[RapidsPacketBatch]()
+      val cb = new RapidsBatchCallback {
+        override def onBatch(batch: RapidsPacketBatch): Unit = received += batch
+      }
+      out.beginLocalWriter(1, isSingleUse = true, context = null)
+      withResource(ai.rapids.cudf.Scalar.fromLong(10L)) { s =>
+        withResource(ai.rapids.cudf.ColumnVector.sequence(s, 1024)) { col =>
+          withResource(new ai.rapids.cudf.Table(col)) { tbl =>
+            for (_ <- 0 until 3) {
+              withResource(tbl.contiguousSplit()) { splits =>
+                val pkt = RapidsUcxPacket.fromContiguousTable(splits.head)
+                assert(pkt.dataSize < (1L << 20))
+                out.enqueueBatch(Array(0), Array(pkt), isSingleUse = true)
+              }
+            }
+          }
+        }
+      }
+      // Requesting while active writer is still open and unreadBytes < 16 MiB holds the waiter
+      out.requestBatch(0, singleUse = true, cursor = 0, cb)
+      assert(received.isEmpty, "Expected sub-threshold packets to coalesce before writer ends")
+      // Ending the local writer flushes all 3 fragments in a single coalesced frame
+      out.endLocalWriter()
+      assert(received.length == 1)
+      withResource(received.head.frame) { frame =>
+        assert(frame.chunks.length == 3 && !frame.atEnd)
+      }
+    } finally {
+      RapidsUcxOutputQueueManager.unregisterShuffle(shuffleId)
+    }
+  }
+
+  test("RapidsUcxPacket.coalescePacketsToBatches concatenates host and device packets cleanly") {
+    val conf = new RapidsConf(new SparkConf())
+    com.nvidia.spark.rapids.spill.SpillFramework.initialize(conf)
+    try {
+      val codecCfg = com.nvidia.spark.rapids.TableCompressionCodec.makeCodecConfig(conf)
+      val packets = scala.collection.mutable.ArrayBuffer[RapidsUcxPacket]()
+      for (i <- 0 until 3) {
+        withResource(ai.rapids.cudf.Scalar.fromLong(i * 100L)) { start =>
+          withResource(ai.rapids.cudf.ColumnVector.sequence(start, 256)) { col =>
+            withResource(new ai.rapids.cudf.Table(col)) { tbl =>
+              withResource(tbl.contiguousSplit()) { splits =>
+                packets += RapidsUcxPacket.fromContiguousTable(splits.head)
+              }
+            }
+          }
+        }
+      }
+      // Spill first two packets to host so coalescePacketsToBatches exercises contiguous H2D + dev
+      val hostSubset = scala.collection.mutable.ArrayBuffer(packets(0), packets(1))
+      RapidsUcxPacket.spillBatchToHost(hostSubset)
+      assert(packets(0).currentHostBuf != null && packets(1).currentHostBuf != null)
+      assert(packets(2).currentDevBuf != null)
+
+      val iter = RapidsUcxPacket.coalescePacketsToBatches(
+        packets.toArray,
+        Array(org.apache.spark.sql.types.LongType),
+        codecCfg,
+        conf.shuffleCompressionMaxBatchMemory)
+      assert(iter.hasNext)
+      withResource(iter.next()) { cb =>
+        assert(!iter.hasNext)
+        assert(cb.numRows() == 768)
+        val col = cb.column(0).asInstanceOf[com.nvidia.spark.rapids.GpuColumnVector]
+        withResource(col.getBase.copyToHost()) { hv =>
+          assert(hv.getLong(0) == 0L && hv.getLong(255) == 255L)
+          assert(hv.getLong(256) == 100L && hv.getLong(512) == 200L && hv.getLong(767) == 455L)
+        }
+      }
+    } finally {
+      com.nvidia.spark.rapids.spill.SpillFramework.shutdown()
+    }
+  }
 }
