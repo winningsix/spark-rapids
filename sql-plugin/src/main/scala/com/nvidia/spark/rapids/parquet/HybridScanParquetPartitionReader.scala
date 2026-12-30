@@ -942,9 +942,13 @@ private[parquet] class HybridScanPipeline(
 /** The hybrid scan logic that does not need a pipeline instance. */
 object HybridScanPipeline extends Logging {
 
-  private[parquet] def stageParallelRead(file: java.net.URI, pageIndexBytes: Long): Boolean =
-    pageIndexBytes > 0 || !"file".equalsIgnoreCase(file.getScheme) ||
-      Option(file.getAuthority).exists(_.nonEmpty)
+  private[parquet] def stageParallelRead(
+      file: java.net.URI,
+      pageIndexBytes: Long,
+      fileCacheEnabled: Boolean = false): Boolean =
+    pageIndexBytes > 0 || (!fileCacheEnabled &&
+      (!"file".equalsIgnoreCase(file.getScheme) ||
+        Option(file.getAuthority).exists(_.nonEmpty)))
 
   /**
    * The events host-to-device copies record, one per executor core: an event can't be shared by

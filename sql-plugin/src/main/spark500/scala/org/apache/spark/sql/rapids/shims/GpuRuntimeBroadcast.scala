@@ -55,7 +55,16 @@ private[shims] object GpuRuntimeBroadcast extends Rule[LogicalPlan] with JoinSel
     build match {
       case stage: LogicalQueryStage if stage.isDirectStage && stage.isMaterialized &&
           stage.stats.isRuntime =>
-        fits(stage.stats.sizeInBytes, probe.stats.sizeInBytes, pool)
+        val hasUnknownLeaf = probe.exists {
+          case l: LeafNode => l.stats.sizeInBytes >= BigInt(Long.MaxValue)
+          case _ => false
+        }
+        val probeBytes = if (hasUnknownLeaf || stage.stats.sizeInBytes > (384L << 20)) {
+          probe.stats.sizeInBytes
+        } else {
+          probe.stats.sizeInBytes.min(BigInt(Long.MaxValue - 1L))
+        }
+        fits(stage.stats.sizeInBytes, probeBytes, pool)
       case _ => false
     }
 

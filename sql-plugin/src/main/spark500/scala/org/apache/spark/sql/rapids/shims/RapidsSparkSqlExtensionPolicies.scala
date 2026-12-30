@@ -233,13 +233,39 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
       }
       (context.inFlight ++ context.mandatoryLaunches ++ context.readyExchanges)
         .foreach(r => live.put(r.plan, r))
+      // Scope Build-before-Probe deferral strictly to the direct Probe frontier of an
+      // incomplete Build in the same join, never blocking nested Build stages inside Probe.
+      def directBuildGates(node: SparkPlan): Set[WaveRef] = {
+        if (live.containsKey(node)) {
+          Set(live.get(node))
+        } else node match {
+          case _: org.apache.spark.sql.execution.adaptive.QueryStageExec |
+               _: org.apache.spark.sql.execution.exchange.BroadcastExchangeLike => Set.empty
+          case other => other.children.iterator.flatMap(directBuildGates).toSet
+        }
+      }
+      def directProbeTargets(node: SparkPlan): Seq[WaveRef] = {
+        if (live.containsKey(node)) {
+          Seq(live.get(node))
+        } else node match {
+          case _: org.apache.spark.sql.execution.adaptive.QueryStageExec |
+               _: org.apache.spark.sql.execution.exchange.BroadcastExchangeLike => Nil
+          case j: GpuHashJoin =>
+            val streamSide = if (j.buildSide == GpuBuildLeft) j.right else j.left
+            directProbeTargets(streamSide)
+          case j: HashJoin if !fallback(j) =>
+            val streamSide = if (j.buildSide == BuildLeft) j.right else j.left
+            directProbeTargets(streamSide)
+          case other => other.children.flatMap(directProbeTargets)
+        }
+      }
       buildAndProbe(context.plan).flatMap { case (build, probe) =>
-        // Recompute from the current frontier, including pending reuse aliases. Materialized
-        // stages are leaves and never contribute a gate, even after an unrelated completion.
-        val gates = build.collect { case p if live.containsKey(p) => live.get(p) }.toSet
-        if (gates.isEmpty) Nil else probe.collect {
-          case p if live.containsKey(p) => live.get(p)
-        }.collect { case r: ReadyExchangeRef if needsBuild(r) => StageDeferral(r, gates) }
+        val gates = directBuildGates(build)
+        if (gates.isEmpty) Nil else {
+          directProbeTargets(probe).collect {
+            case r: ReadyExchangeRef if needsBuild(r) => StageDeferral(r, gates)
+          }
+        }
       }
     }
   }
@@ -294,10 +320,17 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
 
     // Grow the result group towards its producers. A rejected edge ends that path, so
     // a large prefix cannot consume the budget of an otherwise feasible suffix.
-    // Count only builds in this narrow stage, not those behind another exchange.
+    // Count only shuffled hash-join builds in this narrow stage, not broadcast joins or
+    // operators behind another exchange.
     def stageBuilds(p: SparkPlan): Int = p match {
-      case _: ShuffleExchangeLike => 0
-      case _: GpuHashJoin | _: HashJoin => 1 + p.children.map(stageBuilds).sum
+      case _: ShuffleExchangeLike |
+           _: org.apache.spark.sql.execution.exchange.BroadcastExchangeLike |
+           _: org.apache.spark.sql.execution.adaptive.QueryStageExec => 0
+      case _: com.nvidia.spark.rapids.GpuShuffledHashJoinExec |
+           _: com.nvidia.spark.rapids.GpuShuffledSizedHashJoinExec[_] |
+           _: org.apache.spark.sql.execution.joins.ShuffledHashJoinExec |
+           _: org.apache.spark.sql.execution.joins.SortMergeJoinExec =>
+        1 + p.children.map(stageBuilds).sum
       case _ => p.children.map(stageBuilds).sum
     }
     val accepted = mutable.Set.empty[Int]
@@ -336,7 +369,9 @@ class GpuStageSchedulingAndPlacementPolicy extends QueryStageSchedulingPolicy
           builds = nextBuilds
           visit(s.child)
         }
-      case _: ShuffleExchangeLike =>
+      case _: ShuffleExchangeLike |
+           _: org.apache.spark.sql.execution.exchange.BroadcastExchangeLike |
+           _: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
       case other if !crossesBoundary(other, gpu) => other.children.foreach(visit)
       case _ =>
     }

@@ -45,24 +45,39 @@ object BloomFilterShims {
           (ReductionAggExprContext,
             ContextChecks(TypeSig.BINARY, TypeSig.BINARY,
               Seq(ParamCheck("child", TypeSig.LONG, TypeSig.LONG),
-                ParamCheck("estimatedItems",
-                  TypeSig.lit(TypeEnum.LONG), TypeSig.lit(TypeEnum.LONG)),
-                ParamCheck("numBits",
-                  TypeSig.lit(TypeEnum.LONG), TypeSig.lit(TypeEnum.LONG))))))),
+                ParamCheck("estimatedItems", TypeSig.LONG, TypeSig.LONG),
+                ParamCheck("numBits", TypeSig.LONG, TypeSig.LONG)))))),
         (a, conf, p, r) => new TypedImperativeAggExprMeta[BloomFilterAggregate](a, conf, p, r) {
+          override def tagAggForGpu(): Unit = {
+            if (!a.estimatedNumItemsExpression.foldable ||
+                a.estimatedNumItemsExpression.eval() == null) {
+              willNotWorkOnGpu("estimatedNumItems must be a non-null foldable expression")
+            }
+            if (!a.numBitsExpression.foldable ||
+                a.numBitsExpression.eval() == null) {
+              willNotWorkOnGpu("numBits must be a non-null foldable expression")
+            }
+          }
+
+          private lazy val rawEstimatedItems: Long =
+            Option(a.estimatedNumItemsExpression.eval())
+              .map(_.asInstanceOf[Number].longValue).getOrElse(1L)
+
+          private lazy val rawNumBits: Long =
+            Option(a.numBitsExpression.eval())
+              .map(_.asInstanceOf[Number].longValue).getOrElse(64L)
+
           private lazy val estimatedNumItems =
-            GpuBloomFilterAggregate.clampEstimatedNumItems(
-              a.estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue)
+            GpuBloomFilterAggregate.clampEstimatedNumItems(rawEstimatedItems)
 
           private lazy val numBits =
-            GpuBloomFilterAggregate.clampNumBits(
-              a.numBitsExpression.eval().asInstanceOf[Number].longValue)
+            GpuBloomFilterAggregate.clampNumBits(rawNumBits)
 
           override def convertToGpu(childExprs: Seq[Expression]): GpuExpression = {
             GpuBloomFilterAggregate(
               childExprs.head,
-              a.estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue,
-              a.numBitsExpression.eval().asInstanceOf[Number].longValue,
+              rawEstimatedItems,
+              rawNumBits,
               BloomFilterConstantsShims.BLOOM_FILTER_FORMAT_VERSION,
               BloomFilter.DEFAULT_SEED)
           }

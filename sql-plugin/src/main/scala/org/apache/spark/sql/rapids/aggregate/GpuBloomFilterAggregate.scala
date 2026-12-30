@@ -67,11 +67,17 @@ case class GpuBloomFilterAggregate(
 }
 
 object GpuBloomFilterAggregate {
-  def clampEstimatedNumItems(estimatedNumItemsRequested: Long): Long =
-    Math.min(estimatedNumItemsRequested, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
+  private val MAX_GPU_BLOOM_BITS: Long = 1L << 30
 
-  def clampNumBits(numBitsRequested: Long): Long =
-    Math.min(numBitsRequested, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+  def clampEstimatedNumItems(estimatedNumItemsRequested: Long): Long =
+    Math.max(1L, Math.min(estimatedNumItemsRequested,
+      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS)))
+
+  def clampNumBits(numBitsRequested: Long): Long = {
+    val capped = Math.min(numBitsRequested,
+      Math.min(MAX_GPU_BLOOM_BITS, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)))
+    Math.max(64L, (capped + 63L) & ~63L)
+  }
 
   /**
    * From Spark's BloomFilter.optimalNumOfHashFunctions

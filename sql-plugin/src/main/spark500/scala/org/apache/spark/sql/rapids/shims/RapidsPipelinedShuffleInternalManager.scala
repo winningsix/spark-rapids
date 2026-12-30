@@ -775,13 +775,38 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
     context: TaskContext,
     readMetrics: ShuffleReadMetricsReporter,
     fanouts: UcxFanoutCache,
-    timeoutMs: Long)
+    timeoutMs: Long,
+    targetBatchBytes: Long,
+    codecConfigs: TableCompressionCodecConfig,
+    maxDecompressBatchMemory: Long)
   extends ShuffleReader[K, C] with Logging {
 
   override def read(): Iterator[Product2[K, C]] = {
     var yielded = false
+    val pendingPackets = new ArrayBuffer[RapidsUcxPacket](64)
+    var pendingDevBytes = 0L
+    val readerTargetBytes: Long = {
+      val devMem = GpuDeviceManager.getMemorySize
+      val cap = if (devMem >= (80L << 30)) 512L << 20 else 256L << 20
+      math.max(64L << 10, math.min(targetBatchBytes, cap))
+    }
+    val maxAccumRows: Long = Int.MaxValue / 2
+
+    def spillPendingDeviceBeforeWait(): Unit = {
+      if (pendingDevBytes > (64L << 20)) {
+        val devOnly = pendingPackets.filter(p => !p.isInProcess && p.currentDevBuf != null)
+        if (devOnly.nonEmpty) {
+          RapidsUcxPacket.spillBatchToHost(devOnly)
+          pendingDevBytes = pendingPackets.iterator.map { p =>
+            if (!p.isInProcess && p.currentDevBuf != null) p.dataSize else 0L
+          }.sum
+        }
+      }
+    }
+
     def beforeWait(): Unit = {
-      if (!yielded && TaskRegistryTracker.isCurrentThreadRegisteredAsDedicatedTaskThread) {
+      spillPendingDeviceBeforeWait()
+      if (TaskRegistryTracker.isCurrentThreadRegisteredAsDedicatedTaskThread) {
         GpuSemaphore.releaseIfNecessary(context)
         yielded = true
       }
@@ -811,6 +836,8 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
     }
     val exclusive = Option.when(fanout.isEmpty)(openQueue())
     onTaskCompletion(context) {
+      pendingPackets.safeClose()
+      pendingPackets.clear()
       exclusive.foreach(_.close())
       // Zipped readers share this task's lifetime. A short-circuited join may
       // not drain its input; do not wait for SQL execution cleanup to release it.
@@ -819,45 +846,125 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
 
     val batchIter = new Iterator[ColumnarBatch] {
       private var nextBatch: Option[ColumnarBatch] = None
-      private var exhausted = false
+      private var coalescedIter: Iterator[ColumnarBatch] = Iterator.empty
+      private val leftoverPackets = new java.util.ArrayDeque[RapidsUcxPacket]()
+      private var sourceExhausted = false
 
       onTaskCompletion(context) {
+        while (!leftoverPackets.isEmpty) {
+          leftoverPackets.removeFirst().close()
+        }
         nextBatch.foreach(_.close())
         nextBatch = None
       }
 
+      private def recordPacketMetrics(pkt: RapidsUcxPacket): Unit = {
+        val bytes = pkt.dataSize
+        if (pkt.isInProcess) {
+          readMetrics.incLocalBlocksFetched(1)
+          readMetrics.incLocalBytesRead(bytes)
+        } else {
+          readMetrics.incRemoteBlocksFetched(1)
+          readMetrics.incRemoteBytesRead(bytes)
+        }
+      }
+
       override def hasNext: Boolean = {
-        while (nextBatch.isEmpty && !exhausted) {
-          val (pktOpt, waitedMs) = fanout match {
-            case Some((stream, index)) => stream.poll(index, context, timeoutMs, beforeWait)
-            case None => exclusive.get.pollNext(context, timeoutMs, beforeWait)
-          }
-          if (waitedMs > 0L) {
-            readMetrics.incFetchWaitTime(waitedMs)
-          }
-          pktOpt match {
-            case Some(pkt) =>
-              val bytes = pkt.dataSize
-              val cb = Arm.closeOnExcept(pkt) { packet =>
+        while (nextBatch.isEmpty) {
+          if (coalescedIter.hasNext) {
+            val cb = coalescedIter.next()
+            readMetrics.incRecordsRead(cb.numRows())
+            nextBatch = Some(cb)
+          } else if (sourceExhausted && leftoverPackets.isEmpty && pendingPackets.isEmpty) {
+            if (yielded) {
+              GpuSemaphore.acquireIfNecessary(context)
+              yielded = false
+            }
+            return false
+          } else {
+            var accumEstBytes = 0L
+            var accumRows = 0L
+            var hitRowCap = false
+            while (!leftoverPackets.isEmpty && !hitRowCap && accumEstBytes < readerTargetBytes) {
+              val peek = leftoverPackets.peekFirst()
+              val pRows = peek.rowCount
+              if (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows) {
+                hitRowCap = true
+              } else {
+                val sp = leftoverPackets.removeFirst()
+                pendingPackets += sp
+                if (!sp.isInProcess && sp.currentDevBuf != null) pendingDevBytes += sp.dataSize
+                accumEstBytes += sp.uncompressedDataSize
+                accumRows += pRows
+                recordPacketMetrics(sp)
+              }
+            }
+            while (!sourceExhausted && !hitRowCap &&
+                accumEstBytes < readerTargetBytes &&
+                accumRows < maxAccumRows) {
+              fanout match {
+                case Some((stream, index)) =>
+                  val (pktOpt, waitedMs) = stream.poll(index, context, timeoutMs, beforeWait)
+                  if (waitedMs > 0L) readMetrics.incFetchWaitTime(waitedMs)
+                  pktOpt match {
+                    case Some(pkt) =>
+                      val pRows = pkt.rowCount
+                      if (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows) {
+                        leftoverPackets.addLast(pkt)
+                        hitRowCap = true
+                      } else {
+                        pendingPackets += pkt
+                        if (!pkt.isInProcess && pkt.currentDevBuf != null) {
+                          pendingDevBytes += pkt.dataSize
+                        }
+                        accumEstBytes += pkt.uncompressedDataSize
+                        accumRows += pRows
+                        recordPacketMetrics(pkt)
+                      }
+                    case None =>
+                      sourceExhausted = true
+                  }
+                case None =>
+                  val (pkts, waitedMs) = exclusive.get.pollAvailable(
+                    context, 128, timeoutMs, beforeWait)
+                  if (waitedMs > 0L) readMetrics.incFetchWaitTime(waitedMs)
+                  if (pkts.isEmpty) {
+                    sourceExhausted = true
+                    exclusive.foreach(_.close())
+                  } else {
+                    var i = 0
+                    while (i < pkts.length) {
+                      val pkt = pkts(i)
+                      val pRows = pkt.rowCount
+                      if (hitRowCap ||
+                          (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows)) {
+                        hitRowCap = true
+                        leftoverPackets.addLast(pkt)
+                      } else {
+                        pendingPackets += pkt
+                        if (!pkt.isInProcess && pkt.currentDevBuf != null) {
+                          pendingDevBytes += pkt.dataSize
+                        }
+                        accumEstBytes += pkt.uncompressedDataSize
+                        accumRows += pRows
+                        recordPacketMetrics(pkt)
+                      }
+                      i += 1
+                    }
+                  }
+              }
+            }
+            if (pendingPackets.nonEmpty) {
+              val toBuild = pendingPackets.toArray
+              pendingPackets.clear()
+              pendingDevBytes = 0L
+              Arm.closeOnExcept(toBuild) { _ =>
                 StreamingStageGroupAdmission.acquireForReadyBatch(context)
                 yielded = false
-                packet.toColumnarBatch(sparkTypes)
               }
-              nextBatch = Some(cb)
-              if (pkt.isInProcess) {
-                readMetrics.incLocalBlocksFetched(1)
-                readMetrics.incLocalBytesRead(bytes)
-              } else {
-                readMetrics.incRemoteBlocksFetched(1)
-                readMetrics.incRemoteBytesRead(bytes)
-              }
-              readMetrics.incRecordsRead(cb.numRows())
-            case None =>
-              exhausted = true
-              exclusive.foreach(_.close())
-              if (yielded) {
-                GpuSemaphore.acquireIfNecessary(context)
-              }
+              coalescedIter = RapidsUcxPacket.coalescePacketsToBatches(
+                toBuild, sparkTypes, codecConfigs, maxDecompressBatchMemory)
+            }
           }
         }
         nextBatch.isDefined
@@ -1064,6 +1171,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
     Option(GpuShuffleEnv.getCatalog).foreach(_.unregisterShuffle(sid, ShuffleStageMode.Pipelined))
     evictMetaCacheForShuffle(sid)
     fanouts.remove(sid)
+    rapidsBridge.foreach(_.cleanupShuffle(sid))
     RapidsUcxOutputQueueManager.unregisterShuffle(sid)
   }
 
@@ -1275,8 +1383,8 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
         ensureExecutorRegistered()
         val epochStr = context.getLocalProperty(RapidsUcxBlockId.RUN_EPOCH_PROP)
         val jobEpoch = if (epochStr != null) epochStr.toInt else -1
-        val timeoutSec = math.max(120L, rapidsConf.shuffleTransportEarlyStartHeartbeatTimeout)
-        val timeoutMs = timeoutSec * 1000L
+        val timeoutMs = math.max(120000L,
+          rapidsConf.shuffleTransportEarlyStartHeartbeatTimeout.toLong)
         new RapidsUcxShuffleReader[K, C](
           ucxHandle,
           jobEpoch,
@@ -1289,7 +1397,10 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           context,
           metrics,
           fanouts,
-          timeoutMs)
+          timeoutMs,
+          rapidsConf.gpuTargetBatchSizeBytes,
+          TableCompressionCodec.makeCodecConfig(rapidsConf),
+          rapidsConf.shuffleCompressionMaxBatchMemory)
       case other =>
         throw new IllegalArgumentException(s"Unsupported shuffle handle: $other")
     }

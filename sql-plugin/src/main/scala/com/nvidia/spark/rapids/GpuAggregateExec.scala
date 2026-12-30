@@ -2236,7 +2236,7 @@ case class GpuHashAggregateExec(
           val pb = GpuBindReferences.bindGpuReferencesTiered(
             p.projectList, p.child.output, conf, p.allMetrics)
           if (pb.referencesOnly) {
-            val ords = (0 until pb.outputExprs.length).flatMap(pb.getPassThroughIndex)
+            val ords = (0 until pb.outputExprs.length).flatMap(i => pb.getPassThroughIndex(i).toSeq)
             if (ords.length == pb.outputExprs.length) {
               (p.child, Some(ords.toArray))
             } else {
@@ -2267,7 +2267,8 @@ case class GpuHashAggregateExec(
             }
             val baseOrdsOpt = selOpt match {
               case Some(s) if s.referencesOnly =>
-                val ords = (0 until s.outputExprs.length).flatMap(s.getPassThroughIndex)
+                val ords = (0 until s.outputExprs.length)
+                  .flatMap(i => s.getPassThroughIndex(i).toSeq)
                 if (ords.length == s.outputExprs.length) Some(ords.toArray) else None
               case None =>
                 Some(f.child.output.indices.toArray)

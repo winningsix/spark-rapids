@@ -27,6 +27,7 @@ import scala.util.control.NonFatal
 import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, MemoryBuffer, PinnedMemoryPool, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.spill.{SpillableHostBufferHandle, SpillFramework}
@@ -78,6 +79,42 @@ final class RapidsUcxPacket(
   def hasPayload: Boolean = dataSize > 0L && (_devBuf != null || _hostBuf != null || disk != null)
 
   def deviceDataSize: Long = if (isInProcess || _devBuf != null) dataSize else 0L
+
+  def rowCount: Long = {
+    if (isInProcess) {
+      local.numRows().toLong
+    } else if (tableMeta != null) {
+      tableMeta.rowCount()
+    } else {
+      0L
+    }
+  }
+
+  def uncompressedDataSize: Long = {
+    if (isInProcess) {
+      dataSize
+    } else if (tableMeta != null && tableMeta.bufferMeta() != null &&
+        tableMeta.bufferMeta().uncompressedSize() > 0L) {
+      math.max(dataSize, tableMeta.bufferMeta().uncompressedSize())
+    } else {
+      dataSize
+    }
+  }
+
+  private[shuffle] def promoteToDeviceSlice(db: DeviceMemoryBuffer): Unit = {
+    if (!closed.get() && _devBuf == null && !isInProcess) {
+      _devBuf = db
+      if (disk != null) {
+        withResource(disk) { _ => disk = null }
+      }
+      if (_hostBuf != null) {
+        _hostBuf.close()
+        _hostBuf = null
+      }
+    } else {
+      db.close()
+    }
+  }
 
   // Degenerate (row-count-only) packets also occupy replay history.
   def replayBytes: Long = dataSize + serializedMeta.length + java.lang.Long.BYTES
@@ -314,7 +351,9 @@ object RapidsUcxPacket {
           val limit = math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
           overflow.tryAllocate(totalBytes, limit).orElse(HostAlloc.tryAllocPageable(totalBytes))
             .getOrElse(throw new PipelinedGroupLostException(id, "host staging budget exhausted"))
-        case None => HostMemoryBuffer.allocate(totalBytes, false)
+        case None =>
+          HostAlloc.tryAllocPageable(totalBytes)
+            .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))
       }
       withResource(staging) { superHost =>
         val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
@@ -351,6 +390,167 @@ object RapidsUcxPacket {
       }
     }
   }
+
+  private def splitBatchesFn: BatchesToCoalesce => Seq[BatchesToCoalesce] = { bc =>
+    closeOnExcept(bc) { _ =>
+      val arr = bc.batches
+      if (arr.length <= 1) {
+        throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
+          s"Cannot split a sequence of ${arr.length} batches")
+      }
+      val (l, r) = arr.splitAt(arr.length / 2)
+      Seq(BatchesToCoalesce(l), BatchesToCoalesce(r))
+    }
+  }
+
+  /**
+   * Coalesce and decompress an array of pre-fetched `RapidsUcxPacket`s into GPU `ColumnarBatch`es
+   * under a single `GpuSemaphore` acquisition, uploading host-resident payloads in one contiguous
+   * `DeviceMemoryBuffer` and batch-decompressing compressed chunks in one `BatchDecompressor` pass.
+   */
+  def coalescePacketsToBatches(
+      packets: Array[RapidsUcxPacket],
+      sparkTypes: Array[DataType],
+      codecConfigs: TableCompressionCodecConfig,
+      maxDecompressBatchMemory: Long): Iterator[ColumnarBatch] = {
+    if (packets.isEmpty) {
+      Iterator.empty
+    } else if (packets.length == 1 && {
+      val p = packets(0)
+      p.isInProcess || p.tableMeta == null || p.tableMeta.bufferMeta() == null ||
+        p.tableMeta.bufferMeta().codecBufferDescrsLength() == 0
+    }) {
+      Iterator.single(packets(0).toColumnarBatch(sparkTypes))
+    } else {
+      var sawZeroRow = false
+      val spillables: Array[SpillableColumnarBatch] = withResource(packets) { _ =>
+        var hostBytes = 0L
+        var hostCnt = 0
+        var i = 0
+        while (i < packets.length) {
+          val p = packets(i)
+          if (!p.isInProcess && p.currentDevBuf == null &&
+              p.currentHostBuf != null && p.dataSize > 0L) {
+            hostBytes += RapidsStreamingChunkController.alignUp(p.dataSize)
+            hostCnt += 1
+          }
+          i += 1
+        }
+        if (hostCnt > 1 && hostBytes <= (768L << 20)) {
+          try {
+            withResource(DeviceMemoryBuffer.allocate(hostBytes)) { superDev =>
+              var off = 0L
+              var k = 0
+              try {
+                while (k < packets.length) {
+                  val p = packets(k)
+                  if (!p.isInProcess && p.currentDevBuf == null &&
+                      p.currentHostBuf != null && p.dataSize > 0L) {
+                    val hb = p.currentHostBuf
+                    superDev.copyFromHostBufferAsync(off, hb, 0L, p.dataSize, Cuda.DEFAULT_STREAM)
+                    off += RapidsStreamingChunkController.alignUp(p.dataSize)
+                  }
+                  k += 1
+                }
+              } finally {
+                Cuda.DEFAULT_STREAM.sync()
+              }
+              var off2 = 0L
+              var m = 0
+              while (m < packets.length) {
+                val p = packets(m)
+                if (!p.isInProcess && p.currentDevBuf == null &&
+                    p.currentHostBuf != null && p.dataSize > 0L) {
+                  val dSlice = superDev.slice(off2, p.dataSize)
+                  off2 += RapidsStreamingChunkController.alignUp(p.dataSize)
+                  p.promoteToDeviceSlice(dSlice)
+                }
+                m += 1
+              }
+            }
+          } catch {
+            case _: OutOfMemoryError | NonFatal(_) =>
+          }
+        }
+        val out = new ArrayBuffer[SpillableColumnarBatch](packets.length)
+        closeOnExcept(out) { _ =>
+          var idx = 0
+          while (idx < packets.length) {
+            val cb = packets(idx).toColumnarBatch(sparkTypes)
+            if (!GpuCompressedColumnVector.isBatchCompressed(cb) && cb.numRows() == 0) {
+              cb.close()
+              sawZeroRow = true
+            } else {
+              out += closeOnExcept(cb) { b =>
+                SpillableColumnarBatch(b, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+              }
+            }
+            idx += 1
+          }
+        }
+        out.toArray
+      }
+      if (spillables.isEmpty) {
+        if (sawZeroRow) {
+          Iterator.single(GpuColumnVector.emptyBatchFromTypes(sparkTypes))
+        } else {
+          Iterator.empty
+        }
+      } else if (sparkTypes.isEmpty) {
+        withResource(spillables) { _ =>
+          val rows = spillables.iterator.map(_.numRows().toLong).sum
+          Iterator.single(new ColumnarBatch(Array.empty, Math.toIntExact(rows)))
+        }
+      } else {
+        RmmRapidsRetryIterator.withRetry(BatchesToCoalesce(spillables), splitBatchesFn) { attempt =>
+          val wip = closeOnExcept(attempt.batches.safeMap(_.getColumnarBatch())) { arr =>
+            val compIndices = arr.zipWithIndex.collect {
+              case (cb, idx) if GpuCompressedColumnVector.isBatchCompressed(cb) => idx
+            }
+            if (compIndices.nonEmpty) {
+              val compVecs = compIndices.map(idx =>
+                arr(idx).column(0).asInstanceOf[GpuCompressedColumnVector])
+              val codecId = compVecs.head.getTableMeta.bufferMeta.codecBufferDescrs(0).codec
+              val codec = TableCompressionCodec.getCodec(codecId, codecConfigs)
+              withResource(codec.createBatchDecompressor(
+                  maxDecompressBatchMemory, Cuda.DEFAULT_STREAM)) { decomp =>
+                compVecs.foreach { cv =>
+                  val buf = cv.getTableBuffer
+                  buf.incRefCount()
+                  decomp.addBufferToDecompress(buf, cv.getTableMeta.bufferMeta)
+                }
+                withResource(decomp.finishAsync()) { outBufs =>
+                  outBufs.zipWithIndex.foreach { case (outBuf, outIdx) =>
+                    val cv = compVecs(outIdx)
+                    val bIdx = compIndices(outIdx)
+                    withResource(arr(bIdx)) { _ =>
+                      arr(bIdx) = MetaUtils.getBatchFromMeta(
+                        outBuf, MetaUtils.dropCodecs(cv.getTableMeta), sparkTypes)
+                    }
+                  }
+                }
+              }
+            }
+            arr
+          }
+          val nonEmpty = if (wip.forall(_.numRows() > 0)) {
+            wip
+          } else {
+            val kept = wip.filter { cb =>
+              if (cb.numRows() > 0) {
+                true
+              } else {
+                cb.close()
+                false
+              }
+            }
+            if (kept.nonEmpty) kept else Array(GpuColumnVector.emptyBatchFromTypes(sparkTypes))
+          }
+          ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(nonEmpty, sparkTypes)
+        }
+      }
+    }
+  }
 }
 
 final case class RapidsPacketBatch(frame: StreamingFrame[RapidsUcxPacket], nextCursor: Int) {
@@ -383,14 +583,20 @@ final class RapidsUcxDestinationQueue(partition: Int) {
 
   private val singleUseQueue = new ArrayDeque[RapidsUcxPacket]()
   private var singleUseUnreadBytes: Long = 0L
+  private var singleUseDataBytes: Long = 0L
   private val retainedHistory = new ArrayBuffer[RapidsUcxPacket]()
   private val retainedPrefixBytes = new ArrayBuffer[Long]()
   private var retainHistoryMode = false
   private var noMoreData = false
+  private var oldestUnreadNs: Long = 0L
   private val waiters = new ArrayBuffer[(Boolean, Int, RapidsBatchCallback)]()
 
   private[shuffle] def residentBytes: Long =
     if (retainHistoryMode) retainedPrefixBytes.lastOption.getOrElse(0L) else singleUseUnreadBytes
+
+  private[shuffle] def hasPendingPartialWaiter: Boolean =
+    waiters.nonEmpty && !noMoreData &&
+      (!singleUseQueue.isEmpty || waiters.exists(_._2 < retainedHistory.length))
 
   private def switchToRetainModeIfNeeded(): Unit = {
     if (!retainHistoryMode) {
@@ -402,6 +608,7 @@ final class RapidsUcxDestinationQueue(partition: Int) {
         retainedPrefixBytes += (prev + p.dataSize)
       }
       singleUseUnreadBytes = 0L
+      singleUseDataBytes = 0L
     }
   }
 
@@ -409,20 +616,24 @@ final class RapidsUcxDestinationQueue(partition: Int) {
       pkt: RapidsUcxPacket,
       retainForReplay: Boolean,
       toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)],
-      hostTee: RapidsUcxPacket = null): (Long, Long) = {
+      hostTee: RapidsUcxPacket = null,
+      forceFlush: Boolean = false): (Long, Long) = {
     if (retainForReplay) {
       switchToRetainModeIfNeeded()
     }
     val addedDevBytes = pkt.deviceDataSize
     if (retainHistoryMode) {
+      if (oldestUnreadNs == 0L) oldestUnreadNs = System.nanoTime()
       val prev = if (retainedPrefixBytes.isEmpty) 0L else retainedPrefixBytes.last
       retainedHistory += pkt
       retainedPrefixBytes += (prev + pkt.dataSize)
     } else {
+      if (singleUseQueue.isEmpty) oldestUnreadNs = System.nanoTime()
       singleUseQueue.addLast(pkt)
       singleUseUnreadBytes += pkt.residentSize
+      singleUseDataBytes += pkt.dataSize
     }
-    val freedDevBytes = drainWaiters(toFire)
+    val freedDevBytes = drainWaiters(toFire, forceFlush)
     if (hostTee != null) {
       // Pending live transfers took their own device refs. Never pin that allocation
       // in the producer's history for an executor that may not start until the next job.
@@ -437,22 +648,41 @@ final class RapidsUcxDestinationQueue(partition: Int) {
   def markNoMoreData(
       toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
     noMoreData = true
-    drainWaiters(toFire)
+    drainWaiters(toFire, forceFlush = true)
+  }
+
+  def flushReadyOrAgedWaiters(
+      nowNs: Long,
+      forceAll: Boolean,
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+    if (waiters.isEmpty) {
+      0L
+    } else if (forceAll ||
+        (oldestUnreadNs != 0L && (nowNs - oldestUnreadNs) >= MAX_COALESCE_HOLD_NS)) {
+      drainWaiters(toFire, forceFlush = true)
+    } else {
+      drainWaiters(toFire, forceFlush = false)
+    }
   }
 
   def requestBatch(
       singleUse: Boolean,
       cursor: Int,
       cb: RapidsBatchCallback,
-      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)],
+      forceFlush: Boolean = false): Long = {
     if (!singleUse) {
       switchToRetainModeIfNeeded()
     }
-    tryBuildBatch(singleUse && !retainHistoryMode, cursor) match {
+    tryBuildBatch(singleUse && !retainHistoryMode, cursor, forceFlush) match {
       case Some((batch, freedBytes)) =>
         toFire += ((cb, batch))
         freedBytes
       case None =>
+        if (oldestUnreadNs == 0L &&
+            (!singleUseQueue.isEmpty || cursor < retainedHistory.length)) {
+          oldestUnreadNs = System.nanoTime()
+        }
         waiters += ((singleUse && !retainHistoryMode, cursor, cb))
         0L
     }
@@ -460,7 +690,8 @@ final class RapidsUcxDestinationQueue(partition: Int) {
 
   private def tryBuildBatch(
       useDestructive: Boolean,
-      cursor: Int): Option[(RapidsPacketBatch, Long)] = {
+      cursor: Int,
+      forceFlush: Boolean): Option[(RapidsPacketBatch, Long)] = {
     var cur = cursor
     def available: Boolean =
       if (useDestructive) !singleUseQueue.isEmpty else cur < retainedHistory.length
@@ -469,35 +700,55 @@ final class RapidsUcxDestinationQueue(partition: Int) {
     if (!available) {
       if (noMoreData) Some((RapidsPacketBatch.end(partition, cursor), 0L)) else None
     } else {
-      // A packed table is indivisible at the record layer. An oversized first table gets
-      // its own frame; the transport can still slice the transfer without splitting rows.
-      val limit = math.max(MAX_BATCH_BYTES, RapidsStreamingChunkController.alignUp(head.dataSize))
-      withResource(new StreamingPartitionFrameCoalescer[RapidsUcxPacket](
-          partition, limit, limit, MAX_BATCH_CHUNKS, MAX_META_PAYLOAD_BYTES)) { builder =>
-        var freed = 0L
-        var full: Option[StreamingFrame[RapidsUcxPacket]] = None
-        while (full.isEmpty && available &&
-            (cur == cursor || builder.fits(head.dataSize, head.serializedMeta.length))) {
-          val packet = if (useDestructive) {
-            val p = singleUseQueue.removeFirst()
-            freed += p.deviceDataSize
-            singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - p.residentSize)
-            p
-          } else head.retainCopy()
-          builder.offer(StreamingPayloadChunk(packet.dataSize, packet.serializedMeta, packet)) {
-            frame => full = Some(frame)
+      val (unreadBytes, unreadCount) = if (useDestructive) {
+        (singleUseDataBytes, singleUseQueue.size())
+      } else {
+        val prev = if (cursor > 0) retainedPrefixBytes(cursor - 1) else 0L
+        (retainedPrefixBytes.last - prev, retainedHistory.length - cursor)
+      }
+      val holdExpired = oldestUnreadNs > 0L &&
+        (System.nanoTime() - oldestUnreadNs) >= MAX_COALESCE_HOLD_NS
+      if (!noMoreData && !forceFlush && !holdExpired &&
+          unreadBytes < MIN_COALESCE_FRAME_BYTES && unreadCount < MAX_BATCH_CHUNKS) {
+        None
+      } else {
+        // A packed table is indivisible at the record layer. An oversized first table gets
+        // its own frame; the transport can still slice the transfer without splitting rows.
+        val limit = math.max(MAX_BATCH_BYTES, RapidsStreamingChunkController.alignUp(head.dataSize))
+        withResource(new StreamingPartitionFrameCoalescer[RapidsUcxPacket](
+            partition, limit, limit, MAX_BATCH_CHUNKS, MAX_META_PAYLOAD_BYTES)) { builder =>
+          var freed = 0L
+          var full: Option[StreamingFrame[RapidsUcxPacket]] = None
+          while (full.isEmpty && available &&
+              (cur == cursor || builder.fits(head.dataSize, head.serializedMeta.length))) {
+            val packet = if (useDestructive) {
+              val p = singleUseQueue.removeFirst()
+              freed += p.deviceDataSize
+              singleUseUnreadBytes = math.max(0L, singleUseUnreadBytes - p.residentSize)
+              singleUseDataBytes = math.max(0L, singleUseDataBytes - p.dataSize)
+              p
+            } else head.retainCopy()
+            builder.offer(StreamingPayloadChunk(packet.dataSize, packet.serializedMeta, packet)) {
+              frame => full = Some(frame)
+            }
+            cur += 1
           }
-          cur += 1
+          if (useDestructive) {
+            oldestUnreadNs = if (singleUseQueue.isEmpty) 0L else System.nanoTime()
+          } else {
+            oldestUnreadNs = if (cur >= retainedHistory.length) 0L else System.nanoTime()
+          }
+          val end = noMoreData && !available
+          val frame = full.map(_.copy(atEnd = end)).orElse(builder.flush(end)).get
+          Some((RapidsPacketBatch(frame, cur), freed))
         }
-        val end = noMoreData && !available
-        val frame = full.map(_.copy(atEnd = end)).orElse(builder.flush(end)).get
-        Some((RapidsPacketBatch(frame, cur), freed))
       }
     }
   }
 
   private def drainWaiters(
-      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]): Long = {
+      toFire: ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)],
+      forceFlush: Boolean): Long = {
     if (waiters.isEmpty) {
       0L
     } else {
@@ -506,7 +757,7 @@ final class RapidsUcxDestinationQueue(partition: Int) {
       var i = 0
       while (i < waiters.length) {
         val (wDestructive, wCursor, wCb) = waiters(i)
-        tryBuildBatch(wDestructive && !retainHistoryMode, wCursor) match {
+        tryBuildBatch(wDestructive && !retainHistoryMode, wCursor, forceFlush) match {
           case Some((batch, freed)) =>
             totalFreed += freed
             toFire += ((wCb, batch))
@@ -530,6 +781,8 @@ final class RapidsUcxDestinationQueue(partition: Int) {
       p.close()
     }
     singleUseUnreadBytes = 0L
+    singleUseDataBytes = 0L
+    oldestUnreadNs = 0L
     var i = 0
     while (i < retainedHistory.length) {
       val p = retainedHistory(i)
@@ -551,10 +804,17 @@ final class RapidsUcxDestinationQueue(partition: Int) {
 }
 
 object RapidsUcxDestinationQueue {
-  val MAX_BATCH_BYTES: Long = RapidsStreamingChunkController.SRD_SLICE_BYTES
-  val MAX_BATCH_CHUNKS: Int = 128
-  val MAX_META_PAYLOAD_BYTES: Int = 192 * 1024
-
+  val MAX_BATCH_BYTES: Long = RapidsStreamingChunkController.DEFAULT_MAX_CHUNK_BYTES
+  val MIN_COALESCE_FRAME_BYTES: Long =
+    if (GpuDeviceManager.getMemorySize >= (80L << 30)) {
+      24L << 20
+    } else {
+      RapidsStreamingChunkController.DEFAULT_MIN_COALESCE_FRAME_BYTES
+    }
+  val MAX_COALESCE_HOLD_NS: Long = 15L * 1000000L
+  val IDLE_FLUSH_MS: Long = 8L
+  val MAX_BATCH_CHUNKS: Int = 256
+  val MAX_META_PAYLOAD_BYTES: Int = 384 * 1024
 }
 
 /**
@@ -590,6 +850,10 @@ final class RapidsUcxOutputQueue(
   private var publishedNoMoreData: Boolean = false
   @volatile private var closed: Boolean = false
   @volatile private var awaitingConsumerLaunchFlag: Boolean = false
+  private[shuffle] val flushTimerScheduled = new AtomicBoolean(false)
+
+  @inline private def shouldForceFlushLocked: Boolean =
+    publishedNoMoreData || activeLocalWriters == 0 || queuedBytes >= continueBytes
 
   @inline private def allPartitionsConnectedLocked: Boolean =
     connectedPartitions.cardinality() >= expectedPartitions
@@ -690,13 +954,21 @@ final class RapidsUcxOutputQueue(
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
       activeLocalWriters = math.max(0, activeLocalWriters - 1)
-      if (activeLocalWriters == 0 && globalAllMappersDone && !publishedNoMoreData) {
-        publishedNoMoreData = true
+      if (activeLocalWriters == 0 && !publishedNoMoreData) {
         var freed = 0L
         var i = 0
-        while (i < queues.length) {
-          freed += queues(i).markNoMoreData(toFire)
-          i += 1
+        if (globalAllMappersDone) {
+          publishedNoMoreData = true
+          while (i < queues.length) {
+            freed += queues(i).markNoMoreData(toFire)
+            i += 1
+          }
+        } else {
+          val nowNs = System.nanoTime()
+          while (i < queues.length) {
+            freed += queues(i).flushReadyOrAgedWaiters(nowNs, forceAll = true, toFire)
+            i += 1
+          }
         }
         queuedBytes = math.max(0L, queuedBytes - freed)
       }
@@ -792,6 +1064,7 @@ final class RapidsUcxOutputQueue(
     }
 
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    var scheduleTimer = false
     lock.synchronized {
       pendingDeviceBytes -= deviceReservation
       pendingHostBytes -= hostReservation
@@ -803,20 +1076,28 @@ final class RapidsUcxOutputQueue(
           retainForReplay = true
         }
         if (tee) teeBytes += hostReservation
+        val forceNow = shouldForceFlushLocked
         var idx = 0
         while (idx < partIds.length) {
           val pid = partIds(idx)
           val pkt = packets(idx)
           ensurePartitionsLocked(pid + 1)
           val (added, freed) = queues(pid).enqueue(pkt, retainForReplay, toFire,
-            if (tee) history(idx) else null)
+            if (tee) history(idx) else null,
+            forceFlush = forceNow || (queuedBytes + pkt.deviceDataSize) >= continueBytes)
           queuedBytes = math.max(0L, queuedBytes + added - freed)
+          if (queues(pid).hasPendingPartialWaiter) {
+            scheduleTimer = true
+          }
           idx += 1
         }
         if (queuedBytes <= continueBytes) {
           lock.notifyAll()
         }
       }
+    }
+    if (scheduleTimer) {
+      RapidsUcxOutputQueueManager.scheduleIdleFlush(this)
     }
     fireCallbacks(toFire)
   }
@@ -845,6 +1126,7 @@ final class RapidsUcxOutputQueue(
   def requestBatch(reduceId: Int, singleUse: Boolean, cursor: Int,
       cb: RapidsBatchCallback): Unit = {
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    var scheduleTimer = false
     lock.synchronized {
       if (closed) {
         toFire += ((cb, RapidsPacketBatch.end(reduceId, cursor)))
@@ -856,7 +1138,40 @@ final class RapidsUcxOutputQueue(
           retainForReplay = true
         }
         val freed = queues(reduceId).requestBatch(
-          singleUse && !retainForReplay, cursor, cb, toFire)
+          singleUse && !retainForReplay, cursor, cb, toFire, forceFlush = shouldForceFlushLocked)
+        if (freed > 0L) {
+          queuedBytes = math.max(0L, queuedBytes - freed)
+          if (queuedBytes <= continueBytes) {
+            lock.notifyAll()
+          }
+        }
+        if (queues(reduceId).hasPendingPartialWaiter) {
+          scheduleTimer = true
+        }
+      }
+    }
+    if (scheduleTimer) {
+      RapidsUcxOutputQueueManager.scheduleIdleFlush(this)
+    }
+    fireCallbacks(toFire)
+  }
+
+  private[shuffle] def flushIdleWaiters(): Boolean = {
+    val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
+    var hasRemaining = false
+    lock.synchronized {
+      if (!closed && !publishedNoMoreData) {
+        val nowNs = System.nanoTime()
+        val forceAll = shouldForceFlushLocked
+        var freed = 0L
+        var i = 0
+        while (i < queues.length) {
+          freed += queues(i).flushReadyOrAgedWaiters(nowNs, forceAll, toFire)
+          if (queues(i).hasPendingPartialWaiter) {
+            hasRemaining = true
+          }
+          i += 1
+        }
         if (freed > 0L) {
           queuedBytes = math.max(0L, queuedBytes - freed)
           if (queuedBytes <= continueBytes) {
@@ -865,7 +1180,8 @@ final class RapidsUcxOutputQueue(
         }
       }
     }
-    fireCallbacks(toFire)
+    if (toFire.nonEmpty) fireCallbacks(toFire)
+    hasRemaining
   }
 
   def markGlobalAllMappersDone(numPartitions: Int): Unit = {
@@ -966,15 +1282,45 @@ object RapidsUcxOutputQueueManager extends Logging {
     }
   }
 
+  private def defaultRuntimeMaxOutputBytes: Long = {
+    val devMem = GpuDeviceManager.getMemorySize
+    if (devMem >= (80L << 30)) 3072L * 1024L * 1024L else DEFAULT_MAX_OUTPUT_BUFFER_BYTES
+  }
+
   private val queues = new ConcurrentHashMap[Int, RapidsUcxOutputQueue]()
   private val completedShuffles = new ConcurrentHashMap[Int, Integer]()
   private val removedShuffles = ConcurrentHashMap.newKeySet[Int]()
+  private val idleFlusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+    new java.util.concurrent.ThreadFactory {
+      override def newThread(r: Runnable): Thread = {
+        val t = new Thread(r, "rapids-ucx-frame-coalesce-flusher")
+        t.setDaemon(true)
+        t
+      }
+    })
+
+  private[shuffle] def scheduleIdleFlush(q: RapidsUcxOutputQueue): Unit = {
+    if (q.flushTimerScheduled.compareAndSet(false, true)) {
+      idleFlusher.schedule(new Runnable {
+        override def run(): Unit = {
+          q.flushTimerScheduled.set(false)
+          try {
+            if (q.flushIdleWaiters()) {
+              scheduleIdleFlush(q)
+            }
+          } catch {
+            case NonFatal(_) =>
+          }
+        }
+      }, RapidsUcxDestinationQueue.IDLE_FLUSH_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+  }
 
   def activeWideShuffleCount: Int = {
     var cnt = 0
     val it = queues.values().iterator()
     while (it.hasNext) {
-      if (it.next().isWideShuffle) {
+      if (it.next().isActivelyWritingWideShuffle) {
         cnt += 1
       }
     }
@@ -1002,7 +1348,7 @@ object RapidsUcxOutputQueueManager extends Logging {
   def getOrCreate(
       shuffleId: Int,
       numPartitions: Int,
-      maxOutputBytes: Long = DEFAULT_MAX_OUTPUT_BUFFER_BYTES): RapidsUcxOutputQueue = {
+      maxOutputBytes: Long = defaultRuntimeMaxOutputBytes): RapidsUcxOutputQueue = {
     val q = queues.computeIfAbsent(shuffleId, _ => {
       new RapidsUcxOutputQueue(shuffleId, math.max(1, numPartitions), maxOutputBytes)
     })
@@ -1065,13 +1411,18 @@ trait RapidsExchangeSourceHandle extends AutoCloseable {
  */
 object RapidsUcxExchangeQueue {
   val DefaultCreditBytes: Long = 104L * 1024L * 1024L
+
+  def runtimeCreditBytes: Long = {
+    val devMem = GpuDeviceManager.getMemorySize
+    if (devMem >= (80L << 30)) 384L * 1024L * 1024L else DefaultCreditBytes
+  }
 }
 
 final class RapidsUcxExchangeQueue(
     val shuffleId: Int = -1,
     val highWaterMark: Int = 256,
     val lowWaterMark: Int = 128,
-    val maxInFlightBytes: Long = RapidsUcxExchangeQueue.DefaultCreditBytes) extends AutoCloseable {
+    val maxInFlightBytes: Long = RapidsUcxExchangeQueue.runtimeCreditBytes) extends AutoCloseable {
 
   private val resumeBytesThreshold: Long = (maxInFlightBytes * 3L) / 4L
   private val lock = new Object()
@@ -1223,7 +1574,7 @@ final class RapidsUcxExchangeQueue(
         def waitStep(): Unit = lock.synchronized {
           if (errorMsg == null && !closed && queue.isEmpty &&
               !(noMoreSources && completedSources >= expectedSources)) {
-            lock.wait(25L)
+            lock.wait(5L)
           }
         }
         if (context != null) {
@@ -1308,7 +1659,7 @@ final class RapidsUcxExchangeQueue(
           def waitStep(): Unit = lock.synchronized {
             if (errorMsg == null && !closed && queue.isEmpty &&
                 !(noMoreSources && completedSources >= expectedSources)) {
-              lock.wait(25L)
+              lock.wait(5L)
             }
           }
           if (context != null) {
@@ -1462,6 +1813,7 @@ trait RapidsUcxTransportBridge extends AutoCloseable {
       reduceId: Int,
       singleUse: Boolean,
       exchangeQueue: RapidsUcxExchangeQueue): RapidsExchangeSourceHandle
+  def cleanupShuffle(shuffleId: Int): Unit = {}
 }
 
 object RapidsUcxTransportBridge {

@@ -501,6 +501,7 @@ abstract class AbstractGpuCoalesceIterator(
     // reading and retaining the next wide batch while the current range-shuffle batch is still
     // live. Single-batch goals must continue reading the complete partition.
     while (numRows < filteringModeRowsThreshold && !hasOnDeck &&
+        !(goal.isInstanceOf[SplittableGoal] && numBytes >= goal.targetSizeBytes) &&
         !(RangeInputBatching.isActive && goal.isInstanceOf[SplittableGoal] && hasAnyToConcat) &&
         iter.hasNext) {
       val cbFromIter = iter.next()

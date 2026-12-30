@@ -26,6 +26,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric.{BUFFER_TIME, FILTER_TIME, HYBRID_SCAN_FOOTER_PARSE_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.filecache.FileCacheConf
 import com.nvidia.spark.rapids.io.async.{AsyncMetrics, AsyncRunner, DecayReleaseResult, MemoryBoundedAsyncRunner}
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
@@ -73,20 +74,27 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     HybridScanPipeline.parquetOptions(context.readDataSchema.fieldNames)
   private val filterTime = context.execMetrics.getOrElse(FILTER_TIME, NoopMetric)
   private val bufferTime = context.execMetrics.getOrElse(BUFFER_TIME, NoopMetric)
+  private val fileCacheEnabled: Boolean =
+    context.execMetrics.contains(GpuMetric.FILECACHE_DATA_RANGE_HITS) ||
+      Option(org.apache.spark.SparkEnv.get).exists { env =>
+        RapidsConf.getOption(env.conf, FileCacheConf.FILECACHE_ENABLED.key)
+          .exists(_.trim.equalsIgnoreCase("true"))
+      }
 
   // Without a page index the second read can only skip entire row groups. For local
-  // files keep the payload in the parallel fetch in that case. Both threads decide
-  // from the same footer so the task decodes exactly the chunks the worker fetched.
+  // files (and local FileCache) keep the payload in the parallel fetch in that case.
+  // Both threads decide from the same footer so the task decodes what the worker fetched.
   private def pipelineFor(
       file: PartitionedFile,
       reader: HybridScanReader,
       metrics: Map[String, GpuMetric]): HybridScanPipeline = {
+    val pageIndexBytes = reader.pageIndexByteRange().size()
     val staged = (context.scanFilters.twoStage ||
       (context.canStageBloom &&
         (!context.runtimeBloom.exists(_.isInstanceOf[BroadcastHybridBloom]) ||
-          reader.pageIndexByteRange().size() > 0))) &&
-      HybridScanPipeline.stageParallelRead(new URI(file.filePath.toString()),
-        reader.pageIndexByteRange().size())
+          pageIndexBytes > 0))) &&
+      HybridScanPipeline.stageParallelRead(
+        new URI(file.filePath.toString()), pageIndexBytes, fileCacheEnabled)
     new HybridScanPipeline(context.copy(execMetrics = metrics), staged)
   }
 

@@ -118,6 +118,51 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
     case _ => ()
   }
 
+  private val MaxStandardBloomBuildBytes: Long = 64L << 20
+
+  /**
+   * Retain standard broadcast before build materialization when a small (`<= 64 MiB`) integral
+   * `Inner`/`LeftSemi` build probes an unbloomed multi-column two-stage `HybridScan` Parquet scan,
+   * preserving zero-stage `BroadcastHybridBloom` payload skipping without re-running already
+   * admitted AQE driverless stages.
+   */
+  private[execution] def prefersStandardBroadcast(
+      join: GpuBroadcastHashJoinExec,
+      exchange: Option[GpuBroadcastExchangeExec] = None): Boolean = {
+    if (exchange.exists(_.admittedDriverlessShuffle.isDefined)) {
+      false
+    } else if ((join.joinType != org.apache.spark.sql.catalyst.plans.Inner &&
+        join.joinType != org.apache.spark.sql.catalyst.plans.LeftSemi) ||
+        join.leftKeys.size != 1 || join.rightKeys.size != 1) {
+      false
+    } else {
+      val (bSide, sSide) = join.buildSide match {
+        case GpuBuildLeft => (join.left, join.right)
+        case GpuBuildRight => (join.right, join.left)
+      }
+      val buildBytesOpt: Option[BigInt] = exchange
+        .flatMap(DriverlessBroadcastEligibility.buildEstimateOf)
+        .orElse(bSide.logicalLink.map(_.stats.sizeInBytes))
+        .filter(_ >= 0)
+      val smallBuild = buildBytesOpt.exists(_ <= BigInt(MaxStandardBloomBuildBytes))
+      def hasUnbloomedMultiColParquetLeaf(p: SparkPlan): Boolean = p match {
+        case scan: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+          val rc = scan.rapidsConf
+          rc.isParquetHybridScanEnabled && rc.hybridScanTwoStageEnabled &&
+            rc.isParquetMultiThreadReadEnabled &&
+            scan.relation.fileFormat.getClass == classOf[GpuReadParquetFileFormat] &&
+            scan.requiredSchema.length > 1 &&
+            !scan.dataFilters.exists(_.isInstanceOf[GpuBloomFilterMightContain]) &&
+            scan.broadcastBloom.isEmpty
+        case c: GpuCoalesceBatches => hasUnbloomedMultiColParquetLeaf(c.child)
+        case f: GpuFilterExec => hasUnbloomedMultiColParquetLeaf(f.child)
+        case pr: GpuProjectExec => hasUnbloomedMultiColParquetLeaf(pr.child)
+        case _ => false
+      }
+      smallBuild && hasUnbloomedMultiColParquetLeaf(sSide)
+    }
+  }
+
   /** Preserve the standard path for unsupported environments and exchange wrappers. */
   def rewrite(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
     if (!conf.isDriverlessBroadcastEnabled) {

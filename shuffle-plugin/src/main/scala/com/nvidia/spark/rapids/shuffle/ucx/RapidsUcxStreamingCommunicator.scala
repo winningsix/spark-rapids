@@ -99,10 +99,18 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   private val serverStreams = new ConcurrentHashMap[Long, RapidsUcxServerStream]()
   // A single packed table may exceed the slab size. Limit ordinary sends by both
   // slots and bytes; never park a UCX progress thread waiting for another send.
-  private val sendCredits = new RapidsStreamingChunkController(
-    maxPeerInFlightBytes = Int.MaxValue, maxTotalInFlightBytes = 2L << 30,
-    maxPeerInFlightChunks = MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE)
-  private val waitingSends = new ArrayDeque[RapidsUcxServerStream]()
+  private final class ShuffleSendCredits {
+    val controller = new RapidsStreamingChunkController(
+      maxPeerInFlightBytes = 8L << 30,
+      maxTotalInFlightBytes = 32L << 30,
+      maxPeerInFlightChunks = 256,
+      maxInFlightChunks = 1024,
+      maxInFlightMetaBytes = 256L << 20)
+    val waiting = new ArrayDeque[RapidsUcxServerStream]()
+  }
+  private val sendCreditsByShuffle = new ConcurrentHashMap[Int, ShuffleSendCredits]()
+  private def creditsForShuffle(shuffleId: Int): ShuffleSendCredits =
+    sendCreditsByShuffle.computeIfAbsent(shuffleId, _ => new ShuffleSendCredits())
   private val registeredUcpMem = new ConcurrentLinkedQueue[UcpMemory]()
   private val createdStreams = new ConcurrentLinkedQueue[Cuda.Stream]()
   private var listener: UcpListener = _
@@ -269,7 +277,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
         }
         if (running && workQueue.isEmpty) {
           if (activeStreams.get() > 0) {
-            Thread.onSpinWait()
+            Thread.`yield`()
           } else if (useWakeup) {
             worker.waitForEvents()
           } else {
@@ -437,6 +445,20 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     src
   }
 
+  override def cleanupShuffle(shuffleId: Int): Unit = {
+    val sc = sendCreditsByShuffle.remove(shuffleId)
+    if (sc != null) {
+      sc.synchronized {
+        while (!sc.waiting.isEmpty) {
+          val s = sc.waiting.removeFirst()
+          s.cancelStagedStream()
+        }
+      }
+      sc.controller.close()
+    }
+    shuffleFetchGates.remove(shuffleId)
+  }
+
   private def allocateDeviceBufferOrNone(bytes: Long): Option[DeviceMemoryBuffer] = {
     // Allocate on `Cuda.DEFAULT_STREAM` (`0L`) so `DeviceBufferCleaner` frees stream-ordered on
     // whichever task thread's Per-Thread Default Stream (`PTDS`) consumes and closes the buffer.
@@ -474,8 +496,9 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     @volatile private var wireSeq: Int = 0
     private var sendInFlightOnWorker: Boolean = false
     private var clientRequestedNextOnWorker: Boolean = false
+    private val shuffleCredits = creditsForShuffle(shuffleId)
     private var pending: RapidsPacketBatch = _
-    private var credit: sendCredits.CreditLease = _
+    private var credit: shuffleCredits.controller.CreditLease = _
 
     def start(): Unit = {
       activeStreams.incrementAndGet()
@@ -545,27 +568,27 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
 
     private def reserve(batch: RapidsPacketBatch): Boolean = {
       val frame = batch.frame
-      credit = sendCredits.tryAcquireCredit(peerId, frame.alignedDataBytes,
+      credit = shuffleCredits.controller.tryAcquireCredit(peerId, frame.alignedDataBytes,
         frame.wireMetaBytes).orNull
       credit != null
     }
 
     private def releaseCredit(): Unit = {
       val ready = new ArrayBuffer[RapidsUcxServerStream]()
-      sendCredits.synchronized {
+      shuffleCredits.synchronized {
         if (pending != null) {
-          waitingSends.remove(this)
+          shuffleCredits.waiting.remove(this)
           pending.closeAll()
           pending = null
         }
         if (credit != null) {
           credit.close()
           credit = null
-          var remaining = waitingSends.size()
+          var remaining = shuffleCredits.waiting.size()
           while (running && remaining > 0) {
-            val stream = waitingSends.removeFirst()
+            val stream = shuffleCredits.waiting.removeFirst()
             if (stream.reserve(stream.pending)) ready += stream
-            else waitingSends.addLast(stream)
+            else shuffleCredits.waiting.addLast(stream)
             remaining -= 1
           }
         }
@@ -574,7 +597,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
 
     private def resumeSend(): Unit = {
-      val batch = sendCredits.synchronized {
+      val batch = shuffleCredits.synchronized {
         val result = pending
         pending = null
         result
@@ -583,7 +606,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
 
     override def onBatch(batch: RapidsPacketBatch): Unit = {
-      val acquired = sendCredits.synchronized {
+      val acquired = shuffleCredits.synchronized {
         if (closed.get() || !running) {
           batch.closeAll()
           false
@@ -591,7 +614,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           true
         } else {
           pending = batch
-          waitingSends.addLast(this)
+          shuffleCredits.waiting.addLast(this)
           false
         }
       }
@@ -772,11 +795,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
 
   }
-
-  private final case class ChunkMetaSpec(
-      alignedOffset: Long,
-      dataLen: Int,
-      metaBytes: Array[Byte])
 
   /**
    * Client-side super-packet receive state machine on the consumer executor.
@@ -1155,29 +1173,35 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
                   phase = PHASE_MATERIALIZE
                   recvPrepExecutor.execute(() => {
                     try {
-                      if (range.offset == 0) {
-                        destination = allocateDeviceBufferOrNone(size).orNull
-                        if (destination == null) {
-                          hostDestination = HostMemoryBuffer.allocate(size, false)
+                      if (hasCudaTransport) {
+                        if (range.offset == 0) {
+                          destination = allocateDeviceBufferOrNone(size).orNull
+                          if (destination == null) {
+                            hostDestination = Option(PinnedMemoryPool.tryAllocate(size))
+                              .orElse(com.nvidia.spark.rapids.HostAlloc.tryAllocPageable(size))
+                              .getOrElse(HostMemoryBuffer.allocate(size, false))
+                          }
                         }
-                      }
-                      copyAndFence { stream =>
-                        if (hasCudaTransport && destination != null) {
-                          destination.copyFromDeviceBufferAsync(range.offset, cudaRegion,
-                            start, range.length, stream)
-                        } else if (destination != null) {
-                          destination.copyFromHostBufferAsync(range.offset, pinnedRegion,
-                            start, range.length, stream)
-                        } else if (hasCudaTransport) {
-                          withResource(cudaRegion.slice(start, range.length)) { db =>
-                            withResource(hostDestination.slice(range.offset, range.length)) { hb =>
-                              hb.copyFromDeviceBufferAsync(db, stream)
+                        copyAndFence { stream =>
+                          if (destination != null) {
+                            destination.copyFromDeviceBufferAsync(range.offset, cudaRegion,
+                              start, range.length, stream)
+                          } else {
+                            withResource(cudaRegion.slice(start, range.length)) { db =>
+                              withResource(hostDestination.slice(range.offset, range.length)) {
+                                hb => hb.copyFromDeviceBufferAsync(db, stream)
+                              }
                             }
                           }
-                        } else {
-                          hostDestination.copyFromHostBuffer(range.offset, pinnedRegion,
-                            start, range.length)
                         }
+                      } else {
+                        if (range.offset == 0) {
+                          hostDestination = Option(PinnedMemoryPool.tryAllocate(size))
+                            .orElse(com.nvidia.spark.rapids.HostAlloc.tryAllocPageable(size))
+                            .getOrElse(HostMemoryBuffer.allocate(size, false))
+                        }
+                        hostDestination.copyFromHostBuffer(range.offset, pinnedRegion,
+                          start, range.length)
                       }
                       enqueueWork(() => {
                         recvWindow.release(slot)
@@ -1306,7 +1330,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
 
   private def shutdownOnWorkerThread(): Unit = {
     serverStreams.values().forEach(_.cancelStagedStream())
-    sendCredits.close()
+    sendCreditsByShuffle.values().forEach(_.controller.close())
+    sendCreditsByShuffle.clear()
     serverStreams.clear()
     shuffleFetchGates.clear()
     try {
@@ -1401,15 +1426,20 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
 }
 
 object RapidsUcxStreamingCommunicator {
+  private final case class ChunkMetaSpec(
+      alignedOffset: Long,
+      dataLen: Int,
+      metaBytes: Array[Byte])
+
   private val AM_STREAM_OPEN: Int = 7
   private val AM_BATCH_NEXT: Int = 8
   private val MAGIC: Int = 0x12345678
   private val FLAG_AT_END: Int = 1
   private val FLAG_CUDA_SLICES: Int = 8
   private val FLAG_PINNED_SLICES: Int = 4
-  private val MAX_META_FRAME_BYTES: Int = 256 * 1024
+  private val MAX_META_FRAME_BYTES: Int = 512 * 1024
 
-  private val MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE: Int = 12
+  private val MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE: Int = 32
 
   private val OP_META: Long = 1L
   private val OP_DATA: Long = 2L
