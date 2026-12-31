@@ -21,13 +21,18 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
-import com.nvidia.spark.rapids.SparkPlanMeta
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializerInstance, GpuMetric, KudoGpuSerializerInstance, KudoSerializerInstance, RapidsConf, SparkPlanMeta}
 
-import org.apache.spark.{Partition, ShuffleDependency, TaskContext}
-import org.apache.spark.shuffle.ShuffleReader
-import org.apache.spark.sql.execution.ShufflePartitionSpec
+import org.apache.spark.{Partition, Partitioner, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.serializer.{Serializer, SerializerInstance}
+import org.apache.spark.shuffle.{ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
+import org.apache.spark.sql.rapids.ShuffleManagerShims
+import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 trait PipelinedShuffleRddMixin {
@@ -39,6 +44,10 @@ object PipelinedShuffleShims {
       meta: SparkPlanMeta[ShuffleExchangeExec], shuffle: ShuffleExchangeExec): Unit = {}
   def isPipelinedDependency(dependency: ShuffleDependency[_, _, _]): Boolean = false
 
+  def preferredLocations(
+      partition: Partition,
+      dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]): Seq[String] = Nil
+
   def getReaderAndPartSize(
       split: Partition, context: TaskContext,
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
@@ -48,4 +57,82 @@ object PipelinedShuffleShims {
   def wrapReaderBatchIterator(
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       context: TaskContext, iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = iter
+
+  def supportsUcxPipelinedAutoConfig: Boolean = false
+
+  def initPipelinedShuffleManagerIfNeeded(): Unit = {}
+
+  def isPipelinedShuffleManagerReady(): Boolean = true
+
+  def isUcxPipelinedShuffleAvailable(conf: RapidsConf): Boolean = false
+
+  def compressSumJoin(plan: LogicalPlan, conf: RapidsConf): Option[LogicalPlan] = None
+
+  def localGroups(plan: LogicalPlan, conf: RapidsConf,
+      prepare: LogicalPlan => SparkPlan): Option[SparkPlan] = None
+
+  def isPipelinedShuffleDependency(dep: ShuffleDependency[_, _, _]): Boolean = false
+
+  def pipelinedShuffleRequiresDetachedRecords: Boolean = false
+
+  @scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
+  def getShuffleReader[K, C](
+      dependency: ShuffleDependency[_, _, _],
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter,
+      useFullMapRange: Boolean): ShuffleReader[K, C] = {
+    val manager = SparkEnv.get.shuffleManager
+    if (useFullMapRange) {
+      manager.getReader(
+        dependency.shuffleHandle,
+        startPartition,
+        endPartition,
+        context,
+        metrics)
+    } else {
+      ShuffleManagerShims.getReader(
+        manager,
+        dependency.shuffleHandle,
+        startMapIndex,
+        endMapIndex,
+        startPartition,
+        endPartition,
+        context,
+        metrics)
+    }
+  }
+
+  def createPipelinedShuffleDependency(
+      rdd: RDD[_ <: Product2[Int, ColumnarBatch]],
+      partitioner: Partitioner,
+      sparkTypes: Array[DataType],
+      serializer: Serializer,
+      shuffleWriterProcessor: ShuffleWriteProcessor,
+      metrics: Map[String, SQLMetric],
+      multiplicity: Int,
+      replayCount: Int): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+    throw new UnsupportedOperationException(
+      "Pipelined shuffle is not supported on this Spark version")
+  }
+
+  def markPipelinedDependenciesReplayable(rdd: RDD[_]): Boolean = false
+
+  def newColumnarBatchSerializerInstance(
+      metrics: Map[String, GpuMetric],
+      dataTypes: Array[DataType],
+      useKudo: Boolean,
+      needsKudoGPUSlicing: Boolean,
+      kudoMeasureBufferCopy: Boolean): SerializerInstance = {
+    if (needsKudoGPUSlicing) {
+      new KudoGpuSerializerInstance(metrics, dataTypes)
+    } else if (useKudo) {
+      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
+    } else {
+      new GpuColumnarBatchSerializerInstance(metrics)
+    }
+  }
 }

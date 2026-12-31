@@ -27,7 +27,7 @@ import org.apache.spark.{Dependency, Partition, Partitioner, ShuffleDependency, 
 import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.rdd.{RDD, RDDCheckpointData}
 import org.apache.spark.shuffle.sort.SortShuffleManager
-import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleDependency

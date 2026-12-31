@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 
 package com.nvidia.spark.rapids
+
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
 import scala.collection.JavaConverters._
 
@@ -37,23 +39,29 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
 
     assert(semaphore.tryAcquire(1, 0, () => false, 0))
 
-    val t = new Thread(() => {
+    val entered = new CountDownLatch(1)
+    val interrupted = new CountDownLatch(1)
+    val waiter = new FutureTask[Long](() => {
       try {
-        semaphore.acquire(() => 1,  () => false, 1, 0)
+        semaphore.acquire(() => { entered.countDown(); 1L }, () => false, 1, 0)
         fail("Should not acquire permit")
       } catch {
         case _: InterruptedException =>
-          semaphore.acquire(() => 1,  () => false, 1, 0)
+          interrupted.countDown()
+          semaphore.acquire(() => 1, () => false, 1, 0)
       }
     })
+    val t = new Thread(waiter)
     t.start()
-
-    Thread.sleep(100)
-    t.interrupt()
-
-    semaphore.release(1)
-
-    t.join(1000)
+    try {
+      assert(entered.await(10, TimeUnit.SECONDS))
+      t.interrupt()
+      // Releasing before the waiter processes its interrupt races with Condition.signal.
+      assert(interrupted.await(10, TimeUnit.SECONDS))
+    } finally {
+      semaphore.release(1)
+    }
+    assert(waiter.get(10, TimeUnit.SECONDS) == 1L)
   }
 
   test("multiple threads should handle permits and priority correctly") {

@@ -21,8 +21,8 @@ import java.util
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, Rmm}
+import com.nvidia.spark.rapids.{NvtxRegistry, RmmRapidsRetryIterator}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.NvtxRegistry
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -265,7 +265,9 @@ class BufferReceiveState(
 
           if (fullSize == b.rangeSize()) {
             // we have the full buffer!
-            contigBuffer = Rmm.alloc(b.rangeSize(), stream)
+            contigBuffer = RmmRapidsRetryIterator.withRetryNoSplit[DeviceMemoryBuffer] {
+              Rmm.alloc(b.rangeSize(), stream)
+            }
             toClose.append(contigBuffer)
 
             contigBuffer.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
@@ -286,7 +288,9 @@ class BufferReceiveState(
               // need to keep it around. Only the field owns it, so that if this window fails, the
               // catch in RapidsShuffleClient.doHandleBounceBufferReceive closes the state, which
               // frees it once.
-              workingOn = Rmm.alloc(fullSize, stream)
+              workingOn = RmmRapidsRetryIterator.withRetryNoSplit[DeviceMemoryBuffer] {
+                Rmm.alloc(fullSize, stream)
+              }
 
               workingOn.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
                 bounceBufferByteOffset, b.rangeSize(), stream)

@@ -18,8 +18,11 @@ package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.delta.DeltaProvider
 
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 
 /**
  * Provides a Strategy that can implement rules for translating
@@ -27,6 +30,31 @@ import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
  * @note This is instantiated via reflection from ShimLoader.
  */
 class StrategyRules extends SparkStrategy {
+
+  private def earlyMembership(plan: LogicalPlan, conf: RapidsConf): Seq[SparkPlan] = {
+    def equiKeys(e: Expression, join: Join): Boolean = e match {
+      case And(l, r) => equiKeys(l, join) && equiKeys(r, join)
+      case EqualTo(a: Attribute, b: Attribute) =>
+        (join.left.outputSet.contains(a) && join.right.outputSet.contains(b)) ||
+          (join.left.outputSet.contains(b) && join.right.outputSet.contains(a))
+      case _ => false
+    }
+
+    plan match {
+      case semi @ Join(p @ Project(cols, j @ Join(left, _, Inner, Some(keys: And), JoinHint.NONE)),
+          dim, LeftSemi, Some(EqualTo(probe: Attribute, build: Attribute)), JoinHint.NONE)
+          if cols.forall(_.isInstanceOf[Attribute]) && left.outputSet.contains(probe) &&
+            dim.outputSet.contains(build) && left.outputSet.intersect(dim.outputSet).isEmpty &&
+            equiKeys(keys, j) && keys.references.contains(probe) &&
+            PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(conf) &&
+            plan.conf.adaptiveExecutionEnabled && !plan.isStreaming && plan.deterministic &&
+            dim.stats.sizeInBytes <= plan.conf.autoBroadcastJoinThreshold =>
+        // A late membership filter on a composite join key can reject rows before
+        // the fact shuffle. Plan the new tree so AQE sees the filtered input.
+        Seq(planLater(p.copy(child = j.copy(left = semi.copy(left = left)))))
+      case _ => Nil
+    }
+  }
 
   private lazy val strategies: Seq[SparkStrategy] = {
     // Currently we only have custom plan nodes that originate from
@@ -37,10 +65,17 @@ class StrategyRules extends SparkStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
     if (RapidsConf.SQL_ENABLED.get(plan.conf) &&
-        RapidsConf.isSqlExecuteOnGPU(plan.conf) &&
-        strategies.nonEmpty) {
+        RapidsConf.isSqlExecuteOnGPU(plan.conf)) {
       // Using view since the strategies are first fit.
-      strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse(Nil)
+      strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse {
+        val rapidsConf = new RapidsConf(plan.conf)
+        PipelinedShuffleShims.compressSumJoin(plan, rapidsConf) match {
+          case Some(weighted) => Seq(planLater(weighted))
+          case None =>
+            PipelinedShuffleShims.localGroups(plan, rapidsConf, child => planLater(child))
+              .map(Seq(_)).getOrElse(earlyMembership(plan, rapidsConf))
+        }
+      }
     } else {
       Nil
     }

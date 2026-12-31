@@ -321,8 +321,14 @@ abstract class GpuBroadcastHashJoinExecBase(
           // Build side is empty, return the stream iterator directly.
           withResource(builtBatch)(_ => streamIter)
         } else if (closeOnExcept(builtBatch)(GpuHashJoin.anyNullInKey(_, boundBuildKeys))) {
-          // Spark will return an empty iterator if any nulls in the right table
-          withResource(builtBatch)(_ => Iterator.empty)
+          // Spark will return an empty iterator if any nulls in the right table; drain any
+          // pipelined stream input so upstream streaming shuffle writers can complete cleanly.
+          withResource(builtBatch) { _ =>
+            while (streamIter.hasNext) {
+              streamIter.next().close()
+            }
+            Iterator.empty
+          }
         } else {
           // Nulls will be filtered out
           val nullFilteredStreamIter = streamIter.map { cb =>

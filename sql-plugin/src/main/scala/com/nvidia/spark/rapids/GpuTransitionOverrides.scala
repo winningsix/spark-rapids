@@ -554,6 +554,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       } else {
         tmp
       }
+    case r @ ReusedExchangeExec(_, exec: GpuShuffleExchangeExecBase)
+        if exec.coalesceAfter && !disableUntilInput =>
+      GpuCoalesceBatches(r, TargetSize(rapidsConf.gpuTargetBatchSizeBytes))
     case p =>
       // We will disable coalesce if it is already disabled and we cannot re-enable it
       val shouldDisable = disableUntilInput && !shouldEnableCoalesce(p)  ||
@@ -567,13 +570,29 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
    * on the host before copying the data to the GPU.
    * @note This should not be used in combination with the RAPIDS shuffle.
    */
-  private def insertShuffleCoalesce(plan: SparkPlan): SparkPlan = plan match {
-    case exec: GpuShuffleExchangeExecBase =>
-      // always follow a GPU shuffle with a shuffle coalesce
-      GpuShuffleCoalesceExec(exec.withNewChildren(exec.children.map(insertShuffleCoalesce)),
-        rapidsConf.gpuTargetBatchSizeBytes)
-    case exec => exec.withNewChildren(plan.children.map(insertShuffleCoalesce))
+  private def needsHostShuffleCoalesce(
+      exec: GpuShuffleExchangeExecBase,
+      useGPUShuffle: Boolean): Boolean = {
+    if (exec.isPipelinedShuffle) {
+      !exec.usesPipelinedGPUShuffle
+    } else {
+      !useGPUShuffle
+    }
   }
+
+  private def insertShuffleCoalesce(plan: SparkPlan, useGPUShuffle: Boolean): SparkPlan =
+    plan match {
+      case exec: GpuShuffleExchangeExecBase if needsHostShuffleCoalesce(exec, useGPUShuffle) =>
+        GpuShuffleCoalesceExec(
+          exec.withNewChildren(exec.children.map(insertShuffleCoalesce(_, useGPUShuffle))),
+          rapidsConf.gpuTargetBatchSizeBytes).withPipelined(exec.isPipelinedShuffle)
+      case r @ ReusedExchangeExec(_, exec: GpuShuffleExchangeExecBase)
+          if needsHostShuffleCoalesce(exec, useGPUShuffle) =>
+        GpuShuffleCoalesceExec(r, rapidsConf.gpuTargetBatchSizeBytes)
+          .withPipelined(exec.isPipelinedShuffle)
+      case exec =>
+        exec.withNewChildren(plan.children.map(insertShuffleCoalesce(_, useGPUShuffle)))
+    }
 
   /**
    * Inserts a transition to be running on the CPU columnar
@@ -736,7 +755,8 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     }
     val isAdaptiveEnabled = plan.conf.adaptiveExecutionEnabled
     plan match {
-      case reused: ReusedExchangeExec if conf.isDriverlessBroadcastEnabled =>
+      case reused: ReusedExchangeExec
+          if conf.isDriverlessBroadcastEnabled || reused.child.isInstanceOf[GpuExec] =>
         // Reuse is a leaf wrapper; validate the actual exchange and its subtree.
         assertIsOnTheGpu(reused.child, conf)
       case _: WholeStageCodegenExec | _: InputAdapter if conf.isDriverlessBroadcastEnabled =>
@@ -989,10 +1009,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         }
         updatedPlan = insertColumnarFromGpu(updatedPlan)
         updatedPlan = insertCoalesce(updatedPlan)
-        // only insert shuffle coalesces when using normal shuffle
-        if (!GpuShuffleEnv.useGPUShuffle(rapidsConf)) {
-          updatedPlan = insertShuffleCoalesce(updatedPlan)
-        }
+        // Regular shuffles only insert coalesce when not using RAPIDS UCX shuffle; pipelined
+        // shuffles always serialize on host and need post-shuffle coalesce.
+        updatedPlan = insertShuffleCoalesce(updatedPlan, GpuShuffleEnv.useGPUShuffle(rapidsConf))
         if (plan.conf.adaptiveExecutionEnabled) {
           updatedPlan = optimizeAdaptiveTransitions(updatedPlan, None)
         } else {
@@ -1087,7 +1106,11 @@ object GpuTransitionOverrides {
   private[rapids] def canExposeExchangeForAqeStage(
       exchange: SparkPlan,
       parent: Option[SparkPlan]): Boolean = {
-    parent.isEmpty &&
+    val isPipelined = exchange match {
+      case gsee: GpuShuffleExchangeExecBase => gsee.isPipelinedShuffle
+      case _ => false
+    }
+    !isPipelined && parent.isEmpty &&
         (exchange.getTagValue(aqeQueryStageExchange).contains(true) ||
             exchangeGeneratedByEnsureRequirements(exchange))
   }
@@ -1124,6 +1147,8 @@ object GpuTransitionOverrides {
         } else {
           sqse.plan
         }
+      case reused: ReusedExchangeExec =>
+        reused.child
       case _ =>
         SparkShimImpl.getTableCacheNonQueryStagePlan(plan).getOrElse(plan)
     }

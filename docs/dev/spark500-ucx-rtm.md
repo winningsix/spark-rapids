@@ -1,0 +1,131 @@
+---
+layout: page
+title: Spark 5 UCX benchmark profile
+parent: Developer Overview
+---
+
+# Spark 5 UCX benchmark profile
+
+These are benchmark overrides for the experimental Spark 5 RTM branch, not
+production defaults or a standalone Spark configuration. The measurements
+used the custom Spark build at `bccd51d35`, four
+RTX PRO 4500 Blackwell Server Edition GPUs (one executor per GPU), and the
+same local SF1000 Parquet inputs for all runs.
+
+## Streaming stage groups
+
+For group admission, build the Spark 500 plugin against a cuDF Spark JNI
+artifact containing `TaskPriority.registerTaskTopologyDepth` (JNI #5745).
+Use the matching native library on every executor. Set
+`spark.cudf.sql.streamingStageGroup.enabled=true` before planning the query.
+The setting defaults to false. Only participating GPU pipelined shuffle
+dependencies seed a separate streaming stage estimator. Producers register
+their upstream depth before opening the input iterator. GPU admission orders
+active groups by the FIFO position of their first local task and uses depth
+within each group. The window ends when its last local task finishes. Regular
+stages retain FIFO priority and the usual cold estimate even in an enabled session.
+
+## TPC-DS scan and shuffle settings
+
+With the UCX regular and incremental shuffle managers, full-plan adaptive
+pipelining, nested probes and the pipelined hash join policy already enabled,
+apply these settings to the TPC-DS session:
+
+```properties
+spark.sql.adaptive.costEvaluator.countLocalSort.enabled true
+spark.sql.files.minPartitionNum 12
+spark.sql.files.maxPartitionBytes 1200m
+spark.sql.files.openCostInBytes 524288
+spark.sql.shuffle.partitions 32
+spark.task.cpus 2
+spark.rapids.sql.concurrentGpuTasks 4
+spark.rapids.sql.batchSizeBytes 805306368
+spark.cudf.sql.reader.kvikio.numThreads 8
+spark.cudf.sql.format.parquet.reader.footer.type NATIVE
+spark.cudf.sql.metrics.level ESSENTIAL
+spark.sql.optimizer.runtime.bloomFilter.enabled false
+spark.cudf.sql.optimizer.aggPushdownEnabled false
+```
+
+Keep aggregate pushdown disabled in this profile. On the same inputs,
+enabling it changed three of the first 100 revenue segments in q54.
+The ordered CPU digest is `6319b771060dffb5` and the sorted digest is
+`3ecb2577cdd889f0`. Both match the GPU run with pushdown disabled.
+The earlier timings below used a GPU reference that missed this difference;
+they are historical timings, not correctness-verified records.
+
+Counting local
+sorts breaks ties between plans with equal shuffle counts. This can keep a
+shuffled hash join while its build stage is pending. For example, a temporary
+sort-merge plan in q50 can materialize the probe shuffle even if AQE later
+returns to a hash join. The minimum file partition count is a suggestion
+for splitting input, not a fixed number of scan tasks or shuffle readers.
+
+## Validation on `4d8b67141`
+
+Run the 103 SQL files sequentially after warmup, with the driver set to
+`-XX:ActiveProcessorCount=16`. Sum one measured execution per file. Both
+variants move selective membership checks before unmatched-row shuffles.
+The candidate also filters the fact side before a projected key-only
+dimension and retains exact bounds when eliminating verified key joins.
+
+| Build | Total seconds | q23a + q23b | q78 | Pipelined / GPU exchanges |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate | 173.857 | 8.962 | 3.294 | 108 / 524 |
+| Control (`2fd36914b`) | 180.203 | 15.852 | 3.260 | 106 / 524 |
+| Candidate | 172.980 | 9.001 | 3.221 | 108 / 524 |
+
+All three matched the 103 counts and sorted digests, including CPU q30
+and q54, with no query errors or OOMs. The q54 rows also matched the CPU
+in order. The main measured difference was the removal of the customer
+shuffle in the q23 scalar subqueries. The control already includes the
+q78 change, so these times do not isolate its contribution.
+
+## Historical validation on `3c2cfbef3`
+
+This build includes dense unique broadcast key filtering and a 384 MiB
+coalescing cap for pipelined GPU shuffle readers. The 768 MiB global
+batch target is unchanged. Only the initial task concurrency changed
+between these runs. Dynamic adjustment remained enabled; four is not
+a hard limit on concurrent tasks.
+
+| Initial tasks per GPU | Total seconds | Pipelined / GPU exchanges | Spill events |
+| ---: | ---: | ---: | ---: |
+| 4 | 178.262 | 103 / 527 | 1088 |
+| 3 | 181.914 | 103 / 527 | 1232 |
+| 4 | 179.324 | 103 / 526 | 1244 |
+
+All three runs matched the 103 sorted hashes and counts and the exact
+CPU q30 digest. There were no errors or OOMs. The earlier three-task
+best was 179.353 s, just 0.029 s above the four-task repeat. Spill
+counts vary; the faster time does not imply lower memory use.
+
+## Earlier results on `8cbc928e5`
+
+These earlier runs used `spark.rapids.sql.concurrentGpuTasks=3`.
+
+Run the same 103 SQL files sequentially after warmup. Compare the sum of
+the per-query elapsed times, not application startup time. In the following
+interleaved runs only `spark.sql.files.minPartitionNum` changed. The driver
+used `-XX:ActiveProcessorCount=16` and broadcasts ran in parallel.
+
+| Minimum scan partitions | Total seconds | Pipelined / GPU exchanges |
+| ---: | ---: | ---: |
+| 12 | 182.742 | 103 / 527 |
+| 8 | 184.905 | 103 / 526 |
+| 12 | 183.358 | 103 / 526 |
+
+All three runs matched the reference row counts and sorted result hashes
+for all 103 queries with zero errors and zero OOMs. The q30 result matched
+the CPU run (100 rows, digest `f562eb66c4ba95df`). This comparison does
+not imply identical raw result order. Both 12-partition runs beat the
+prior 184.869 s best. The comparison isolates the scan partition setting,
+not the effect of counting local sorts. Do not extrapolate it to TPC-H.
+
+A subsequent control run of this same profile completed in **181.739 s**
+with 103 of 526 GPU exchanges pipelined. Its 103 row counts and sorted
+hashes matched and it reported no errors or OOMs. The two surrounding
+runs tested projecting decimal sum buffers instead of aggregating the
+same keys twice in q4 and q11. They took 181.792 s and 184.603 s. Keep the
+original aggregation: the faster control is a repeat measurement, not
+evidence of a speedup from the experimental rewrite.

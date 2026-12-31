@@ -194,8 +194,11 @@ private[rapids] object UcxShuffleReclaimExecutor extends Logging {
         VersionUtils.isDataBricks)) {
       logInfo("Initializing shuffle reclaim endpoint for UCX mode")
       // the driver names cleaned GPU broadcasts only when it admits the broadcast part
-      val endpoint = new ShuffleCleanupEndpoint(pluginContext, ucxReclaimer =
-        Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext),
+      val endpoint = new ShuffleCleanupEndpoint(
+        pluginContext,
+        pollIntervalMs = 50L,
+        ucxReclaimer = Some(new UcxCatalogReclaimer(
+          send = UcxCatalogReclaimer.sendTo(pluginContext),
           releaseBroadcasts = GpuBroadcastReleaser.release)))
       endpoint.start()
       Some(endpoint)

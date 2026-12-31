@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, ESSENTIAL_LEVEL, MODERATE_LEVEL}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
+import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning, ShimUnaryExecNode, ShuffleOriginUtil, SparkShimImpl}
 
@@ -37,7 +38,7 @@ import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
-import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuRoundRobinShuffleRetry, GpuShuffleDependency}
@@ -164,9 +165,12 @@ abstract class GpuShuffleExchangeExecBaseWithMetrics(
     if (inputBatchRDD.getNumPartitions == 0) {
       Future.successful(null)
     } else {
-      sparkContext.submitMapStage(shuffleDependencyColumnar)
+      submitMapStage()
     }
   }
+
+  protected def submitMapStage(): Future[MapOutputStatistics] =
+    sparkContext.submitMapStage(shuffleDependencyColumnar)
 }
 
 /**
@@ -186,14 +190,28 @@ abstract class GpuShuffleExchangeExecBase(
   private lazy val rangeInputBatchingEnabled = RapidsConf
     .RANGE_SHUFFLE_INPUT_BATCHING_ENABLED.get(child.conf)
 
-  private lazy val useGPUShuffle = {
+  def isPipelinedShuffle: Boolean = false
+
+  def usesPipelinedGPUShuffle: Boolean =
+    isPipelinedShuffle &&
+      PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(child.conf))
+
+  protected def pipelinedMultiplicity: Int = 1
+
+  protected def pipelinedReplayCount: Int = 0
+
+  protected def recordAllocatedShuffle(dependency: ShuffleDependency[_, _, _]): Unit = {}
+
+  private lazy val useGPUShuffle = if (isPipelinedShuffle) {
+    usesPipelinedGPUShuffle
+  } else {
     gpuOutputPartitioning match {
       case gpuPartitioning: GpuPartitioning => gpuPartitioning.usesGPUShuffle
       case _ => false
     }
   }
 
-  private lazy val useMultiThreadedShuffle = {
+  private lazy val useMultiThreadedShuffle = !isPipelinedShuffle && {
     gpuOutputPartitioning match {
       case gpuPartitioning: GpuPartitioning => gpuPartitioning.usesMultiThreadedShuffle
       case _ => false
@@ -249,7 +267,8 @@ abstract class GpuShuffleExchangeExecBase(
   @transient private lazy val rangeBoundaryPlan: Option[GpuRangeBoundaryExec] =
     gpuOutputPartitioning match {
       case range: GpuRangePartitioning
-          if RapidsConf.RANGE_PARTITIONING_SAMPLE_KEYS_ONLY.get(child.conf) =>
+          if RapidsConf.RANGE_PARTITIONING_SAMPLE_KEYS_ONLY.get(child.conf) &&
+            !GpuShuffleExchangeExecBase.hasPipelinedShuffle(child) =>
         GpuRangeBoundaryPlan.build(child, range.gpuOrdering)
       case _ =>
         None
@@ -280,8 +299,11 @@ abstract class GpuShuffleExchangeExecBase(
    * the partitioning scheme defined in `newPartitioning`. Those partitions of
    * the returned ShuffleDependency will be the input of shuffle.
    */
+  def shuffleDependencyColumnar: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] =
+    initialDependency
+
   @transient
-  lazy val shuffleDependencyColumnar : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+  private lazy val initialDependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val descendantOpTimeMetrics = getDescendantOpTimeMetrics
     val opTimeNewShuffleWrite = allMetrics.get(OP_TIME_NEW_SHUFFLE_WRITE)
     val shuffleOutputPartitioning =
@@ -302,8 +324,14 @@ abstract class GpuShuffleExchangeExecBase(
       opTimeNewShuffleWrite,
       descendantOpTimeMetrics,
       enableOpTimeTrackingRdd,
-      rangeBoundaryPlan)
-    UcxShuffleReclaimAdmission.admit(this, dependency)
+      rangeBoundaryPlan,
+      isPipelined = isPipelinedShuffle,
+      pipelinedMultiplicity = pipelinedMultiplicity,
+      pipelinedReplayCount = pipelinedReplayCount)
+    recordAllocatedShuffle(dependency)
+    if (!isPipelinedShuffle) {
+      UcxShuffleReclaimAdmission.admit(this, dependency)
+    }
     dependency
   }
 
@@ -337,6 +365,14 @@ abstract class GpuShuffleExchangeExecBase(
 }
 
 object GpuShuffleExchangeExecBase {
+  private[execution] def hasPipelinedShuffle(plan: SparkPlan): Boolean = {
+    plan.exists {
+      case g: GpuShuffleExchangeExecBase => g.isPipelinedShuffle
+      case ReusedExchangeExec(_, g: GpuShuffleExchangeExecBase) => g.isPipelinedShuffle
+      case _ => false
+    }
+  }
+
   val METRIC_DATA_SIZE = "dataSize"
   val METRIC_DESC_DATA_SIZE = "data size"
   val METRIC_DATA_READ_SIZE = "dataReadSize"
@@ -447,7 +483,10 @@ object GpuShuffleExchangeExecBase {
       opTimeNewShuffleWrite: Option[GpuMetric] = None,
       descendantOpTimeMetrics: Seq[GpuMetric] = Seq.empty,
       enableOpTimeTrackingRdd: Boolean = true,
-      rangeBoundaryPlan: Option[GpuRangeBoundaryExec] = None)
+      rangeBoundaryPlan: Option[GpuRangeBoundaryExec] = None,
+      isPipelined: Boolean = false,
+      pipelinedMultiplicity: Int = 1,
+      pipelinedReplayCount: Int = 0)
   : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val isRoundRobin = newPartitioning match {
       case _: GpuRoundRobinPartitioning => true
@@ -484,7 +523,15 @@ object GpuShuffleExchangeExecBase {
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
     // The injected metrics will be serialized as the members of GpuPartitioning
     partitioner match {
-      case pt: GpuPartitioning => pt.setupDebugMetrics(metrics)
+      case pt: GpuPartitioning =>
+        if (isPipelined) {
+          if (useGPUShuffle) {
+            pt.setForceGpuShuffle()
+          } else {
+            pt.setForceHostSerialized()
+          }
+        }
+        pt.setupDebugMetrics(metrics)
       case _ =>
     }
     val partitionTime: GpuMetric = metrics(METRIC_SHUFFLE_PARTITION_TIME)
@@ -493,17 +540,29 @@ object GpuShuffleExchangeExecBase {
         partitioner.columnarEvalAny(batch)
       }
     }
-    val isIndeterminate = isRoundRobin && newPartitioning.numPartitions > 1
+    val detachChannelRecords = isPipelined &&
+      PipelinedShuffleShims.pipelinedShuffleRequiresDetachedRecords
+    val localSerializer = if (detachChannelRecords) Some(serializer) else None
+    val isIndeterminate = isRoundRobin && newPartitioning.numPartitions > 1 && !isPipelined
     val roundRobinRetryGuard = if (isIndeterminate) Some(new GpuRoundRobinShuffleRetry) else None
     val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = newRdd.withScope {
       val partitionBatches = newRdd.sparkContext.clean { (iter: Iterator[ColumnarBatch]) =>
         val getParts = getPartitioned
+        val detachSerInstance = localSerializer.map(_.newInstance())
         new AbstractIterator[Product2[Int, ColumnarBatch]] {
           private var partitionedIter: Iterator[Array[(ColumnarBatch, Int)]] =
             Iterator.empty
           private var partitioned: Array[(ColumnarBatch, Int)] = _
           private var at = 0
           private val mutablePair = new MutablePair[Int, ColumnarBatch]()
+          Option(TaskContext.get()).foreach { tc =>
+            onTaskCompletion(tc) {
+              if (partitioned != null) {
+                partitioned.map(_._1).safeClose()
+                partitioned = null
+              }
+            }
+          }
           private def rangeInput[T](body: => T): T =
             RangeInputBatching.withRangeInput(useRangeInputBatching)(body)
           private def partNextBatch(): Unit = {
@@ -560,9 +619,15 @@ object GpuShuffleExchangeExecBase {
               throw new NoSuchElementException("Walked off of the end...")
             }
             val tup = partitioned(at)
-            mutablePair.update(tup._2, tup._1)
             at += 1
-            mutablePair
+            detachSerInstance match {
+              case Some(serInst) =>
+                val detached = GpuColumnarBatchSerializer.detachBatchForChannel(tup._1, serInst)
+                (tup._2, detached)
+              case None =>
+                mutablePair.update(tup._2, tup._1)
+                mutablePair
+            }
           }
         }
       }
@@ -624,19 +689,32 @@ object GpuShuffleExchangeExecBase {
     // [0, part.numPartitions - 1]. The partitioner of this is a PartitionIdPassthrough.
     // We do a GPU version because it allows us to know that the data is on the GPU so we can
     // detect it and do further processing if needed.
-    val dependency =
-    new GpuShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
-      finalRddWithPartitionIds,
-      new BatchPartitionIdPassthrough(newPartitioning.numPartitions),
-      sparkTypes,
-      serializer,
-      shuffleWriterProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics),
-      useGPUShuffle = useGPUShuffle,
-      useMultiThreadedShuffle = useMultiThreadedShuffle,
-      metrics = GpuMetric.unwrap(additionalMetrics))
-
-    dependency.roundRobinRetryGuard = roundRobinRetryGuard
-    dependency
+    val passthrough = new BatchPartitionIdPassthrough(newPartitioning.numPartitions)
+    val writeProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics)
+    val unwrappedMetrics = GpuMetric.unwrap(additionalMetrics)
+    if (isPipelined) {
+      PipelinedShuffleShims.createPipelinedShuffleDependency(
+        finalRddWithPartitionIds,
+        passthrough,
+        sparkTypes,
+        serializer,
+        writeProcessor,
+        unwrappedMetrics,
+        pipelinedMultiplicity,
+        pipelinedReplayCount)
+    } else {
+      val dependency = new GpuShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
+        finalRddWithPartitionIds,
+        passthrough,
+        sparkTypes,
+        serializer,
+        shuffleWriterProcessor = writeProcessor,
+        useGPUShuffle = useGPUShuffle,
+        useMultiThreadedShuffle = useMultiThreadedShuffle,
+        metrics = unwrappedMetrics)
+      dependency.roundRobinRetryGuard = roundRobinRetryGuard
+      dependency
+    }
   }
 
   private def getPartitioner(
@@ -667,8 +745,11 @@ object GpuShuffleExchangeExecBase {
           case None =>
             (rdd, sorter, None)
         }
+        val hasReplayablePipelinedInput =
+          PipelinedShuffleShims.markPipelinedDependenciesReplayable(boundaryRdd)
         val bounds = GpuRangePartitioner.createRangeBounds(r.numPartitions, boundarySorter,
-          boundaryRdd, SQLConf.get.rangeExchangeSampleSizePerPartition)
+          boundaryRdd, SQLConf.get.rangeExchangeSampleSizePerPartition,
+          resampleImbalancedPartitions = !hasReplayablePipelinedInput)
         // No need to bind arguments for the GpuRangePartitioner. The Sorter has already done it
         new GpuRangePartitioner(bounds, sorter,
           boundaryProjection.map(_ => boundarySorter), boundaryProjection)

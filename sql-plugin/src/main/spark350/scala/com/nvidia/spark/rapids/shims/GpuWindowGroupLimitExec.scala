@@ -23,19 +23,20 @@ package com.nvidia.spark.rapids.shims
 
 import ai.rapids.cudf
 import ai.rapids.cudf.GroupByOptions
-import com.nvidia.spark.rapids.{BaseExprMeta, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, RapidsConf, RapidsMeta, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
+import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableHolder, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, GpuSortExec, NoopMetric, OutOfCoreSort, RapidsConf, RapidsMeta, SortUtils, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
+import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 import com.nvidia.spark.rapids.window.{GpuDenseRank, GpuRank, GpuRowNumber}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, DenseRank, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, Literal, NamedExpression, Rank, RowNumber, SortOrder, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, DenseRank, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, Literal, NamedExpression, NullsLast, Rank, RowNumber, SortOrder, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
-import org.apache.spark.sql.execution.{FilterExec, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowExec, WindowGroupLimitExec, WindowGroupLimitMode}
-import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 sealed trait RankFunctionType
@@ -57,6 +58,18 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
 
   private val rankFunction = GpuOverrides.wrapExpr(limitExec.rankLikeFunction, conf, Some(this))
 
+  private val optimizePartial = limitExec.mode == Partial && conf.isWindowGroupLimitOptEnabled
+  private val windowOrder = limitExec.partitionSpec.map(SortOrder(_, Ascending)) ++
+    limitExec.orderSpec
+
+  // EnsureRequirements has already run. Only undo its matching local sort, not a global
+  // sort (which also provides distribution) or a stronger user-specified ordering.
+  private def inputPlan: SparkPlanMeta[SparkPlan] = wrapped.child match {
+    case s: SortExec if optimizePartial && !s.global && s.sortOrder == windowOrder &&
+        childPlans.head.canThisBeReplaced => childPlans.head.childPlans.head
+    case _ => childPlans.head
+  }
+
   override def tagPlanForGpu(): Unit = {
     wrapped.rankLikeFunction match {
       case DenseRank(_) =>
@@ -67,6 +80,15 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
     }
 
     wrapped.mode match {
+      case Partial if optimizePartial =>
+        val child = inputPlan
+        if (!windowOrder.forall(_.deterministic) ||
+            child.wrapped.logicalLink.flatMap(_.stats.rowCount).exists(_ <= wrapped.limit)) {
+          shouldBeRemoved("Partial WindowGroupLimit needs deterministic keys and more than K rows")
+          if (child ne childPlans.head) {
+            childPlans.head.shouldBeRemoved("Partial WindowGroupLimit was removed")
+          }
+        }
       case Partial =>
       case Final =>
         // Check if this Final limit is redundant because it will be followed by
@@ -231,12 +253,19 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
   }
 
   override def convertToGpu(): GpuExec = {
-    GpuWindowGroupLimitExec(partitionSpec.map(_.convertToGpu()),
-                            orderSpec.map(_.convertToGpu().asInstanceOf[SortOrder]),
-                            rankFunction.convertToGpu(),
-                            limitExec.limit,
-                            limitExec.mode,
-                            childPlans.head.convertIfNeeded())
+    val gpuPartSpec = partitionSpec.map(_.convertToGpu())
+    val gpuOrdSpec = orderSpec.map(_.convertToGpu().asInstanceOf[SortOrder])
+    val rawChild = inputPlan.convertIfNeeded()
+    // Spark 500 can plan a hash-based Partial without inserting a local sort.
+    val child = if (!optimizePartial &&
+        !SortOrder.orderingSatisfies(rawChild.outputOrdering, windowOrder)) {
+      val order = gpuPartSpec.map(SortOrder(_, Ascending)) ++ gpuOrdSpec
+      GpuSortExec(order, global = false, rawChild, OutOfCoreSort)(windowOrder)
+    } else {
+      rawChild
+    }
+    GpuWindowGroupLimitExec(gpuPartSpec, gpuOrdSpec, rankFunction.convertToGpu(),
+      limitExec.limit, limitExec.mode, child)(windowOrder, optimizePartial)
   }
 }
 
@@ -246,14 +275,20 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
                                      rankFunction: RankFunctionType,
                                      limit: Int,
                                      numOutputBatches: GpuMetric,
-                                     numOutputRows: GpuMetric)
+                                     numOutputRows: GpuMetric,
+                                     partialBudget: Option[Long] = None,
+                                     sorter: Option[GpuSorter] = None,
+                                     rowsPruned: GpuMetric = NoopMetric)
   extends Iterator[ColumnarBatch]
   with Logging {
 
-  override def hasNext: Boolean = subIterator.exists(_.hasNext) || input.hasNext
+  private var pieces: Iterator[ColumnarBatch] = Iterator.empty
+  private var inputRows = 0L
+  private var emittedRows = 0L
+  private var passThrough = false
+  private val skipReductionRatio = 0.90
 
-  // Caches input column schema on first read.
-  private var inputTypes: Option[Array[DataType]] = None
+  override def hasNext: Boolean = pieces.hasNext || input.hasNext
 
   private val partByPositions: Array[Int] =
     boundPartitionSpec.map {
@@ -263,32 +298,34 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
     _.child
   }
 
-  private def readInputBatch: SpillableColumnarBatch = {
-    def optionallySetInputTypes(inputCB: ColumnarBatch): Unit = {
-      if (inputTypes.isEmpty) {
-        inputTypes = Some(GpuColumnVector.extractTypes(inputCB))
-      }
-    }
+  private def spillable(cb: ColumnarBatch): SpillableColumnarBatch =
+    closeOnExcept(cb)(SpillableColumnarBatch(_, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
 
-    val inputCB = input.next()
-    optionallySetInputTypes(inputCB)
-    SpillableColumnarBatch(inputCB, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+  // On a merge OOM, retry the two inputs independently before splitting either by rows.
+  // Partial may emit extra candidates, but must never drop a winner or repeat a tie.
+  private def splitInput(work: BatchesToCoalesce): Seq[BatchesToCoalesce] = {
+    val parts = if (work.batches.length == 1) {
+      splitSpillableInHalfByRows(work.batches.head)
+    } else {
+      work.batches.toSeq
+    }
+    parts.map(b => BatchesToCoalesce(Array(b)))
   }
 
-  private var subIterator: Option[Iterator[ColumnarBatch]] = None
-
-  override def next(): ColumnarBatch = {
-
-    if (!hasNext) {
-      throw new NoSuchElementException()
-    }
-
-    val result = if (subIterator.exists(_.hasNext)) {
-      // A split retry left more pieces of the previous input batch
-      subIterator.get.next()
-    } else {
-      val iter = withRetry(readInputBatch, splitSpillableInHalfByRows) { spillableInputCB =>
-        withResource(spillableInputCB.getColumnarBatch()) { inputCB =>
+  private def nextPiece(previous: Option[SpillableColumnarBatch]): ColumnarBatch = {
+    if (!pieces.hasNext) {
+      val incoming = spillable(input.next())
+      inputRows += incoming.numRows()
+      val work = BatchesToCoalesce(previous.map(_.incRefCount()).toArray :+ incoming)
+      pieces = withRetry(work, splitInput _) { attempt =>
+        if (attempt.batches.length > 1 &&
+            attempt.batches.head.numRows().toLong + attempt.batches.last.numRows() > Int.MaxValue) {
+          throw new GpuSplitAndRetryOOM("Too many rows to concatenate for WindowGroupLimit")
+        }
+        val types = attempt.batches.head.dataTypes
+        val combined = ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
+          attempt.batches.safeMap(_.getColumnarBatch()), types)
+        def filterSortedBatch(inputCB: ColumnarBatch): ColumnarBatch = {
           val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
             withResource(cudf.Scalar.fromInt(limit)) { limitScalar =>
               // For a query with `WHERE rank < n`, the limit passed to the exec
@@ -299,15 +336,49 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
           withResource(filterMap) { _ =>
             withResource(GpuColumnVector.from(inputCB)) { inputTable =>
               withResource(inputTable.filter(filterMap)) {
-                GpuColumnVector.from(_, inputTypes.get)
+                GpuColumnVector.from(_, types)
               }
             }
           }
         }
+        withResource(combined) { cb =>
+          if (cb.numRows() == 0) {
+            GpuColumnVector.incRefCounts(cb)
+          } else {
+            sorter match {
+              case Some(s) => filterUnsortedBatchNarrow(cb, s, filterSortedBatch)
+              case None => filterSortedBatch(cb)
+            }
+          }
+        }
       }
-      val firstPiece = iter.next()
-      subIterator = Some(iter)
-      firstPiece
+    }
+    pieces.next()
+  }
+
+  private def nextPartial(budget: Long): ColumnarBatch = {
+    // State never outlives next(). Only the retry iterator can retain split pieces
+    // across calls, and it registers task-completion cleanup for early termination.
+    withResource(new CloseableHolder(spillable(nextPiece(None)))) { state =>
+      while (!pieces.hasNext && state.get.sizeInBytes < budget && input.hasNext) {
+        state.setAndCloseOld(spillable(nextPiece(Some(state.get))))
+      }
+      emittedRows += state.get.numRows()
+      passThrough = !pieces.hasNext && emittedRows > inputRows * skipReductionRatio
+      withRetryNoSplit[ColumnarBatch](state.get.getColumnarBatch())
+    }
+  }
+
+  override def next(): ColumnarBatch = {
+
+    if (!hasNext) {
+      throw new NoSuchElementException()
+    }
+
+    val result = if (passThrough) {
+      input.next()
+    } else {
+      partialBudget.fold(nextPiece(None))(nextPartial)
     }
     // Count every piece, including the later pieces of a split batch
     numOutputBatches += 1
@@ -316,6 +387,127 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   }
 
   private def hasGroupingColumns: Boolean = partByPositions.nonEmpty
+
+  private def rankMask(
+      keys: cudf.ColumnVector,
+      values: cudf.ColumnVector,
+      cutoffs: cudf.Table): cudf.ColumnVector = {
+    val matches = withResource(new cudf.Table(keys)) { inputKeys =>
+      withResource(new cudf.Table(cutoffs.getColumn(0))) { groups =>
+        inputKeys.leftDistinctJoinGatherMap(groups, true)
+      }
+    }
+    val thresholds = withResource(matches) { map =>
+      withResource(map.toColumnView(0, keys.getRowCount.toInt)) { offsets =>
+        withResource(new cudf.Table(cutoffs.getColumn(1))) { limits =>
+          limits.gather(offsets, cudf.OutOfBoundsPolicy.NULLIFY)
+        }
+      }
+    }
+    val keep = withResource(thresholds)(t => values.greaterOrEqualTo(t.getColumn(0)))
+    // Keep ties, nulls and groups missing or too small in the prefix.
+    withResource(keep) { mask =>
+      withResource(cudf.Scalar.fromBool(true))(mask.replaceNulls(_))
+    }
+  }
+
+  // K strictly greater values within any subset of the group rule out a RANK winner.
+  // This proof does not hold for DENSE_RANK: the K values need not be distinct.
+  private def narrowInput(
+      cols: Array[cudf.ColumnVector],
+      order: Seq[cudf.OrderByArg]): cudf.Table = {
+    val rows = cols.head.getRowCount.toInt
+    // Bound the extra sort to 64K rows and at most one eighth of a large batch.
+    val prefix = 64 * 1024
+    val eligible = rankFunction == RankFunction && cols.length == 2 && limit > 0 &&
+      limit <= 1024 && rows >= prefix * 8 && cols.head.getType == cudf.DType.STRING &&
+      cols.last.getType.isDecimalType && boundOrderSpec.head.direction == Descending &&
+      boundOrderSpec.head.nullOrdering == NullsLast
+    if (!eligible) {
+      new cudf.Table(cols: _*)
+    } else {
+      val sorted = withResource(cols.safeMap(_.subVector(0, prefix))) { sample =>
+        withResource(new cudf.Table(sample: _*))(_.orderBy(order: _*))
+      }
+      val thresholds = withResource(sorted) { batch =>
+        val opts = GroupByOptions.builder().withIgnoreNullKeys(false).withKeysSorted(true).build()
+        batch.groupBy(opts, 0).aggregate(
+          cudf.GroupByAggregation.nth(limit - 1, cudf.NullPolicy.INCLUDE).onColumn(1))
+      }
+      val keep = withResource(thresholds) { cutoffs =>
+        // Many small groups rarely amortize probing the whole batch.
+        if (cutoffs.getRowCount * limit > prefix / 2) None
+        else Some(rankMask(cols.head, cols.last, cutoffs))
+      }
+      withResource(keep) {
+        case None => new cudf.Table(cols: _*)
+        case Some(mask) =>
+          // The final gather needs original batch positions, not positions in this subset.
+          withResource(cudf.Scalar.fromInt(0)) { zero =>
+            withResource(cudf.ColumnVector.sequence(zero, rows)) { ids =>
+              withResource(new cudf.Table(cols.head, cols.last, ids))(_.filter(mask))
+            }
+          }
+      }
+    }
+  }
+
+  private def filterUnsortedBatchNarrow(
+      workCB: ColumnarBatch,
+      sorter: GpuSorter,
+      fallback: ColumnarBatch => ColumnarBatch): ColumnarBatch = {
+    // Row number scans a projected column of ones, not the order values themselves.
+    if (rankFunction != RowNumberFunction && partByPositions.nonEmpty &&
+        boundOrderSpec.length == 1 &&
+        boundOrderSpec.head.child.isInstanceOf[GpuBoundReference]) {
+      val ordPos = boundOrderSpec.head.child.asInstanceOf[GpuBoundReference].ordinal
+      val pLen = partByPositions.length
+      val narrowCols = (partByPositions :+ ordPos).map(
+        i => workCB.column(i).asInstanceOf[GpuColumnVector].getBase)
+      val narrowOrderArgs = (0 until pLen).map(i => cudf.OrderByArg.asc(i, true)) :+
+        SortUtils.getOrder(boundOrderSpec.head, pLen)
+      withResource(narrowInput(narrowCols, narrowOrderArgs)) { narrowTbl =>
+        rowsPruned += workCB.numRows() - narrowTbl.getRowCount
+        withResource(narrowTbl.sortOrder(narrowOrderArgs: _*)) { sortIndices =>
+          val ranks = withResource(narrowTbl.gather(sortIndices)) { sortedNarrow =>
+            val gbyAgg = getRankFunction(rankFunction)
+              .groupByScanAggregation(isRunningBatched = false).head.agg
+            val sortedOpts = GroupByOptions.builder().withKeysSorted(true).build()
+            withResource(
+              sortedNarrow.groupBy(sortedOpts, (0 until pLen): _*).scan(gbyAgg.onColumn(pLen))
+            ) { scanOut =>
+              scanOut.getColumn(scanOut.getNumberOfColumns - 1).incRefCount()
+            }
+          }
+          val winnerIndices = withResource(ranks) { r =>
+            withResource(cudf.Scalar.fromInt(limit)) { lim =>
+              withResource(r.binaryOp(cudf.BinaryOp.LESS_EQUAL, lim, cudf.DType.BOOL8)) { fMap =>
+                val indices = if (narrowTbl.getNumberOfColumns == pLen + 1) {
+                  new cudf.Table(sortIndices)
+                } else {
+                  withResource(new cudf.Table(narrowTbl.getColumn(pLen + 1)))(_.gather(sortIndices))
+                }
+                withResource(indices) { idxTbl =>
+                  withResource(idxTbl.filter(fMap)) { fIdxTbl =>
+                    fIdxTbl.getColumn(0).incRefCount()
+                  }
+                }
+              }
+            }
+          }
+          withResource(winnerIndices) { wIdx =>
+            withResource(GpuColumnVector.from(workCB)) { workTbl =>
+              withResource(workTbl.gather(wIdx)) { winTbl =>
+                GpuColumnVector.from(winTbl, GpuColumnVector.extractTypes(workCB))
+              }
+            }
+          }
+        }
+      }
+    } else {
+      withResource(sorter.fullySortBatch(workCB, NoopMetric))(fallback)
+    }
+  }
 
   private def getRankFunction(rankFunctionType: RankFunctionType) = {
     rankFunctionType match {
@@ -438,10 +630,9 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
  *    row-column-row transpose operations.
  * 2. Basic rank computations via cudf.ColumnVector scan operations, which tend to be fast.
  *
- * Note: No "running window" optimizations are required.  Each column batch is filtered
- * independently. If the rank-limit is `5`, only 5 ranks per group are permitted per column batch.
- * The final window aggregation and the subsequent filter will produce the right result downstream,
- * but without the costly shuffles.
+ * Partial can discard rows outside the first K ranks in any subset: adding more rows cannot
+ * improve their rank. Keep all ties for rank and dense_rank, even if that exceeds K rows.
+ * The downstream window and filter enforce the exact limit across flushes and partitions.
  */
 case class GpuWindowGroupLimitExec(
     gpuPartitionSpec: Seq[Expression],
@@ -449,13 +640,34 @@ case class GpuWindowGroupLimitExec(
     rankLikeFunction: Expression,
     limit: Int,
     mode: WindowGroupLimitMode,
-    child: SparkPlan) extends ShimUnaryExecNode with GpuExec {
+    child: SparkPlan)(
+    windowOrder: Seq[SortOrder],
+    optimizePartial: Boolean) extends ShimUnaryExecNode with GpuExec {
+
+  override def otherCopyArgs: Seq[AnyRef] = Seq(windowOrder, Boolean.box(optimizePartial))
 
   override def output: Seq[Attribute] = child.output
 
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
+    if (optimizePartial) Seq(Nil) else Seq(windowOrder)
+
+  override def outputOrdering: Seq[SortOrder] =
+    if (optimizePartial) Nil else child.outputOrdering
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
+
+  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+    "rankRowsPruned" -> createMetric(GpuMetric.DEBUG_LEVEL, "rows pruned before rank sort"))
+
+  private[rapids] def partialSorter: Option[GpuSorter] = {
+    val alreadySorted = SortOrder.orderingSatisfies(child.outputOrdering, windowOrder)
+    if (optimizePartial && !alreadySorted) {
+      val order = gpuPartitionSpec.map(SortOrder(_, Ascending)) ++ gpuOrderSpec
+      Some(new GpuSorter(order, child.output, allMetrics))
+    } else {
+      None
+    }
+  }
 
   private def getRankFunctionType(expr: Expression): RankFunctionType = expr match {
     case GpuRank(_) => RankFunction
@@ -469,10 +681,13 @@ case class GpuWindowGroupLimitExec(
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputBatches = gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
     val numOutputRows = gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+    val rowsPruned = gpuLongMetric("rankRowsPruned")
 
     val boundPartitionSpec = GpuBindReferences.bindGpuReferences(gpuPartitionSpec, child.output,
       allMetrics)
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output, allMetrics)
+    val budget = if (optimizePartial) Some(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)) else None
+    val sorter = partialSorter
 
     child.executeColumnar().mapPartitions { input =>
       new GpuWindowGroupLimitingIterator(input,
@@ -481,7 +696,10 @@ case class GpuWindowGroupLimitExec(
                                          getRankFunctionType(rankLikeFunction),
                                          limit,
                                          numOutputBatches,
-                                         numOutputRows)
+                                         numOutputRows,
+                                         budget,
+                                         sorter,
+                                         rowsPruned)
     }
   }
 

@@ -56,11 +56,24 @@ trait GpuPartitioning extends Partitioning with Serializable {
       "Partitioners do not support columnarEval, only columnarEvalAny")
   }
 
-  def usesGPUShuffle: Boolean = _useGPUShuffle
+  private[this] var forceHostSerialized: Boolean = false
+  private[this] var forceGpuShuffle: Boolean = false
+
+  def setForceHostSerialized(): Unit = {
+    forceHostSerialized = true
+    forceGpuShuffle = false
+  }
+
+  def setForceGpuShuffle(): Unit = {
+    forceGpuShuffle = true
+    forceHostSerialized = false
+  }
+
+  def usesGPUShuffle: Boolean = forceGpuShuffle || (!forceHostSerialized && _useGPUShuffle)
 
   def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing
 
-  def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
+  def usesMultiThreadedShuffle: Boolean = !forceHostSerialized && _useMultiThreadedShuffle
 
   def sliceBatch(vectors: Array[RapidsHostColumnVector], start: Int, end: Int): ColumnarBatch = {
     var ret: ColumnarBatch = null

@@ -112,7 +112,8 @@ object GpuRangePartitioner {
   def createRangeBounds(partitions: Int,
       sorter: GpuSorter,
       rdd: RDD[ColumnarBatch],
-      samplePointsPerPartitionHint: Int): Array[InternalRow] = {
+      samplePointsPerPartitionHint: Int,
+      resampleImbalancedPartitions: Boolean = true): Array[InternalRow] = {
     // We allow partitions = 0, which happens when sorting an empty RDD under the default settings.
     require(partitions >= 0,
       s"Number of partitions cannot be negative but found $partitions.")
@@ -142,9 +143,9 @@ object GpuRangePartitioner {
           val candidates = ArrayBuffer.empty[(InternalRow, Float)]
           var imbalancedPartitions = Set.empty[Int]
           sketched.foreach { case (idx, n, sample) =>
-            if (fraction * n > sampleSizePerPartition) {
+            if (resampleImbalancedPartitions && fraction * n > sampleSizePerPartition) {
               imbalancedPartitions += idx
-            } else {
+            } else if (sample.nonEmpty) {
               // The weight is 1 over the sampling probability.
               val weight = (n.toDouble / sample.length).toFloat
               for (key <- sample) {
@@ -152,7 +153,7 @@ object GpuRangePartitioner {
               }
             }
           }
-          if (imbalancedPartitions.nonEmpty) {
+          if (imbalancedPartitions.nonEmpty && resampleImbalancedPartitions) {
             // Re-sample imbalanced partitions with the desired sampling probability.
             val imbalanced = new PartitionPruningRDD(rdd, imbalancedPartitions.contains)
             val seed = byteswap32(-rdd.id - 1)

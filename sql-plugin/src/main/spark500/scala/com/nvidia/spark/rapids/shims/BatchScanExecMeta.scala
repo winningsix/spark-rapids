@@ -37,7 +37,7 @@ class BatchScanExecMeta(p: BatchScanExec,
       willNotWorkOnGpu("storage filter pushdown is not supported for GPU batch scans")
     }
     // The aggregate is a real child that supplies per-partition filters to reader tasks.
-    if (p.perPartitionBloomFilter.nonEmpty || p.bloomFilterAggregate.nonEmpty) {
+    if (p.children.nonEmpty) {
       willNotWorkOnGpu(
         "per-partition runtime bloom filters are not supported for GPU batch scans")
     }

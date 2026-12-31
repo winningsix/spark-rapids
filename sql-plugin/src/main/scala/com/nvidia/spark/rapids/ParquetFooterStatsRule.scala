@@ -1,0 +1,2589 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.nvidia.spark.rapids
+
+import java.math.{BigDecimal => JBigDecimal, BigInteger => JBigInteger}
+import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
+
+import scala.collection.JavaConverters._
+import scala.collection.mutable
+import scala.language.existentials
+import scala.util.control.NonFatal
+
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.VersionParser
+import org.apache.parquet.column.impl.ColumnReaderImpl
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.io.api.{Binary, PrimitiveConverter}
+
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics, CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.types._
+
+/**
+ * Populates exact row counts and column-level CBO statistics from Parquet file footers and a
+ * bounded first-row-group dictionary/value sketch onto `LogicalRelation` nodes created via
+ * `spark.read.parquet(...)` (temp views without Hive metastore `ANALYZE TABLE` metadata) when
+ * `spark.sql.cbo.enabled=true`.
+ */
+case class ParquetFooterStatsRule(session: SparkSession)
+  extends Rule[LogicalPlan] with Logging {
+
+  import ParquetFooterStatsRule._
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!session.sessionState.conf.cboEnabled || plan.isStreaming) {
+      plan
+    } else {
+      enrichPlan(plan, None)
+    }
+  }
+
+  private def enrichPlan(plan: LogicalPlan, aliasHint: Option[String]): LogicalPlan = {
+    val withSubs = if (plan.containsPattern(PLAN_EXPRESSION)) {
+      plan.transformExpressions {
+        case sub: SubqueryExpression =>
+          sub.withNewPlan(enrichPlan(sub.plan, None))
+      }
+    } else {
+      plan
+    }
+    withSubs match {
+      case sa @ SubqueryAlias(ident, child) =>
+        val updatedChild = enrichPlan(child, Some(ident.name))
+        if (updatedChild eq child) sa else sa.copy(child = updatedChild)
+      case lr: LogicalRelation
+          if lr.resolved && lr.catalogTable.flatMap(_.stats.flatMap(_.rowCount)).isEmpty =>
+        lr.relation match {
+          case fs: HadoopFsRelation if fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
+            getOrComputeStats(session, fs) match {
+              case Some(stats) =>
+                val tblName = lr.catalogTable.map(_.identifier)
+                  .orElse(aliasHint.map(TableIdentifier(_)))
+                  .getOrElse {
+                    val leaf = fs.location.rootPaths.headOption
+                      .map(_.getName).filter(_.nonEmpty).getOrElse("parquet_relation")
+                    TableIdentifier(leaf)
+                  }
+                val newTable = lr.catalogTable match {
+                  case Some(existing) => existing.copy(stats = Some(stats))
+                  case None =>
+                    CatalogTable(
+                      identifier = tblName,
+                      tableType = CatalogTableType.EXTERNAL,
+                      storage = CatalogStorageFormat.empty,
+                      schema = fs.dataSchema,
+                      provider = Some("parquet"),
+                      stats = Some(stats))
+                }
+                lr.copy(catalogTable = Some(newTable))
+              case None =>
+                lr
+            }
+          case _ =>
+            lr
+        }
+      case other =>
+        var changed = false
+        val newChildren = other.children.map { c =>
+          val nc = enrichPlan(c, None)
+          if (nc ne c) {
+            changed = true
+          }
+          nc
+        }
+        if (changed) other.withNewChildren(newChildren) else other
+    }
+  }
+}
+
+object ParquetFooterStatsRule extends Logging {
+  private val MAX_FOOTER_FILES: Int = 32
+  private val MAX_SAMPLE_VALUES: Int = 16384
+  private val LOW_CARDINALITY_RATIO_DIVISOR: Int = 4
+  private val HIGH_CARDINALITY_RUN_RATIO: Double = 0.85
+
+  private val statsCache = new ConcurrentHashMap[String, CatalogStatistics]()
+  private val boundsCache = new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
+  private val denseUniqueRangeCache =
+    new ConcurrentHashMap[(String, String), Option[(Long, Long)]]()
+  private val verifiedUniqueColCache =
+    new ConcurrentHashMap[(String, String), java.lang.Boolean]()
+  private val MAX_DENSE_PK_ROWS: Long = 32000000L
+  private val MAX_STRING_UNIQUE_ROWS: Long = 16000000L
+
+  def makeMinimalFkFilter(
+      keepSide: LogicalPlan,
+      fk: org.apache.spark.sql.catalyst.expressions.Attribute,
+      lo: Long,
+      hi: Long): org.apache.spark.sql.catalyst.expressions.Expression = {
+    import org.apache.spark.sql.catalyst.expressions.{And, GreaterThanOrEqual, IsNotNull, LessThanOrEqual, Literal}
+    // Sampled footer bounds are cost estimates, not a proof that every fact
+    // key matches. Keep the exact domain check when removing the join.
+    val (loLit, hiLit) = fk.dataType match {
+      case IntegerType => (Literal(lo.toInt, IntegerType), Literal(hi.toInt, IntegerType))
+      case _ => (Literal(lo, LongType), Literal(hi, LongType))
+    }
+    And(IsNotNull(fk), And(GreaterThanOrEqual(fk, loLit), LessThanOrEqual(fk, hiLit)))
+  }
+
+  def lookupVerifiedUniqueColumn(fs: HadoopFsRelation, colName: String): Boolean = {
+    if (lookupVerifiedDenseUniqueRange(fs, colName).isDefined) {
+      true
+    } else {
+      val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+      if (rootKey.isEmpty || fs.partitionSchema.nonEmpty) {
+        false
+      } else {
+        val cacheKey = (rootKey, colName)
+        val cached = verifiedUniqueColCache.get(cacheKey)
+        if (cached != null) {
+          cached.booleanValue()
+        } else {
+          val ok = verifyFixedAsciiStringUnique(fs, colName)
+          verifiedUniqueColCache.putIfAbsent(cacheKey, java.lang.Boolean.valueOf(ok))
+          ok
+        }
+      }
+    }
+  }
+
+  private def verifyFixedAsciiStringUnique(
+      fs: HadoopFsRelation,
+      colName: String): Boolean = {
+    val isString = fs.dataSchema.fields.find(_.name == colName).exists(_.dataType == StringType)
+    val allFiles = fs.location.inputFiles
+    if (!isString || allFiles.isEmpty) {
+      false
+    } else {
+      try {
+        val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+        val pathsQueue = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long)]()
+        val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
+
+        java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
+          if (okFooters.get()) {
+            val p = new Path(fileStr)
+            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            var fRows = 0L
+            meta.getBlocks.asScala.foreach { blk =>
+              fRows += blk.getRowCount
+              val colOpt = blk.getColumns.asScala.find { c =>
+                val pa = c.getPath.toArray
+                pa.length == 1 && pa(0) == colName
+              }
+              colOpt match {
+                case Some(cm) =>
+                  val st = cm.getStatistics
+                  if (st == null || st.getNumNulls != 0L) okFooters.set(false)
+                case None =>
+                  okFooters.set(false)
+              }
+            }
+            if (fRows > 0L) pathsQueue.add((p, fRows))
+          }
+        }
+
+        val entries = pathsQueue.asScala.toSeq
+        val totalRows = entries.map(_._2).sum
+        if (!okFooters.get() || totalRows <= 0L || totalRows > MAX_STRING_UNIQUE_ROWS) {
+          false
+        } else {
+          val rawCap = java.lang.Integer.highestOneBit((totalRows * 2L).toInt) << 1
+          val cap = math.max(1024, rawCap)
+          val mask = cap - 1
+          val keysHi = new Array[Long](cap)
+          val keysLo = new Array[Long](cap)
+          val used = new java.util.BitSet(cap)
+          val tableLock = new AnyRef
+          val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
+          val expectedLen = new java.util.concurrent.atomic.AtomicInteger(-1)
+          val insertedTotal = new java.util.concurrent.atomic.AtomicLong(0L)
+
+          pathsQueue.parallelStream().forEach { entry =>
+            val path = entry._1
+            if (validData.get()) {
+              val localPairs = new Array[Long](8192)
+              var localCount = 0
+              def flushLocal(): Unit = {
+                if (localCount > 0 && validData.get()) {
+                  tableLock.synchronized {
+                    var idx = 0
+                    while (idx < localCount && validData.get()) {
+                      val hi = localPairs(idx * 2)
+                      val lo = localPairs(idx * 2 + 1)
+                      var mix = hi ^ java.lang.Long.rotateLeft(lo, 31)
+                      mix = (mix ^ (mix >>> 33)) * 0xff51afd7ed558ccdL
+                      var slot = (mix.toInt ^ (mix >>> 32).toInt) & mask
+                      var done = false
+                      while (!done) {
+                        if (!used.get(slot)) {
+                          used.set(slot)
+                          keysHi(slot) = hi
+                          keysLo(slot) = lo
+                          insertedTotal.incrementAndGet()
+                          done = true
+                        } else if (keysHi(slot) == hi && keysLo(slot) == lo) {
+                          validData.set(false)
+                          done = true
+                        } else {
+                          slot = (slot + 1) & mask
+                        }
+                      }
+                      idx += 1
+                    }
+                  }
+                  localCount = 0
+                }
+              }
+
+              val inFile = HadoopInputFile.fromPath(path, hadoopConf)
+              Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+                val fullSchema = reader.getFooter.getFileMetaData.getSchema
+                val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
+                val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+                  val pa = cd.getPath
+                  pa.length == 1 && pa(0) == colName
+                }
+                colDescOpt match {
+                  case None =>
+                    validData.set(false)
+                  case Some(colDesc) =>
+                    val idx = fullSchema.getFieldIndex(colName)
+                    val projSchema = new org.apache.parquet.schema.MessageType(
+                      fullSchema.getName, fullSchema.getType(idx))
+                    reader.setRequestedSchema(projSchema)
+                    val maxDef = colDesc.getMaxDefinitionLevel
+                    var pages = reader.readNextRowGroup()
+                    while (pages != null && validData.get()) {
+                      val rgRows = pages.getRowCount
+                      val pr = pages.getPageReader(colDesc)
+                      var bad = false
+                      val conv = new PrimitiveConverter {
+                        override def addBinary(value: Binary): Unit = {
+                          val bytes = value.getBytes
+                          val blen = if (bytes == null) -1 else bytes.length
+                          if (blen < 1 || blen > 16) {
+                            bad = true
+                          } else {
+                            val curExp = expectedLen.get()
+                            val lenOk = if (curExp == -1) {
+                              expectedLen.compareAndSet(-1, blen) || expectedLen.get() == blen
+                            } else {
+                              curExp == blen
+                            }
+                            if (!lenOk) {
+                              bad = true
+                            } else {
+                              var hi = 0L
+                              var lo = 0L
+                              var bi = 0
+                              while (bi < blen && bi < 8) {
+                                hi = (hi << 8) | (bytes(bi) & 0xffL)
+                                bi += 1
+                              }
+                              while (bi < blen) {
+                                lo = (lo << 8) | (bytes(bi) & 0xffL)
+                                bi += 1
+                              }
+                              localPairs(localCount * 2) = hi
+                              localPairs(localCount * 2 + 1) = lo
+                              localCount += 1
+                              if (localCount == 4096) flushLocal()
+                            }
+                          }
+                        }
+                      }
+                      val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                      var r = 0L
+                      while (r < rgRows && !bad && validData.get()) {
+                        if (cr.getCurrentDefinitionLevel != maxDef) {
+                          bad = true
+                        } else {
+                          cr.writeCurrentValueToConverter()
+                        }
+                        cr.consume()
+                        r += 1L
+                      }
+                      if (bad) validData.set(false)
+                      pages = if (validData.get()) reader.readNextRowGroup() else null
+                    }
+                    flushLocal()
+                }
+              }
+            }
+          }
+          validData.get() && insertedTotal.get() == totalRows
+        }
+      } catch {
+        case NonFatal(_) => false
+      }
+    }
+  }
+
+  def lookupVerifiedDenseUniqueRange(
+      fs: HadoopFsRelation,
+      colName: String): Option[(Long, Long)] = {
+    val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+    if (rootKey.isEmpty || fs.partitionSchema.nonEmpty) {
+      None
+    } else {
+      val cacheKey = (rootKey, colName)
+      val cached = denseUniqueRangeCache.get(cacheKey)
+      if (cached != null) {
+        cached
+      } else {
+        val computed = verifyDenseUniqueParquetRange(fs, colName)
+        denseUniqueRangeCache.putIfAbsent(cacheKey, computed)
+        computed
+      }
+    }
+  }
+
+  private def verifyDenseUniqueParquetRange(
+      fs: HadoopFsRelation,
+      colName: String): Option[(Long, Long)] = {
+    val fieldOpt = fs.dataSchema.fields.find(_.name == colName)
+    val isIntegral = fieldOpt.exists { f =>
+      f.dataType == IntegerType || f.dataType == LongType
+    }
+    val allFiles = fs.location.inputFiles
+    if (!isIntegral || allFiles.isEmpty) {
+      None
+    } else {
+      try {
+        val hadoopConf = fs.sparkSession.sessionState.newHadoopConfWithOptions(fs.options)
+        val footerMeta = new java.util.concurrent.ConcurrentLinkedQueue[(Path, Long, Long, Long)]()
+        val okFooters = new java.util.concurrent.atomic.AtomicBoolean(true)
+
+        java.util.Arrays.stream(allFiles).parallel().forEach { fileStr =>
+          if (okFooters.get()) {
+            val p = new Path(fileStr)
+            val inFile = HadoopInputFile.fromPath(p, hadoopConf)
+            val meta = Arm.withResource(ParquetFileReader.open(inFile))(_.getFooter)
+            var fRows = 0L
+            var fMin = Long.MaxValue
+            var fMax = Long.MinValue
+            val blocks = meta.getBlocks.asScala
+            blocks.foreach { blk =>
+              fRows += blk.getRowCount
+              val colOpt = blk.getColumns.asScala.find { c =>
+                val pa = c.getPath.toArray
+                pa.length == 1 && pa(0) == colName
+              }
+              colOpt match {
+                case Some(cm) =>
+                  val st = cm.getStatistics
+                  if (st == null || !st.hasNonNullValue || st.getNumNulls != 0L) {
+                    okFooters.set(false)
+                  } else {
+                    val lo = st.genericGetMin match {
+                      case n: Number => n.longValue()
+                      case _ => okFooters.set(false); 0L
+                    }
+                    val hi = st.genericGetMax match {
+                      case n: Number => n.longValue()
+                      case _ => okFooters.set(false); -1L
+                    }
+                    fMin = math.min(fMin, lo)
+                    fMax = math.max(fMax, hi)
+                  }
+                case None =>
+                  okFooters.set(false)
+              }
+            }
+            if (fRows > 0L) {
+              footerMeta.add((p, fRows, fMin, fMax))
+            }
+          }
+        }
+
+        val entries = footerMeta.asScala.toSeq
+        if (!okFooters.get() || entries.isEmpty) {
+          None
+        } else {
+          val totalRows = entries.map(_._2).sum
+          val globalMin = entries.map(_._3).min
+          val globalMax = entries.map(_._4).max
+          val span = globalMax - globalMin + 1L
+          if (totalRows <= 0L || totalRows > MAX_DENSE_PK_ROWS || span != totalRows) {
+            None
+          } else {
+            val spanInt = span.toInt
+            val globalBits = new java.util.BitSet(spanInt)
+            val validData = new java.util.concurrent.atomic.AtomicBoolean(true)
+            val readRowsSum = new java.util.concurrent.atomic.AtomicLong(0L)
+
+            footerMeta.parallelStream().forEach { entry =>
+              val path = entry._1
+              if (validData.get()) {
+                val localBits = new java.util.BitSet(spanInt)
+                var localCount = 0L
+                val inFile = HadoopInputFile.fromPath(path, hadoopConf)
+                Arm.withResource(ParquetFileReader.open(inFile)) { reader =>
+                  val fullSchema = reader.getFooter.getFileMetaData.getSchema
+                  val createdBy =
+                    VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
+                  val colDescOpt = fullSchema.getColumns.asScala.find { cd =>
+                    val pa = cd.getPath
+                    pa.length == 1 && pa(0) == colName
+                  }
+                  colDescOpt match {
+                    case None =>
+                      validData.set(false)
+                    case Some(colDesc) =>
+                      val idx = fullSchema.getFieldIndex(colName)
+                      val projSchema =
+                        new org.apache.parquet.schema.MessageType(
+                          fullSchema.getName, fullSchema.getType(idx))
+                      reader.setRequestedSchema(projSchema)
+                      val maxDef = colDesc.getMaxDefinitionLevel
+                      var pages = reader.readNextRowGroup()
+                      while (pages != null && validData.get()) {
+                        val rgRows = pages.getRowCount
+                        val pr = pages.getPageReader(colDesc)
+                        var dupOrOut = false
+                        val conv = new PrimitiveConverter {
+                          override def addInt(value: Int): Unit = {
+                            val off = value.toLong - globalMin
+                            if (off < 0L || off >= span) {
+                              dupOrOut = true
+                            } else {
+                              val bi = off.toInt
+                              if (localBits.get(bi)) dupOrOut = true else localBits.set(bi)
+                            }
+                          }
+                          override def addLong(value: Long): Unit = {
+                            val off = value - globalMin
+                            if (off < 0L || off >= span) {
+                              dupOrOut = true
+                            } else {
+                              val bi = off.toInt
+                              if (localBits.get(bi)) dupOrOut = true else localBits.set(bi)
+                            }
+                          }
+                        }
+                        val cr = new ColumnReaderImpl(colDesc, pr, conv, createdBy)
+                        var r = 0L
+                        while (r < rgRows && !dupOrOut) {
+                          if (cr.getCurrentDefinitionLevel != maxDef) {
+                            dupOrOut = true
+                          } else {
+                            cr.writeCurrentValueToConverter()
+                            localCount += 1L
+                          }
+                          cr.consume()
+                          r += 1L
+                        }
+                        if (dupOrOut) validData.set(false)
+                        pages = if (validData.get()) reader.readNextRowGroup() else null
+                      }
+                  }
+                }
+                if (validData.get()) {
+                  readRowsSum.addAndGet(localCount)
+                  globalBits.synchronized {
+                    if (globalBits.intersects(localBits)) {
+                      validData.set(false)
+                    } else {
+                      globalBits.or(localBits)
+                    }
+                  }
+                }
+              }
+            }
+
+            if (validData.get() &&
+                readRowsSum.get() == totalRows &&
+                globalBits.cardinality().toLong == totalRows) {
+              Some((globalMin, globalMax))
+            } else {
+              None
+            }
+          }
+        }
+      } catch {
+        case NonFatal(_) => None
+      }
+    }
+  }
+
+  def lookupLongBounds(fs: HadoopFsRelation, colName: String): Option[(Long, Long)] = {
+    val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+    if (rootKey.isEmpty) {
+      None
+    } else {
+      val cacheKey = (rootKey, colName)
+      val cached = boundsCache.get(cacheKey)
+      if (cached != null) {
+        cached
+      } else {
+        val computed = for {
+          stats <- getOrComputeStats(fs.sparkSession, fs)
+          dt <- fs.dataSchema.fields.find(_.name == colName).map(_.dataType)
+          cs <- stats.colStats.get(colName)
+          minStr <- cs.min
+          maxStr <- cs.max
+          bounds <- parseLongBounds(dt, minStr, maxStr)
+        } yield bounds
+        boundsCache.putIfAbsent(cacheKey, computed)
+        computed
+      }
+    }
+  }
+
+  private def parseLongBounds(
+      dt: DataType,
+      minStr: String,
+      maxStr: String): Option[(Long, Long)] = {
+    try {
+      dt match {
+        case ByteType | ShortType | IntegerType | LongType =>
+          Some((minStr.toLong, maxStr.toLong))
+        case DateType =>
+          Some((LocalDate.parse(minStr).toEpochDay, LocalDate.parse(maxStr).toEpochDay))
+        case _ =>
+          None
+      }
+    } catch {
+      case NonFatal(_) => None
+    }
+  }
+
+  private final class ColAcc(val field: StructField) {
+    var nulls: Long = 0L
+    var uncompressedBytes: Long = 0L
+    var hasMinMax: Boolean = false
+    var minLong: Long = Long.MaxValue
+    var maxLong: Long = Long.MinValue
+    var minDouble: Double = Double.PositiveInfinity
+    var maxDouble: Double = Double.NegativeInfinity
+    var minDecimal: JBigDecimal = _
+    var maxDecimal: JBigDecimal = _
+    var sampleTotal: Int = 0
+    var sampleDistinct: Int = 0
+  }
+
+  private def getOrComputeStats(
+      session: SparkSession,
+      fs: HadoopFsRelation): Option[CatalogStatistics] = {
+    val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+    if (rootKey.isEmpty) {
+      None
+    } else {
+      val cached = statsCache.get(rootKey)
+      if (cached != null) {
+        Some(cached)
+      } else {
+        try {
+          val hadoopConf = session.sessionState.newHadoopConfWithOptions(fs.options)
+          val computed = computeStatsFromParquet(hadoopConf, fs)
+          computed.foreach(s => statsCache.putIfAbsent(rootKey, s))
+          computed
+        } catch {
+          case NonFatal(e) =>
+            logWarning(s"Failed to derive Parquet footer stats for $rootKey", e)
+            None
+        }
+      }
+    }
+  }
+
+  private def computeStatsFromParquet(
+      hadoopConf: Configuration,
+      fs: HadoopFsRelation): Option[CatalogStatistics] = {
+    val allFiles = fs.location.inputFiles
+    if (allFiles.isEmpty) {
+      Some(CatalogStatistics(BigInt(0), Some(BigInt(0)), Map.empty))
+    } else {
+      val selectedFiles = if (allFiles.length <= MAX_FOOTER_FILES) {
+        allFiles.toSeq
+      } else {
+        val step = allFiles.length.toDouble / MAX_FOOTER_FILES
+        (0 until MAX_FOOTER_FILES).map { i =>
+          allFiles(math.min(allFiles.length - 1, (i * step).toInt))
+        }
+      }
+      val scaleFiles: Double = allFiles.length.toDouble / selectedFiles.size.toDouble
+      val fieldsByName = fs.dataSchema.fields.map(f => f.name -> new ColAcc(f)).toMap
+
+      val footerList = new java.util.concurrent.ConcurrentLinkedQueue[
+        (Path, org.apache.parquet.hadoop.metadata.ParquetMetadata)]()
+      java.util.Arrays.stream(selectedFiles.toArray[String]).parallel().forEach(
+        new java.util.function.Consumer[String] {
+          override def accept(uri: String): Unit = {
+            try {
+              val p = new Path(uri)
+              val inputFile = HadoopInputFile.fromPath(p, hadoopConf)
+              Arm.withResource(ParquetFileReader.open(inputFile)) { r =>
+                footerList.add((p, r.getFooter))
+              }
+            } catch {
+              case NonFatal(_) =>
+            }
+          }
+        })
+      val footers = footerList.asScala.toSeq
+
+      if (footers.isEmpty) {
+        None
+      } else {
+        var sampledRows = 0L
+        footers.foreach { case (_, footer) =>
+          footer.getBlocks.asScala.foreach { block =>
+            sampledRows += block.getRowCount
+            block.getColumns.asScala.foreach { colMeta =>
+              val pathArr = colMeta.getPath.toArray
+              if (pathArr.length == 1) {
+                fieldsByName.get(pathArr(0)).foreach { acc =>
+                  acc.uncompressedBytes += math.max(0L, colMeta.getTotalUncompressedSize)
+                  val st = colMeta.getStatistics
+                  if (st != null) {
+                    if (st.isNumNullsSet) {
+                      acc.nulls += math.max(0L, st.getNumNulls)
+                    }
+                    if (!st.isEmpty && st.hasNonNullValue) {
+                      updateMinMax(acc, st)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        val totalRowsLong = math.max(sampledRows, math.round(sampledRows * scaleFiles))
+        val totalRows = BigInt(totalRowsLong)
+
+        // Sample dictionary size or first MAX_SAMPLE_VALUES values from the first non-empty file
+        sampleFirstRowGroup(hadoopConf, footers.head._1, fieldsByName)
+
+        var rowWidthSum = 8L
+        val colStatsMap = mutable.HashMap.empty[String, CatalogColumnStat]
+        fieldsByName.foreach { case (colName, acc) =>
+          val dt = acc.field.dataType
+          val scaledNulls = BigInt(math.min(totalRowsLong, math.round(acc.nulls * scaleFiles)))
+          val nonNullRows = (totalRows - scaledNulls).max(BigInt(0))
+          val (avgLen, maxLen) = computeLengths(dt, acc.uncompressedBytes, sampledRows)
+          rowWidthSum += avgLen
+
+          val (minStr, maxStr) = formatMinMax(dt, acc, nonNullRows)
+          val ndv: BigInt = if (nonNullRows <= 0) {
+            BigInt(0)
+          } else {
+            estimateNdv(dt, acc, totalRowsLong, nonNullRows)
+          }
+          val clampedNdv = if (nonNullRows <= 0) {
+            BigInt(0)
+          } else {
+            ndv.max(BigInt(1)).min(nonNullRows)
+          }
+          colStatsMap.put(
+            colName,
+            CatalogColumnStat(
+              distinctCount = Some(clampedNdv),
+              min = minStr,
+              max = maxStr,
+              nullCount = Some(scaledNulls),
+              avgLen = Some(avgLen),
+              maxLen = Some(maxLen)))
+        }
+
+        val estBytes = (totalRows * BigInt(rowWidthSum)).max(BigInt(fs.location.sizeInBytes))
+        Some(CatalogStatistics(
+          sizeInBytes = estBytes,
+          rowCount = Some(totalRows),
+          colStats = colStatsMap.toMap))
+      }
+    }
+  }
+
+  private def updateMinMax(
+      acc: ColAcc,
+      st: org.apache.parquet.column.statistics.Statistics[_]): Unit = {
+    acc.field.dataType match {
+      case ByteType | ShortType | IntegerType | DateType =>
+        val vMin = st.genericGetMin match {
+          case n: Number => Some(n.longValue())
+          case _ => None
+        }
+        val vMax = st.genericGetMax match {
+          case n: Number => Some(n.longValue())
+          case _ => None
+        }
+        for (lo <- vMin; hi <- vMax) {
+          acc.hasMinMax = true
+          acc.minLong = math.min(acc.minLong, lo)
+          acc.maxLong = math.max(acc.maxLong, hi)
+        }
+      case LongType =>
+        val vMin = st.genericGetMin match {
+          case n: Number => Some(n.longValue())
+          case _ => None
+        }
+        val vMax = st.genericGetMax match {
+          case n: Number => Some(n.longValue())
+          case _ => None
+        }
+        for (lo <- vMin; hi <- vMax) {
+          acc.hasMinMax = true
+          acc.minLong = math.min(acc.minLong, lo)
+          acc.maxLong = math.max(acc.maxLong, hi)
+        }
+      case FloatType | DoubleType =>
+        val vMin = st.genericGetMin match {
+          case n: Number => Some(n.doubleValue())
+          case _ => None
+        }
+        val vMax = st.genericGetMax match {
+          case n: Number => Some(n.doubleValue())
+          case _ => None
+        }
+        for (lo <- vMin; hi <- vMax if !lo.isNaN && !hi.isNaN) {
+          acc.hasMinMax = true
+          acc.minDouble = math.min(acc.minDouble, lo)
+          acc.maxDouble = math.max(acc.maxDouble, hi)
+        }
+      case dec: DecimalType =>
+        val loOpt = extractDecimal(st.genericGetMin, dec.scale)
+        val hiOpt = extractDecimal(st.genericGetMax, dec.scale)
+        for (lo <- loOpt; hi <- hiOpt) {
+          if (!acc.hasMinMax) {
+            acc.hasMinMax = true
+            acc.minDecimal = lo
+            acc.maxDecimal = hi
+          } else {
+            if (lo.compareTo(acc.minDecimal) < 0) acc.minDecimal = lo
+            if (hi.compareTo(acc.maxDecimal) > 0) acc.maxDecimal = hi
+          }
+        }
+      case _ =>
+    }
+  }
+
+  private def extractDecimal(raw: Any, scale: Int): Option[JBigDecimal] = raw match {
+    case n: java.lang.Long => Some(JBigDecimal.valueOf(n.longValue(), scale))
+    case n: java.lang.Integer => Some(JBigDecimal.valueOf(n.longValue(), scale))
+    case b: Binary =>
+      val bytes = b.getBytes
+      if (bytes != null && bytes.nonEmpty) {
+        Some(new JBigDecimal(new JBigInteger(bytes), scale))
+      } else {
+        None
+      }
+    case _ => None
+  }
+
+  private def sampleFirstRowGroup(
+      hadoopConf: Configuration,
+      firstPath: Path,
+      fieldsByName: Map[String, ColAcc]): Unit = {
+    try {
+      val inputFile = HadoopInputFile.fromPath(firstPath, hadoopConf)
+      Arm.withResource(ParquetFileReader.open(inputFile)) { reader =>
+        val schema = reader.getFooter.getFileMetaData.getSchema
+        val createdBy = VersionParser.parse(reader.getFooter.getFileMetaData.getCreatedBy)
+        val pages = reader.readNextRowGroup()
+        if (pages != null) {
+          val rgRows = pages.getRowCount
+          val limit = math.min(rgRows, MAX_SAMPLE_VALUES.toLong).toInt
+          schema.getColumns.asScala.foreach { colDesc =>
+            val pathArr = colDesc.getPath
+            if (pathArr.length == 1) {
+              fieldsByName.get(pathArr(0)).foreach { acc =>
+                try {
+                  val pageReader = pages.getPageReader(colDesc)
+                  if (pageReader != null) {
+                    val seen = new java.util.HashSet[Long](1024)
+                    var nonNull = 0
+                    val conv = new PrimitiveConverter {
+                      override def addInt(value: Int): Unit = {
+                        nonNull += 1
+                        seen.add(value.toLong)
+                      }
+                      override def addLong(value: Long): Unit = {
+                        nonNull += 1
+                        seen.add(value)
+                      }
+                      override def addDouble(value: Double): Unit = {
+                        nonNull += 1
+                        seen.add(java.lang.Double.doubleToRawLongBits(value))
+                      }
+                      override def addFloat(value: Float): Unit = {
+                        nonNull += 1
+                        seen.add(java.lang.Float.floatToIntBits(value).toLong)
+                      }
+                      override def addBoolean(value: Boolean): Unit = {
+                        nonNull += 1
+                        seen.add(if (value) 1L else 0L)
+                      }
+                      override def addBinary(value: Binary): Unit = {
+                        nonNull += 1
+                        val bytes = value.getBytes
+                        var h = 1125899906842597L
+                        var idx = 0
+                        while (idx < bytes.length) {
+                          h = 31L * h + (bytes(idx) & 0xffL)
+                          idx += 1
+                        }
+                        seen.add(h)
+                      }
+                    }
+                    val cr = new ColumnReaderImpl(colDesc, pageReader, conv, createdBy)
+                    val maxDef = colDesc.getMaxDefinitionLevel
+                    var r = 0
+                    while (r < limit) {
+                      if (cr.getCurrentDefinitionLevel == maxDef) {
+                        cr.writeCurrentValueToConverter()
+                      }
+                      cr.consume()
+                      r += 1
+                    }
+                    acc.sampleTotal = nonNull
+                    acc.sampleDistinct = seen.size()
+                  }
+                } catch {
+                  case NonFatal(_) =>
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      case NonFatal(_) =>
+    }
+  }
+
+  private def computeLengths(
+      dt: DataType,
+      uncompressedBytes: Long,
+      sampledRows: Long): (Long, Long) = dt match {
+    case BooleanType | ByteType | ShortType | IntegerType | DateType | FloatType |
+         LongType | DoubleType | TimestampType | _: DecimalType =>
+      val s = math.max(1L, dt.defaultSize.toLong)
+      (s, s)
+    case StringType | BinaryType =>
+      val avg = if (sampledRows > 0 && uncompressedBytes > 0) {
+        math.max(1L, math.min(4096L, uncompressedBytes / sampledRows))
+      } else {
+        math.max(1L, dt.defaultSize.toLong)
+      }
+      (avg, math.max(avg, avg * 2L))
+    case _ =>
+      val s = math.max(1L, dt.defaultSize.toLong)
+      (s, s)
+  }
+
+  private def formatMinMax(
+      dt: DataType,
+      acc: ColAcc,
+      nonNullRows: BigInt): (Option[String], Option[String]) = {
+    if (!acc.hasMinMax || nonNullRows <= 0) {
+      (None, None)
+    } else {
+      dt match {
+        case ByteType | ShortType | IntegerType | LongType =>
+          (Some(acc.minLong.toString), Some(acc.maxLong.toString))
+        case DateType =>
+          (Some(LocalDate.ofEpochDay(acc.minLong).toString),
+           Some(LocalDate.ofEpochDay(acc.maxLong).toString))
+        case FloatType | DoubleType =>
+          (Some(acc.minDouble.toString), Some(acc.maxDouble.toString))
+        case _: DecimalType if acc.minDecimal != null && acc.maxDecimal != null =>
+          (Some(acc.minDecimal.toPlainString), Some(acc.maxDecimal.toPlainString))
+        case _ =>
+          (None, None)
+      }
+    }
+  }
+
+  private def estimateNdv(
+      dt: DataType,
+      acc: ColAcc,
+      totalRowsLong: Long,
+      nonNullRows: BigInt): BigInt = {
+    dt match {
+      case BooleanType =>
+        BigInt(math.max(1, acc.sampleDistinct).min(2))
+      case ByteType | ShortType | IntegerType | LongType | DateType if acc.hasMinMax =>
+        val span = (BigInt(acc.maxLong) - BigInt(acc.minLong) + BigInt(1)).max(BigInt(1))
+        if (acc.sampleTotal > 0 && totalRowsLong <= acc.sampleTotal.toLong) {
+          BigInt(acc.sampleDistinct)
+        } else if (span <= nonNullRows &&
+            acc.sampleTotal > 0 &&
+            acc.sampleDistinct.toDouble < acc.sampleTotal.toDouble * HIGH_CARDINALITY_RUN_RATIO &&
+            span > BigInt(acc.sampleTotal)) {
+          // Clustered foreign key (e.g. `l_orderkey` with ~4 lineitems per order) or uniform FK:
+          // if span <= nonNullRows / 2 (e.g. `l_partkey` 200M, `l_suppkey` 10M, `o_custkey` 150M),
+          // `span` itself is the exact domain cardinality; if `span >= nonNullRows / 2` (sparse PK
+          // like `l_orderkey` 1..6B with 1.5B orders), scale by local run multiplicity!
+          if (span * 2 <= nonNullRows) {
+            span
+          } else {
+            val ratio = acc.sampleDistinct.toDouble / acc.sampleTotal.toDouble
+            BigInt(math.max(1L, math.round(nonNullRows.toDouble * ratio))).min(span)
+          }
+        } else {
+          span.min(nonNullRows)
+        }
+      case _ =>
+        if (acc.sampleTotal <= 0) {
+          nonNullRows
+        } else if (totalRowsLong <= acc.sampleTotal.toLong) {
+          BigInt(acc.sampleDistinct)
+        } else if (acc.sampleDistinct * LOW_CARDINALITY_RATIO_DIVISOR < acc.sampleTotal) {
+          BigInt(acc.sampleDistinct)
+        } else {
+          val ratio = acc.sampleDistinct.toDouble / acc.sampleTotal.toDouble
+          BigInt(math.max(acc.sampleDistinct.toLong, math.round(nonNullRows.toDouble * ratio)))
+        }
+    }
+  }
+}
+
+/**
+ * Pushes selective small Parquet dimension inner joins (e.g. filtered `date_dim` / `time_dim` /
+ * `item` in comma-join SQL queries such as TPC-DS Q50, Q17, Q25, Q29) past unfiltered dimensions
+ * and directly onto the referenced fact branch of a pure equi-join, without reordering fact-fact
+ * joins or touching non-equi joins.
+ */
+object PushSelectiveDimJoinBelowFactJoinRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression, IsNotNull}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, JoinHint, Project}
+
+  private val MAX_SMALL_DIM_BYTES: Long = 64L * 1024L * 1024L
+  private val MAX_SNOWFLAKE_MID_DIM_BYTES: Long = 1024L * 1024L * 1024L
+  private val MIN_LARGE_FACT_BYTES: Long = 2L * 1024L * 1024L * 1024L
+
+  private def hasSelectiveExpr(e: Expression): Boolean = e match {
+    case And(l, r) => hasSelectiveExpr(l) || hasSelectiveExpr(r)
+    case _: IsNotNull => false
+    case _ => true
+  }
+
+  private def pureParquetScanBytesWithLimit(p: LogicalPlan, maxBytes: Long): Option[Long] =
+    p match {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation
+              if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                 fs.location.sizeInBytes > 0L &&
+                 fs.location.sizeInBytes <= maxBytes =>
+            Some(fs.location.sizeInBytes)
+          case _ => None
+        }
+      case Filter(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case Project(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case SubqueryAlias(_, child) => pureParquetScanBytesWithLimit(child, maxBytes)
+      case _ => None
+    }
+
+  private def pureParquetScanBytes(p: LogicalPlan): Option[Long] =
+    pureParquetScanBytesWithLimit(p, MAX_SMALL_DIM_BYTES)
+
+  private def smallJoinedDimSubtreeBytes(p: LogicalPlan): Option[Long] = p match {
+    case lr: LogicalRelation =>
+      pureParquetScanBytes(lr)
+    case Filter(_, child) => smallJoinedDimSubtreeBytes(child)
+    case Project(_, child) => smallJoinedDimSubtreeBytes(child)
+    case SubqueryAlias(_, child) => smallJoinedDimSubtreeBytes(child)
+    case Join(l, r, Inner, Some(c), h)
+        if h.leftHint.isEmpty && h.rightHint.isEmpty && isPureEquiAttrCond(c) =>
+      for {
+        lb <- smallJoinedDimSubtreeBytes(l)
+        rb <- smallJoinedDimSubtreeBytes(r)
+        if lb + rb <= MAX_SMALL_DIM_BYTES
+      } yield lb + rb
+    case _ => None
+  }
+
+  private def hasAnySelectiveFilter(p: LogicalPlan): Boolean = p.exists {
+    case Filter(cond, _) => hasSelectiveExpr(cond)
+    case _ => false
+  }
+
+  private def isSelectiveSmallParquetDim(p: LogicalPlan): Boolean = {
+    pureParquetScanBytes(p).isDefined && hasAnySelectiveFilter(p)
+  }
+
+  // A projected dimension key can be cheap to probe even if its Parquet files
+  // are wide. Filtering the fact first also exposes the key join to the
+  // existing verified-PK rule when the parent groups by that key.
+  private def isKeyOnlyDimension(p: LogicalPlan): Boolean = {
+    p.output.size == 1 && p.deterministic && !hasAnySelectiveFilter(p) &&
+      pureParquetScanBytesWithLimit(p, MAX_SNOWFLAKE_MID_DIM_BYTES).isDefined &&
+      !p.exists {
+        case Project(cols, _) => !cols.forall(_.isInstanceOf[Attribute])
+        case _ => false
+      }
+  }
+
+  private def fitsSnowflakeMidDim(p: LogicalPlan): Boolean = {
+    pureParquetScanBytesWithLimit(p, MAX_SNOWFLAKE_MID_DIM_BYTES).isDefined &&
+      !hasAnySelectiveFilter(p) && {
+        val bcBytes = math.max(1L, conf.autoBroadcastJoinThreshold)
+        val rawWidth = p.output.map(a => math.max(1L, a.dataType.defaultSize.toLong)).sum
+        val colWidth = math.max(1L, rawWidth)
+        p.stats.rowCount.exists { rows =>
+          rows > 0 && (rows * BigInt(colWidth)) <= BigInt(bcBytes)
+        }
+      }
+  }
+
+  private def isSelectiveSmallDimSubtree(p: LogicalPlan): Boolean = {
+    smallJoinedDimSubtreeBytes(p).isDefined && hasAnySelectiveFilter(p)
+  }
+
+  private def isPureEquiAttrCond(e: Expression): Boolean = e match {
+    case And(l, r) => isPureEquiAttrCond(l) && isPureEquiAttrCond(r)
+    case EqualTo(_: Attribute, _: Attribute) => true
+    case _ => false
+  }
+
+  private def countLargeFactScans(p: LogicalPlan): Int = {
+    var cnt = 0
+    p.foreach {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation if fs.location.sizeInBytes >= MIN_LARGE_FACT_BYTES =>
+            cnt += 1
+          case _ =>
+        }
+      case _ =>
+    }
+    cnt
+  }
+
+  private def extractInnerEquiJoin(
+      p: LogicalPlan): Option[(LogicalPlan, LogicalPlan, Expression, JoinHint)] =
+    p match {
+      case Join(l, r, Inner, Some(c), h)
+          if h.leftHint.isEmpty && h.rightHint.isEmpty && isPureEquiAttrCond(c) =>
+        Some((l, r, c, h))
+      case Project(projList, Join(l, r, Inner, Some(c), h))
+          if projList.forall(_.isInstanceOf[Attribute]) &&
+             h.leftHint.isEmpty &&
+             h.rightHint.isEmpty &&
+             isPureEquiAttrCond(c) =>
+        Some((l, r, c, h))
+      case _ => None
+    }
+
+  private def optimizeTree(plan: LogicalPlan): LogicalPlan = {
+    def step(lp: LogicalPlan): LogicalPlan = lp.transformUp {
+      case Project(outerAttrs, Project(innerAttrs, child))
+          if innerAttrs.forall(_.isInstanceOf[Attribute]) =>
+        Project(outerAttrs, child)
+      case jOuter @ Join(leftSide, smallDim, Inner, Some(cOuter), hOuter)
+          if hOuter.leftHint.isEmpty &&
+             hOuter.rightHint.isEmpty &&
+             isSelectiveSmallDimSubtree(smallDim) &&
+             isPureEquiAttrCond(cOuter) =>
+        extractInnerEquiJoin(leftSide) match {
+          case Some((l1, l2, cInner, hInner))
+              if countLargeFactScans(l1) >= 1 &&
+                 fitsSnowflakeMidDim(l2) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l1.outputSet.contains) =>
+            val snowflaked = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(l1, snowflaked, Inner, Some(cInner), hInner))
+          case Some((l1, l2, cInner, hInner))
+              if fitsSnowflakeMidDim(l1) &&
+                 countLargeFactScans(l2) >= 1 &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l2.outputSet.contains) =>
+            val snowflaked = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(snowflaked, l2, Inner, Some(cInner), hInner))
+          case Some((l1, l2, cInner, hInner))
+              if isSelectiveSmallParquetDim(smallDim) &&
+                 ((pureParquetScanBytes(l2).isDefined && !isSelectiveSmallParquetDim(l2)) ||
+                  (isKeyOnlyDimension(l2) && smallDim.deterministic &&
+                   countLargeFactScans(l1) == 1) ||
+                  (countLargeFactScans(l1) == 1 &&
+                   countLargeFactScans(l2) == 1 &&
+                   !hasAnySelectiveFilter(l1) &&
+                   !hasAnySelectiveFilter(l2))) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l1.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l2.outputSet.contains) =>
+            val pushed = Join(l1, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(pushed, l2, Inner, Some(cInner), hInner))
+          case Some((l1, l2, cInner, hInner))
+              if isSelectiveSmallParquetDim(smallDim) &&
+                 countLargeFactScans(l1) == 1 &&
+                 countLargeFactScans(l2) == 1 &&
+                 !hasAnySelectiveFilter(l1) &&
+                 !hasAnySelectiveFilter(l2) &&
+                 cOuter.references.nonEmpty &&
+                 cOuter.references.subsetOf(l2.outputSet ++ smallDim.outputSet) &&
+                 !cOuter.references.exists(l1.outputSet.contains) =>
+            val pushed = Join(l2, smallDim, Inner, Some(cOuter), JoinHint.NONE)
+            Project(jOuter.output, Join(l1, pushed, Inner, Some(cInner), hInner))
+          case _ =>
+            jOuter
+        }
+    }
+
+    var cur = plan
+    var iter = 0
+    while (iter < 8) {
+      val next = step(cur)
+      if (next fastEquals cur) {
+        iter = 8
+      } else {
+        cur = next
+        iter += 1
+      }
+    }
+    cur.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression if sub.plan.resolved =>
+        val np = optimizeTree(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      val unionCollapsed = EliminateBijectionKeyJoinSpineRule.collapseSingleBranchUnions(plan)
+      val fdPruned = PruneFunctionallyDependentGroupingKeysRule(unionCollapsed)
+      val bijSimplified = EliminateBijectionKeyJoinSpineRule(fdPruned)
+      val constPruned = PruneFunctionallyDependentGroupingKeysRule(bijSimplified)
+      val pushed = optimizeTree(constPruned)
+      EliminateVerifiedDensePKJoinRule(pushed)
+    }
+  }
+}
+
+/**
+ * Rewrites a multi-branch `Inner` join spine `Project(topProj, spine)` whose `m >= 2` grouped
+ * `Aggregate` branches each inner-join the same unfiltered Parquet dimension `dim` on `fk_i = pk_i`
+ * and group/equi-join on a verified unique business key `bk` of `dim` (such as `customer`
+ * `c_customer_sk <-> c_customer_id` in TPC-DS Q4, Q11, Q74): replaces all `m` inner `dim` joins
+ * with `[lo, hi]` range filters on `fk_i`, executes all `Aggregate`s and spine joins directly on
+ * integer `fk_i` (co-partitioned with zero re-shuffle), and joins `dim` at most once at the top if
+ * `topProj` projects attributes of `dim` from one anchor branch.
+ */
+object EliminateBijectionKeyJoinSpineRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, EqualTo, ExprId, Expression, IsNotNull, KnownNotNull, Literal, NamedExpression}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, LocalRelation, Project, SHUFFLE_HASH, Union}
+
+  private val MAX_BIJ_DIM_BYTES: Long = 2L * 1024L * 1024L * 1024L
+
+  private def isProvablyEmptyBranch(p: LogicalPlan): Boolean = p match {
+    case lr: LocalRelation => !lr.isStreaming && lr.data.isEmpty
+    case Filter(Literal(false, _), _) | Filter(Literal(null, _), _) => true
+    case Project(_, ch) => isProvablyEmptyBranch(ch)
+    case Filter(_, ch) => isProvablyEmptyBranch(ch)
+    case SubqueryAlias(_, ch) => isProvablyEmptyBranch(ch)
+    case Join(l, r, Inner, _, _) => isProvablyEmptyBranch(l) || isProvablyEmptyBranch(r)
+    case agg: Aggregate if agg.groupingExpressions.nonEmpty => isProvablyEmptyBranch(agg.child)
+    case u: Union => u.children.forall(isProvablyEmptyBranch)
+    case _ => false
+  }
+
+  def collapseSingleBranchUnions(plan: LogicalPlan): LogicalPlan = {
+    val mapped = plan.transformUp {
+      case u @ Union(children, false, false) if children.size >= 2 =>
+        val nonEmpty = children.filterNot(isProvablyEmptyBranch)
+        if (nonEmpty.size == 1 && nonEmpty.head.output.size == u.output.size) {
+          val sole = nonEmpty.head
+          val projList: Seq[NamedExpression] = u.output.zip(sole.output).map {
+            case (uo, co) =>
+              if (uo.exprId == co.exprId && uo.nullable == co.nullable) {
+                co
+              } else {
+                val safeCo: Expression =
+                  if (!uo.nullable && co.nullable) KnownNotNull(co) else co
+                Alias(safeCo, uo.name)(exprId = uo.exprId, qualifier = uo.qualifier)
+              }
+          }
+          if (projList.forall(_.isInstanceOf[Attribute])) sole else Project(projList, sole)
+        } else {
+          u
+        }
+    }
+    mapped.transformAllExpressionsWithPruning(
+      _.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression =>
+        val np = collapseSingleBranchUnions(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  private final case class BijectionBranch(
+      rootSubtree: LogicalPlan,
+      agg: Aggregate,
+      outerFiltersInAggTerms: Seq[Expression],
+      nonDimNodeOutputs: Seq[(Attribute, Attribute)],
+      replacedAggChild: LogicalPlan,
+      rawDimLr: LogicalRelation,
+      fs: HadoopFsRelation,
+      rootKey: String,
+      fkAttr: Attribute,
+      pkRawAttr: Attribute,
+      bkRawAttr: Attribute,
+      outBkAttr: Attribute,
+      outDimMap: Map[ExprId, Attribute])
+
+  private def splitConj(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => splitConj(l) ++ splitConj(r)
+    case other => Seq(other)
+  }
+
+  private def extractRawDimRelation(
+      p: LogicalPlan,
+      pkInJoin: Attribute)
+    : Option[(LogicalRelation, HadoopFsRelation, Attribute, Seq[Expression])] =
+    p match {
+      case lr: LogicalRelation if lr.outputSet.contains(pkInJoin) =>
+        lr.relation match {
+          case fs: HadoopFsRelation
+              if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                 fs.partitionSchema.isEmpty &&
+                 fs.location.sizeInBytes > 0L &&
+                 fs.location.sizeInBytes <= MAX_BIJ_DIM_BYTES =>
+            lr.output.find(_.exprId == pkInJoin.exprId).map(rawPk => (lr, fs, rawPk, Nil))
+          case _ => None
+        }
+      case Project(projList, ch)
+          if projList.forall(_.isInstanceOf[Attribute]) && p.outputSet.contains(pkInJoin) =>
+        extractRawDimRelation(ch, pkInJoin)
+      case Filter(cond, ch) =>
+        extractRawDimRelation(ch, pkInJoin).map {
+          case (lr, fs, rawPk, prevConds) => (lr, fs, rawPk, prevConds ++ splitConj(cond))
+        }
+      case SubqueryAlias(_, ch) =>
+        extractRawDimRelation(ch, pkInJoin)
+      case _ =>
+        None
+    }
+
+  private def parseBijectionBranch(node: LogicalPlan): Option[BijectionBranch] = {
+    def peelToAgg(
+        cur: LogicalPlan,
+        outerMap: Map[ExprId, Attribute],
+        accConds: Seq[Expression]): Option[(Aggregate, Map[ExprId, Attribute], Seq[Expression])] =
+      cur match {
+        case a: Aggregate =>
+          Some((a, outerMap, accConds))
+        case Filter(c, ch) =>
+          peelToAgg(ch, outerMap, accConds ++ splitConj(c))
+        case Project(pList, ch)
+            if pList.forall {
+              case _: Attribute | Alias(_: Attribute, _) | Alias(KnownNotNull(_: Attribute), _) =>
+                true
+              case _ => false
+            } =>
+          val stepMap: Map[ExprId, Attribute] = pList.collect {
+            case a: Attribute => a.exprId -> a
+            case al @ Alias(a: Attribute, _) => al.exprId -> a
+            case al @ Alias(KnownNotNull(a: Attribute), _) => al.exprId -> a
+          }.toMap
+          val nextOuterMap = outerMap.flatMap {
+            case (origId, curAttr) => stepMap.get(curAttr.exprId).map(origId -> _)
+          }
+          val pushedConds = accConds.map(_.transform {
+            case a: Attribute if stepMap.contains(a.exprId) => stepMap(a.exprId)
+          })
+          if (pushedConds.forall(_.references.subsetOf(ch.outputSet))) {
+            peelToAgg(ch, nextOuterMap, pushedConds)
+          } else {
+            None
+          }
+        case SubqueryAlias(_, ch) =>
+          peelToAgg(ch, outerMap, accConds)
+        case _ =>
+          None
+      }
+
+    val initMap: Map[ExprId, Attribute] = node.output.map(a => a.exprId -> a).toMap
+    peelToAgg(node, initMap, Nil).flatMap { case (agg, outerToAgg, outerCondsInAgg) =>
+      final case class ExtractedDimJoin(
+          replacedTree: LogicalPlan,
+          lr: LogicalRelation,
+          fs: HadoopFsRelation,
+          fk: Attribute,
+          rawPk: Attribute,
+          dimFilterConds: Seq[Expression])
+
+      def tryDirectSides(
+          keepSide: LogicalPlan,
+          dimSide: LogicalPlan,
+          fk: Attribute,
+          pk: Attribute): Option[ExtractedDimJoin] = {
+        if (!keepSide.outputSet.contains(fk) || !dimSide.outputSet.contains(pk) ||
+            (fk.dataType != LongType && fk.dataType != IntegerType)) {
+          None
+        } else {
+          for {
+            (lr, fs, rawPk, dimFilterConds) <- extractRawDimRelation(dimSide, pk)
+            if dimFilterConds.forall(_.isInstanceOf[IsNotNull]) &&
+               lr.outputSet.exists(b =>
+                 b.exprId != rawPk.exprId &&
+                   agg.groupingExpressions.exists {
+                     case ga: Attribute => ga.exprId == b.exprId
+                     case _ => false
+                   })
+            (lo, hi) <- ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, rawPk.name)
+            if fk.dataType != IntegerType || (lo >= Int.MinValue && hi <= Int.MaxValue)
+          } yield {
+            ExtractedDimJoin(
+              replacedTree = Filter(
+                ParquetFooterStatsRule.makeMinimalFkFilter(keepSide, fk, lo, hi),
+                keepSide),
+              lr = lr,
+              fs = fs,
+              fk = fk,
+              rawPk = rawPk,
+              dimFilterConds = dimFilterConds)
+          }
+        }
+      }
+
+      def extractFromInnerTree(cur: LogicalPlan): Option[ExtractedDimJoin] = cur match {
+        case Project(pList, ch) =>
+          extractFromInnerTree(ch).flatMap { ex =>
+            val dimSet = ex.lr.outputSet
+            val ok = pList.forall {
+              case _: Attribute => true
+              case other => other.references.intersect(dimSet).isEmpty
+            }
+            if (!ok) {
+              None
+            } else {
+              val slim = (pList.filter(_.references.intersect(dimSet).isEmpty) :+ ex.fk).distinct
+              Some(ex.copy(replacedTree = Project(slim, ex.replacedTree)))
+            }
+          }
+        case Join(l, r, Inner, Some(jCond), h) if h.leftHint.isEmpty && h.rightHint.isEmpty =>
+          val directOpt = jCond match {
+            case EqualTo(a1: Attribute, a2: Attribute) if a1.dataType == a2.dataType =>
+              tryDirectSides(l, r, a1, a2).orElse(tryDirectSides(r, l, a2, a1))
+            case _ => None
+          }
+          directOpt.orElse {
+            extractFromInnerTree(l)
+              .filter(ex => jCond.references.intersect(ex.lr.outputSet).isEmpty)
+              .map(ex => ex.copy(replacedTree = Join(ex.replacedTree, r, Inner, Some(jCond), h)))
+              .orElse {
+                extractFromInnerTree(r)
+                  .filter(ex => jCond.references.intersect(ex.lr.outputSet).isEmpty)
+                  .map(ex =>
+                    ex.copy(replacedTree = Join(l, ex.replacedTree, Inner, Some(jCond), h)))
+              }
+          }
+        case _ =>
+          None
+      }
+
+      extractFromInnerTree(agg.child).flatMap { ex =>
+        val lr = ex.lr
+        val fs = ex.fs
+        val rawPk = ex.rawPk
+        val fk = ex.fk
+        val dimOutSet = lr.outputSet
+        val rootKey = fs.location.rootPaths.map(_.toString).sorted.mkString("|")
+        if (rootKey.isEmpty ||
+            agg.groupingExpressions.isEmpty ||
+            !agg.groupingExpressions.forall {
+              case _: Attribute => true
+              case other => other.references.intersect(dimOutSet).isEmpty
+            }) {
+          None
+        } else {
+          val candBks = agg.groupingExpressions.collect {
+            case a: Attribute if dimOutSet.contains(a) && a.exprId != rawPk.exprId => a
+          }
+          for {
+            rawBk <- candBks.find(b =>
+              ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, b.name))
+            if ex.dimFilterConds.forall {
+              case IsNotNull(a: Attribute) =>
+                a.exprId == rawPk.exprId || a.exprId == rawBk.exprId
+              case _ => false
+            }
+            outBkNe <- agg.aggregateExpressions.find {
+              case a: Attribute => a.exprId == rawBk.exprId
+              case Alias(a: Attribute, _) => a.exprId == rawBk.exprId
+              case _ => false
+            }
+            if agg.aggregateExpressions.forall {
+              case a: Attribute if dimOutSet.contains(a) => true
+              case Alias(a: Attribute, _) if dimOutSet.contains(a) => true
+              case other => other.references.intersect(dimOutSet).isEmpty
+            }
+          } yield {
+            val aggBkAttr = outBkNe.toAttribute
+            val aggDimMap = scala.collection.mutable.HashMap.empty[ExprId, Attribute]
+            agg.aggregateExpressions.foreach {
+              case a: Attribute if dimOutSet.contains(a) =>
+                lr.output.find(_.exprId == a.exprId).foreach(ra => aggDimMap.put(a.exprId, ra))
+              case al @ Alias(a: Attribute, _) if dimOutSet.contains(a) =>
+                lr.output.find(_.exprId == a.exprId).foreach(ra => aggDimMap.put(al.exprId, ra))
+              case _ =>
+            }
+            val aggDimIds = aggDimMap.keySet.toSet
+            val cleanOuterOk = outerCondsInAgg.forall {
+              case IsNotNull(a: Attribute) if a.exprId == aggBkAttr.exprId => true
+              case c => c.references.forall(r => !aggDimIds.contains(r.exprId))
+            }
+            val nodeOutBkOpt = node.output.find { oa =>
+              outerToAgg.get(oa.exprId).exists(_.exprId == aggBkAttr.exprId)
+            }
+            val allMapped = node.output.forall(oa => outerToAgg.contains(oa.exprId))
+            if (!cleanOuterOk || !allMapped || nodeOutBkOpt.isEmpty) {
+              None
+            } else {
+              val nodeDimMap = scala.collection.mutable.HashMap.empty[ExprId, Attribute]
+              val nonDimPairs = scala.collection.mutable.ArrayBuffer.empty[(Attribute, Attribute)]
+              node.output.foreach { oa =>
+                val aggAttr = outerToAgg(oa.exprId)
+                aggDimMap.get(aggAttr.exprId) match {
+                  case Some(rawDimAttr) => nodeDimMap.put(oa.exprId, rawDimAttr)
+                  case None => nonDimPairs += ((oa, aggAttr))
+                }
+              }
+              val keptOuter = outerCondsInAgg.filterNot {
+                case IsNotNull(a: Attribute) => a.exprId == aggBkAttr.exprId
+                case _ => false
+              }
+              Some(BijectionBranch(
+                rootSubtree = node,
+                agg = agg,
+                outerFiltersInAggTerms = keptOuter,
+                nonDimNodeOutputs = nonDimPairs.toSeq,
+                replacedAggChild = ex.replacedTree,
+                rawDimLr = lr,
+                fs = fs,
+                rootKey = rootKey,
+                fkAttr = fk,
+                pkRawAttr = rawPk,
+                bkRawAttr = rawBk,
+                outBkAttr = nodeOutBkOpt.get,
+                outDimMap = nodeDimMap.toMap))
+            }
+          }
+        }.flatten
+      }
+    }
+  }
+
+  private def collectSpineBranches(
+      p: LogicalPlan,
+      branches: scala.collection.mutable.ArrayBuffer[BijectionBranch],
+      spineConds: scala.collection.mutable.ArrayBuffer[Expression]): Boolean = {
+    parseBijectionBranch(p) match {
+      case Some(b) =>
+        branches += b
+        true
+      case None =>
+        p match {
+          case Join(l, r, Inner, Some(jCond), h) if h.leftHint.isEmpty && h.rightHint.isEmpty =>
+            spineConds += jCond
+            collectSpineBranches(l, branches, spineConds) &&
+              collectSpineBranches(r, branches, spineConds)
+          case Filter(fCond, ch) =>
+            spineConds += fCond
+            collectSpineBranches(ch, branches, spineConds)
+          case Project(pList, ch) if pList.forall(_.isInstanceOf[Attribute]) =>
+            collectSpineBranches(ch, branches, spineConds)
+          case SubqueryAlias(_, ch) =>
+            collectSpineBranches(ch, branches, spineConds)
+          case _ =>
+            false
+        }
+    }
+  }
+
+  private def tryRewriteSpineProject(topPr: Project): Option[LogicalPlan] = {
+    val branches = scala.collection.mutable.ArrayBuffer.empty[BijectionBranch]
+    val spineConds = scala.collection.mutable.ArrayBuffer.empty[Expression]
+    if (!collectSpineBranches(topPr.child, branches, spineConds) || branches.size < 2) {
+      None
+    } else {
+      val b0 = branches.head
+      val sameDimAndKeys = branches.forall(b =>
+        b.rootKey == b0.rootKey &&
+          b.pkRawAttr.name == b0.pkRawAttr.name &&
+          b.bkRawAttr.name == b0.bkRawAttr.name)
+      if (!sameDimAndKeys) {
+        None
+      } else {
+        val allBkOutIds: Set[ExprId] = branches.map(_.outBkAttr.exprId).toSet
+        val allDimOutIds: Set[ExprId] = branches.flatMap(_.outDimMap.keys).toSet
+        val nonBkDimOutIds: Set[ExprId] = allDimOutIds -- allBkOutIds
+
+        def condUsesOnlyEquiBk(e: Expression): Boolean = splitConj(e).forall {
+          case EqualTo(x: Attribute, y: Attribute)
+              if allBkOutIds.contains(x.exprId) && allBkOutIds.contains(y.exprId) =>
+            true
+          case IsNotNull(x: Attribute) if allBkOutIds.contains(x.exprId) =>
+            true
+          case other =>
+            other.references.forall(r => !allDimOutIds.contains(r.exprId))
+        }
+
+        val hasBkEquiJoin = spineConds.exists(e =>
+          splitConj(e).exists {
+            case EqualTo(x: Attribute, y: Attribute) =>
+              allBkOutIds.contains(x.exprId) && allBkOutIds.contains(y.exprId)
+            case _ => false
+          })
+
+        if (!hasBkEquiJoin || !spineConds.forall(condUsesOnlyEquiBk)) {
+          None
+        } else {
+          val topRefs: AttributeSet = topPr.projectList.foldLeft(AttributeSet.empty)(
+            (acc, ne) => acc ++ ne.references)
+          val branchesUsedInTop = branches.zipWithIndex.filter { case (b, _) =>
+            topRefs.exists(r => b.outDimMap.contains(r.exprId))
+          }
+          if (branchesUsedInTop.size > 1) {
+            None
+          } else {
+            val newPkAliases: Seq[(Alias, Attribute)] = branches.zipWithIndex.map { case (b, idx) =>
+              val al = Alias(b.fkAttr, s"_bij_pk_$idx")()
+              (al, al.toAttribute)
+            }.toSeq
+            val bkToNewPk: Map[ExprId, Attribute] = branches.zip(newPkAliases).map {
+              case (b, (_, newPkAttr)) => b.outBkAttr.exprId -> newPkAttr
+            }.toMap
+            val branchByRootId: Map[Int, Int] = branches.zipWithIndex.map {
+              case (b, idx) => System.identityHashCode(b.rootSubtree) -> idx
+            }.toMap
+            val anchorIdxOpt: Option[Int] = branchesUsedInTop.headOption.map(_._2)
+
+            def rewriteBranch(idx: Int): LogicalPlan = {
+              val b = branches(idx)
+              val (pkAl, pkOutAttr) = newPkAliases(idx)
+              val dimSet = b.rawDimLr.outputSet
+              val newGroups = (Seq(b.fkAttr: Expression) ++
+                b.agg.groupingExpressions.filter(_.references.intersect(dimSet).isEmpty)).distinct
+              val keptAggExprs = b.agg.aggregateExpressions.filter(ne =>
+                ne.references.intersect(dimSet).isEmpty)
+              val newAgg = b.agg.copy(
+                groupingExpressions = newGroups,
+                aggregateExpressions = pkAl +: keptAggExprs,
+                child = b.replacedAggChild)
+              val filtered = if (b.outerFiltersInAggTerms.isEmpty) {
+                newAgg
+              } else {
+                Filter(b.outerFiltersInAggTerms.reduceLeft(And), newAgg)
+              }
+              val needOuterRename = b.nonDimNodeOutputs.exists {
+                case (nodeAttr, aggAttr) =>
+                  nodeAttr.exprId != aggAttr.exprId || nodeAttr.nullable != aggAttr.nullable
+              }
+              if (!needOuterRename) {
+                filtered
+              } else {
+                val outProj: Seq[NamedExpression] =
+                  pkOutAttr +: b.nonDimNodeOutputs.map { case (nodeAttr, aggAttr) =>
+                    if (nodeAttr.exprId == aggAttr.exprId &&
+                        nodeAttr.nullable == aggAttr.nullable) {
+                      aggAttr
+                    } else {
+                      val safeA: Expression =
+                        if (!nodeAttr.nullable && aggAttr.nullable) KnownNotNull(aggAttr)
+                        else aggAttr
+                      Alias(safeA, nodeAttr.name)(
+                        exprId = nodeAttr.exprId,
+                        qualifier = nodeAttr.qualifier)
+                    }
+                  }
+                Project(outProj, filtered)
+              }
+            }
+
+            def rewriteCond(c: Expression): Expression = {
+              val mapped = splitConj(c).map {
+                case EqualTo(x: Attribute, y: Attribute)
+                    if bkToNewPk.contains(x.exprId) && bkToNewPk.contains(y.exprId) =>
+                  val nx = bkToNewPk(x.exprId)
+                  val ny = bkToNewPk(y.exprId)
+                  if (nx.dataType == ny.dataType) {
+                    EqualTo(nx, ny)
+                  } else {
+                    EqualTo(
+                      org.apache.spark.sql.catalyst.expressions.Cast(nx, LongType),
+                      org.apache.spark.sql.catalyst.expressions.Cast(ny, LongType))
+                  }
+                case IsNotNull(x: Attribute) if bkToNewPk.contains(x.exprId) =>
+                  IsNotNull(bkToNewPk(x.exprId))
+                case other =>
+                  other
+              }
+              mapped.reduceLeft(And)
+            }
+
+            val spineJoinHint = if (b0.fs.location.sizeInBytes >= 16L * 1024L * 1024L) {
+              val sh = Some(HintInfo(strategy = Some(SHUFFLE_HASH)))
+              JoinHint(sh, sh)
+            } else {
+              JoinHint.NONE
+            }
+
+            def rewriteSpine(p: LogicalPlan): LogicalPlan = {
+              branchByRootId.get(System.identityHashCode(p)) match {
+                case Some(idx) =>
+                  rewriteBranch(idx)
+                case None =>
+                  p match {
+                    case j @ Join(l, r, Inner, Some(jCond), _) =>
+                      val nl = rewriteSpine(l)
+                      val nr = rewriteSpine(r)
+                      j.copy(
+                        left = nl,
+                        right = nr,
+                        condition = Some(rewriteCond(jCond)),
+                        hint = spineJoinHint)
+                    case f @ Filter(fCond, ch) =>
+                      f.copy(condition = rewriteCond(fCond), child = rewriteSpine(ch))
+                    case pr @ Project(pList, ch) =>
+                      val nch = rewriteSpine(ch)
+                      val nchOut = nch.outputSet
+                      val mappedList = pList.flatMap {
+                        case a: Attribute if bkToNewPk.contains(a.exprId) =>
+                          val np = bkToNewPk(a.exprId)
+                          if (nchOut.contains(np)) Some(np) else None
+                        case a: Attribute if nonBkDimOutIds.contains(a.exprId) =>
+                          None
+                        case a: Attribute if nchOut.contains(a) =>
+                          Some(a)
+                        case _ =>
+                          None
+                      }
+                      val withAnchor = anchorIdxOpt match {
+                        case Some(aIdx) =>
+                          val anchorPk = newPkAliases(aIdx)._2
+                          if (nchOut.contains(anchorPk) &&
+                              !mappedList.exists(_.exprId == anchorPk.exprId)) {
+                            mappedList :+ anchorPk
+                          } else {
+                            mappedList
+                          }
+                        case None =>
+                          mappedList
+                      }
+                      if (withAnchor.isEmpty) {
+                        nch
+                      } else {
+                        pr.copy(projectList = withAnchor, child = nch)
+                      }
+                    case SubqueryAlias(_, ch) =>
+                      rewriteSpine(ch)
+                    case other =>
+                      other
+                  }
+              }
+            }
+
+            val newSpine = rewriteSpine(topPr.child)
+            anchorIdxOpt match {
+              case None =>
+                Some(topPr.copy(child = newSpine))
+              case Some(aIdx) =>
+                val anchorBranch = branches(aIdx)
+                val anchorNewPk = newPkAliases(aIdx)._2
+                val joinCond = if (anchorNewPk.dataType == anchorBranch.pkRawAttr.dataType) {
+                  EqualTo(anchorNewPk, anchorBranch.pkRawAttr)
+                } else {
+                  EqualTo(
+                    org.apache.spark.sql.catalyst.expressions.Cast(anchorNewPk, LongType),
+                    org.apache.spark.sql.catalyst.expressions.Cast(
+                      anchorBranch.pkRawAttr,
+                      LongType))
+                }
+                val joinedTop = Join(
+                  newSpine,
+                  anchorBranch.rawDimLr,
+                  Inner,
+                  Some(joinCond),
+                  spineJoinHint)
+                val dMap = anchorBranch.outDimMap
+                val newTopProj = topPr.projectList.map {
+                  case a: Attribute if dMap.contains(a.exprId) =>
+                    val target = dMap(a.exprId)
+                    val safeExpr: Expression =
+                      if (!a.nullable && target.nullable) KnownNotNull(target) else target
+                    Alias(safeExpr, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+                  case al @ Alias(ch, name) =>
+                    val subCh = ch.transform {
+                      case a: Attribute if dMap.contains(a.exprId) =>
+                        val target = dMap(a.exprId)
+                        if (!a.nullable && target.nullable) KnownNotNull(target) else target
+                    }
+                    if (subCh eq ch) {
+                      al
+                    } else {
+                      Alias(subCh, name)(
+                        exprId = al.exprId,
+                        qualifier = al.qualifier,
+                        explicitMetadata = al.explicitMetadata)
+                    }
+                  case other =>
+                    other
+                }
+                Some(Project(newTopProj, joinedTop))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def rewrite(p: LogicalPlan): LogicalPlan = {
+    val mapped = p.transformUp {
+      case pr: Project =>
+        tryRewriteSpineProject(pr).getOrElse(pr)
+    }
+    mapped.transformAllExpressionsWithPruning(
+      _.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression =>
+        val np = rewrite(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) plan else rewrite(plan)
+  }
+}
+
+/**
+ * Drops deterministic grouping expressions `f(dim.*)` from `Aggregate` when `groupingExpressions`
+ * already includes an attribute `pk` of the same inner-joined Parquet `LogicalRelation` `dim`
+ * whose values are bitset-verified unique and non-null, and `f(dim.*)` is not referenced in
+ * `aggregateExpressions` (e.g. TPC-DS Q23 `frequent_ss_items` `GROUP BY substr(i_item_desc,1,30),
+ * i_item_sk, d_date`).
+ */
+object PruneFunctionallyDependentGroupingKeysRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Project}
+
+  private val MAX_FD_DIM_BYTES: Long = 2L * 1024L * 1024L * 1024L
+
+  private def collectInnerParquetLeaves(p: LogicalPlan): Seq[(LogicalRelation, HadoopFsRelation)] =
+    p match {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation
+              if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+                 fs.partitionSchema.isEmpty &&
+                 fs.location.sizeInBytes > 0L &&
+                 fs.location.sizeInBytes <= MAX_FD_DIM_BYTES =>
+            Seq((lr, fs))
+          case _ => Nil
+        }
+      case Project(_, ch) => collectInnerParquetLeaves(ch)
+      case Filter(_, ch) => collectInnerParquetLeaves(ch)
+      case SubqueryAlias(_, ch) => collectInnerParquetLeaves(ch)
+      case Join(l, r, Inner, _, _) =>
+        collectInnerParquetLeaves(l) ++ collectInnerParquetLeaves(r)
+      case _ => Nil
+    }
+
+  private def unwrapSimpleAttr(
+      e: org.apache.spark.sql.catalyst.expressions.Expression,
+      child: LogicalPlan): Option[Attribute] = e match {
+    case a: Attribute =>
+      child match {
+        case Project(projList, _) =>
+          projList.find(_.exprId == a.exprId) match {
+            case Some(pa: Attribute) => Some(pa)
+            case Some(Alias(pa: Attribute, _)) => Some(pa)
+            case _ => Some(a)
+          }
+        case _ => Some(a)
+      }
+    case _ => None
+  }
+
+  private def expandExprThroughProject(
+      e: org.apache.spark.sql.catalyst.expressions.Expression,
+      child: LogicalPlan): org.apache.spark.sql.catalyst.expressions.Expression = child match {
+    case Project(projList, _) =>
+      val aliasMap = projList.collect {
+        case al @ Alias(inner, _) => al.exprId -> inner
+      }.toMap
+      e.transform {
+        case a: Attribute if aliasMap.contains(a.exprId) => aliasMap(a.exprId)
+      }
+    case _ => e
+  }
+
+  private def collectInnerIntegralConsts(
+      p: LogicalPlan)
+    : Map[org.apache.spark.sql.catalyst.expressions.ExprId,
+          org.apache.spark.sql.catalyst.expressions.Literal] = p match {
+    case Filter(cond, ch) =>
+      def splitC(e: org.apache.spark.sql.catalyst.expressions.Expression)
+        : Seq[org.apache.spark.sql.catalyst.expressions.Expression] = e match {
+        case org.apache.spark.sql.catalyst.expressions.And(l, r) => splitC(l) ++ splitC(r)
+        case other => Seq(other)
+      }
+      def isExactIntegralOrDate(dt: org.apache.spark.sql.types.DataType): Boolean = dt match {
+        case LongType | IntegerType | org.apache.spark.sql.types.ShortType |
+             org.apache.spark.sql.types.ByteType | DateType =>
+          true
+        case _ =>
+          false
+      }
+      val eqConsts = splitC(cond).collect {
+        case org.apache.spark.sql.catalyst.expressions.EqualTo(
+            a: Attribute,
+            l: org.apache.spark.sql.catalyst.expressions.Literal)
+            if l.value != null && a.dataType == l.dataType && isExactIntegralOrDate(a.dataType) =>
+          a.exprId -> l
+        case org.apache.spark.sql.catalyst.expressions.EqualTo(
+            org.apache.spark.sql.catalyst.expressions.KnownNotNull(a: Attribute),
+            l: org.apache.spark.sql.catalyst.expressions.Literal)
+            if l.value != null && a.dataType == l.dataType && isExactIntegralOrDate(a.dataType) =>
+          a.exprId -> l
+        case org.apache.spark.sql.catalyst.expressions.EqualTo(
+            l: org.apache.spark.sql.catalyst.expressions.Literal,
+            a: Attribute)
+            if l.value != null && a.dataType == l.dataType && isExactIntegralOrDate(a.dataType) =>
+          a.exprId -> l
+        case org.apache.spark.sql.catalyst.expressions.EqualTo(
+            l: org.apache.spark.sql.catalyst.expressions.Literal,
+            org.apache.spark.sql.catalyst.expressions.KnownNotNull(a: Attribute))
+            if l.value != null && a.dataType == l.dataType && isExactIntegralOrDate(a.dataType) =>
+          a.exprId -> l
+      }.toMap
+      collectInnerIntegralConsts(ch) ++ eqConsts
+    case Project(projList, ch) =>
+      val inner = collectInnerIntegralConsts(ch)
+      val propagated = projList.flatMap {
+        case a: Attribute => inner.get(a.exprId).map(a.exprId -> _)
+        case al @ Alias(a: Attribute, _) => inner.get(a.exprId).map(al.exprId -> _)
+        case _ => None
+      }.toMap
+      inner ++ propagated
+    case SubqueryAlias(_, ch) =>
+      collectInnerIntegralConsts(ch)
+    case Join(l, r, Inner, _, _) =>
+      collectInnerIntegralConsts(l) ++ collectInnerIntegralConsts(r)
+    case Join(l, _, org.apache.spark.sql.catalyst.plans.LeftOuter, _, _) =>
+      collectInnerIntegralConsts(l)
+    case _ =>
+      Map.empty
+  }
+
+  private def rewrite(p: LogicalPlan): LogicalPlan = {
+    val mapped = p.transformUp {
+      case agg: Aggregate if agg.groupingExpressions.size >= 2 =>
+        val leaves = collectInnerParquetLeaves(agg.child)
+        val constMap = collectInnerIntegralConsts(agg.child)
+        if (leaves.isEmpty && constMap.isEmpty) {
+          agg
+        } else {
+          val aggOutRefs: AttributeSet = agg.aggregateExpressions.foldLeft(AttributeSet.empty)(
+            (acc, ne) => acc ++ ne.references)
+          val verifiedPkOutputSets: Seq[(Attribute, AttributeSet)] =
+            agg.groupingExpressions.flatMap { ge =>
+              unwrapSimpleAttr(ge, agg.child).flatMap { rawAttr =>
+                leaves.find(_._1.outputSet.contains(rawAttr)).flatMap { case (lr, fs) =>
+                  if (ParquetFooterStatsRule.lookupVerifiedUniqueColumn(fs, rawAttr.name)) {
+                    Some((rawAttr, lr.outputSet))
+                  } else {
+                    None
+                  }
+                }
+              }
+            }
+          if (verifiedPkOutputSets.isEmpty && constMap.isEmpty) {
+            agg
+          } else {
+            val fdFiltered = agg.groupingExpressions.filterNot { ge =>
+              val keepInResult = ge.references.intersect(aggOutRefs).nonEmpty ||
+                agg.aggregateExpressions.exists(_.semanticEquals(ge))
+              if (keepInResult || !ge.deterministic) {
+                false
+              } else {
+                val expanded = expandExprThroughProject(ge, agg.child)
+                expanded.deterministic &&
+                  expanded.references.nonEmpty &&
+                  verifiedPkOutputSets.exists { case (pkAttr, dimOutSet) =>
+                    !unwrapSimpleAttr(ge, agg.child).exists(_.exprId == pkAttr.exprId) &&
+                      expanded.references.subsetOf(dimOutSet)
+                  }
+              }
+            }
+            val droppedConstMap = scala.collection.mutable.HashMap.empty[
+              org.apache.spark.sql.catalyst.expressions.ExprId,
+              org.apache.spark.sql.catalyst.expressions.Literal]
+            val constFiltered = if (constMap.isEmpty || fdFiltered.size < 2) {
+              fdFiltered
+            } else {
+              val nonConst = fdFiltered.filterNot {
+                case ga: Attribute =>
+                  unwrapSimpleAttr(ga, agg.child)
+                    .flatMap(ra => constMap.get(ra.exprId)) match {
+                    case Some(lit) =>
+                      droppedConstMap.put(ga.exprId, lit)
+                      true
+                    case None =>
+                      false
+                  }
+                case _ => false
+              }
+              if (nonConst.nonEmpty) {
+                nonConst
+              } else {
+                droppedConstMap.clear()
+                Seq(fdFiltered.head)
+              }
+            }
+            val prunedGroups = constFiltered
+            if (prunedGroups.size == agg.groupingExpressions.size) {
+              agg
+            } else {
+              val newAggExprs = if (droppedConstMap.isEmpty) {
+                agg.aggregateExpressions
+              } else {
+                agg.aggregateExpressions.map {
+                  case a: Attribute if droppedConstMap.contains(a.exprId) =>
+                    Alias(droppedConstMap(a.exprId), a.name)(
+                      exprId = a.exprId,
+                      qualifier = a.qualifier)
+                  case al @ Alias(ch, name) =>
+                    val subCh = ch.transform {
+                      case a: Attribute if droppedConstMap.contains(a.exprId) =>
+                        droppedConstMap(a.exprId)
+                    }
+                    if (subCh eq ch) {
+                      al
+                    } else {
+                      Alias(subCh, name)(
+                        exprId = al.exprId,
+                        qualifier = al.qualifier,
+                        explicitMetadata = al.explicitMetadata)
+                    }
+                  case other => other
+                }
+              }
+              val stillNeeded: AttributeSet =
+                (prunedGroups ++ newAggExprs).foldLeft(AttributeSet.empty)(
+                  (acc, e) => acc ++ e.references)
+              val newChild = agg.child match {
+                case pr @ Project(projList, grandChild) =>
+                  val slimProj = projList.filter(ne => stillNeeded.contains(ne.toAttribute))
+                  if (slimProj.nonEmpty && slimProj.size < projList.size) {
+                    val innerNeeded = slimProj.foldLeft(AttributeSet.empty)(
+                      (acc, ne) => acc ++ ne.references)
+                    val slimGrandChild = grandChild match {
+                      case innerPr @ Project(innerList, ggc) =>
+                        val s2 = innerList.filter(ne => innerNeeded.contains(ne.toAttribute))
+                        if (s2.nonEmpty && s2.size < innerList.size) {
+                          innerPr.copy(projectList = s2, child = ggc)
+                        } else {
+                          innerPr
+                        }
+                      case other => other
+                    }
+                    pr.copy(projectList = slimProj, child = slimGrandChild)
+                  } else {
+                    pr
+                  }
+                case other => other
+              }
+              agg.copy(
+                groupingExpressions = prunedGroups,
+                aggregateExpressions = newAggExprs,
+                child = newChild)
+            }
+          }
+        }
+    }
+    mapped.transformAllExpressionsWithPruning(
+      _.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression =>
+        val np = rewrite(sub.plan)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) plan else rewrite(plan)
+  }
+}
+
+/**
+ * Replaces `Project(projList, Join(keep, dim, Inner, EqualTo(fk, pk)))` with a simple range filter
+ * `fk IS NOT NULL AND fk >= min AND fk <= max` on `keep` when `dim` is an unfiltered Parquet
+ * relation, no column of `dim` other than `pk` is projected, and `dim.pk` has been bitset-verified
+ * across all row groups to be a dense duplicate-free bijection onto `[min, max]`.
+ */
+object EliminateVerifiedDensePKJoinRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, Expression, IsNotNull, NamedExpression}
+  import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+  import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, Project}
+
+  private val MAX_DIM_PK_SCAN_BYTES: Long = 2L * 1024L * 1024L * 1024L
+  private val MAX_FILTERED_SEMI_DIM_BYTES: Long = 64L * 1024L * 1024L
+
+  private def splitConj(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => splitConj(l) ++ splitConj(r)
+    case other => Seq(other)
+  }
+
+  private def extractUnfilteredPKScan(
+      p: LogicalPlan,
+      pkAttr: Attribute): Option[HadoopFsRelation] = p match {
+    case lr: LogicalRelation if lr.outputSet.contains(pkAttr) =>
+      lr.relation match {
+        case fs: HadoopFsRelation
+            if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+               fs.partitionSchema.isEmpty &&
+               fs.location.sizeInBytes > 0L &&
+               fs.location.sizeInBytes <= MAX_DIM_PK_SCAN_BYTES =>
+          Some(fs)
+        case _ => None
+      }
+    case Project(projList, ch)
+        if projList.forall(_.isInstanceOf[Attribute]) && p.outputSet.contains(pkAttr) =>
+      extractUnfilteredPKScan(ch, pkAttr)
+    case Filter(cond, ch) =>
+      val onlyPkNotNull = splitConj(cond).forall {
+        case IsNotNull(a: Attribute) => a.exprId == pkAttr.exprId
+        case _ => false
+      }
+      if (onlyPkNotNull) extractUnfilteredPKScan(ch, pkAttr) else None
+    case SubqueryAlias(_, ch) =>
+      extractUnfilteredPKScan(ch, pkAttr)
+    case _ =>
+      None
+  }
+
+  private def extractFilteredPKScan(
+      p: LogicalPlan,
+      pkAttr: Attribute): Option[HadoopFsRelation] = p match {
+    case lr: LogicalRelation if lr.outputSet.contains(pkAttr) =>
+      lr.relation match {
+        case fs: HadoopFsRelation
+            if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+               fs.partitionSchema.isEmpty &&
+               fs.location.sizeInBytes > 0L &&
+               fs.location.sizeInBytes <= MAX_FILTERED_SEMI_DIM_BYTES =>
+          Some(fs)
+        case _ => None
+      }
+    case Project(projList, ch)
+        if projList.forall(_.isInstanceOf[Attribute]) && p.outputSet.contains(pkAttr) =>
+      extractFilteredPKScan(ch, pkAttr)
+    case Filter(_, ch) =>
+      extractFilteredPKScan(ch, pkAttr)
+    case SubqueryAlias(_, ch) =>
+      extractFilteredPKScan(ch, pkAttr)
+    case _ =>
+      None
+  }
+
+  private def substituteAttr(
+      projList: Seq[NamedExpression],
+      fromPk: Attribute,
+      toFk: Attribute): Seq[NamedExpression] = {
+    val safeFk: Expression =
+      if (!fromPk.nullable && toFk.nullable) {
+        org.apache.spark.sql.catalyst.expressions.KnownNotNull(toFk)
+      } else {
+        toFk
+      }
+    projList.map {
+      case a: Attribute if a.exprId == fromPk.exprId =>
+        Alias(safeFk, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+      case ne =>
+        ne.transform {
+          case a: Attribute if a.exprId == fromPk.exprId => safeFk
+        }.asInstanceOf[NamedExpression]
+    }
+  }
+
+  private def tryEliminateDropPk(
+      projList: Seq[NamedExpression],
+      keepSide: LogicalPlan,
+      dimSide: LogicalPlan,
+      fk: Attribute,
+      pk: Attribute,
+      allowFilteredSemi: Boolean): Option[LogicalPlan] = {
+    val emptySet = org.apache.spark.sql.catalyst.expressions.AttributeSet.empty
+    val neededRefs = projList.foldLeft(emptySet)(
+      (acc, ne) => acc ++ ne.references)
+    val dimRefs = dimSide.outputSet.intersect(neededRefs)
+    if (dimRefs.nonEmpty || !keepSide.outputSet.contains(fk)) {
+      None
+    } else {
+      extractUnfilteredPKScan(dimSide, pk) match {
+        case Some(fs) =>
+          for {
+            (lo, hi) <- ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, pk.name)
+            if (fk.dataType == LongType || fk.dataType == IntegerType) &&
+               (fk.dataType != IntegerType || (lo >= Int.MinValue && hi <= Int.MaxValue))
+          } yield {
+            val filteredKeep = Filter(
+              ParquetFooterStatsRule.makeMinimalFkFilter(keepSide, fk, lo, hi),
+              keepSide)
+            Project(projList, filteredKeep)
+          }
+        case None if allowFilteredSemi && hasKeepFactScan(keepSide) =>
+          for {
+            fs <- extractFilteredPKScan(dimSide, pk)
+            _ <- ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, pk.name)
+          } yield {
+            val slimDim = if (dimSide.output.size == 1 && dimSide.output.head.exprId == pk.exprId) {
+              dimSide
+            } else {
+              Project(Seq(pk), dimSide)
+            }
+            Project(
+              projList,
+              Join(
+                keepSide,
+                slimDim,
+                LeftSemi,
+                Some(EqualTo(fk, pk)),
+                org.apache.spark.sql.catalyst.plans.logical.JoinHint.NONE))
+          }
+        case None =>
+          None
+      }
+    }
+  }
+
+  private def tryEliminateUnderKeyAgg(
+      agg: org.apache.spark.sql.catalyst.plans.logical.Aggregate,
+      projList: Seq[NamedExpression],
+      keepSide: LogicalPlan,
+      dimSide: LogicalPlan,
+      fk: Attribute,
+      pk: Attribute): Option[LogicalPlan] = {
+    val emptySet = org.apache.spark.sql.catalyst.expressions.AttributeSet.empty
+    val neededRefs = projList.foldLeft(emptySet)(
+      (acc, ne) => acc ++ ne.references)
+    val extraDimRefs = (dimSide.outputSet -- Seq(pk)).intersect(neededRefs)
+    val hasDirectPkGroup = agg.groupingExpressions.exists {
+      case ga: Attribute => ga.exprId == pk.exprId
+      case _ => false
+    }
+    val allPkGroupsPlain = agg.groupingExpressions.forall { ge =>
+      !ge.references.contains(pk) || ge.isInstanceOf[Attribute]
+    }
+    val canDropOrPass = projList.forall {
+      case a: Attribute if a.exprId == pk.exprId => true
+      case other => !other.references.contains(pk)
+    }
+    if (!hasDirectPkGroup || !allPkGroupsPlain || !canDropOrPass ||
+        extraDimRefs.nonEmpty || !keepSide.outputSet.contains(fk)) {
+      None
+    } else {
+      for {
+        fs <- extractUnfilteredPKScan(dimSide, pk)
+        (lo, hi) <- ParquetFooterStatsRule.lookupVerifiedDenseUniqueRange(fs, pk.name)
+        if (fk.dataType == LongType || fk.dataType == IntegerType) &&
+           (fk.dataType != IntegerType || (lo >= Int.MinValue && hi <= Int.MaxValue))
+      } yield {
+        val filteredKeep = Filter(
+          ParquetFooterStatsRule.makeMinimalFkFilter(keepSide, fk, lo, hi),
+          keepSide)
+        val cleanProj = (projList.filterNot {
+          case a: Attribute => a.exprId == pk.exprId
+          case _ => false
+        } :+ fk).distinct
+        val newGroups = agg.groupingExpressions.map {
+          case ga: Attribute if ga.exprId == pk.exprId => fk
+          case other => other
+        }.distinct
+        val newAggExprs = substituteAttr(agg.aggregateExpressions, pk, fk)
+        agg.copy(
+          groupingExpressions = newGroups,
+          aggregateExpressions = newAggExprs,
+          child = Project(cleanProj, filteredKeep))
+      }
+    }
+  }
+
+  private val LARGE_FACT_SEMI_GUARD_BYTES: Long = 256L * 1024L * 1024L
+  private val MIN_KEEP_FACT_SEMI_BYTES: Long = 32L * 1024L * 1024L
+
+  private def hasKeepFactScan(p: LogicalPlan): Boolean = p.exists {
+    case lr: LogicalRelation =>
+      lr.relation match {
+        case fs: HadoopFsRelation
+            if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+               fs.location.sizeInBytes >= MIN_KEEP_FACT_SEMI_BYTES =>
+          true
+        case _ => false
+      }
+    case _ => false
+  }
+
+  private def countInnerLargeFacts(p: LogicalPlan): Int = p match {
+    case lr: LogicalRelation =>
+      lr.relation match {
+        case fs: HadoopFsRelation
+            if fs.fileFormat.isInstanceOf[ParquetFileFormat] &&
+               fs.location.sizeInBytes >= LARGE_FACT_SEMI_GUARD_BYTES =>
+          1
+        case _ => 0
+      }
+    case Project(_, ch) => countInnerLargeFacts(ch)
+    case Filter(_, ch) => countInnerLargeFacts(ch)
+    case SubqueryAlias(_, ch) => countInnerLargeFacts(ch)
+    case Join(l, r, Inner, _, _) => countInnerLargeFacts(l) + countInnerLargeFacts(r)
+    case Join(l, _, org.apache.spark.sql.catalyst.plans.LeftOuter, _, _) => countInnerLargeFacts(l)
+    case Join(_, r, org.apache.spark.sql.catalyst.plans.RightOuter, _, _) => countInnerLargeFacts(r)
+    case _ => 0
+  }
+
+  private def canSafelyConvertFilteredDimToSemi(p: LogicalPlan): Boolean = {
+    if (p.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION)) {
+      false
+    } else {
+      var hasUngrouped = false
+      var tooManyInnerFacts = false
+      p.foreach {
+        case agg: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+          if (agg.groupingExpressions.isEmpty) {
+            hasUngrouped = true
+          } else if (countInnerLargeFacts(agg.child) > 2) {
+            tooManyInnerFacts = true
+          }
+        case _ =>
+      }
+      !hasUngrouped && !tooManyInnerFacts
+    }
+  }
+
+  private def rewriteTree(p: LogicalPlan, allowFilteredSemi: Boolean): LogicalPlan = {
+    val mapped = p.transformUp {
+      case agg: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+        agg.child match {
+          case Project(
+                projList,
+                Join(left, right, Inner, Some(EqualTo(a1: Attribute, a2: Attribute)), hint))
+              if hint.leftHint.isEmpty &&
+                 hint.rightHint.isEmpty &&
+                 a1.dataType == a2.dataType &&
+                 (a1.dataType == LongType || a1.dataType == IntegerType) =>
+            val (lKey, rKey) =
+              if (left.outputSet.contains(a1) && right.outputSet.contains(a2)) {
+                (Some(a1), Some(a2))
+              } else if (left.outputSet.contains(a2) && right.outputSet.contains(a1)) {
+                (Some(a2), Some(a1))
+              } else {
+                (None, None)
+              }
+            (lKey, rKey) match {
+              case (Some(lk), Some(rk)) =>
+                tryEliminateUnderKeyAgg(agg, projList, left, right, lk, rk)
+                  .orElse(tryEliminateUnderKeyAgg(agg, projList, right, left, rk, lk))
+                  .getOrElse(agg)
+              case _ =>
+                agg
+            }
+          case _ =>
+            agg
+        }
+      case pr @ Project(
+            projList,
+            Join(left, right, Inner, Some(EqualTo(a1: Attribute, a2: Attribute)), hint))
+          if hint.leftHint.isEmpty &&
+             hint.rightHint.isEmpty &&
+             a1.dataType == a2.dataType &&
+             (a1.dataType == LongType || a1.dataType == IntegerType) =>
+        val (lKey, rKey) =
+          if (left.outputSet.contains(a1) && right.outputSet.contains(a2)) {
+            (Some(a1), Some(a2))
+          } else if (left.outputSet.contains(a2) && right.outputSet.contains(a1)) {
+            (Some(a2), Some(a1))
+          } else {
+            (None, None)
+          }
+        (lKey, rKey) match {
+          case (Some(lk), Some(rk)) =>
+            tryEliminateDropPk(projList, left, right, lk, rk, allowFilteredSemi)
+              .orElse(tryEliminateDropPk(projList, right, left, rk, lk, allowFilteredSemi))
+              .getOrElse(pr)
+          case _ =>
+            pr
+        }
+    }
+    mapped.transformAllExpressionsWithPruning(
+      _.containsPattern(org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION)) {
+      case sub: SubqueryExpression =>
+        val np = rewriteTree(sub.plan, allowFilteredSemi = false)
+        if (np eq sub.plan) sub else sub.withNewPlan(np)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      rewriteTree(plan, allowFilteredSemi = canSafelyConvertFilteredDimToSemi(plan))
+    }
+  }
+}
+
+object SafeMergeSubplansLogicalRule extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    val withDisj = InferDisjunctiveJoinSideFiltersRule(plan)
+    val reassociated = ReassociateCoKeyedThreeWayInnerJoinRule(withDisj)
+    com.nvidia.spark.rapids.shims.SparkShimImpl.applyShimLogicalPlanMerging(reassociated)
+  }
+}
+
+/**
+ * Reassociates a co-keyed 3-way inner equi-join `Join(Project(Join(A, B, ak = bk)), C, ak = ck)`
+ * into `Project(..., Join(Join(B, C, bk = ck), A, bk = ak))` when `A` scans at least 1.5x more
+ * Parquet fact bytes than both `B` and `C` (e.g. TPC-DS Q78 `(ss JOIN ws) JOIN cs` -> `(ws JOIN
+ * cs) JOIN ss`, collapsing the intermediate join output to a handful of rows before joining `ss`).
+ */
+object ReassociateCoKeyedThreeWayInnerJoinRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{And, Attribute, EqualTo, Expression}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint, Project}
+
+  private val MIN_LARGEST_FACT_BYTES: Long = 2L * 1024L * 1024L * 1024L
+  private val MIN_SMALLER_FACT_BYTES: Long = 256L * 1024L * 1024L
+
+  private def splitConj(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => splitConj(l) ++ splitConj(r)
+    case other => Seq(other)
+  }
+
+  private def totalParquetBytes(p: LogicalPlan): Long = {
+    var sum = 0L
+    p.foreach {
+      case lr: LogicalRelation =>
+        lr.relation match {
+          case fs: HadoopFsRelation if fs.fileFormat.isInstanceOf[ParquetFileFormat] =>
+            sum += math.max(0L, fs.location.sizeInBytes)
+          case _ =>
+        }
+      case _ =>
+    }
+    sum
+  }
+
+  private def extractAttrEquiPairs(
+      cond: Expression,
+      leftSet: org.apache.spark.sql.catalyst.expressions.AttributeSet,
+      rightSet: org.apache.spark.sql.catalyst.expressions.AttributeSet)
+    : Option[Seq[(Attribute, Attribute)]] = {
+    val conjs = splitConj(cond)
+    if (conjs.isEmpty) {
+      None
+    } else {
+      val pairs = conjs.flatMap {
+        case EqualTo(x: Attribute, y: Attribute) if x.dataType == y.dataType =>
+          if (leftSet.contains(x) && rightSet.contains(y)) Some((x, y))
+          else if (leftSet.contains(y) && rightSet.contains(x)) Some((y, x))
+          else None
+        case _ => None
+      }
+      if (pairs.size == conjs.size) Some(pairs) else None
+    }
+  }
+
+  private def unwrapPureAttrProjectJoin(
+      p: LogicalPlan): Option[(LogicalPlan, LogicalPlan, Expression)] = p match {
+    case Join(a, b, Inner, Some(c), h) if h.leftHint.isEmpty && h.rightHint.isEmpty =>
+      Some((a, b, c))
+    case Project(projList, Join(a, b, Inner, Some(c), h))
+        if h.leftHint.isEmpty &&
+           h.rightHint.isEmpty &&
+           projList.forall(_.isInstanceOf[Attribute]) =>
+      Some((a, b, c))
+    case _ => None
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      plan.transformUp {
+        case jOuter @ Join(leftMid, rightC, Inner, Some(cOuter), hOuter)
+            if hOuter.leftHint.isEmpty && hOuter.rightHint.isEmpty =>
+          unwrapPureAttrProjectJoin(leftMid).flatMap { case (a, b, cInner) =>
+            for {
+              abPairs <- extractAttrEquiPairs(cInner, a.outputSet, b.outputSet)
+              acPairs <- extractAttrEquiPairs(cOuter, a.outputSet, rightC.outputSet)
+              if abPairs.size == acPairs.size &&
+                 abPairs.map(_._1.exprId).toSet == acPairs.map(_._1.exprId).toSet &&
+                 jOuter.outputSet.subsetOf(a.outputSet ++ b.outputSet ++ rightC.outputSet)
+              bytesA = totalParquetBytes(a)
+              bytesB = totalParquetBytes(b)
+              bytesC = totalParquetBytes(rightC)
+              if bytesA >= MIN_LARGEST_FACT_BYTES &&
+                 bytesB >= MIN_SMALLER_FACT_BYTES &&
+                 bytesC >= MIN_SMALLER_FACT_BYTES &&
+                 bytesA >= (math.max(bytesB, bytesC) * 3L) / 2L
+            } yield {
+              val acByA = acPairs.map { case (ak, ck) => ak.exprId -> ck }.toMap
+              val bcCond = abPairs.map { case (ak, bk) =>
+                EqualTo(bk, acByA(ak.exprId))
+              }.reduceLeft(And)
+              val smallerJoin = if (bytesB <= bytesC) {
+                Join(b, rightC, Inner, Some(bcCond), JoinHint.NONE)
+              } else {
+                Join(rightC, b, Inner, Some(bcCond), JoinHint.NONE)
+              }
+              val outerCond = abPairs.map { case (ak, bk) => EqualTo(bk, ak) }.reduceLeft(And)
+              Project(jOuter.output, Join(smallerJoin, a, Inner, Some(outerCond), JoinHint.NONE))
+            }
+          }.getOrElse(jOuter)
+      }
+    }
+  }
+}
+
+/**
+ * Infers single-relation disjunctive filters implied by multi-table `OR` inner-join conditions
+ * (such as TPC-DS Q13, Q48, Q85): whenever every disjunct `D_i` of an `OR` join condition has a
+ * local conjunct `L_i` referencing only a preserved inner-joined `LogicalRelation` `R`, pushes
+ * `OR_i(L_i)` onto `R` so `DataSourceStrategy` and `GpuFilterExec` prune non-matching fact rows
+ * before executing downstream joins.
+ */
+object InferDisjunctiveJoinSideFiltersRule extends Rule[LogicalPlan] {
+  import org.apache.spark.sql.catalyst.expressions.{And, Expression, Or}
+  import org.apache.spark.sql.catalyst.plans.Inner
+  import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, Project}
+
+  private def splitConj(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => splitConj(l) ++ splitConj(r)
+    case other => Seq(other)
+  }
+
+  private def splitDisj(e: Expression): Seq[Expression] = e match {
+    case Or(l, r) => splitDisj(l) ++ splitDisj(r)
+    case other => Seq(other)
+  }
+
+  private def collectInnerLeafRelations(p: LogicalPlan): Seq[LogicalRelation] = p match {
+    case lr: LogicalRelation => Seq(lr)
+    case Filter(_, ch) => collectInnerLeafRelations(ch)
+    case Project(_, ch) => collectInnerLeafRelations(ch)
+    case SubqueryAlias(_, ch) => collectInnerLeafRelations(ch)
+    case Join(l, r, Inner, _, _) => collectInnerLeafRelations(l) ++ collectInnerLeafRelations(r)
+    case _ => Nil
+  }
+
+  private def attachFilterToRelation(
+      p: LogicalPlan,
+      target: LogicalRelation,
+      extraPreds: Seq[Expression]): LogicalPlan = p match {
+    case lr: LogicalRelation if lr eq target =>
+      Filter(extraPreds.reduceLeft(And), lr)
+    case f @ Filter(cond, lr: LogicalRelation) if lr eq target =>
+      val existing = splitConj(cond)
+      val novel = extraPreds.filterNot(ep => existing.exists(_.semanticEquals(ep)))
+      if (novel.isEmpty) f else Filter((existing ++ novel).reduceLeft(And), lr)
+    case f @ Filter(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) f else f.copy(child = nc)
+    case pr @ Project(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) pr else pr.copy(child = nc)
+    case sa @ SubqueryAlias(_, ch) =>
+      val nc = attachFilterToRelation(ch, target, extraPreds)
+      if (nc eq ch) sa else sa.copy(child = nc)
+    case j @ Join(l, r, Inner, _, _) =>
+      val nl = attachFilterToRelation(l, target, extraPreds)
+      val nr = attachFilterToRelation(r, target, extraPreds)
+      if ((nl eq l) && (nr eq r)) j else j.copy(left = nl, right = nr)
+    case other =>
+      other
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (plan.isStreaming || !plan.resolved) {
+      plan
+    } else {
+      val inferredByRel =
+        new java.util.IdentityHashMap[LogicalRelation, mutable.ArrayBuffer[Expression]]()
+
+      plan.foreach {
+        case Join(l, r, Inner, Some(cond), _) =>
+          val orConjs = splitConj(cond).filter(_.isInstanceOf[Or])
+          if (orConjs.nonEmpty) {
+            val leaves = collectInnerLeafRelations(l) ++ collectInnerLeafRelations(r)
+            orConjs.foreach { orExpr =>
+              val disjs = splitDisj(orExpr)
+              if (disjs.length >= 2 && disjs.length <= 16) {
+                val disjConjs = disjs.map(splitConj)
+                leaves.foreach { lr =>
+                  val outSet = lr.outputSet
+                  val perDisjLocal = disjConjs.map { cs =>
+                    cs.filter(c =>
+                      c.deterministic &&
+                        c.references.nonEmpty &&
+                        c.references.subsetOf(outSet))
+                  }
+                  if (perDisjLocal.forall(_.nonEmpty)) {
+                    val impliedOr = perDisjLocal.map(_.reduceLeft(And)).reduceLeft(Or)
+                    var buf = inferredByRel.get(lr)
+                    if (buf == null) {
+                      buf = mutable.ArrayBuffer.empty[Expression]
+                      inferredByRel.put(lr, buf)
+                    }
+                    if (!buf.exists(_.semanticEquals(impliedOr))) {
+                      buf += impliedOr
+                    }
+                  }
+                }
+              }
+            }
+          }
+        case _ =>
+      }
+
+      if (inferredByRel.isEmpty) {
+        plan
+      } else {
+        var cur = plan
+        val it = inferredByRel.entrySet().iterator()
+        while (it.hasNext) {
+          val entry = it.next()
+          cur = attachFilterToRelation(cur, entry.getKey, entry.getValue.toSeq)
+        }
+        cur
+      }
+    }
+  }
+}

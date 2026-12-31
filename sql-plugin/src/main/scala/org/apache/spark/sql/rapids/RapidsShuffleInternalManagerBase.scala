@@ -2024,6 +2024,8 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
 
   def getServerId: BlockManagerId = server.fold(blockManager.blockManagerId)(_.getId)
 
+  private[rapids] def getUcxTransport: Option[RapidsShuffleTransport] = transport
+
   override def addPeer(peer: BlockManagerId): Unit = {
     transport.foreach { t =>
       try {
