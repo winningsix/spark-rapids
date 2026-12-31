@@ -360,6 +360,11 @@ class DecimalBloomSuite extends AnyFunSuite {
         case s: GpuFileSourceScanExec => s
       }
       assert(drvScans.find(_.output.exists(_.name == "v")).get.broadcastBloom.isDefined)
+
+      // Verify exact two's-complement 64-bit split SUM narrowing (fitsSplit) when bound * rows
+      // exceeds 64-bit Decimal(18) while hi/lo split halves stay within LongType
+      assert(!GpuDecimalBoundsNarrowing.fits(BigInt("9999999999"), BigInt(2000000000L), 28))
+      assert(GpuDecimalBoundsNarrowing.fitsSplit(BigInt("9999999999"), BigInt(2000000000L), 28))
     }
   }
 }

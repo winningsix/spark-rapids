@@ -649,6 +649,7 @@ case class GpuFileSourceScanExec(
       val cacheExecs = activeFileCacheExecutorLocations()
       if (cacheExecs.nonEmpty && splitFiles.nonEmpty) {
         val rankByPath = fsRelation.location.inputFiles.sorted.zipWithIndex.toMap
+        val wholeFileAffinity = rankByPath.size >= cacheExecs.size * 4
         val strideBytes = if (rankByPath.size >= cacheExecs.size * 2) {
           1L << 30
         } else {
@@ -658,13 +659,29 @@ case class GpuFileSourceScanExec(
           val pStr = pf.filePath.toString
           val rank = rankByPath.getOrElse(pStr,
             math.abs(scala.util.hashing.MurmurHash3.stringHash(pStr)))
-          val blockIdx = (pf.start / strideBytes).toInt
-          Math.floorMod(rank + blockIdx, cacheExecs.size)
+          if (wholeFileAffinity) {
+            Math.floorMod(rank, cacheExecs.size)
+          } else {
+            val blockIdx = (pf.start / strideBytes).toInt
+            Math.floorMod(rank + blockIdx, cacheExecs.size)
+          }
         }
         val perExec = Array.tabulate(cacheExecs.size) { idx =>
           val loc = Array(cacheExecs(idx))
-          val tagged = splitFiles.filter(pf => ownerIdx(pf) == idx)
-            .map(pf => PartitionedFileUtilsShim.withNewLocations(pf, loc ++ pf.locations))
+          val owned = splitFiles.filter(pf => ownerIdx(pf) == idx)
+          // Preserve contiguous byte-range order within each multi-split file while sorting whole
+          // files by total byte size descending (LPT) so GpuParquetScan coalesces adjacent splits
+          // of the same file into a single open/footer read.
+          val sortedOwned = if (!queryUsesInputFile && outputOrdering.isEmpty && owned.length > 1) {
+            owned.groupBy(_.filePath.toString).toSeq
+              .sortBy { case (pathStr, pfs) => (-pfs.map(_.length).sum, pathStr) }
+              .flatMap { case (_, pfs) => pfs.sortBy(_.start) }
+              .toArray
+          } else {
+            owned
+          }
+          val tagged = sortedOwned.map(pf =>
+            PartitionedFileUtilsShim.withNewLocations(pf, loc ++ pf.locations))
           FilePartitionShims.getFilePartitions(fsRelation, tagged, packBytes)
         }
         val maxLen = perExec.map(_.length).foldLeft(0)(math.max)
@@ -744,8 +761,13 @@ case class GpuFileSourceScanExec(
           val pStr = partFile.filePath.toString
           val rank = rankByPath.getOrElse(pStr,
             math.abs(scala.util.hashing.MurmurHash3.stringHash(pStr)))
-          val ownerLoc = cacheExecs(
-            Math.floorMod(rank + (partFile.start >>> 30).toInt, cacheExecs.size))
+          val wholeFile = rankByPath.size >= cacheExecs.size * 4
+          val ownerIdx = if (wholeFile) {
+            Math.floorMod(rank, cacheExecs.size)
+          } else {
+            Math.floorMod(rank + (partFile.start >>> 30).toInt, cacheExecs.size)
+          }
+          val ownerLoc = cacheExecs(ownerIdx)
           PartitionedFileUtilsShim.withNewLocations(partFile,
             Array(ownerLoc) ++ partFile.locations.filterNot(_ == ownerLoc))
         } else {

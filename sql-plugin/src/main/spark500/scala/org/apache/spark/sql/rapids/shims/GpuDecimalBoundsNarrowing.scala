@@ -47,16 +47,27 @@ import org.apache.spark.util.ThreadUtils
  * partial reductions. Never substitute a cardinality estimate or assume a unique join key.
  */
 private[shims] object GpuDecimalBoundsNarrowing {
+  private val SplitShift = 23
+  private val SplitBase = 1L << SplitShift
+  private val SplitMask = SplitBase - 1L
+
   private def limit(p: Int): BigInt = BigInt(10).pow(p.min(18)) - 1
+  private def fullLimit(p: Int): BigInt = BigInt(10).pow(p) - 1
 
   private[shims] def fits(bound: BigInt, rows: BigInt, precision: Int): Boolean =
     bound >= 0 && rows >= 0 && bound <= limit(18) && bound * rows <= limit(precision)
+
+  private[shims] def fitsSplit(bound: BigInt, rows: BigInt, precision: Int): Boolean =
+    precision > 18 && bound >= 0 && rows > 0 && bound <= (BigInt(10).pow(16) - 1) &&
+      bound * rows <= fullLimit(precision) &&
+      ((bound >> SplitShift) + 1) * rows <= limit(18) &&
+      rows * SplitMask <= limit(18)
 
   private case class ObjectId(path: String, length: Long, etag: String)
   private case class Snapshot(files: Vector[ObjectId], columns: Seq[(String, DecimalType)])
   private[shims] case class Summary(rows: BigInt, bounds: Map[String, BigInt])
 
-  // Each session retains only small summaries of immutable S3 objects. A fresh
+  // Each session retains only small summaries of immutable S3/file objects. A fresh
   // listing with a missing or different ETag cannot hit the old proof. Preserve
   // multiplicity: the same file occurring twice must contribute twice to SUM.
   private[shims] class FooterCache {
@@ -71,6 +82,8 @@ private[shims] object GpuDecimalBoundsNarrowing {
         case f: EtagSource if f.getPath.toUri.getScheme == "s3a" &&
             Option(f.getEtag).exists(_.nonEmpty) =>
           ObjectId(f.getPath.toString, f.getLen, f.getEtag)
+        case f if !f.isInstanceOf[EtagSource] && f.getLen > 0 && f.getModificationTime > 0 =>
+          ObjectId(f.getPath.toString, f.getLen, s"m:${f.getModificationTime}")
       }
       if (ids.isEmpty || ids.size != files.size || ids.size > 16384) load
       else {
@@ -235,6 +248,31 @@ private[shims] class GpuDecimalBoundsNarrowing extends Rule[LogicalPlan] {
   private def restore(x: Expression, dt: DecimalType): Expression =
     Cast(MakeDecimal(x, 18, dt.scale, nullOnOverflow = false), dt)
 
+  // Two's-complement identity: for every signed 64-bit Long x,
+  // x == (x >> 23) * 8388608 + (x & 8388607). Summing both halves in LongType uses
+  // 64-bit hardware atomicAdd while preserving exact 128-bit Decimal totals.
+  private def restoreSplit(
+      a: AggregateExpression,
+      sum: Sum,
+      raw: Expression,
+      dt: DecimalType): Expression = {
+    val hiPart = ShiftRight(raw, Literal(SplitShift))
+    val loPart = BitwiseAnd(raw, Literal(SplitMask))
+    val sumHi = a.copy(
+      aggregateFunction = sum.copy(child = hiPart, evalContext = proven),
+      resultId = NamedExpression.newExprId)
+    val sumLo = a.copy(
+      aggregateFunction = sum.copy(child = loPart, evalContext = proven),
+      resultId = NamedExpression.newExprId)
+    val wide = DecimalType(dt.precision.max(27), dt.scale)
+    val scaleLit = Literal.create(Decimal(SplitBase), DecimalType(7, 0))
+    val hiDec = Cast(
+      Multiply(MakeDecimal(sumHi, 18, dt.scale, nullOnOverflow = false), scaleLit, proven),
+      wide)
+    val loDec = Cast(MakeDecimal(sumLo, 18, dt.scale, nullOnOverflow = false), wide)
+    Cast(Add(hiDec, loDec, proven), dt)
+  }
+
   private def rewrite(a: AggregateExpression, facts: Facts): Expression =
     a.aggregateFunction match {
       case sum: Sum if sum.dataType.isInstanceOf[DecimalType] && !a.isDistinct =>
@@ -243,6 +281,9 @@ private[shims] class GpuDecimalBoundsNarrowing extends Rule[LogicalPlan] {
           case Some(v) if dt.scale == v.scale &&
               facts.rows.exists(fits(v.max, _, dt.precision)) =>
             restore(a.copy(aggregateFunction = sum.copy(child = v.raw, evalContext = proven)), dt)
+          case Some(v) if dt.scale == v.scale && a.filter.isEmpty &&
+              facts.rows.exists(fitsSplit(v.max, _, dt.precision)) =>
+            restoreSplit(a, sum, v.raw, dt)
           case Some(v) if !sum.child.isInstanceOf[Attribute] &&
               sum.child.dataType.asInstanceOf[DecimalType].precision > 18 =>
             // Fanout or total unproven. Narrow only the arithmetic, preserve the SUM.

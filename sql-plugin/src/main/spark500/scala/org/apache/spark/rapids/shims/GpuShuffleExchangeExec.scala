@@ -77,8 +77,10 @@ case class GpuShuffleExchangeExec(
 
   @transient private lazy val sharedDependency:
       ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
-    val producer = replayOwner.filter(_ => pipelined && streamingStageGroup.isDefined)
-      .map(_.resolve(this)).getOrElse(this)
+    val producer = replayOwner.filter(_ => pipelined)
+      .map(_.resolve(this))
+      .filter(p => (p ne this) || streamingStageGroup.isDefined)
+      .getOrElse(this)
     if (producer eq this) {
       super.shuffleDependencyColumnar
     } else {

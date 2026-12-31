@@ -64,11 +64,25 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     poolConf: ThreadPoolConf,
     maxNumFileProcessed: Int,
     ignoreMissingFiles: Boolean,
-    keepReadsInOrder: Boolean)
-  extends MultiFileCloudPartitionReaderBase(conf, files, poolConf, maxNumFileProcessed,
+    keepReadsInOrder: Boolean,
+    allowReadyFirstSubSplit: Boolean = false)
+  extends MultiFileCloudPartitionReaderBase(
+    conf,
+    HybridScanMultithreadedParquetPartitionReader.sliceFilesForReadyFirst(
+      files, !keepReadsInOrder && allowReadyFirstSubSplit),
+    poolConf,
+    if (!keepReadsInOrder && allowReadyFirstSubSplit) {
+      math.max(maxNumFileProcessed, 12)
+    } else {
+      maxNumFileProcessed
+    },
     /* filters */ null, context.execMetrics, maxReadBatchSizeRows, maxReadBatchSizeBytes,
     keepReadsInOrder = keepReadsInOrder)
   with MultiFileReaderFunctions {
+
+  private val localFooterFlights =
+    new java.util.concurrent.ConcurrentHashMap[String,
+      java.util.concurrent.CompletableFuture[Array[Byte]]]()
 
   private val parquetOptions =
     HybridScanPipeline.parquetOptions(context.readDataSchema.fieldNames)
@@ -244,8 +258,16 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
 
     override def sparkTaskContext: Option[TaskContext] = Some(taskContext)
 
-    // The fetched size is not known before planning, so budget the split's raw size.
-    override val requiredMemoryBytes: Long = file.length
+    // Scale the pre-planning reservation only when two-stage / runtime-Bloom filtering reads a
+    // narrow filter column first; keep full file.length on wide unfiltered scans so concurrent
+    // in-flight buffers never overflow PinnedMemoryPool.
+    override val requiredMemoryBytes: Long = {
+      if (context.scanFilters.twoStage || context.canStageBloom) {
+        math.max(math.min(file.length, 16L << 20), file.length / 2L)
+      } else {
+        file.length
+      }
+    }
 
     // The result holds its buffers until the task thread decodes them, so the budget is released
     // by callback rather than as soon as the result is handed over.
@@ -280,7 +302,8 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     private def doRead(): HostMemoryBuffersWithMetaDataBase = {
       val startingBytesRead = fileSystemBytesRead()
       val filterStartTime = System.nanoTime()
-      val footer = readFooter(file, conf)
+      val footer = HybridScanMultithreadedParquetPartitionReader.readOrCoalesceFooter(
+        file, conf, readFooter, localFooterFlights)
       val footerTime = System.nanoTime() - filterStartTime
       val bufferStartTime = System.nanoTime()
       // Counted locally and added on the task thread, since the pool threads reading the task's
@@ -537,6 +560,165 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
           }
         } else None
         new OpenReader(pipeline, reader, ast, buffer, payload)
+      }
+    }
+  }
+}
+
+object HybridScanMultithreadedParquetPartitionReader {
+  private val DEFAULT_READY_FIRST_SUBSPLIT_BYTES: Long = 128L * 1024L * 1024L
+  private val MAX_CACHED_REMOTE_FOOTERS: Int = 2048
+
+  private val remoteFooterCache =
+    new java.util.concurrent.ConcurrentHashMap[(String, Long),
+      java.util.concurrent.CompletableFuture[Array[Byte]]](512)
+
+  def clearRemoteFooterCacheForTesting(): Unit =
+    remoteFooterCache.clear()
+
+  def isRemoteObjectUri(pathStr: String): Boolean = {
+    pathStr != null && (
+      pathStr.startsWith("s3a:") ||
+      pathStr.startsWith("s3:") ||
+      pathStr.startsWith("s3n:") ||
+      pathStr.startsWith("gs:") ||
+      pathStr.startsWith("abfs:") ||
+      pathStr.startsWith("abfss:"))
+  }
+
+  def readyFirstSubSplitBytes: Long = {
+    Option(org.apache.spark.SparkEnv.get)
+      .flatMap(_.conf.getOption("spark.cudf.perfio.s3.readyFirstSliceBytes"))
+      .map(org.apache.spark.network.util.JavaUtils.byteStringAsBytes)
+      .filter(_ >= (8L << 20))
+      .getOrElse(DEFAULT_READY_FIRST_SUBSPLIT_BYTES)
+  }
+
+  /**
+   * Tiles large uncached remote `PartitionedFile` splits into contiguous row-group-sized
+   * (`128 MiB`) sub-splits when `keepReadsInOrder = false` and `queryUsesInputFile = false`,
+   * enabling `MultiFileCloudPartitionReaderBase`'s `CompletionService` to emit the first ready
+   * row group to the GPU immediately instead of blocking head-of-line on a full `1 GiB` S3 split.
+   * Once a remote file is cached in `FileCache`, sub-splitting is skipped so Hot runs parse each
+   * file's footer once. `HybridScanPipeline.rowGroupsInScope` assigns each row group to the unique
+   * sub-split owning its `firstByte`, preserving 100% exact row coverage with zero overlap.
+   */
+  def sliceFilesForReadyFirst(
+      files: Array[PartitionedFile],
+      enabled: Boolean,
+      targetSliceBytes: Long = readyFirstSubSplitBytes): Array[PartitionedFile] = {
+    if (!enabled || files.isEmpty || targetSliceBytes <= 0L) {
+      files
+    } else {
+      val minSplitThreshold = targetSliceBytes + (targetSliceBytes >>> 1)
+      val needsSlice = files.exists { pf =>
+        val pStr = pf.filePath.toString
+        pf.length >= minSplitThreshold &&
+          isRemoteObjectUri(pStr) &&
+          !HybridScanFileByteSource.isLikelyCachedPathString(pStr)
+      }
+      if (!needsSlice) {
+        files
+      } else {
+        val out = new scala.collection.mutable.ArrayBuffer[PartitionedFile](files.length * 4)
+        var i = 0
+        while (i < files.length) {
+          val pf = files(i)
+          val pStr = pf.filePath.toString
+          if (pf.length >= minSplitThreshold &&
+              isRemoteObjectUri(pStr) &&
+              !HybridScanFileByteSource.isLikelyCachedPathString(pStr)) {
+            var curStart = pf.start
+            val end = pf.start + pf.length
+            while (curStart < end) {
+              val rem = end - curStart
+              val step = if (rem < minSplitThreshold) rem else targetSliceBytes
+              out += pf.copy(start = curStart, length = step)
+              curStart += step
+            }
+          } else {
+            out += pf
+          }
+          i += 1
+        }
+        out.toArray
+      }
+    }
+  }
+
+  /**
+   * SingleFlight footer byte deduplication across concurrent Ready-First sub-splits of the same
+   * Parquet file (and bounded executor-wide caching for immutable remote `(uri, fileSize)` pairs),
+   * guaranteeing at most 1 S3 `readTail` request per file.
+   */
+  def readOrCoalesceFooter(
+      file: PartitionedFile,
+      conf: Configuration,
+      readFooter: (PartitionedFile, Configuration) => HostMemoryBuffer,
+      localFlights: java.util.concurrent.ConcurrentHashMap[String,
+        java.util.concurrent.CompletableFuture[Array[Byte]]]): HostMemoryBuffer = {
+    val pathStr = file.filePath.toString
+    val remoteCacheable = isRemoteObjectUri(pathStr) && file.fileSize > 0L
+    def loadBytes(): Array[Byte] = {
+      withResource(readFooter(file, conf)) { hmb =>
+        val len = hmb.getLength
+        if (len > (16L << 20)) {
+          null
+        } else {
+          val arr = new Array[Byte](len.toInt)
+          hmb.getBytes(arr, 0, 0L, len)
+          arr
+        }
+      }
+    }
+    def toHostBuffer(bytes: Array[Byte]): HostMemoryBuffer = {
+      val out = HostAlloc.alloc(bytes.length, preferPinned = false)
+      closeOnExcept(out) { _ =>
+        out.setBytes(0L, bytes, 0, bytes.length)
+      }
+      out
+    }
+
+    val promise = new java.util.concurrent.CompletableFuture[Array[Byte]]()
+    val existing = if (remoteCacheable) {
+      if (remoteFooterCache.size() > MAX_CACHED_REMOTE_FOOTERS) {
+        remoteFooterCache.clear()
+      }
+      remoteFooterCache.putIfAbsent((pathStr, file.fileSize), promise)
+    } else {
+      localFlights.putIfAbsent(pathStr, promise)
+    }
+
+    if (existing == null) {
+      try {
+        val bytes = loadBytes()
+        if (bytes == null) {
+          if (remoteCacheable) remoteFooterCache.remove((pathStr, file.fileSize), promise)
+          else localFlights.remove(pathStr, promise)
+          promise.complete(null)
+          readFooter(file, conf)
+        } else {
+          promise.complete(bytes)
+          toHostBuffer(bytes)
+        }
+      } catch {
+        case t: Throwable =>
+          if (remoteCacheable) remoteFooterCache.remove((pathStr, file.fileSize), promise)
+          else localFlights.remove(pathStr, promise)
+          promise.completeExceptionally(t)
+          throw t
+      }
+    } else {
+      val bytes = try {
+        existing.get()
+      } catch {
+        case e: java.util.concurrent.ExecutionException if e.getCause != null =>
+          throw e.getCause
+      }
+      if (bytes == null) {
+        readFooter(file, conf)
+      } else {
+        toHostBuffer(bytes)
       }
     }
   }

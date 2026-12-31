@@ -2238,7 +2238,11 @@ case class GpuHashAggregateExec(
         case other =>
           (other, None)
       }
-      afterProj match {
+      val unwrappedAfterProj = afterProj match {
+        case GpuCoalesceBatches(inner, _) => inner
+        case other => other
+      }
+      unwrappedAfterProj match {
         case f: GpuFilterExecBase
             if (afterProj eq afterCoalesce) || projOrdOpt.isDefined =>
           val cond = f.condition
