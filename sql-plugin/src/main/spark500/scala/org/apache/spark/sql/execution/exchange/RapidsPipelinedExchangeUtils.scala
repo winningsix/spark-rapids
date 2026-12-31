@@ -296,6 +296,32 @@ object RapidsPipelinedExchangeUtils {
         w.children.foreach(markInternalSort(_, unconditional))
       case _ =>
     }
+    def isPostReducedSortChild(node: SparkPlan): Boolean = node match {
+      case _: org.apache.spark.sql.execution.aggregate.BaseAggregateExec |
+           _: com.nvidia.spark.rapids.GpuHashAggregateExec |
+           _: org.apache.spark.sql.execution.BaseLimitExec |
+           _: com.nvidia.spark.rapids.GpuBaseLimitExec |
+           _: org.apache.spark.sql.execution.window.WindowGroupLimitExec |
+           _: com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec =>
+        true
+      case u @ (_: ProjectExec | _: com.nvidia.spark.rapids.GpuProjectExec |
+                _: FilterExec | _: com.nvidia.spark.rapids.GpuFilterExecBase |
+                _: com.nvidia.spark.rapids.GpuCoalesceBatches |
+                _: com.nvidia.spark.rapids.GpuShuffleCoalesceExec |
+                _: InputAdapter | _: WholeStageCodegenExec |
+                _: ColumnarToRowExec | _: com.nvidia.spark.rapids.GpuColumnarToRowExec |
+                _: RowToColumnarExec | _: com.nvidia.spark.rapids.GpuRowToColumnarExec) =>
+        u.children.size == 1 && isPostReducedSortChild(u.children.head)
+      case _ => false
+    }
+    def unreducedSortFrontier(sortChild: SparkPlan): Seq[ShuffleExchangeLike] = {
+      val front = passthroughShuffleFrontier(sortChild, allowSort = false)
+      if (hasWriteSink) {
+        front
+      } else {
+        front.filterNot(ex => ex.children.headOption.exists(isPostReducedSortChild))
+      }
+    }
     (root +: root.subqueriesAll).foreach { scope =>
       scope.foreach {
         case smj: org.apache.spark.sql.execution.joins.SortMergeJoinExec =>
@@ -322,7 +348,7 @@ object RapidsPipelinedExchangeUtils {
                     case _ => false
                   }
                 }) =>
-          out ++= passthroughShuffleFrontier(gs.child, allowSort = false)
+          out ++= unreducedSortFrontier(gs.child)
         case cs: SortExec
             if !internalOperatorSorts.containsKey(cs) &&
               (supportsMixedBoundary || hasWriteSink ||
@@ -331,7 +357,7 @@ object RapidsPipelinedExchangeUtils {
                     outer.children.exists(_.exists(_.isInstanceOf[ShuffleExchangeLike]))
                   case _ => false
                 }) =>
-          out ++= passthroughShuffleFrontier(cs.child, allowSort = false)
+          out ++= unreducedSortFrontier(cs.child)
         case _ =>
       }
     }
@@ -2696,10 +2722,7 @@ object RapidsPipelinedExchangeUtils {
     val hasExplicitSkipSink =
       conf.getConfString(skipSinkKey, null) != null ||
         conf.getConfString(skipSinkKey.replace("cudf", "rapids"), null) != null
-    val wantMulticastInCore =
-      if (ucx && StreamingStageGroup.enabled(conf)) false
-      else if (ucx) multicastReuseEnabled
-      else true
+    val wantMulticastInCore = if (ucx) multicastReuseEnabled else true
     conf.setConfString(
       "spark.sql.adaptive.pipelinedShuffle.multicastReuse.enabled", wantMulticastInCore.toString)
     if (ucx && StreamingStageGroupPlanning.readerWaves(cleaned) &&
@@ -5163,9 +5186,12 @@ object RapidsPipelinedExchangeUtils {
     val inBroadcastOrSubquery =
       plan.isInstanceOf[BroadcastExchangeLike] ||
         Thread.currentThread().getName.startsWith("subquery")
+    val shuffledJoinCount = plan.collect {
+      case _: ShuffledHashJoinExec | _: SortMergeJoinExec => 1
+    }.size
     val useDeferred = deferInAqePrep && !inBroadcastOrSubquery &&
       conf.adaptiveExecutionEnabled && conf.pipelinedShuffleFullPlanAQEEnabled &&
-      StreamingStageGroup.enabled(conf)
+      StreamingStageGroup.enabled(conf) && shuffledJoinCount <= 1
     def eligibleExchange(
         s: ShuffleExchangeExec,
         allowSinglePartition: Boolean = false): Boolean = {
@@ -5203,33 +5229,40 @@ object RapidsPipelinedExchangeUtils {
           }
           val leftBound = conservativeLowerBoundBytes(left)
           val rightBound = conservativeLowerBoundBytes(right)
+          val allowAqeDefer = !deferInAqePrep ||
+            (useDeferred && jType == LeftOuter &&
+              (estimatedPlanBytes(left) + estimatedPlanBytes(right)) <= BigInt(512L << 20))
           val maxHoldCap =
             if (bcastThreshold > 0) BigInt(math.min(bcastThreshold, 1600L << 20)) else BigInt(0)
-          Seq((left, false, leftBound, rightBound), (right, true, rightBound, leftBound)).foreach {
-            case (side, isRight, sideLowerBound, peerLowerBound) =>
-              val peerCouldAlsoBc = canBroadcastSide(jType, !isRight) &&
-                !isMaterializedQueryStage(if (isRight) left else right)
-              val canBc = maxHoldCap > 0 && canBroadcastSide(jType, isRight) &&
-                !isMaterializedQueryStage(side) && !joinedStages(side) &&
-                (!peerCouldAlsoBc || sideLowerBound <= peerLowerBound)
-              directCpuExchanges(side, allowLocalSort = isSmj)
-                .filter(s => eligibleExchange(s))
-                .foreach { s =>
-                  val holdEx = canBc &&
-                    sideLowerBound <= maxHoldCap &&
-                    conservativeLowerBoundBytes(s.child) <= bcastCap * 2
-                  if (holdEx) {
-                    heldForBroadcastIds += s.id
-                  } else {
-                    toPromote += s.id
+          if (allowAqeDefer) {
+            Seq((left, false, leftBound, rightBound),
+                (right, true, rightBound, leftBound)).foreach {
+              case (side, isRight, sideLowerBound, peerLowerBound) =>
+                val peerCouldAlsoBc = canBroadcastSide(jType, !isRight) &&
+                  !isMaterializedQueryStage(if (isRight) left else right)
+                val canBc = maxHoldCap > 0 && canBroadcastSide(jType, isRight) &&
+                  !isMaterializedQueryStage(side) && !joinedStages(side) &&
+                  (!peerCouldAlsoBc || sideLowerBound <= peerLowerBound)
+                directCpuExchanges(side, allowLocalSort = isSmj)
+                  .filter(s => eligibleExchange(s))
+                  .foreach { s =>
+                    val holdEx = canBc &&
+                      sideLowerBound <= maxHoldCap &&
+                      conservativeLowerBoundBytes(s.child) <= bcastCap * 2
+                    if (holdEx) {
+                      heldForBroadcastIds += s.id
+                    } else {
+                      toPromote += s.id
+                    }
                   }
-                }
+            }
           }
         }
         j.children.foreach(collectPromotions(_, atRootScope = false))
       case agg: BaseAggregateExec
           if isGpuEligibleScalarOrHashAgg(agg) &&
              agg.aggregateExpressions.forall(ae => ae.mode == Final || ae.mode == Complete) =>
+        collectPromotions(agg.child, atRootScope = false)
         val isLeafScalarSubquery = !plan.isInstanceOf[BroadcastExchangeLike] &&
           plan.subqueriesAll.isEmpty &&
           !agg.child.exists {
@@ -5239,11 +5272,12 @@ object RapidsPipelinedExchangeUtils {
           }
         val allowSingle = atRootScope && (!inBroadcastOrSubquery || isLeafScalarSubquery) &&
           agg.groupingExpressions.isEmpty
-        directCpuExchanges(agg.child, allowLocalSort = true)
-          .filter(s => eligibleExchange(s, allowSinglePartition = allowSingle) &&
-            !heldForBroadcastIds.contains(s.id))
-          .foreach(s => toPromote += s.id)
-        collectPromotions(agg.child, atRootScope = false)
+        if (!deferInAqePrep || inBroadcastOrSubquery || toPromote.nonEmpty) {
+          directCpuExchanges(agg.child, allowLocalSort = true)
+            .filter(s => eligibleExchange(s, allowSinglePartition = allowSingle) &&
+              !heldForBroadcastIds.contains(s.id))
+            .foreach(s => toPromote += s.id)
+        }
       case s: ShuffleExchangeExec =>
         collectPromotions(s.child, atRootScope = false)
       case other =>

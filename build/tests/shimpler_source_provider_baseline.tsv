@@ -268,7 +268,8 @@
 400db173,410db183	src/main/scala/org/apache/spark/rapids/execution/GpuSubqueryBroadcastMetaDBBase.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/rapids/execution/GpuSubqueryBroadcastMetaDBBase.scala
 400db173,410db183	src/main/scala/org/apache/spark/rapids/execution/shims/ReuseGpuBroadcastExchangeAndSubquery.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/rapids/execution/shims/ReuseGpuBroadcastExchangeAndSubquery.scala
 400db173,410db183	src/main/scala/org/apache/spark/rapids/shims/GpuDatabricksShuffleExchangeExecBase.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/rapids/shims/GpuDatabricksShuffleExchangeExecBase.scala
-359,413,500	src/main/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala	sql-plugin/src/main/spark330/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala
+359,413	src/main/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala	sql-plugin/src/main/spark330/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala
+500	src/main/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala	sql-plugin/src/main/spark500/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala
 400db173,410db183	src/main/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/rapids/shims/GpuShuffleExchangeExec.scala
 359,413,410db183,500	src/main/scala/org/apache/spark/sql/catalyst/GpuProjectingColumnarBatch.scala	sql-plugin/src/main/spark350/scala/org/apache/spark/sql/catalyst/GpuProjectingColumnarBatch.scala
 359,413,500	src/main/scala/org/apache/spark/sql/catalyst/csv/GpuCsvUtils.scala	sql-plugin/src/main/spark340/scala/org/apache/spark/sql/catalyst/csv/GpuCsvUtils.scala
@@ -339,7 +340,8 @@
 359,413,500	src/main/scala/org/apache/spark/sql/rapids/execution/GpuBroadcastNestedLoopJoinExec.scala	sql-plugin/src/main/spark340/scala/org/apache/spark/sql/rapids/execution/GpuBroadcastNestedLoopJoinExec.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/execution/GpuBroadcastNestedLoopJoinExec.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/execution/GpuBroadcastNestedLoopJoinExec.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/execution/GpuExecutorBroadcastHelper.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/execution/GpuExecutorBroadcastHelper.scala
-359,413,500	src/main/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala	sql-plugin/src/main/spark350/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala
+359,413	src/main/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala	sql-plugin/src/main/spark350/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala
+500	src/main/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala	sql-plugin/src/main/spark500/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/execution/GpuShuffleMeta.scala
 359	src/main/scala/org/apache/spark/sql/rapids/execution/GpuSubqueryBroadcastMeta.scala	sql-plugin/src/main/spark330/scala/org/apache/spark/sql/rapids/execution/GpuSubqueryBroadcastMeta.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/execution/GpuSubqueryBroadcastMeta.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/execution/GpuSubqueryBroadcastMeta.scala

@@ -524,8 +524,15 @@ object GpuShuffleExchangeExecBase {
       newPartitioning.isInstanceOf[GpuRangePartitioning]
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
     // The injected metrics will be serialized as the members of GpuPartitioning
+    val hasMultiHostExecutors = newRdd.sparkContext.getExecutorMemoryStatus.keysIterator
+      .map(_.split(":")(0))
+      .map(h => if (h == "localhost") "127.0.0.1" else h)
+      .toSet
+      .size > 1
+    val explicitKudoGpu = RapidsConf.getOption(
+      SQLConf.get, RapidsConf.PIPELINED_SHUFFLE_KUDO_GPU_ENABLED.key).map(_.toBoolean)
     val usePipelinedKudo = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(SQLConf.get) &&
-      RapidsConf.PIPELINED_SHUFFLE_KUDO_GPU_ENABLED.get(SQLConf.get)
+      explicitKudoGpu.getOrElse(hasMultiHostExecutors)
     partitioner match {
       case pt: GpuPartitioning =>
         if (isPipelined) {
@@ -597,8 +604,8 @@ object GpuShuffleExchangeExecBase {
               // Get a non-empty batch or the last batch. So still need to
               // check if it is empty for the later case.
               if (batch.numRows > 0) {
-                if (isPipelined && useGPUShuffle && !useRangeInputBatching &&
-                    sparkTypes.nonEmpty && iter.hasNext) {
+                if (isPipelined && useGPUShuffle && usePipelinedKudo &&
+                    !useRangeInputBatching && sparkTypes.nonEmpty && iter.hasNext) {
                   val maxRows = 33554432L
                   var curBytes = GpuColumnVector.getTotalDeviceMemoryUsed(batch)
                   var curRows = batch.numRows.toLong

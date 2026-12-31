@@ -812,10 +812,17 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
   extends ShuffleReader[K, C] with Logging {
 
   override def read(): Iterator[Product2[K, C]] = {
+    val dep = handle.dependency
+    val execSlots = RapidsUcxOutputQueueManager.executorTaskSlotCapacity(SparkEnv.get.conf)
+    val useDirectCudaIpcStream =
+      !RapidsUcxOutputQueueManager.hasRemotePeers &&
+        dep.partitioner.numPartitions <= math.max(64, execSlots * 4)
     var yielded = false
     val pendingPackets = new ArrayBuffer[RapidsUcxPacket](64)
     var pendingDevBytes = 0L
-    val readerTargetBytes: Long = {
+    val readerTargetBytes: Long = if (useDirectCudaIpcStream) {
+      1L
+    } else {
       val devMem = GpuDeviceManager.getMemorySize
       val cap = if (devMem >= (80L << 30)) 544L << 20 else 416L << 20
       val desired = targetBatchBytes + (targetBatchBytes >>> 4)
@@ -824,7 +831,7 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
     val maxAccumRows: Long = Int.MaxValue / 2
 
     def spillPendingDeviceBeforeWait(): Unit = {
-      if (pendingDevBytes > (64L << 20)) {
+      if (!useDirectCudaIpcStream && pendingDevBytes > (64L << 20)) {
         val devOnly = pendingPackets.filter(p => !p.isInProcess && p.currentDevBuf != null)
         if (devOnly.nonEmpty) {
           RapidsUcxPacket.spillBatchToHost(devOnly)
@@ -851,7 +858,6 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
       RapidsUcxOutputQueueManager.markAllMappersDone(handle.shuffleId, meta.numPartitions)
     }
 
-    val dep = handle.dependency
     if (dep.localFanout && endPartition != startPartition + 1) {
       throw new PipelinedGroupLostException(handle.shuffleId, "unexpected multicast range")
     }
@@ -972,6 +978,23 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
                     case None =>
                       sourceExhausted = true
                   }
+                case None if useDirectCudaIpcStream =>
+                  val (pktOpt, waitedMs) = exclusive.get.pollNext(context, timeoutMs, beforeWait)
+                  if (waitedMs > 0L) readMetrics.incFetchWaitTime(waitedMs)
+                  pktOpt match {
+                    case Some(pkt) =>
+                      pendingPackets += pkt
+                      if (!pkt.isInProcess && pkt.currentDevBuf != null) {
+                        pendingDevBytes += pkt.dataSize
+                      }
+                      accumEstBytes += math.max(1L, pkt.uncompressedDataSize)
+                      accumDataBytes += pkt.dataSize
+                      accumRows += pkt.rowCount
+                      recordPacketMetrics(pkt)
+                    case None =>
+                      sourceExhausted = true
+                      exclusive.foreach(_.close())
+                  }
                 case None =>
                   val (pkts, waitedMs) = exclusive.get.pollAvailable(
                     context, 128, timeoutMs, beforeWait)
@@ -1018,8 +1041,13 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
                 StreamingStageGroupAdmission.acquireForReadyBatch(context)
                 yielded = false
               }
-              coalescedIter = RapidsUcxPacket.coalescePacketsToBatches(
-                toBuild, sparkTypes, codecConfigs, maxDecompressBatchMemory)
+              coalescedIter = if (toBuild.length == 1 &&
+                  !toBuild(0).isKudoPacket && !toBuild(0).hasDiskPayload) {
+                Iterator.single(Arm.withResource(toBuild(0))(_.toColumnarBatch(sparkTypes)))
+              } else {
+                RapidsUcxPacket.coalescePacketsToBatches(
+                  toBuild, sparkTypes, codecConfigs, maxDecompressBatchMemory)
+              }
             }
           }
         }
@@ -1242,12 +1270,14 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             rapidsBridge = Some(created)
             created
           })
+          def normHost(h: String): String = if (h == "localhost") "127.0.0.1" else h
           val cleanupRef = execCleanupRef.getOrElse {
             val cleanupEp = new RapidsUcxExecutorCleanupEndpoint(
               env.rpcEnv,
               sid => localCleanupShuffle(sid),
               peer => {
-                if (peer.executorId != env.executorId) {
+                if (peer.executorId != env.executorId &&
+                    normHost(peer.host) != normHost(bmId.host)) {
                   RapidsUcxOutputQueueManager.setHasRemotePeers(true)
                 }
                 bridge.foreach(_.connectPeer(peer))
@@ -1265,7 +1295,9 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           bridge.foreach(_.setLocalPeerIndex(reply.assignedPeerIndex))
           reply.existingPeers.foreach { peer =>
             if (peer.executorId != env.executorId) {
-              RapidsUcxOutputQueueManager.setHasRemotePeers(true)
+              if (normHost(peer.host) != normHost(bmId.host)) {
+                RapidsUcxOutputQueueManager.setHasRemotePeers(true)
+              }
               bridge.foreach(_.connectPeer(peer))
             }
           }

@@ -95,7 +95,7 @@ final class RapidsUcxPacket(
     }
   }
 
-  private[shuffle] def hasDiskPayload: Boolean =
+  def hasDiskPayload: Boolean =
     disk != null && _hostBuf == null && dataSize > 0L
 
   private[shuffle] def stageDiskIntoSlice(dst: HostMemoryBuffer): Unit = {
@@ -1373,7 +1373,8 @@ final class RapidsUcxOutputQueue(
   private[shuffle] val flushTimerScheduled = new AtomicBoolean(false)
 
   @inline private def shouldForceFlushLocked: Boolean =
-    publishedNoMoreData || activeLocalWriters == 0 || queuedBytes >= continueBytes
+    publishedNoMoreData || activeLocalWriters == 0 || queuedBytes >= continueBytes ||
+      (!RapidsUcxOutputQueueManager.hasRemotePeers && expectedPartitions > 1)
 
   @inline private def allPartitionsConnectedLocked: Boolean =
     connectedPartitions.cardinality() >= expectedPartitions

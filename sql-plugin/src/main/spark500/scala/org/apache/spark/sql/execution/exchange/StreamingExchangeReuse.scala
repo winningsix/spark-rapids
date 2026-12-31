@@ -208,6 +208,11 @@ private[sql] object StreamingExchangeReuse {
     val strictAllowReplay = !plan.conf.coalesceShufflePartitionsEnabled
     val replayCapBytes = maxClusterReplayBytes(plan)
     val isCluster = Option(plan.session).exists(!_.sparkContext.isLocal)
+    val allowBoundedReplay = isCluster || Option(plan.session).exists { sess =>
+      val sc = sess.sparkContext.getConf
+      sc.contains("spark.cudf.memory.pageablePool.size") ||
+        sc.contains("spark.cudf.memory.host.spillStorageSize")
+    }
     // Even without coalescing, a regular exchange is already shared via stageCache.
     // Only an inline producer would be executed again in a later job. Consult Spark's
     // placement on a copy when running locally without coalescing; on a cluster,
@@ -218,13 +223,13 @@ private[sql] object StreamingExchangeReuse {
     }.toSet
     def fitsBoundedReplay(s: ShuffleExchangeExec): Boolean =
       strictAllowReplay ||
-        RapidsPipelinedExchangeUtils.estimatedSubtreeBytes(s.child) <= replayCapBytes
+        (allowBoundedReplay &&
+          RapidsPipelinedExchangeUtils.estimatedSubtreeBytes(s.child) <= replayCapBytes)
     def canReplay(s: ShuffleExchangeExec, allowBoundedCte: Boolean): Boolean =
       fitsBoundedReplay(s) &&
         (allowBoundedCte || !s.logicalLink.exists(_.getTagValue(
           EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true))) &&
-        (((isCluster || !strictAllowReplay) &&
-          PipelinedShuffleEligibility.enabled(plan, plan.conf)) ||
+        ((allowBoundedReplay && PipelinedShuffleEligibility.enabled(plan, plan.conf)) ||
           inline(s.canonicalized))
 
     val sites = mutable.Map.empty[SparkPlan, mutable.ArrayBuffer[(ShuffleExchangeExec, Int)]]
@@ -310,8 +315,8 @@ private[sql] object StreamingExchangeReuse {
     sites.valuesIterator.filter(_.size > 1).foreach { group =>
       val scopes = group.map(_._2).toSet
       val key = group.head._1.canonicalized
-      val boundedPairCte = group.size == 2 && scopes.size == 2 && !cached(key) &&
-        occurrences(key) == 2 && group.forall(site => fitsBoundedReplay(site._1))
+      val boundedPairCte = allowBoundedReplay && group.size == 2 && scopes.size == 2 &&
+        !cached(key) && occurrences(key) == 2 && group.forall(site => fitsBoundedReplay(site._1))
       // A broadcast build completes before the result job. Never share between
       // two independently submitted AQE siblings: Spark forbids concurrent jobs.
       // When the probe aggregates again (HAVING with a scalar), keep its private

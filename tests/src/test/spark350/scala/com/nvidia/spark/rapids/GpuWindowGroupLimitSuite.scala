@@ -84,7 +84,8 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
       assert(partial.outputOrdering.isEmpty == enabled)
       assert((partial.requiredChildOrdering == Seq(Nil)) == enabled)
       assert(partial.child.find(_.isInstanceOf[GpuSortExec]).isEmpty == enabled)
-      assert(!limits.exists(_.mode == Final))
+      assert(limits.exists(_.mode == Final) ==
+        plan.find(_.isInstanceOf[com.nvidia.spark.rapids.window.GpuWindowBaseExec]).isEmpty)
       assert((partial.metrics(GpuMetric.SORT_TIME).value > 0) == enabled)
       partial
     }, conf)

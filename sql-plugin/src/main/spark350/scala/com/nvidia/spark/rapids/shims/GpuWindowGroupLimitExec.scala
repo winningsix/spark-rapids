@@ -25,13 +25,14 @@ import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf
 import ai.rapids.cudf.GroupByOptions
-import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableBufferedIterator, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, NoopMetric, RapidsConf, RapidsMeta, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
-import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableBufferedIterator, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource, withResourceIfAllowed}
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, DESCRIPTION_PARTIAL_PASS_THROUGH_BATCHES, DESCRIPTION_SORT_TIME, MODERATE_LEVEL, PARTIAL_PASS_THROUGH_BATCHES, SORT_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
-import com.nvidia.spark.rapids.window.{GpuDenseRank, GpuRank, GpuRowNumber}
+import com.nvidia.spark.rapids.window.{GpuBatchedWindowIteratorUtils, GpuDenseRank, GpuRank, GpuRowNumber}
 
+import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -283,8 +284,53 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   private var emittedRows = 0L
   private var passThrough = false
   private val skipReductionRatio = 0.90
+  private val exactFinalRowNumber =
+    partialBudget.isEmpty && rankFunction == RowNumberFunction
+  private var lastFinalGroupKeys: Array[cudf.Scalar] = Array.empty
+  private var lastFinalGroupEmitted: Int = 0
+  private var finalUnpartitionedRemaining: Int = limit
 
-  override def hasNext: Boolean = pieces.hasNext || bufferedInput.hasNext
+  private final class FinalRowNumberPiece(
+      private var batch: ColumnarBatch,
+      private var nextKeys: Option[Array[cudf.Scalar]],
+      val nextEmitted: Int) extends AutoCloseable {
+    def consume(): (ColumnarBatch, Option[Array[cudf.Scalar]], Int) = {
+      val out = (batch, nextKeys, nextEmitted)
+      batch = null
+      nextKeys = None
+      out
+    }
+    override def close(): Unit = {
+      if (batch != null) {
+        batch.close()
+        batch = null
+      }
+      nextKeys.foreach(_.safeClose())
+      nextKeys = None
+    }
+  }
+
+  private def closeFinalState(): Unit = {
+    lastFinalGroupKeys.safeClose()
+    lastFinalGroupKeys = Array.empty
+    lastFinalGroupEmitted = 0
+  }
+
+  if (exactFinalRowNumber) {
+    Option(TaskContext.get()).foreach { tc =>
+      ScalableTaskCompletion.onTaskCompletion(tc) {
+        closeFinalState()
+      }
+    }
+  }
+
+  override def hasNext: Boolean = {
+    val more = pieces.hasNext || bufferedInput.hasNext
+    if (!more && exactFinalRowNumber) {
+      closeFinalState()
+    }
+    more
+  }
 
   private val partByPositions: Array[Int] =
     boundPartitionSpec.map {
@@ -310,26 +356,114 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
 
   private def nextPiece(staging: ArrayBuffer[SpillableColumnarBatch]): ColumnarBatch = {
     if (!pieces.hasNext) {
-      pieces = withRetry(BatchesToCoalesce(staging.toArray), splitInput _) { attempt =>
-        val types = attempt.batches.head.dataTypes
-        val combined = ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
-          attempt.batches.safeMap(_.getColumnarBatch()), types)
-        val sorted = sorter match {
-          case Some(s) => withResource(combined)(s.fullySortBatch(_, sortTime))
-          case None => combined
-        }
-        withResource(sorted) { inputCB =>
-          val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
-            withResource(cudf.Scalar.fromInt(limit)) { limitScalar =>
-              // For a query with `WHERE rank < n`, the limit passed to the exec
-              // is `n - 1`.  The comparison should be `LESS_EQUAL`.
-              ranks.binaryOp(cudf.BinaryOp.LESS_EQUAL, limitScalar, cudf.DType.BOOL8)
+      if (exactFinalRowNumber) {
+        pieces = withRetry(BatchesToCoalesce(staging.toArray), splitInput _) { attempt =>
+          val types = attempt.batches.head.dataTypes
+          val combined = ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
+            attempt.batches.safeMap(_.getColumnarBatch()), types)
+          val sorted = sorter match {
+            case Some(s) => withResource(combined)(s.fullySortBatch(_, sortTime))
+            case None => combined
+          }
+          withResource(sorted) { inputCB =>
+            val numRows = inputCB.numRows()
+            if (numRows == 0) {
+              new FinalRowNumberPiece(
+                GpuColumnVector.emptyBatchFromTypes(types), None, lastFinalGroupEmitted)
+            } else if (!hasGroupingColumns) {
+              val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
+                withResource(cudf.Scalar.fromInt(finalUnpartitionedRemaining)) { remScalar =>
+                  ranks.binaryOp(cudf.BinaryOp.LESS_EQUAL, remScalar, cudf.DType.BOOL8)
+                }
+              }
+              val outBatch = withResource(filterMap) { _ =>
+                withResource(GpuColumnVector.from(inputCB)) { inputTable =>
+                  withResource(inputTable.filter(filterMap)) {
+                    GpuColumnVector.from(_, types)
+                  }
+                }
+              }
+              new FinalRowNumberPiece(outBatch, None, outBatch.numRows())
+            } else {
+              val partCols = partByPositions.map(
+                i => inputCB.column(i).asInstanceOf[GpuColumnVector].getBase).toSeq
+              val effectiveRanks = withResource(calculateRank(rankFunction, inputCB)) { rawRanks =>
+                if (lastFinalGroupKeys.isEmpty || lastFinalGroupEmitted <= 0) {
+                  rawRanks.incRefCount()
+                } else {
+                  withResourceIfAllowed(
+                      GpuBatchedWindowIteratorUtils.arePartsEqual(lastFinalGroupKeys, partCols)) {
+                    case Left(mask) =>
+                      withResource(cudf.Scalar.fromInt(lastFinalGroupEmitted)) { offset =>
+                        withResource(rawRanks.add(offset)) { shifted =>
+                          mask.ifElse(shifted, rawRanks)
+                        }
+                      }
+                    case Right(true) =>
+                      withResource(cudf.Scalar.fromInt(lastFinalGroupEmitted)) { offset =>
+                        rawRanks.add(offset)
+                      }
+                    case Right(false) =>
+                      rawRanks.incRefCount()
+                  }
+                }
+              }
+              withResource(effectiveRanks) { ranks =>
+                val nextEmitted = withResource(ranks.getScalarElement(numRows - 1)) { lastRank =>
+                  math.min(limit, lastRank.getInt)
+                }
+                val nextKeys = GpuBatchedWindowIteratorUtils.getScalarRow(numRows - 1, partCols)
+                closeOnExcept(nextKeys) { _ =>
+                  val filterMap = withResource(cudf.Scalar.fromInt(limit)) { limitScalar =>
+                    ranks.binaryOp(cudf.BinaryOp.LESS_EQUAL, limitScalar, cudf.DType.BOOL8)
+                  }
+                  val outBatch = withResource(filterMap) { _ =>
+                    withResource(GpuColumnVector.from(inputCB)) { inputTable =>
+                      withResource(inputTable.filter(filterMap)) {
+                        GpuColumnVector.from(_, types)
+                      }
+                    }
+                  }
+                  new FinalRowNumberPiece(outBatch, Some(nextKeys), nextEmitted)
+                }
+              }
             }
           }
-          withResource(filterMap) { _ =>
-            withResource(GpuColumnVector.from(inputCB)) { inputTable =>
-              withResource(inputTable.filter(filterMap)) {
-                GpuColumnVector.from(_, types)
+        }.map { piece =>
+          val (batch, nextKeysOpt, nextEmitted) = piece.consume()
+          if (!hasGroupingColumns) {
+            finalUnpartitionedRemaining = math.max(0, finalUnpartitionedRemaining - nextEmitted)
+          } else {
+            nextKeysOpt.foreach { nk =>
+              lastFinalGroupKeys.safeClose()
+              lastFinalGroupKeys = nk
+              lastFinalGroupEmitted = nextEmitted
+            }
+          }
+          batch
+        }
+      } else {
+        pieces = withRetry(BatchesToCoalesce(staging.toArray), splitInput _) { attempt =>
+          val types = attempt.batches.head.dataTypes
+          val combined = ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
+            attempt.batches.safeMap(_.getColumnarBatch()), types)
+          val sorted = sorter match {
+            case Some(s) => withResource(combined)(s.fullySortBatch(_, sortTime))
+            case None => combined
+          }
+          withResource(sorted) { inputCB =>
+            val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
+              withResource(cudf.Scalar.fromInt(limit)) { limitScalar =>
+                // For a query with `WHERE rank < n`, the limit passed to the exec
+                // is `n - 1`.  The comparison should be `LESS_EQUAL`.
+                ranks.binaryOp(cudf.BinaryOp.LESS_EQUAL, limitScalar, cudf.DType.BOOL8)
+              }
+            }
+            withResource(filterMap) { _ =>
+              withResource(GpuColumnVector.from(inputCB)) { inputTable =>
+                withResource(inputTable.filter(filterMap)) {
+                  GpuColumnVector.from(_, types)
+                }
               }
             }
           }

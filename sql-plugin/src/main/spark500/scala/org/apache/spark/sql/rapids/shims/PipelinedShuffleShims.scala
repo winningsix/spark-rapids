@@ -71,9 +71,12 @@ object PipelinedShuffleShims {
   def tagPipelinedShuffleForGpu(
       meta: SparkPlanMeta[ShuffleExchangeExec], shuffle: ShuffleExchangeExec): Unit = {
     if (shuffle.pipelined) {
-      val localChannel = Option(SparkEnv.get).exists(
-        _.pipelinedShuffleManager.isInstanceOf[PipelinedChannelShuffleManager])
-      if (!localChannel && !isUcxPipelinedShuffleAvailable(meta.conf)) {
+      val supportedManager = Option(SparkEnv.get).exists { env =>
+        val mgr = env.pipelinedShuffleManager
+        mgr.isInstanceOf[PipelinedChannelShuffleManager] ||
+          mgr.isInstanceOf[org.apache.spark.shuffle.streaming.StreamingShuffleManager]
+      }
+      if (!supportedManager && !isUcxPipelinedShuffleAvailable(meta.conf)) {
         meta.willNotWorkOnGpu(shuffle.outputPartitioning match {
           case _: RangePartitioning => "pipelined range shuffle is not supported on GPU"
           case _ => "pipelined shuffle SQL exchange is not yet enabled on GPU"
@@ -86,10 +89,9 @@ object PipelinedShuffleShims {
     dependency.isInstanceOf[PipelinedShuffleDependency[_, _, _]]
 
   private def isRapidsPipelinedDependency(dependency: ShuffleDependency[_, _, _]): Boolean =
-    dependency.isInstanceOf[GpuPipelinedShuffleDependency[_, _, _]] ||
-      Option(SparkEnv.get).exists(env =>
-        dependency != null && env.shuffleManagerFor(dependency)
-          .isInstanceOf[RapidsPipelinedShuffleManagerLike])
+    Option(SparkEnv.get).exists(env =>
+      dependency != null && env.shuffleManagerFor(dependency)
+        .isInstanceOf[RapidsPipelinedShuffleManagerLike])
 
   def preferredLocations(
       partition: Partition,

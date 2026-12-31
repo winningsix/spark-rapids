@@ -221,8 +221,7 @@ object GpuColumnarBatchSerializer {
       withResource(serializerInstance.serializeStream(baos))(_.writeValue(batch))
       val dIn = new DataInputStream(baos.toInputStream)
       serializerInstance match {
-        case _: KudoSerializerInstance | _: KudoGpuSerializerInstance |
-            _: KudoHostStreamingSerializerInstance | _: KudoGpuStreamingSerializerInstance =>
+        case _: KudoSerializerInstance | _: KudoGpuSerializerInstance =>
           val h = KudoTableHeader.readFrom(dIn).orElseThrow(
             () => new IllegalStateException("Missing KudoTableHeader in detached payload"))
           allocKudo(h, _.copyFromStream(0, dIn, h.getTotalDataLen))

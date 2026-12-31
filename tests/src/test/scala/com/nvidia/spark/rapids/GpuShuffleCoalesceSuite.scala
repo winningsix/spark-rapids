@@ -586,6 +586,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite
           } finally {
             GpuSemaphore.releaseIfNecessary(tc1)
             TrampolineUtil.unsetTaskContext()
+            ScalableTaskCompletion.reset()
             Seq[AutoCloseable](pipedOut, reader, pipedIn).safeClose()
           }
         }

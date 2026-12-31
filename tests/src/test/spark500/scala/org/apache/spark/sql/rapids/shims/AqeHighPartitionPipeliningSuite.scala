@@ -694,10 +694,12 @@ class AqeHighPartitionPipeliningSuite extends AnyFunSuite with AdaptiveSparkPlan
         assert(hashNonPipe.isEmpty,
           s"Expected 0 multi-partition hash blocking exchanges on $label:\n$plan1")
         if (label == "cte_replay") {
-          val itemScans = collect(plan1) {
-            case s: org.apache.spark.sql.rapids.GpuFileSourceScanExec
-              if s.relation.location.rootPaths.exists(_.toString.contains("items")) => s
-          }
+          val itemScans = (plan1 +: subqueriesAll(plan1)).flatMap { p =>
+            collect(p) {
+              case s: org.apache.spark.sql.rapids.GpuFileSourceScanExec
+                if s.relation.location.rootPaths.exists(_.toString.contains("items")) => s
+            }
+          }.distinct
           val totalItemRows = itemScans.flatMap(_.metrics.get("numOutputRows")).map(_.value).sum
           assert(totalItemRows == 65536L,
             s"Expected cte_replay to scan item_t ONCE (65536 rows), got $totalItemRows:\n$plan1")

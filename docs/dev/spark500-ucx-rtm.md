@@ -9,7 +9,7 @@ parent: Developer Overview
 These are benchmark overrides for the experimental Spark 5 RTM branch, not
 production defaults or a standalone Spark configuration. The measurements
 used the custom Spark build at `bccd51d35`, four
-RTX PRO 4500 Blackwell Server Edition GPUs (one executor per GPU), and the
+data-center GPUs (one executor per GPU), and the
 same local SF1000 Parquet inputs for all runs.
 
 ## Streaming stage groups

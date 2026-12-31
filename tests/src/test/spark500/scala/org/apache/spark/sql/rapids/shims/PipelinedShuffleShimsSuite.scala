@@ -114,12 +114,14 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     withSpark(channel)(_ => check(hash, Set.empty))
     withSpark(streaming) { _ =>
       check(hash.copy(pipelined = false), Set.empty)
-      check(hash, unsupported)
+      check(hash, Set.empty)
       check(hash.copy(outputPartitioning = RangePartitioning(Seq(SortOrder(attr, Ascending)), 2)),
-        Set("pipelined range shuffle is not supported on GPU"))
+        Set.empty)
     }
     assert(SparkEnv.get == null)
     check(hash, unsupported)
+    check(hash.copy(outputPartitioning = RangePartitioning(Seq(SortOrder(attr, Ascending)), 2)),
+      Set("pipelined range shuffle is not supported on GPU"))
   }
 
   test("streaming reads use the spec's reducer, not the task index or blocking tracker") {

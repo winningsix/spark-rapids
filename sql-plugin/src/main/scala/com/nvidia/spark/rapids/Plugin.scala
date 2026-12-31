@@ -854,7 +854,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       } else if (sparkConf.contains("spark.shuffle.manager.incremental")) {
         // Pipelined shuffle executors configure high `spark.executor.cores` (e.g. 64) to
         // co-schedule concurrent producer and consumer stages. Bound dynamic GPU semaphore
-        // expansion to 6 tasks per GPU so multi-stage pipelines saturate Blackwell SMs
+        // expansion to 6 tasks per GPU so multi-stage pipelines saturate device SMs
         // while keeping large OutOfCoreSort/Window partitions (`q18`/`q21`) within VRAM.
         math.max(4, math.min(6, conf.concurrentGpuTasks.map(_.intValue() * 2).getOrElse(6)))
       } else {

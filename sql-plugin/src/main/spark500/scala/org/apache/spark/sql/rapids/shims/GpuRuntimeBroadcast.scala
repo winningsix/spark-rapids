@@ -51,10 +51,15 @@ private[shims] object GpuRuntimeBroadcast extends Rule[LogicalPlan] with JoinSel
     case _ => plan
   }
 
-  private def eligible(build: LogicalPlan, probe: LogicalPlan, pool: Long): Boolean =
+  private def eligible(
+      build: LogicalPlan,
+      probe: LogicalPlan,
+      pool: Long,
+      explicitCap: Option[Long]): Boolean =
     build match {
       case stage: LogicalQueryStage if stage.isDirectStage && stage.isMaterialized &&
-          stage.stats.isRuntime =>
+          stage.stats.isRuntime &&
+          explicitCap.forall(cap => stage.stats.sizeInBytes <= BigInt(cap)) =>
         val hasUnknownLeaf = probe.exists {
           case l: LeafNode => l.stats.sizeInBytes >= BigInt(Long.MaxValue)
           case _ => false
@@ -80,16 +85,19 @@ private[shims] object GpuRuntimeBroadcast extends Rule[LogicalPlan] with JoinSel
 
   private[shims] def withPool(plan: LogicalPlan, pool: => Long): LogicalPlan = {
     val broadcast = Some(HintInfo(strategy = Some(BROADCAST)))
+    val explicitAdaptiveThreshold =
+      conf.getConf(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
     plan.transformUp {
       case j: Join if j.hint == JoinHint.NONE && !j.isStreaming &&
-          conf.getConf(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
-            .getOrElse(conf.autoBroadcastJoinThreshold) >= 0 && pool > 0 &&
+          explicitAdaptiveThreshold.getOrElse(conf.autoBroadcastJoinThreshold) >= 0 && pool > 0 &&
           ExtractEquiJoinKeys.unapply(j).isDefined =>
         val right = broadcastInput(j.right)
         val left = broadcastInput(j.left)
-        if (canBuildBroadcastRight(j.joinType) && eligible(right, j.left, pool)) {
+        if (canBuildBroadcastRight(j.joinType) &&
+            eligible(right, j.left, pool, explicitAdaptiveThreshold)) {
           j.copy(right = right, hint = JoinHint(None, broadcast))
-        } else if (canBuildBroadcastLeft(j.joinType) && eligible(left, j.right, pool)) {
+        } else if (canBuildBroadcastLeft(j.joinType) &&
+            eligible(left, j.right, pool, explicitAdaptiveThreshold)) {
           j.copy(left = left, hint = JoinHint(broadcast, None))
         } else j
     }
