@@ -16,11 +16,14 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.{File, FileNotFoundException}
-import java.util.{List => JList}
+import java.io.{EOFException, File, FileNotFoundException}
+import java.nio.channels.SeekableByteChannel
+import java.nio.charset.StandardCharsets
+import java.util.{ArrayList => JArrayList, List => JList}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 
 import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer}
 import com.nvidia.spark.rapids._
@@ -28,7 +31,8 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ParquetColumnarInputFile, ResolvingRapidsFileIO}
+import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.{ParquetColumnarInputFile, ResolvingRapidsFileIO}
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -103,8 +107,14 @@ private[parquet] class HybridScanFileByteSource(
   override def fetchToHostBuffer(
       ranges: Array[ByteRange],
       layout: HostBufferLayout): HostMemoryBuffer = {
+    val preferPinned = NativeFileRangeReader.canRead(filePath) ||
+      HybridScanFileByteSource.isLikelyCachedFile(filePath)
     val buffer = withRetryNoSplit[HostMemoryBuffer] {
-      HostMemoryBuffer.allocate(layout.totalSize)
+      if (preferPinned) {
+        HostMemoryBuffer.allocate(layout.totalSize)
+      } else {
+        HostAlloc.alloc(layout.totalSize, preferPinned = false)
+      }
     }
     closeOnExcept(buffer) { _ =>
       fillRanges(GpuParquetScan.openInputFile(fileIO, filePath, fileSize), buffer, ranges, layout)
@@ -127,9 +137,8 @@ private[parquet] class HybridScanFileByteSource(
       }
     }
     if (copyRanges.nonEmpty) {
-      // Delegate coalesced remote reads to rangeReader (RapidsFileIO, KvikIO, or test wrappers)
-      // while keeping FileCache hits/misses in CachedColumnarInputFile. Exclude READ_FS_TIME on
-      // BaseColumnarInputFile because every HybridScanRangeReader.readToHost times its own read.
+      // Delegate coalesced remote reads to rangeReader (RapidsFileIO, KvikIO, or test wrappers).
+      // Exclude READ_FS_TIME on BaseColumnarInputFile because HybridScanRangeReader times its read.
       val uncached = new ParquetColumnarInputFile(inputFile, filePath, execMetrics - READ_FS_TIME) {
         override protected def readCoalescedChunks(
             output: HostMemoryBuffer,
@@ -137,7 +146,105 @@ private[parquet] class HybridScanFileByteSource(
           rangeReader.readToHost(rawInputFile(), output, coalescedRanges.asScala.toSeq)
         }
       }
-      CachedColumnarInputFile.wrap(uncached, execMetrics).readChunks(buffer, copyRanges.asJava)
+      val cache = FileCache.get
+      if (cache == null || cache.getClass.getSimpleName == "FileCacheStub$") {
+        uncached.readChunks(buffer, copyRanges.asJava)
+      } else {
+        readWithNativeFileCache(cache, uncached, inputFile, buffer, copyRanges)
+      }
+    }
+  }
+
+  private def readWithNativeFileCache(
+      cache: FileCache,
+      uncached: ParquetColumnarInputFile,
+      raw: RapidsInputFile,
+      output: HostMemoryBuffer,
+      ranges: ArrayBuffer[CopyRange]): Unit = {
+    val hitMetric = execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS, NoopMetric)
+    val hitSizeMetric = execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS_SIZE, NoopMetric)
+    val hitTimeMetric = execMetrics.getOrElse(FILECACHE_DATA_RANGE_READ_TIME, NoopMetric)
+    val missMetric = execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES, NoopMetric)
+    val missSizeMetric = execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES_SIZE, NoopMetric)
+    val nativeBytesMetric = execMetrics.getOrElse(HYBRID_SCAN_NATIVE_HOST_BYTES_READ, NoopMetric)
+    val missedRanges = new JArrayList[CopyRange](ranges.size)
+
+    val useKvikioCache = Option(SparkEnv.get)
+      .flatMap(_.conf.getOption(
+        "spark.cudf.sql.format.parquet.hybridScan.fileCacheKvikio.enabled"))
+      .forall(_.toBoolean)
+    var idx = 0
+    while (idx < ranges.length) {
+      val range = ranges(idx)
+      val len = range.getLength
+      val chOpt = cache.getDataRangeChannel(raw, range.getInputOffset, len)
+      if (chOpt.isDefined) {
+        val startNs = System.nanoTime()
+        try {
+          withResource(chOpt.get) { ch =>
+            val localOpt = if (useKvikioCache && len >= 65536L) {
+              HybridScanFileByteSource.resolveCachedLocalFile(ch)
+                .filter(f => f.isFile && !f.getPath.startsWith("/dev/shm"))
+            } else {
+              None
+            }
+            localOpt match {
+              case Some(localFile) =>
+                withResource(NativeFileRangeReader.open(new Path(localFile.toURI))) { nf =>
+                  nf.readToHost(Array(0L), Array(len), output, Array(range.getOutputOffset))
+                }
+                nativeBytesMetric += len
+                NativeFileRangeReader.countFileSystemBytesRead(len)
+              case _ =>
+                HybridScanFileByteSource.copyFromChannel(
+                  ch, output, range.getOutputOffset, len)
+                if (useKvikioCache && len < 65536L) {
+                  NativeFileRangeReader.countFileSystemBytesRead(len)
+                }
+            }
+          }
+        } finally {
+          hitMetric += 1L
+          hitSizeMetric += len
+          hitTimeMetric += (System.nanoTime() - startNs)
+        }
+      } else {
+        missMetric += 1L
+        missSizeMetric += len
+        missedRanges.add(range)
+      }
+      idx += 1
+    }
+
+    if (missedRanges.isEmpty && ranges.nonEmpty) {
+      HybridScanFileByteSource.markCachedFile(filePath)
+    } else if (!missedRanges.isEmpty) {
+      uncached.readChunks(output, missedRanges)
+      var allCachedNow = true
+      var mIdx = 0
+      while (mIdx < missedRanges.size()) {
+        val range = missedRanges.get(mIdx)
+        val tokenOpt = cache.startDataRangeCache(raw, range.getInputOffset, range.getLength)
+        if (tokenOpt.isDefined) {
+          val token = tokenOpt.get
+          var needCancel = true
+          try {
+            val slice = output.slice(range.getOutputOffset, range.getLength)
+            needCancel = false
+            token.complete(slice)
+          } finally {
+            if (needCancel) {
+              token.cancel()
+            }
+          }
+        } else {
+          allCachedNow = false
+        }
+        mIdx += 1
+      }
+      if (allCachedNow) {
+        HybridScanFileByteSource.markCachedFile(filePath)
+      }
     }
   }
 
@@ -175,6 +282,115 @@ private[parquet] class HybridScanFileByteSource(
 }
 
 private[parquet] object HybridScanFileByteSource extends Logging {
+  private final case class FileCacheReflectHandles(
+      readChannelClass: Class[_],
+      outerField: java.lang.reflect.Field,
+      keyField: java.lang.reflect.Field,
+      dbField: java.lang.reflect.Field,
+      rocksGetMethod: java.lang.reflect.Method,
+      getFileMethod: java.lang.reflect.Method)
+
+  private lazy val fileCacheHandles: Option[FileCacheReflectHandles] = Try {
+    val loader = getClass.getClassLoader
+    val chCls = Class.forName(
+      "com.nvidia.spark.rapids.filecache.FileCacheManager$FileCacheReadChannel", false, loader)
+    val mgrCls = Class.forName(
+      "com.nvidia.spark.rapids.filecache.FileCacheManager", false, loader)
+    val outerF = chCls.getDeclaredField("$outer")
+    outerF.setAccessible(true)
+    val keyF = chCls.getDeclaredField("keyInDB")
+    keyF.setAccessible(true)
+    val dbF = mgrCls.getDeclaredField("db")
+    dbF.setAccessible(true)
+    val rocksCls = dbF.getType
+    val rocksGetM = rocksCls.getMethod("get", classOf[Array[Byte]])
+    val getFileM = mgrCls.getDeclaredMethod("getFileFromValue", classOf[Array[Byte]])
+    getFileM.setAccessible(true)
+    FileCacheReflectHandles(chCls, outerF, keyF, dbF, rocksGetM, getFileM)
+  }.toOption
+
+  private val cachedLocalFileByKey =
+    new java.util.concurrent.ConcurrentHashMap[String, File](8192)
+  private val knownCachedRemoteFiles =
+    java.util.concurrent.ConcurrentHashMap.newKeySet[String](2048)
+
+  private[parquet] def isLikelyCachedPathString(pathStr: String): Boolean =
+    pathStr != null && knownCachedRemoteFiles.contains(pathStr)
+
+  private[parquet] def isLikelyCachedFile(filePath: Path): Boolean =
+    filePath != null && knownCachedRemoteFiles.contains(filePath.toString)
+
+  private[parquet] def markCachedFile(filePath: Path): Unit = {
+    if (filePath != null) {
+      if (knownCachedRemoteFiles.size() > 32768) {
+        knownCachedRemoteFiles.clear()
+      }
+      knownCachedRemoteFiles.add(filePath.toString)
+    }
+  }
+
+  /**
+   * Resolve the local NVMe/tmpfs cache file backing an open `FileCacheReadChannel` while its
+   * `readsInProgress` pin is held, allowing KvikIO (`NativeFileSource`) to read cached ranges
+   * directly into native memory with zero Java `ByteBuffer` copies and zero per-range RocksDB JNI
+   * lookups once resolved.
+   */
+  private[parquet] def resolveCachedLocalFile(channel: SeekableByteChannel): Option[File] = {
+    fileCacheHandles.flatMap { h =>
+      if (!h.readChannelClass.isInstance(channel)) {
+        None
+      } else {
+        Try {
+          val keyStr = h.keyField.get(channel).asInstanceOf[String]
+          val memo = cachedLocalFileByKey.get(keyStr)
+          if (memo != null && memo.isFile) {
+            Some(memo)
+          } else {
+            val mgr = h.outerField.get(channel)
+            val db = h.dbField.get(mgr)
+            val valBytes = h.rocksGetMethod
+              .invoke(db, keyStr.getBytes(StandardCharsets.UTF_8))
+              .asInstanceOf[Array[Byte]]
+            if (valBytes != null) {
+              val resolved = Option(h.getFileMethod.invoke(mgr, valBytes).asInstanceOf[File])
+              resolved.filter(_.isFile).foreach { f =>
+                if (cachedLocalFileByKey.size() > 131072) {
+                  cachedLocalFileByKey.clear()
+                }
+                cachedLocalFileByKey.put(keyStr, f)
+              }
+              resolved
+            } else {
+              cachedLocalFileByKey.remove(keyStr)
+              None
+            }
+          }
+        }.toOption.flatten
+      }
+    }
+  }
+
+  private[parquet] def copyFromChannel(
+      channel: SeekableByteChannel,
+      output: HostMemoryBuffer,
+      outputOffset: Long,
+      length: Long): Unit = {
+    var remaining = length
+    var dstOffset = outputOffset
+    while (remaining > 0L) {
+      val chunk = math.min(remaining, Int.MaxValue.toLong).toInt
+      val dst = output.asByteBuffer(dstOffset, chunk)
+      while (dst.hasRemaining()) {
+        val read = channel.read(dst)
+        if (read < 0) {
+          throw new EOFException(s"Unexpected EOF reading cached range at $dstOffset")
+        }
+      }
+      dstOffset += chunk
+      remaining -= chunk
+    }
+  }
+
   private[parquet] def usesHadoopFileIO(
       fileIO: RapidsFileIO, filePath: Path): Boolean = fileIO match {
     case _ if fileIO.getClass == classOf[HadoopFileIO] => true

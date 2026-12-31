@@ -1445,8 +1445,8 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
         ensureExecutorRegistered()
         val epochStr = context.getLocalProperty(RapidsUcxBlockId.RUN_EPOCH_PROP)
         val jobEpoch = if (epochStr != null) epochStr.toInt else -1
-        val timeoutMs = math.max(120000L,
-          rapidsConf.shuffleTransportEarlyStartHeartbeatTimeout.toLong)
+        val timeoutSec = math.max(120L, rapidsConf.shuffleTransportEarlyStartHeartbeatTimeout)
+        val timeoutMs = timeoutSec * 1000L
         new RapidsUcxShuffleReader[K, C](
           ucxHandle,
           jobEpoch,

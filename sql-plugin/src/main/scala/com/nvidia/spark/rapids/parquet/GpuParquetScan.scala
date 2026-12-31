@@ -1323,7 +1323,12 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       combineConf)
     // NOTE: Initialize must happen after the initialization of the reader, to ensure everything
     // inside the reader being fully initialized.
-    if (conf.getBoolean("rapids.sql.scan.prefetch", false)) {
+    val eagerCloudPrefetch = !keepReadsInOrderFromConf && files.nonEmpty &&
+      TaskContext.get() != null && {
+        val p = files.head.filePath.toString
+        p.startsWith("s3") || p.startsWith("gs:") || p.startsWith("abfs")
+      }
+    if (conf.getBoolean("rapids.sql.scan.prefetch", false) || eagerCloudPrefetch) {
       reader.eagerPrefetchInit()
     }
     reader
@@ -1531,6 +1536,9 @@ case class GpuParquetMultiFilePartitionReaderFactory(
         }
       }
       // GPUDirect Storage is not supported here yet, so every mode reads through host memory.
+      val readyFirstSubSplit = Option(org.apache.spark.SparkEnv.get)
+        .flatMap(_.conf.getOption("spark.cudf.perfio.s3.readyFirstSubSplit.enabled"))
+        .forall(_.toBoolean)
       new HybridScanMultithreadedParquetPartitionReader(fileIO, conf, files,
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
           config.maxH2DPackSize, config.minH2DPackSize, execMetrics,
@@ -1544,7 +1552,8 @@ case class GpuParquetMultiFilePartitionReaderFactory(
         poolConf = poolConf,
         maxNumFileProcessed = maxNumFileProcessed,
         ignoreMissingFiles = ignoreMissingFiles,
-        keepReadsInOrder = keepReadsInOrder)
+        keepReadsInOrder = keepReadsInOrder,
+        allowReadyFirstSubSplit = readyFirstSubSplit && !queryUsesInputFile && !keepReadsInOrder)
     case None => new MultiFileCloudParquetPartitionReader(
       fileIO,
       conf,

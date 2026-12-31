@@ -118,19 +118,25 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
    * Reads the Parquet footer bytes directly from a {@code RapidsInputFile} into a framed
    * {@code MAGIC + footer + footerLen + MAGIC} buffer.
    */
+  private static final long MIN_REMOTE_FOOTER_PREFETCH_BYTES = 64L * 1024L;
+
   public static HostMemoryBuffer readFooterBufferFromInputFile(
       RapidsInputFile inputFile,
       Path filePath) throws IOException {
-    return readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes());
+    return readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes(filePath));
   }
 
-  private static long footerPrefetchBytes() {
+  private static long footerPrefetchBytes(Path filePath) {
     long size = cachedFooterPrefetchBytes;
     if (size < 0L) {
       SparkEnv env = SparkEnv.get();
       SparkConf conf = env != null ? env.conf() : new SparkConf(false);
       size = ((Long) PerfIOConf$.MODULE$.S3PERF_SUFFIX_PREFETCH_SIZE().get(conf)).longValue();
       cachedFooterPrefetchBytes = size;
+    }
+    String scheme = filePath != null ? filePath.toUri().getScheme() : null;
+    if (scheme != null && !"file".equalsIgnoreCase(scheme)) {
+      return Math.max(size, MIN_REMOTE_FOOTER_PREFETCH_BYTES);
     }
     return size;
   }
