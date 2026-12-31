@@ -92,6 +92,14 @@ final case class PublishedUcxChunk(
     serverId: BlockManagerId,
     byteSize: Long) extends Serializable
 
+final case class RapidsQueryExecutorRtmAudit(reset: Boolean) extends Serializable
+
+final case class RapidsRtmAuditReply(
+    deviceDirectBytes: Long,
+    hostSpilledPacketBytes: Long,
+    groupActiveNs: Long,
+    overlapActiveNs: Long) extends Serializable
+
 sealed trait RapidsUcxCoordMessage extends Serializable
 
 final case class RegisterUcxExecutorEndpoint(

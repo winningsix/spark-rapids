@@ -85,9 +85,15 @@ final class RapidsUcxPacket(
   // reader or UCX send worker owns the packet, outside the queue monitor.
   private var disk: SpillableHostBufferHandle = _
   private[shuffle] var _batchSuperHost: HostMemoryBuffer = null
+  @volatile private var _spilledFromDeviceQueue: Boolean = false
+
+  def wasSpilledFromDeviceQueue: Boolean = _spilledFromDeviceQueue
 
   private[shuffle] def stageOnDisk(): Unit = {
     if (_devBuf != null) {
+      val rawSz = uncompressedDataSize
+      _spilledFromDeviceQueue = true
+      RapidsUcxOutputQueueManager.recordHostSpilledPacketBytes(rawSz)
       disk = SpillFramework.stores.hostStore.stageOnDisk(_devBuf)
       withResource(_devBuf) { _ => _devBuf = null }
     } else if (_hostBuf != null) {
@@ -191,6 +197,11 @@ final class RapidsUcxPacket(
       newMeta: Array[Byte] = null,
       lz4RawSize: Int = -1): Unit = {
     if (!closed.get() && _devBuf != null && _hostBuf == null) {
+      val rawSz = uncompressedDataSize
+      if (!_spilledFromDeviceQueue) {
+        _spilledFromDeviceQueue = true
+        RapidsUcxOutputQueueManager.recordHostSpilledPacketBytes(rawSz)
+      }
       _devBuf.close()
       _devBuf = null
       _hostBuf = hb
@@ -250,6 +261,7 @@ final class RapidsUcxPacket(
   def toColumnarBatch(sparkTypes: Array[DataType]): ColumnarBatch = {
     withResource(this) { _ =>
       if (isInProcess) {
+        RapidsUcxOutputQueueManager.recordDeviceDirectBytes(uncompressedDataSize)
         RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
           local.getColumnarBatch()
         }
@@ -267,6 +279,9 @@ final class RapidsUcxPacket(
           }
         }
       } else if (_devBuf != null) {
+        if (!_spilledFromDeviceQueue) {
+          RapidsUcxOutputQueueManager.recordDeviceDirectBytes(uncompressedDataSize)
+        }
         val bufferMeta = tableMeta.bufferMeta()
         if (bufferMeta == null || bufferMeta.codecBufferDescrsLength() == 0) {
           MetaUtils.getBatchFromMeta(_devBuf, tableMeta, sparkTypes)
@@ -360,6 +375,7 @@ private[rapids] final class UcxPinnedOverflow {
 }
 
 object RapidsUcxPacket {
+  val EMPTY_ARRAY: Array[RapidsUcxPacket] = Array.empty[RapidsUcxPacket]
   private val MaxPinnedOverflow = 2L << 30
   private val overflow = new UcxPinnedOverflow
   private val KUDO_PACKET_MAGIC: Int = 0x4B55444F // 'KUDO'
@@ -797,6 +813,18 @@ object RapidsUcxPacket {
   private[shuffle] def assembleKudoNonEmpty(
       pkts: Array[RapidsUcxPacket],
       sparkTypes: Array[DataType]): ColumnarBatch = {
+    var directBytes = 0L
+    var di = 0
+    while (di < pkts.length) {
+      val dp = pkts(di)
+      if (!dp.wasSpilledFromDeviceQueue && dp.currentDevBuf != null) {
+        directBytes += dp.uncompressedDataSize
+      }
+      di += 1
+    }
+    if (directBytes > 0L) {
+      RapidsUcxOutputQueueManager.recordDeviceDirectBytes(directBytes)
+    }
     val schema = GpuColumnVector.from(sparkTypes)
     if (pkts.length == 1 && pkts(0).currentDevBuf != null) {
       val db = pkts(0).currentDevBuf
@@ -1373,8 +1401,20 @@ final class RapidsUcxOutputQueue(
     val maxOutputBufferBytes: Long) {
 
   private val lock = new Object()
-  private val backpressureBytes: Long = math.max(1L, (maxOutputBufferBytes * 3L) / 4L)
-  private val continueBytes: Long = math.max(0L, maxOutputBufferBytes / 2L)
+  private val backpressureBytes: Long = if (maxOutputBufferBytes >= (12288L << 20)) {
+    4096L << 20
+  } else if (maxOutputBufferBytes >= (2048L << 20)) {
+    (maxOutputBufferBytes * 2L) / 5L
+  } else {
+    math.max(1L, (maxOutputBufferBytes * 3L) / 4L)
+  }
+  private val continueBytes: Long = if (maxOutputBufferBytes >= (12288L << 20)) {
+    2048L << 20
+  } else if (maxOutputBufferBytes >= (2048L << 20)) {
+    maxOutputBufferBytes / 5L
+  } else {
+    math.max(0L, maxOutputBufferBytes / 2L)
+  }
   // Adaptive pure-producer concurrency: 8 permits for single-hop pipelined shuffles (`q1`, `q14`,
   // `q19`) to saturate NVMe/Parquet decode, stepping down to 4 permits when >= 2 pipelined
   // shuffles are active concurrently (`q5` multi-join chains) so downstream consumer joins always
@@ -1391,7 +1431,37 @@ final class RapidsUcxOutputQueue(
   private var teeBytes = 0L
   private var retainForReplay: Boolean = false
   private var activeLocalWriters: Int = 0
+  private var activeLocalReaders: Int = 0
+  private var lastActivityChangeNs: Long = System.nanoTime()
   private var globalAllMappersDone: Boolean = false
+
+  private def flushActivityWindowLocked(): Unit = {
+    val now = System.nanoTime()
+    val dt = math.max(0L, now - lastActivityChangeNs)
+    lastActivityChangeNs = now
+    if (dt > 0L && (activeLocalWriters > 0 || activeLocalReaders > 0)) {
+      val bothNs = if (activeLocalWriters > 0 && activeLocalReaders > 0) dt else 0L
+      RapidsUcxOutputQueueManager.recordStageOverlapWindow(dt, bothNs)
+    }
+  }
+
+  def beginConsumerReader(): Unit = lock.synchronized {
+    if (!closed) {
+      flushActivityWindowLocked()
+      activeLocalReaders += 1
+    }
+  }
+
+  def endConsumerReader(): Unit = lock.synchronized {
+    flushActivityWindowLocked()
+    activeLocalReaders = math.max(0, activeLocalReaders - 1)
+  }
+
+  private[shuffle] def syncActivityWindow(): Unit = lock.synchronized {
+    if (!closed) {
+      flushActivityWindowLocked()
+    }
+  }
   private var publishedNoMoreData: Boolean = false
   private var drainSignaled: Boolean = false
   @volatile private var closed: Boolean = false
@@ -1491,6 +1561,7 @@ final class RapidsUcxOutputQueue(
       if (!isSingleUse) {
         retainForReplay = true
       }
+      flushActivityWindowLocked()
       activeLocalWriters += 1
       refreshAwaitingFlagLocked()
     } else {
@@ -1501,6 +1572,7 @@ final class RapidsUcxOutputQueue(
   def endLocalWriter(): Unit = {
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
+      flushActivityWindowLocked()
       activeLocalWriters = math.max(0, activeLocalWriters - 1)
       if (activeLocalWriters == 0 && !publishedNoMoreData) {
         var freed = 0L
@@ -1526,6 +1598,19 @@ final class RapidsUcxOutputQueue(
     fireCallbacks(toFire)
   }
 
+  private def computeEffectiveDevCap(
+      tee: Boolean,
+      isSingleUse: Boolean,
+      spillLateReaders: Boolean,
+      deviceBudget: Long): Long = {
+    if (!tee && isSingleUse && RapidsUcxOutputQueueManager.hasRemotePeers) {
+      val peerCap = if (spillLateReaders) 512L << 20 else 3584L << 20
+      math.min(peerCap, math.min(deviceBudget, maxOutputBufferBytes))
+    } else {
+      math.min(deviceBudget, maxOutputBufferBytes)
+    }
+  }
+
   def enqueueBatch(
       partIds: Array[Int],
       packets: Array[RapidsUcxPacket],
@@ -1535,7 +1620,8 @@ final class RapidsUcxOutputQueue(
       deviceBudget: Long = Long.MaxValue,
       fenceDeviceWrites: Boolean = false,
       spillLateReaders: Boolean = false,
-      allowDiskOverflow: Boolean = false): Unit = {
+      allowDiskOverflow: Boolean = false,
+      preReservedDeviceBytes: Long = 0L): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
     require(!tee || (!isSingleUse && hostBudget != Long.MaxValue))
     var directToDisk = false
@@ -1543,6 +1629,9 @@ final class RapidsUcxOutputQueue(
     var deviceReservation = 0L
     var hostReservation = 0L
     lock.synchronized {
+      if (preReservedDeviceBytes > 0L) {
+        pendingDeviceBytes = math.max(0L, pendingDeviceBytes - preReservedDeviceBytes)
+      }
       if (closed && tee) {
         throw new PipelinedGroupLostException(shuffleId, "replay queue closed")
       }
@@ -1551,12 +1640,8 @@ final class RapidsUcxOutputQueue(
           retainForReplay = true
         }
         var projected = queuedBytes + pendingDeviceBytes
-        val effectiveDevCap = if (!tee && isSingleUse &&
-            (spillLateReaders || RapidsUcxOutputQueueManager.hasRemotePeers)) {
-          math.min(512L << 20, math.min(deviceBudget, maxOutputBufferBytes))
-        } else {
-          math.min(deviceBudget, maxOutputBufferBytes)
-        }
+        val effectiveDevCap =
+          computeEffectiveDevCap(tee, isSingleUse, spillLateReaders, deviceBudget)
         var sIdx = 0
         while (sIdx < packets.length) {
           val pkt = packets(sIdx)
@@ -1692,23 +1777,57 @@ final class RapidsUcxOutputQueue(
     fireCallbacks(toFire)
   }
 
-  def awaitCapacityIfOverloaded(context: TaskContext, beforeWait: () => Unit): Unit = {
+  def awaitCapacityIfOverloaded(
+      context: TaskContext,
+      beforeWait: () => Unit,
+      liveConsumersExpected: Boolean = false,
+      incomingDeviceBytes: Long = 0L,
+      deviceBudget: Long = Long.MaxValue): Long = {
     lock.synchronized {
-      def canDrain: Boolean = !closed && !retainForReplay && allPartitionsConnectedLocked &&
-        RapidsUcxOutputQueueManager.allActiveOutputsConnected
-      if (queuedBytes >= backpressureBytes && canDrain) {
+      var startupWaitMs = 0L
+      val effectiveCap = computeEffectiveDevCap(
+        tee = false,
+        isSingleUse = true,
+        spillLateReaders = !liveConsumersExpected,
+        deviceBudget = deviceBudget)
+      val effBackpressure = math.min(backpressureBytes, math.max(1L, effectiveCap / 2L))
+      val effContinue = math.min(continueBytes, math.max(0L, effectiveCap / 4L))
+      def canDrain: Boolean = !closed && !retainForReplay && (
+        (allPartitionsConnectedLocked && RapidsUcxOutputQueueManager.allActiveOutputsConnected) ||
+          (liveConsumersExpected && startupWaitMs < 15000L)
+      )
+      def needsThrottle: Boolean =
+        (queuedBytes + pendingDeviceBytes) >= effBackpressure ||
+          (liveConsumersExpected && (queuedBytes + pendingDeviceBytes) > 0L &&
+            queuedBytes + pendingDeviceBytes + incomingDeviceBytes > effectiveCap)
+      def stillOverloaded: Boolean =
+        (queuedBytes + pendingDeviceBytes) > effContinue ||
+          (liveConsumersExpected && (queuedBytes + pendingDeviceBytes) > 0L &&
+            queuedBytes + pendingDeviceBytes + incomingDeviceBytes > effectiveCap)
+      if (needsThrottle && canDrain) {
         beforeWait()
-        while (queuedBytes > continueBytes && canDrain) {
+        while (stillOverloaded && canDrain) {
           if (context != null && context.isInterrupted()) {
             throw new InterruptedException("Interrupted while waiting on Rapids UCX output queue")
           }
+          val t0 = System.currentTimeMillis()
           RmmSpark.currentThreadStartRetryBlock()
           try {
             lock.wait(25L)
           } finally {
             RmmSpark.currentThreadEndRetryBlock()
           }
+          if (!allPartitionsConnectedLocked) {
+            startupWaitMs += math.max(1L, System.currentTimeMillis() - t0)
+          }
         }
+      }
+      if (!closed && incomingDeviceBytes > 0L &&
+          queuedBytes + pendingDeviceBytes + incomingDeviceBytes <= effectiveCap) {
+        pendingDeviceBytes += incomingDeviceBytes
+        incomingDeviceBytes
+      } else {
+        0L
       }
     }
   }
@@ -1806,6 +1925,9 @@ final class RapidsUcxOutputQueue(
     val toFire = new ArrayBuffer[(RapidsBatchCallback, RapidsPacketBatch)]()
     lock.synchronized {
       if (!closed) {
+        flushActivityWindowLocked()
+        activeLocalWriters = 0
+        activeLocalReaders = 0
         closed = true
         awaitingConsumerLaunchFlag = false
         var i = 0
@@ -1889,7 +2011,62 @@ object RapidsUcxOutputQueueManager extends Logging {
 
   private def defaultRuntimeMaxOutputBytes: Long = {
     val devMem = GpuDeviceManager.getMemorySize
-    if (devMem >= (80L << 30)) 3072L * 1024L * 1024L else DEFAULT_MAX_OUTPUT_BUFFER_BYTES
+    if (devMem >= (80L << 30)) {
+      28672L * 1024L * 1024L
+    } else if (devMem >= (24L << 30)) {
+      3584L * 1024L * 1024L
+    } else {
+      DEFAULT_MAX_OUTPUT_BUFFER_BYTES
+    }
+  }
+
+  private val totalDeviceDirectBytesCounter = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val totalHostSpilledPacketBytesCounter = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val totalGroupActiveNsCounter = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val totalOverlapActiveNsCounter = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  def recordDeviceDirectBytes(bytes: Long): Unit = {
+    if (bytes > 0L) totalDeviceDirectBytesCounter.addAndGet(bytes)
+  }
+
+  def recordHostSpilledPacketBytes(bytes: Long): Unit = {
+    if (bytes > 0L) totalHostSpilledPacketBytesCounter.addAndGet(bytes)
+  }
+
+  def recordStageOverlapWindow(activeNs: Long, overlapNs: Long): Unit = {
+    if (activeNs > 0L) totalGroupActiveNsCounter.addAndGet(activeNs)
+    if (overlapNs > 0L) totalOverlapActiveNsCounter.addAndGet(overlapNs)
+  }
+
+  def resetAuditMetrics(): Unit = {
+    totalDeviceDirectBytesCounter.set(0L)
+    totalHostSpilledPacketBytesCounter.set(0L)
+    totalGroupActiveNsCounter.set(0L)
+    totalOverlapActiveNsCounter.set(0L)
+  }
+
+  def auditMetricsSnapshot(): (Long, Long, Long, Long) = {
+    val it = queues.values().iterator()
+    while (it.hasNext) {
+      val q = it.next()
+      q.syncActivityWindow()
+    }
+    (
+      totalDeviceDirectBytesCounter.get(),
+      totalHostSpilledPacketBytesCounter.get(),
+      totalGroupActiveNsCounter.get(),
+      totalOverlapActiveNsCounter.get()
+    )
+  }
+
+  def beginConsumerReader(shuffleId: Int): Unit = {
+    val q = queues.get(shuffleId)
+    if (q != null) q.beginConsumerReader()
+  }
+
+  def endConsumerReader(shuffleId: Int): Unit = {
+    val q = queues.get(shuffleId)
+    if (q != null) q.endConsumerReader()
   }
 
   private val queues = new ConcurrentHashMap[Int, RapidsUcxOutputQueue]()
@@ -2074,15 +2251,30 @@ final class RapidsUcxExchangeQueue(
   private var noMoreSources: Boolean = false
   private var closed: Boolean = false
   private var errorMsg: String = _
+  @volatile private var onStateChangeListener: () => Unit = _
+
+  def setOnStateChangeListener(fn: () => Unit): Unit = {
+    onStateChangeListener = fn
+  }
+
+  private def notifyStateChange(): Unit = {
+    val fn = onStateChangeListener
+    if (fn != null) {
+      fn()
+    }
+  }
 
   def registerSource(src: RapidsExchangeSourceHandle): Unit = lock.synchronized {
     sources += src
     expectedSources += 1
   }
 
-  def markNoMoreSources(): Unit = lock.synchronized {
-    noMoreSources = true
-    lock.notifyAll()
+  def markNoMoreSources(): Unit = {
+    lock.synchronized {
+      noMoreSources = true
+      lock.notifyAll()
+    }
+    notifyStateChange()
   }
 
   private def popPausedSourcesLocked(): Array[RapidsExchangeSourceHandle] = {
@@ -2129,38 +2321,83 @@ final class RapidsUcxExchangeQueue(
   def enqueueBatch(
       packets: Array[RapidsUcxPacket],
       atEnd: Boolean,
-      reservedBytes: Long): Unit = lock.synchronized {
-    if (reservedBytes > 0L) {
-      pendingRecvBytes = math.max(0L, pendingRecvBytes - reservedBytes)
-    }
-    if (closed) {
-      var i = 0
-      while (i < packets.length) {
-        packets(i).close()
-        i += 1
+      reservedBytes: Long): Unit = {
+    lock.synchronized {
+      if (reservedBytes > 0L) {
+        pendingRecvBytes = math.max(0L, pendingRecvBytes - reservedBytes)
       }
-    } else {
-      var i = 0
-      while (i < packets.length) {
-        val pkt = packets(i)
-        if (!pkt.atEnd) {
-          queue.addLast(pkt)
-          queuedBytes += pkt.dataSize
+      if (closed) {
+        var i = 0
+        while (i < packets.length) {
+          packets(i).close()
+          i += 1
         }
-        i += 1
+      } else {
+        var i = 0
+        while (i < packets.length) {
+          val pkt = packets(i)
+          if (!pkt.atEnd) {
+            queue.addLast(pkt)
+            queuedBytes += pkt.dataSize
+          }
+          i += 1
+        }
+        if (atEnd) {
+          completedSources += 1
+        }
+        lock.notifyAll()
       }
-      if (atEnd) {
-        completedSources += 1
+    }
+    notifyStateChange()
+  }
+
+  def fail(msg: String): Unit = {
+    lock.synchronized {
+      if (errorMsg == null) {
+        errorMsg = msg
       }
       lock.notifyAll()
     }
+    notifyStateChange()
   }
 
-  def fail(msg: String): Unit = lock.synchronized {
-    if (errorMsg == null) {
-      errorMsg = msg
+  /**
+   * Non-blocking drain of up to `maxPackets` currently queued packets, returning
+   * `(drainedPackets, isExhausted)` and resuming any backpressured sources outside the lock.
+   */
+  def drainAvailableNonBlocking(maxPackets: Int): (Array[RapidsUcxPacket], Boolean) = {
+    val out = new ArrayBuffer[RapidsUcxPacket](math.min(maxPackets, 16))
+    var toResume: Array[RapidsExchangeSourceHandle] = null
+    var exhausted = false
+    lock.synchronized {
+      if (errorMsg != null) {
+        throw new PipelinedGroupLostException(shuffleId, errorMsg)
+      } else if (closed) {
+        exhausted = true
+      } else {
+        while (!queue.isEmpty && out.length < maxPackets) {
+          val pkt = queue.removeFirst()
+          queuedBytes = math.max(0L, queuedBytes - pkt.dataSize)
+          out += pkt
+        }
+        if (queue.isEmpty ||
+            (queue.size() <= lowWaterMark &&
+              (queuedBytes + pendingRecvBytes) <= resumeBytesThreshold)) {
+          toResume = popPausedSourcesLocked()
+        }
+        if (queue.isEmpty && noMoreSources && completedSources >= expectedSources) {
+          exhausted = true
+        }
+      }
     }
-    lock.notifyAll()
+    if (toResume != null) {
+      var i = 0
+      while (i < toResume.length) {
+        toResume(i).resumeFromBackpressure()
+        i += 1
+      }
+    }
+    (if (out.isEmpty) RapidsUcxPacket.EMPTY_ARRAY else out.toArray, exhausted)
   }
 
   def pollNext(context: TaskContext, timeoutMs: Long,
@@ -2350,6 +2587,7 @@ final class RapidsUcxExchangeQueue(
         lock.notifyAll()
       }
     }
+    notifyStateChange()
     if (srcs != null) {
       var i = 0
       while (i < srcs.length) {

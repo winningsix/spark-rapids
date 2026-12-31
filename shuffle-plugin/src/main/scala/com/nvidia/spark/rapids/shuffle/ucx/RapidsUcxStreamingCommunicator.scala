@@ -85,11 +85,11 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   // slots and bytes; never park a UCX progress thread waiting for another send.
   private final class ShuffleSendCredits {
     val controller = new RapidsStreamingChunkController(
-      maxPeerInFlightBytes = 8L << 30,
-      maxTotalInFlightBytes = 32L << 30,
-      maxPeerInFlightChunks = 256,
-      maxInFlightChunks = 1024,
-      maxInFlightMetaBytes = 256L << 20)
+      maxPeerInFlightBytes = 1024L << 20,
+      maxTotalInFlightBytes = 2048L << 20,
+      maxPeerInFlightChunks = 16,
+      maxInFlightChunks = 64,
+      maxInFlightMetaBytes = 64L << 20)
     val waiting = new ArrayDeque[RapidsUcxServerStream]()
   }
   private val sendCreditsByShuffle = new ConcurrentHashMap[Int, ShuffleSendCredits]()

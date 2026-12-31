@@ -117,6 +117,21 @@ case class GpuWriteFilesExec(
    */
   private def doExecuteColumnarWrite(
       writeFilesSpec: GpuWriteFilesSpec): RDD[WriterCommitMessage] = {
+    val excludeMetrics: Seq[GpuMetric] =
+      getOpTimeNewMetric.toSeq ++ getDescendantOpTimeMetrics
+    if (partitionColumns.isEmpty && bucketSpec.isEmpty) {
+      org.apache.spark.sql.rapids.shims.PipelinedShuffleShims.tryExecuteMultiplexedColumnarWrite(
+        this,
+        child,
+        writeFilesSpec.description,
+        writeFilesSpec.committer,
+        baseOutputDebugPath,
+        excludeMetrics) match {
+        case Some(muxRdd) => return muxRdd
+        case None =>
+      }
+    }
+
     val rdd = child.executeColumnar()
     // SPARK-23271 If we are attempting to write a zero partition rdd, create a dummy single
     // partition rdd to make sure we at least set up one write task to write the metadata.
@@ -131,15 +146,6 @@ case class GpuWriteFilesExec(
     val committer = writeFilesSpec.committer
     val jobTrackerID = SparkHadoopWriterUtils.createJobTrackerID(new Date())
     val localBaseOutputDebugPath = baseOutputDebugPath
-    // The op_time metrics of this node and every descendant. They are forwarded
-    // to GpuFileFormatWriter.executeTask so that the parent Insert command's
-    // `.ns(excludeMetrics)` wrap subtracts child op_time deltas. The
-    // pre-WriteFilesExec path in GpuFileFormatWriter.write computes the same
-    // list via a `plan match { case gpuExec: GpuExec => ... }` block; without
-    // this argument, the wrap defaults to Seq.empty and Insert's op_time
-    // double-counts the entire upstream pipeline.
-    val excludeMetrics: Seq[GpuMetric] =
-      getOpTimeNewMetric.toSeq ++ getDescendantOpTimeMetrics
 
     rddWithNonEmptyPartitions.mapPartitionsInternal { iterator =>
       val sparkStageId = TaskContext.get().stageId()

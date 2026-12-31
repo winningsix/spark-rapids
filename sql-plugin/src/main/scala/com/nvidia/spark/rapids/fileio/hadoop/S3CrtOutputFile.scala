@@ -52,12 +52,17 @@ final class S3CrtOutputFile private (
   override def create(overwrite: Boolean): RapidsOutputStream = {
     val client = S3CrtClientManager.getClient(location.bucket, conf)
     val slabPool = S3CrtClientManager.getSlabPool(conf)
-    val mpThreshold = math.max(
-      slabPool.slabSizeBytes.toLong,
-      S3CrtAvailability.getBytesConf(
-        RapidsConf.S3_CRT_WRITE_MULTIPART_THRESHOLD_BYTES.key,
-        32L * 1024L * 1024L,
-        conf))
+    val openNow = S3CrtOutputFile.activeOpenStreams.incrementAndGet()
+    val maxSlabs = math.max(1L, slabPool.maxInFlightBytes / math.max(1, slabPool.slabSizeBytes))
+    val configuredMp = S3CrtAvailability.getBytesConf(
+      RapidsConf.S3_CRT_WRITE_MULTIPART_THRESHOLD_BYTES.key,
+      32L * 1024L * 1024L,
+      conf)
+    val mpThreshold = if (openNow.toLong > math.max(16L, maxSlabs / 4L)) {
+      slabPool.slabSizeBytes.toLong
+    } else {
+      math.max(slabPool.slabSizeBytes.toLong, configuredMp)
+    }
     val taskStateOpt = S3CrtClientManager.currentTaskAttemptState()
     taskStateOpt.foreach(_.recordCreatedObject(location, conf))
     val stream = new S3CrtOutputStream(
@@ -82,6 +87,7 @@ final class S3CrtOutputFile private (
 }
 
 object S3CrtOutputFile {
+  private[hadoop] val activeOpenStreams = new java.util.concurrent.atomic.AtomicInteger(0)
   @throws[IOException]
   def fromPath(filePath: Path, conf: Configuration): S3CrtOutputFile = {
     Objects.requireNonNull(filePath, "filePath can't be null")
@@ -398,10 +404,19 @@ final class S3CrtOutputStream(
     }
   }
 
+  private val releasedOpenCount = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private def decrementOpenCountOnce(): Unit = {
+    if (releasedOpenCount.compareAndSet(false, true)) {
+      S3CrtOutputFile.activeOpenStreams.decrementAndGet()
+    }
+  }
+
   private def abortInternalQuietly(): Unit = {
     if (!aborted) {
       aborted = true
       closed = true
+      decrementOpenCountOnce()
       taskStateOpt.foreach(_.unregisterOpenStream(this))
       releaseUncommittedSlabs()
       partFutures.foreach(_.cancel(true))
@@ -513,6 +528,7 @@ final class S3CrtOutputStream(
     }
 
     closed = true
+    decrementOpenCountOnce()
     taskStateOpt.foreach(_.unregisterOpenStream(this))
 
     val closeFut = try {

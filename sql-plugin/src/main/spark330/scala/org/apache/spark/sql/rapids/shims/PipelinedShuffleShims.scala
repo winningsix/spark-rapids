@@ -108,6 +108,18 @@ object PipelinedShuffleShims {
 
   def markPipelinedDependenciesReplayable(rdd: RDD[_]): Boolean = false
 
+  def multiplexedWriteTaskCount(plan: SparkPlan): Option[Int] = None
+
+  def tryExecuteMultiplexedColumnarWrite(
+      writePlan: SparkPlan,
+      child: SparkPlan,
+      description: org.apache.spark.sql.rapids.GpuWriteJobDescription,
+      committer: org.apache.spark.internal.io.FileCommitProtocol,
+      baseOutputDebugPath: Option[String],
+      excludeMetrics: Seq[GpuMetric])
+      : Option[RDD[org.apache.spark.sql.connector.write.WriterCommitMessage]] =
+    None
+
   def newColumnarBatchSerializerInstance(
       metrics: Map[String, GpuMetric],
       dataTypes: Array[DataType],

@@ -496,6 +496,62 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     }
   }
 
+  /** Executes a multiplexed pipelined write task writing `partitionIds.length` sub-files. */
+  def executeMultiplexedTask(
+      description: GpuWriteJobDescription,
+      jobTrackerID: String,
+      sparkStageId: Int,
+      sparkPartitionId: Int,
+      sparkAttemptNumber: Int,
+      committer: FileCommitProtocol,
+      partitionIds: Array[Int],
+      muxIterator: Iterator[(Int, ColumnarBatch)],
+      baseDebugOutputPath: Option[String],
+      excludeMetrics: Seq[GpuMetric] = Seq.empty): WriteTaskResult = {
+    val jobId = SparkHadoopWriterUtils.createJobID(jobTrackerID, sparkStageId)
+    val taskId = new TaskID(jobId, TaskType.MAP, sparkPartitionId)
+    val taskAttemptId = new TaskAttemptID(taskId, sparkAttemptNumber)
+
+    val taskAttemptContext: TaskAttemptContext = {
+      val hadoopConf = description.serializableHadoopConf.value
+      hadoopConf.set("mapreduce.job.id", jobId.toString)
+      hadoopConf.set("mapreduce.task.id", taskAttemptId.getTaskID.toString)
+      hadoopConf.set("mapreduce.task.attempt.id", taskAttemptId.toString)
+      hadoopConf.setBoolean("mapreduce.task.ismap", true)
+      hadoopConf.setInt("mapreduce.task.partition", 0)
+      createTaskAttemptContext(description, hadoopConf, taskAttemptId)
+    }
+
+    committer.setupTask(taskAttemptContext)
+
+    val opTimeMetric: GpuMetric = description.statsTrackers
+      .collectFirst { case t: GpuWriteJobStatsTracker => t.opTimeNewMetric }
+      .getOrElse(NoopMetric)
+
+    opTimeMetric.ns(excludeMetrics) {
+      val dataWriter = new GpuMultiplexedSingleDirectoryDataWriter(
+        description, taskAttemptContext, committer, baseDebugOutputPath, partitionIds)
+      try {
+        Utils.tryWithSafeFinallyAndFailureCallbacks(block = {
+          dataWriter.writeMultiplexedIterator(muxIterator)
+          dataWriter.commit()
+        })(catchBlock = {
+          dataWriter.abort()
+          logError(s"Job $jobId aborted.")
+        }, finallyBlock = {
+          dataWriter.close()
+        })
+      } catch {
+        case e: FetchFailedException =>
+          throw e
+        case e: TaskOutputFileAlreadyExistException =>
+          throw e
+        case t: Throwable =>
+          throw new SparkException("Task failed while writing multiplexed rows.", t)
+      }
+    }
+  }
+
   /**
    * For every registered [[WriteJobStatsTracker]], call `processStats()` on it, passing it
    * the corresponding [[WriteTaskStats]] from all executors.
