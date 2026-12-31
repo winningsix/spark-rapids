@@ -19,7 +19,6 @@ package org.apache.spark.sql.hive.rapids
 import com.nvidia.spark.rapids.{ColumnarFileFormat, GpuDataWritingCommand}
 import org.apache.hadoop.conf.Configuration
 
-import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -49,10 +48,15 @@ private[hive] trait GpuSaveAsHiveFile extends GpuDataWritingCommand with SaveAsH
       bucketSpec: Option[BucketSpec] = None,
       options: Map[String, String] = Map.empty): Set[String] = {
 
-    val committer = FileCommitProtocol.instantiate(
+    val rapidsConf = new com.nvidia.spark.rapids.RapidsConf(sparkSession.sessionState.conf)
+    val committer = org.apache.spark.sql.rapids.S3DirectWriteCommitProtocol.instantiateOrDefault(
       sparkSession.sessionState.conf.fileCommitProtocolClass,
       jobId = java.util.UUID.randomUUID().toString,
-      outputPath = outputLocation)
+      outputPath = outputLocation,
+      dynamicPartitionOverwrite = false,
+      hasCustomPartitionLocations = customPartitionLocations.nonEmpty,
+      rapidsConf = rapidsConf,
+      hadoopConf = hadoopConf)
 
     GpuFileFormatWriter.write(
       sparkSession = sparkSession,

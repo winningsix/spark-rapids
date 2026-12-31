@@ -681,6 +681,12 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val asyncWriteMaxInFlightHostMemoryBytes: Long =
     get(ASYNC_WRITE_MAX_IN_FLIGHT_HOST_MEMORY_BYTES)
 
+  lazy val isS3CrtWriteEnabled: Boolean = get(S3_CRT_WRITE_ENABLED)
+
+  lazy val isS3DirectCommitEnabled: Boolean = get(S3_DIRECT_COMMIT_ENABLED)
+
+  lazy val isS3CrtReadEnabled: Boolean = get(S3_CRT_READ_ENABLED)
+
   lazy val asyncReadMaxInFlightHostMemoryBytes: Long =
     get(ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES)
 

@@ -137,6 +137,18 @@ class BasicColumnarWriteTaskStatsTracker(
     submittedFiles.remove(filePath)
   }
 
+  /**
+   * Records exact byte count for direct S3 CRT outputs without issuing per-file Hadoop
+   * `FileSystem.getFileStatus` HEAD/LIST requests before deferred task-level commit completes.
+   */
+  def closeFileWithKnownLength(filePath: String, knownLength: Long): Unit = {
+    if (knownLength >= 0L) {
+      numBytes += knownLength
+      numFiles += 1
+    }
+    submittedFiles.remove(filePath)
+  }
+
   private def updateFileStats(filePath: String): Unit = {
     getFileSize(filePath).foreach { len =>
       numBytes += len
