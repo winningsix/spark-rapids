@@ -837,4 +837,30 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .integerConf
     .createWithDefault(5)
 
+  val NATIVE_ELASTIC_ZERO_CONFIG_ENABLED = conf("spark.cudf.memory.gpu.zeroConfig.enabled")
+    .doc("When true, calibrates the GPU via NativeElasticRuntime.calibrateDevice at startup " +
+      "and populates unconfigured stream concurrency, target batch size, RMM async pool, and " +
+      "pinned host staging budgets automatically.")
+    .internal()
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(true)
+
+  val ELASTIC_HTTP_ENABLED = conf("spark.cudf.elastic.http.enabled")
+    .doc("When true, starts the unified native CloudNativeHttpEndpoint exposing /metrics, " +
+      "/fpm, /healthz, /readyz, /deletion-cost, and graceful POST /preStop lifecycle hooks.")
+    .internal()
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(true)
+
+  val ELASTIC_HTTP_PORT = conf("spark.cudf.elastic.http.port")
+    .doc("TCP port on loopback for the native CloudNativeHttpEndpoint. Defaults to 0 " +
+      "(ephemeral OS-assigned port).")
+    .internal()
+    .startupOnly()
+    .integerConf
+    .checkValue(v => v >= 0 && v <= 65535, "HTTP port must be in [0, 65535]")
+    .createWithDefault(0)
+
 }

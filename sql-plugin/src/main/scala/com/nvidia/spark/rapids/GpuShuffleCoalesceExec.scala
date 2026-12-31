@@ -392,36 +392,47 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       // one host allocation per batch instead of one per table, and every
       // pinned allocation serializes on a single lock.
       val spillables = columns.map(_.spillableKudoTable)
-      val dataBufSize = spillables.foldLeft(0L) { (acc, skt) =>
-        acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
+      val frameSizes = new Array[Long](spillables.length)
+      var dataBufSize = 0L
+      var idx = 0
+      while (idx < spillables.length) {
+        val skt = spillables(idx)
+        val sz = skt.header.getTotalDataLen + skt.header.getSerializedSize
+        frameSizes(idx) = sz
+        dataBufSize += sz
+        idx += 1
       }
-      val offsetsBufSize = 8L * (spillables.length + 1)
-      val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
-      val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
-        KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
-      }
-      withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
+      withResource(HostMemoryBuffer.allocate(dataBufSize)) { dataHost =>
         var currentOffset = 0L
-        spillables.zipWithIndex.foreach { case (skt, i) =>
-          offsetsHost.setLong(i * 8L, currentOffset)
+        var i = 0
+        while (i < spillables.length) {
+          val skt = spillables(i)
           skt.header.writeTo(dataHost, currentOffset)
           currentOffset += skt.header.getSerializedSize
           skt.materializeInto(dataHost, currentOffset)
           currentOffset += skt.header.getTotalDataLen
+          i += 1
         }
-        offsetsHost.setLong(spillables.length * 8L, currentOffset)
-        val dataDevBuf = DeviceMemoryBuffer.allocate(dataHost.getLength)
-        val devBuffers = closeOnExcept(dataDevBuf) { _ =>
-          KudoBuffers(dataDevBuf, DeviceMemoryBuffer.allocate(offsetsHost.getLength))
-        }
-        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
+        withResource(DeviceMemoryBuffer.allocate(dataHost.getLength)) { dataDev =>
           dataDev.copyFromHostBuffer(dataHost)
-          offsetsDev.copyFromHostBuffer(offsetsHost)
-
-          val schema = GpuColumnVector.from(dataTypes)
-          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
-              schema, dataDev, offsetsDev)) { table =>
-            GpuColumnVector.from(table, dataTypes)
+          val frames = new Array[DeviceMemoryBuffer](spillables.length)
+          try {
+            var fOff = 0L
+            var fIdx = 0
+            while (fIdx < spillables.length) {
+              val fLen = frameSizes(fIdx)
+              frames(fIdx) = dataDev.slice(fOff, fLen)
+              fOff += fLen
+              fIdx += 1
+            }
+            val schema = GpuColumnVector.from(dataTypes)
+            withResource(
+              KudoGpuSerializer.assembleFromDeviceFrames(schema, frames: _*)
+            ) { table =>
+              GpuColumnVector.from(table, dataTypes)
+            }
+          } finally {
+            frames.foreach(_.safeClose())
           }
         }
       }

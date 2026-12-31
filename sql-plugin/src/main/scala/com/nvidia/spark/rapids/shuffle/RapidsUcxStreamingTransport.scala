@@ -761,111 +761,93 @@ object RapidsUcxPacket {
       pkts: Array[RapidsUcxPacket],
       sparkTypes: Array[DataType]): ColumnarBatch = {
     val schema = GpuColumnVector.from(sparkTypes)
-    if (pkts.length == 1 && pkts(0).currentDevBuf != null) {
-      val db = pkts(0).currentDevBuf
-      val len = pkts(0).dataSize
-      withResource(HostMemoryBuffer.allocate(16L, false)) { offHost =>
-        offHost.setLong(0L, 0L)
-        offHost.setLong(8L, len)
-        withResource(DeviceMemoryBuffer.allocate(16L)) { offDev =>
-          offDev.copyFromHostBuffer(offHost)
-          withResource(KudoGpuSerializer.assembleFromDeviceRaw(schema, db, offDev)) { tbl =>
-            GpuColumnVector.from(tbl, sparkTypes)
+    val n = pkts.length
+    var hostBytes = 0L
+    var hostCnt = 0
+    var i = 0
+    while (i < n) {
+      val p = pkts(i)
+      if (p.currentDevBuf == null) {
+        hostBytes += p.dataSize
+        hostCnt += 1
+      }
+      i += 1
+    }
+    if (hostCnt == 0) {
+      val frames = new Array[DeviceMemoryBuffer](n)
+      val ownedSlices = new ArrayBuffer[DeviceMemoryBuffer](n)
+      try {
+        var idx = 0
+        while (idx < n) {
+          val p = pkts(idx)
+          val db = p.currentDevBuf
+          if (db.getLength == p.dataSize) {
+            frames(idx) = db
+          } else {
+            val sl = db.slice(0L, p.dataSize)
+            ownedSlices += sl
+            frames(idx) = sl
           }
+          idx += 1
         }
+        withResource(KudoGpuSerializer.assembleFromDeviceFrames(schema, frames: _*)) { tbl =>
+          GpuColumnVector.from(tbl, sparkTypes)
+        }
+      } finally {
+        ownedSlices.foreach(_.safeClose())
       }
     } else {
-      val n = pkts.length
-      var totalBytes = 0L
-      var hostBytes = 0L
-      var hostCnt = 0
-      var i = 0
-      while (i < n) {
-        val p = pkts(i)
-        val len = p.dataSize
-        totalBytes += len
-        if (p.currentDevBuf == null) {
-          hostBytes += len
-          hostCnt += 1
-        }
-        i += 1
-      }
-      val offLen = 8L * (n + 1)
-      withResource(HostMemoryBuffer.allocate(offLen, false)) { offHost =>
-        var curOff = 0L
-        var j = 0
-        while (j < n) {
-          offHost.setLong(j * 8L, curOff)
-          curOff += pkts(j).dataSize
-          j += 1
-        }
-        offHost.setLong(n * 8L, totalBytes)
-        withResource(DeviceMemoryBuffer.allocate(totalBytes)) { mergedDev =>
-          withResource(DeviceMemoryBuffer.allocate(offLen)) { offDev =>
-            if (hostCnt == n) {
-              // All chunks reside on host: coalesce into a single staging buffer for one H2D DMA.
-              val hostStage = HostAlloc.tryAllocPageable(totalBytes)
-                .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))
-              withResource(hostStage) { hs =>
-                var hOff = 0L
-                var k = 0
-                while (k < n) {
-                  val p = pkts(k)
-                  val hb = p.currentHostBuf
-                  hs.copyFromHostBuffer(hOff, hb, 0L, p.dataSize)
-                  hOff += p.dataSize
-                  k += 1
-                }
-                try {
-                  mergedDev.copyFromHostBufferAsync(0L, hs, 0L, totalBytes, Cuda.DEFAULT_STREAM)
-                  offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
-                } finally {
-                  Cuda.DEFAULT_STREAM.sync()
-                }
+      withResource(DeviceMemoryBuffer.allocate(hostBytes)) { hostUploadedDev =>
+        if (hostBytes > 0L) {
+          val hostStage = HostAlloc.tryAllocPageable(hostBytes)
+            .getOrElse(HostMemoryBuffer.allocate(hostBytes, false))
+          withResource(hostStage) { hs =>
+            var hOff = 0L
+            var k = 0
+            while (k < n) {
+              val p = pkts(k)
+              if (p.currentDevBuf == null && p.dataSize > 0L) {
+                hs.copyFromHostBuffer(hOff, p.currentHostBuf, 0L, p.dataSize)
+                hOff += p.dataSize
               }
-            } else if (hostCnt == 0) {
-              // All chunks reside in GPU device memory: async D2D stream copies + offsets upload.
-              var dOff = 0L
-              var k = 0
-              try {
-                while (k < n) {
-                  val p = pkts(k)
-                  mergedDev.copyFromDeviceBufferAsync(
-                    dOff, p.currentDevBuf, 0L, p.dataSize, Cuda.DEFAULT_STREAM)
-                  dOff += p.dataSize
-                  k += 1
-                }
-                offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
-              } finally {
-                Cuda.DEFAULT_STREAM.sync()
-              }
-            } else {
-              // Mixed device + spilled/remote host chunks.
-              var mOff = 0L
-              var k = 0
-              try {
-                while (k < n) {
-                  val p = pkts(k)
-                  val db = p.currentDevBuf
-                  if (db != null) {
-                    mergedDev.copyFromDeviceBufferAsync(mOff, db, 0L, p.dataSize,
-                      Cuda.DEFAULT_STREAM)
-                  } else {
-                    val hb = p.currentHostBuf
-                    mergedDev.copyFromHostBufferAsync(mOff, hb, 0L, p.dataSize, Cuda.DEFAULT_STREAM)
-                  }
-                  mOff += p.dataSize
-                  k += 1
-                }
-                offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
-              } finally {
-                Cuda.DEFAULT_STREAM.sync()
-              }
+              k += 1
             }
-            withResource(KudoGpuSerializer.assembleFromDeviceRaw(schema, mergedDev, offDev)) {
-              tbl => GpuColumnVector.from(tbl, sparkTypes)
+            try {
+              hostUploadedDev.copyFromHostBufferAsync(0L, hs, 0L, hostBytes, Cuda.DEFAULT_STREAM)
+            } finally {
+              Cuda.DEFAULT_STREAM.sync()
             }
           }
+        }
+        val frames = new Array[DeviceMemoryBuffer](n)
+        val ownedSlices = new ArrayBuffer[DeviceMemoryBuffer](n)
+        try {
+          var uOff = 0L
+          var idx = 0
+          while (idx < n) {
+            val p = pkts(idx)
+            val db = p.currentDevBuf
+            if (db != null) {
+              if (db.getLength == p.dataSize) {
+                frames(idx) = db
+              } else {
+                val sl = db.slice(0L, p.dataSize)
+                ownedSlices += sl
+                frames(idx) = sl
+              }
+            } else {
+              val sl = hostUploadedDev.slice(uOff, p.dataSize)
+              ownedSlices += sl
+              frames(idx) = sl
+              uOff += p.dataSize
+            }
+            idx += 1
+          }
+          withResource(KudoGpuSerializer.assembleFromDeviceFrames(schema, frames: _*)) { tbl =>
+            GpuColumnVector.from(tbl, sparkTypes)
+          }
+        } finally {
+          ownedSlices.foreach(_.safeClose())
         }
       }
     }

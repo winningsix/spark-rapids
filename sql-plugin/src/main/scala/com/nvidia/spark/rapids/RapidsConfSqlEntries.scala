@@ -1373,4 +1373,19 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val NATIVE_OFFLOAD_COST_MODEL_ENABLED = conf("spark.cudf.sql.optimizer.nativeCostModel.enabled")
+    .doc("When true, enables the unified native OffloadCostModel for Roofline + online FPM " +
+      "stage routing telemetry and selective pipelined stage eligibility.")
+    .internal()
+    .booleanConf
+    .createWithDefault(true)
+
+  val NATIVE_OFFLOAD_COST_MODEL_CPU_SHORT_CIRCUIT_ENABLED =
+    conf("spark.cudf.sql.optimizer.nativeCostModel.cpuShortCircuit.enabled")
+      .doc("When true alongside nativeCostModel.enabled, short-circuits tiny sub-break-even " +
+        "query stages to CPU when OffloadCostModel selects ROUTE_CPU_SHORT_CIRCUIT.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
 }

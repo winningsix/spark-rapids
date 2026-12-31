@@ -296,6 +296,11 @@ object RapidsPluginUtils extends Logging {
     // set driver timezone
     conf.set(RapidsConf.DRIVER_TIMEZONE.key, ZoneId.systemDefault().normalized().toString)
 
+    // Calibrate local GPU via NativeElasticRuntime and apply Zero-Config defaults when unset.
+    if (conf.getOption(SPARK_MASTER).forall(_.startsWith("local"))) {
+      NativeElasticRuntimeManager.applyZeroConfigDefaults(conf)
+    }
+
     // If spark.cudf.sql.multiThreadedRead.numThreads is not set explicitly, then we derive it
     // from other settings. Otherwise, we keep the users' setting.
     val numThreadsKey = RapidsConf.MULTITHREAD_READ_NUM_THREADS.key
@@ -677,7 +682,8 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           () => Option(shuffleCleanupListener).foreach(_.shutdown()),
           () => Option(ucxReclaimListener).foreach(_.shutdown()),
           () => ShuffleCleanupManager.shutdown(),
-          () => GpuShuffleRegistry.shutdown()))
+          () => GpuShuffleRegistry.shutdown(),
+          () => NativeElasticRuntimeManager.shutdown()))
   }
 }
 
@@ -692,12 +698,14 @@ case class ActiveTaskMetrics(
     stageId: Int,
     taskAttemptId: Long,
     attemptNumber: Int) extends AutoCloseable {
+  private val startTimeNs: Long = System.nanoTime()
   private var nvtx = new NvtxRange(
     s"Stage $stageId Task $taskAttemptId-$attemptNumber", NvtxColor.DARK_GREEN)
   private var closed = false
   override def close(): Unit = {
     if (!closed) {
       closed = true
+      NativeElasticRuntimeManager.onTaskEnd(taskAttemptId, System.nanoTime() - startTimeNs)
       RmmSpark.removeTaskMetrics(taskAttemptId)
       if (nvtx != null) {
         nvtx.close()
@@ -850,9 +858,13 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       } else if (sparkConf.contains("spark.shuffle.manager.incremental")) {
         // Pipelined shuffle executors configure high `spark.executor.cores` (e.g. 64) to
         // co-schedule concurrent producer and consumer stages. Bound dynamic GPU semaphore
-        // expansion to 6 tasks per GPU so multi-stage pipelines saturate Blackwell SMs
-        // while keeping large OutOfCoreSort/Window partitions (`q18`/`q21`) within VRAM.
-        math.max(4, math.min(6, conf.concurrentGpuTasks.map(_.intValue() * 2).getOrElse(6)))
+        // expansion to the calibrated stream concurrency (up to 8 tasks per GPU) while
+        // keeping large OutOfCoreSort/Window partitions within VRAM.
+        val calibratedCap = NativeElasticRuntimeManager.latestCalibrationSummary
+          .map(_.configuredStreams).getOrElse(6)
+        val upperBound = math.max(6, math.min(8, calibratedCap))
+        math.max(4, math.min(upperBound,
+          conf.concurrentGpuTasks.map(_.intValue() * 2).getOrElse(upperBound)))
       } else {
         conf.maxConcurrentGpuTasks.intValue()
       }
@@ -946,6 +958,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           () => FileCache.shutdown(),
           () => GpuCoreDumpHandler.shutdown(),
           () => com.nvidia.spark.rapids.fileio.hadoop.S3CrtAvailability.shutdownIfLoaded(),
+          () => NativeElasticRuntimeManager.shutdown(),
           () => TrafficController.shutdown()))
   }
 
@@ -977,6 +990,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
 
   override def onTaskStart(): Unit = {
     val tc = TaskContext.get
+    NativeElasticRuntimeManager.onTaskStart()
     startTaskNvtx(tc)
     // Set the priority for the task as soon as it is launched
     TaskPriority.getTaskPriority(tc.taskAttemptId())

@@ -93,6 +93,20 @@ case class GpuBloomFilterMightContain(
     }
   }
 
+  private[rapids] def probeNonNullColumnDirect(
+      col: ai.rapids.cudf.ColumnVector,
+      xxhashSeed: Long): Option[ai.rapids.cudf.ColumnVector] = {
+    if (bloomFilter == null) {
+      None
+    } else {
+      try {
+        Some(bloomFilter.mightContainColumn(col, xxhashSeed))
+      } catch {
+        case _: LinkageError | _: IllegalArgumentException => None
+      }
+    }
+  }
+
   // This is disabled until https://github.com/NVIDIA/spark-rapids/issues/8945 can be fixed
   override def disableTieredProjectCombine: Boolean = true
 

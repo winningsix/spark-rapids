@@ -18,73 +18,51 @@ package com.nvidia.spark.rapids.parquet
 
 import java.io.{ByteArrayInputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
-import java.nio.file.{Files, StandardCopyOption}
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{ByteRange, ColumnVector, Cuda, DeviceMemoryBuffer, DType, HostMemoryBuffer, HybridScanReader, ParquetOptions, Table}
+import ai.rapids.cudf.{ByteRange, ColumnVector, Cuda, DeviceMemoryBuffer, DType,
+  HostMemoryBuffer, HybridScanReader, ParquetOptions, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import org.apache.parquet.format.{CompressionCodec, ConvertedType, Encoding, FieldRepetitionType, PageType, SchemaElement, Type, Util}
+import com.nvidia.spark.rapids.jni.{PackedPages => JniPackedPages}
+import org.apache.parquet.format.{CompressionCodec, ConvertedType, Encoding,
+  FieldRepetitionType, PageType, SchemaElement, Type, Util}
 import org.xerial.snappy.Snappy
 
 import org.apache.spark.sql.types._
 
 private[parquet] class PackedPages {
-  @native def initNvcomp(path: String): Boolean
-  @native def initOffsets(stream: Long, offsets: Long, rows: Int): Unit
-  @native def unpackBytes(stream: Long, chars: Long, offsets: Long, rows: Int,
-      dictionary: Array[Byte]): Unit
-  @native def expand(input: Long, size: Int, output: Long, count: Int,
-      base: Int, entries: Int): Boolean
-  @native def expandRemap(input: Long, size: Int, output: Long, count: Int,
-      remap: Array[Byte]): Boolean
-  @native def decode(stream: Long, scratch: Long, capacity: Long, input: Array[Long]): Boolean
+  def initNvcomp(path: String): Boolean = JniPackedPages.initNvcomp(path)
+
+  def initOffsets(stream: Long, offsets: Long, rows: Int): Unit =
+    JniPackedPages.initOffsets(stream, offsets, rows)
+
+  def unpackBytes(stream: Long, chars: Long, offsets: Long, rows: Int,
+      dictionary: Array[Byte]): Unit =
+    JniPackedPages.unpackBytes(stream, chars, offsets, rows, dictionary)
+
+  def expand(input: Long, size: Int, output: Long, count: Int,
+      base: Int, entries: Int): Boolean =
+    JniPackedPages.expand(input, size, output, count, base, entries)
+
+  def expandRemap(input: Long, size: Int, output: Long, count: Int,
+      remap: Array[Byte]): Boolean =
+    JniPackedPages.expandRemap(input, size, output, count, remap)
+
+  def decode(stream: Long, scratch: Long, capacity: Long, input: Array[Long]): Boolean =
+    JniPackedPages.decode(stream, scratch, capacity, input)
 }
 
 /** A fast path for flat Snappy V1 chunks. The native decoder validates definition levels,
  * dictionary indexes and literal run lengths before any result can escape to Spark.
  */
 private[rapids] object PackedPages {
-  private def openResource(name: String): Option[java.io.InputStream] = {
-    Option(getClass.getResourceAsStream("/" + name)).orElse {
-      Option(getClass.getClassLoader).flatMap(cl => Option(cl.getResourceAsStream(name)))
-    }
-  }
-
-  private def initEmbeddedOrSystemNvcomp(inst: PackedPages): Boolean = {
-    openResource("libnvcomp_packed.so") match {
-      case Some(nvIn) =>
-        withResource(nvIn) { nvSrc =>
-          val nvLib = Files.createTempFile("packed-nvcomp", ".so")
-          try {
-            Files.copy(nvSrc, nvLib, StandardCopyOption.REPLACE_EXISTING)
-            inst.initNvcomp(nvLib.toString)
-          } finally {
-            Files.deleteIfExists(nvLib)
-          }
-        }
-      case None =>
-        inst.initNvcomp("")
-    }
-  }
-
   private[parquet] lazy val kernel: Option[PackedPages] = try {
-    openResource("libpacked_pages_trusted.so").flatMap { in =>
-      val inst = withResource(in) { source =>
-        val lib = Files.createTempFile("packed-pages", ".so")
-        try {
-          Files.copy(source, lib, StandardCopyOption.REPLACE_EXISTING)
-          System.load(lib.toString)
-          new PackedPages
-        } finally {
-          Files.deleteIfExists(lib)
-        }
-      }
-      if (initEmbeddedOrSystemNvcomp(inst)) Some(inst) else None
-    }
+    val inst = new PackedPages
+    if (inst.initNvcomp(null)) Some(inst) else None
   } catch {
-    case _: IOException | _: UnsatisfiedLinkError => None
+    case _: LinkageError => None
   }
 
   private val MaxUnitOffsetRows: Int = 36 * 1024 * 1024

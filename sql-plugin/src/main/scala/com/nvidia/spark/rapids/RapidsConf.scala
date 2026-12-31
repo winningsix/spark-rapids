@@ -1417,6 +1417,17 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
    * Get the CPU bridge thread pool size override, if configured.
    */
   def getCpuBridgeThreadPoolSize: Option[Int] = get(CPU_BRIDGE_THREAD_POOL_SIZE).map(_.toInt)
+
+  lazy val isZeroConfigEnabled: Boolean = get(NATIVE_ELASTIC_ZERO_CONFIG_ENABLED)
+
+  lazy val isElasticHttpEnabled: Boolean = get(ELASTIC_HTTP_ENABLED)
+
+  lazy val elasticHttpPort: Int = get(ELASTIC_HTTP_PORT)
+
+  lazy val isNativeOffloadCostModelEnabled: Boolean = get(NATIVE_OFFLOAD_COST_MODEL_ENABLED)
+
+  lazy val isNativeOffloadCpuShortCircuitEnabled: Boolean =
+    get(NATIVE_OFFLOAD_COST_MODEL_CPU_SHORT_CIRCUIT_ENABLED)
 }
 
 case class OomInjectionConf(

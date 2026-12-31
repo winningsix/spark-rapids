@@ -16,10 +16,11 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import ai.rapids.cudf.{ColumnVector, Cuda, HostMemoryBuffer, Scalar, Table}
-import com.nvidia.spark.rapids.{Arm, GpuBloomFilter, GpuBloomFilterMightContain, GpuBoundReference, GpuColumnVector}
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostMemoryBuffer, Scalar, Table}
+import com.nvidia.spark.rapids.{Arm, GpuBloomFilter, GpuBloomFilterMightContain,
+  GpuBoundReference, GpuColumnVector}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.jni.BloomFilter
+import com.nvidia.spark.rapids.jni.{BloomFilter, PackedPages => JniPackedPages}
 import com.nvidia.spark.rapids.shims.BloomFilterConstantsShims
 
 import org.apache.spark.broadcast.Broadcast
@@ -41,6 +42,16 @@ final case class ExpressionHybridBloom(
     dataType: DataType,
     predicate: GpuBloomFilterMightContain) extends HybridBloom {
   override def probe(column: ColumnVector): ColumnVector = {
+    if (column.getNullCount == 0 && HybridBloom.supportsFusedKeyType(column.getType)) {
+      predicate.right match {
+        case hash: GpuXxHash64 if hash.children.length == 1 =>
+          predicate.probeNonNullColumnDirect(column, hash.seed) match {
+            case Some(hits) => return hits
+            case None =>
+          }
+        case _ =>
+      }
+    }
     val input = GpuColumnVector.from(column.incRefCount(), dataType)
     withResource(new ColumnarBatch(Array(input), column.getRowCount.toInt)) { batch =>
       withResource(predicate.columnarEval(batch))(_.getBase.incRefCount())
@@ -67,6 +78,9 @@ final case class BroadcastHybridBloom(
         case None =>
           withResource(Scalar.fromBool(true))(ColumnVector.fromScalar(_, rowCount))
         case Some(bytes) =>
+          if (HybridBloom.supportsFusedKeyType(column.getType)) {
+            HybridBloom.tryFusedProbe(bytes, column).foreach(return _)
+          }
           val ref = GpuBoundReference(0, dataType, nullable = true)(ExprId(0), key)
           val hashExpr = GpuXxHash64(Seq(ref), 42L)
           val hashes = withResource(new ColumnarBatch(
@@ -161,29 +175,26 @@ object HybridBloom {
       nonNullOpt match {
         case None => Some(Array.emptyByteArray)
         case Some(nonNull) =>
-          val (n, hashesOpt) = withResource(nonNull) { cleanCol =>
+          withResource(nonNull) { cleanCol =>
             val cnt = cleanCol.getRowCount
             if (cnt <= 0L) {
-              (0L, None)
+              Some(Array.emptyByteArray)
             } else {
+              val maxBits =
+                if (Cuda.memGetInfo().total >= (60L << 30)) 536870912L else 134217728L
+              val targetBits = math.min(maxBits, math.max(65536L, ((cnt * 10L + 63L) & ~63L)))
+              val numHashes = math.min(16, Math.max(1,
+                Math.round(targetBits.toDouble / cnt * Math.log(2.0)).toInt))
+              if (supportsFusedKeyType(cleanCol.getType)) {
+                tryFusedBuild(cleanCol, numHashes, targetBits).foreach(return _)
+              }
               val ref = GpuBoundReference(0, dataType, nullable = false)(ExprId(0), "k")
               val hashExpr = GpuXxHash64(Seq(ref), 42L)
-              val h = withResource(new ColumnarBatch(
+              val hashes = withResource(new ColumnarBatch(
                   Array(GpuColumnVector.from(cleanCol.incRefCount(), dataType)),
                   cnt.toInt)) { b =>
                 withResource(hashExpr.columnarEval(b))(_.getBase.incRefCount())
               }
-              (cnt, Some(h))
-            }
-          }
-          hashesOpt match {
-            case None => Some(Array.emptyByteArray)
-            case Some(hashes) =>
-              val maxBits =
-                if (Cuda.memGetInfo().total >= (60L << 30)) 536870912L else 134217728L
-              val targetBits = math.min(maxBits, math.max(65536L, ((n * 10L + 63L) & ~63L)))
-              val numHashes = math.min(16, Math.max(1,
-                Math.round(targetBits.toDouble / n * Math.log(2.0)).toInt))
               val scalar = withResource(hashes) { hCol =>
                 val created = BloomFilter.create(
                   BloomFilterConstantsShims.BLOOM_FILTER_FORMAT_VERSION,
@@ -205,8 +216,52 @@ object HybridBloom {
                   }
                 }
               }
+            }
           }
       }
+    }
+  }
+
+  private[parquet] def supportsFusedKeyType(dtype: DType): Boolean = {
+    !dtype.isNestedType && dtype.getTypeId != DType.DTypeEnum.DECIMAL128 &&
+      dtype.getTypeId != DType.DTypeEnum.EMPTY
+  }
+
+  private def tryFusedBuild(
+      cleanCol: ColumnVector,
+      numHashes: Int,
+      targetBits: Long): Option[Option[Array[Byte]]] = {
+    try {
+      withResource(JniPackedPages.buildHybridBloom(
+        cleanCol,
+        BloomFilterConstantsShims.BLOOM_FILTER_FORMAT_VERSION,
+        numHashes,
+        targetBits,
+        BloomFilter.DEFAULT_SEED,
+        42L,
+        false)) { devBuf =>
+        val len = Math.toIntExact(devBuf.getLength)
+        withResource(HostMemoryBuffer.allocate(len, false)) { hmb =>
+          hmb.copyFromDeviceBuffer(devBuf)
+          val arr = new Array[Byte](len)
+          hmb.getBytes(arr, 0, 0, len)
+          Some(Some(arr))
+        }
+      }
+    } catch {
+      case _: LinkageError | _: IllegalArgumentException => None
+    }
+  }
+
+  private[parquet] def tryFusedProbe(
+      bytes: Array[Byte],
+      column: ColumnVector): Option[ColumnVector] = {
+    try {
+      withResource(GpuBloomFilter.fromHost(bytes)) { bf =>
+        Some(bf.mightContainColumn(column, 42L))
+      }
+    } catch {
+      case _: LinkageError | _: IllegalArgumentException => None
     }
   }
 
@@ -216,19 +271,25 @@ object HybridBloom {
     if (hits.getRowCount == mask.getRowCount) {
       hits.incRefCount()
     } else {
-      val ids = withResource(Scalar.fromInt(0)) { zero =>
-        ColumnVector.sequence(zero, mask.getRowCount.toInt)
-      }
-      val live = withResource(ids) { idCol =>
-        withResource(new Table(idCol))(_.filter(mask))
-      }
-      withResource(live) { liveTbl =>
-        require(liveTbl.getRowCount == hits.getRowCount)
-        withResource(new Table(hits)) { src =>
-          withResource(new Table(mask)) { dest =>
-            withResource(src.scatter(liveTbl.getColumn(0), dest))(_.getColumn(0).incRefCount())
+      try {
+        JniPackedPages.expandHybridBloomMask(mask, hits)
+      } catch {
+        case _: LinkageError =>
+          val ids = withResource(Scalar.fromInt(0)) { zero =>
+            ColumnVector.sequence(zero, mask.getRowCount.toInt)
           }
-        }
+          val live = withResource(ids) { idCol =>
+            withResource(new Table(idCol))(_.filter(mask))
+          }
+          withResource(live) { liveTbl =>
+            require(liveTbl.getRowCount == hits.getRowCount)
+            withResource(new Table(hits)) { src =>
+              withResource(new Table(mask)) { dest =>
+                withResource(src.scatter(liveTbl.getColumn(0), dest))(
+                  _.getColumn(0).incRefCount())
+              }
+            }
+          }
       }
     }
   }

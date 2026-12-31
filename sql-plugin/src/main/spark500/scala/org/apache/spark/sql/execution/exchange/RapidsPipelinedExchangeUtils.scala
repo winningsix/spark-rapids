@@ -5166,19 +5166,38 @@ object RapidsPipelinedExchangeUtils {
     val useDeferred = deferInAqePrep && !inBroadcastOrSubquery &&
       conf.adaptiveExecutionEnabled && conf.pipelinedShuffleFullPlanAQEEnabled &&
       StreamingStageGroup.enabled(conf)
+    val useNativeCostGate =
+      RapidsConf.PIPELINED_SHUFFLE_SKIP_PURE_SINK_AND_BLOCKING_SORT_ENABLED.get(conf) &&
+        RapidsConf.NATIVE_OFFLOAD_COST_MODEL_ENABLED.get(conf)
+    def runtimeMaterializedBytes(node: SparkPlan): Long = node match {
+      case sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+          if sqs.isMaterialized =>
+        val b = sqs.getRuntimeStatistics.sizeInBytes
+        if (b != null && b > 0 && b < Long.MaxValue) b.toLong else -1L
+      case p: org.apache.spark.sql.execution.UnaryExecNode =>
+        runtimeMaterializedBytes(p.child)
+      case _ => -1L
+    }
     def eligibleExchange(
         s: ShuffleExchangeExec,
         allowSinglePartition: Boolean = false): Boolean = {
       val validPart = (s.outputPartitioning.isInstanceOf[HashPartitioning] &&
         s.outputPartitioning.numPartitions > 1) ||
         (allowSinglePartition && s.outputPartitioning == SinglePartition)
+      lazy val costModelOk = !useNativeCostGate || {
+        val rtBytes = runtimeMaterializedBytes(s.child)
+        rtBytes <= 0L ||
+          com.nvidia.spark.rapids.NativeElasticRuntimeManager
+            .isPipelinedStageCostEffective(s.child, rtBytes)
+      }
       (!s.pipelined || (useDeferred && s.outputPartitioning.isInstanceOf[HashPartitioning] &&
         s.outputPartitioning.numPartitions > 1)) &&
         s.shuffleOrigin == ENSURE_REQUIREMENTS &&
         validPart &&
         !blockedKeys.contains(s.pipelinedReuseKey) &&
         !reusedCanon.contains(s.canonicalized) &&
-        !hasIndeterminateAncestor(s.child)
+        !hasIndeterminateAncestor(s.child) &&
+        costModelOk
     }
     def canBroadcastSide(
         joinType: org.apache.spark.sql.catalyst.plans.JoinType,

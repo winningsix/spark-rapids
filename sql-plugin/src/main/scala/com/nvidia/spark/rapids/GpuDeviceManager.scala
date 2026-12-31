@@ -203,6 +203,11 @@ object GpuDeviceManager extends Logging {
       // only 1 GPU per executor.
       // If Spark didn't provide the address we just use the default GPU.
       val addr = initializeGpu(resources, conf)
+      val calGpuId = addr.getOrElse(0)
+      NativeElasticRuntimeManager.calibrateIfNeeded(calGpuId)
+      Option(SparkEnv.get).foreach { env =>
+        NativeElasticRuntimeManager.applyZeroConfigDefaults(env.conf, calGpuId)
+      }
       initializeMemory(addr)
       if (conf.isParquetHybridScanEnabled) {
         HybridScanPipeline.init(numCores)
@@ -223,6 +228,7 @@ object GpuDeviceManager extends Logging {
       // UCX still owns registered CUDA buffers and queued spillables. Retire both
       // shuffle managers before the stores and cuDF's RMM blocker cleanup.
       RapidsPluginUtils.safeShutdown(Seq(
+        () => NativeElasticRuntimeManager.shutdown(),
         () => GpuShuffleEnv.shutdown(),
         () => {
           SpillFramework.shutdown()
@@ -751,6 +757,7 @@ object GpuDeviceManager extends Logging {
           // of pinned memory if it is configured
           initializeSpillAndMemoryEvents(conf)
           GpuShuffleEnv.init(conf)
+          NativeElasticRuntimeManager.initializeRuntime(gpu, conf)
           singletonMemoryInitialized = Initialized
         }
       }

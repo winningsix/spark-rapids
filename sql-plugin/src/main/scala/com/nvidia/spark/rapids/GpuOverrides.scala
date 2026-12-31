@@ -1454,6 +1454,9 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     if (conf.isDetectDeltaLogQueries && isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)) {
       wrap.entirePlanWillNotWork("Delta Lake metadata queries are not efficient on GPU")
     }
+    NativeElasticRuntimeManager.shouldShortCircuitToCpu(plan, conf).foreach { reason =>
+      wrap.entirePlanWillNotWork(reason)
+    }
     val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
     if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
       GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan)

@@ -215,22 +215,6 @@
                     </target>
                   </configuration>
                 </execution>
-                <execution>
-                  <id>compile-native-kernels</id>
-                  <phase>process-classes</phase>
-                  <goals>
-                    <goal>run</goal>
-                  </goals>
-                  <configuration>
-                    <target>
-                      <exec executable="bash" failonerror="true">
-                        <arg value="${spark.rapids.source.basedir}/build/compile-native-kernels.sh"/>
-                        <arg value="${spark.rapids.source.basedir}/sql-plugin/src/main/cpp"/>
-                        <arg value="${project.build.outputDirectory}"/>
-                      </exec>
-                    </target>
-                  </configuration>
-                </execution>
               </executions>
             </plugin>
             <plugin>

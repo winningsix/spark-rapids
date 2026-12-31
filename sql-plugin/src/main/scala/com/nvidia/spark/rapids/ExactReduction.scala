@@ -16,13 +16,12 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.IOException
 import java.nio.{ByteBuffer, ByteOrder}
-import java.nio.file.{Files, StandardCopyOption}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DeviceMemoryBuffer, DType}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.{ExactReduction => JniExactReduction}
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
@@ -34,46 +33,50 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColu
 import org.apache.spark.unsafe.types.UTF8String
 
 private[rapids] class ExactReduction {
-  @native def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit
-  @native def filterPredicateTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit
-  @native def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
-      output: Long, stride: Long): Int
-  @native def runs2(stream: Long, scratch: Long, n: Int, keys0: Long, keys1: Long, values: Long,
-      output: Long, stride: Long): Int
-  @native def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
-      offsets: Array[Long], chars: Array[Long], terms: Array[Long]): Array[Long]
-  @native def reduceMasked(stream: Long, scratch: Long, capacity: Long, n: Int, mask: Long,
+  def filterRanges(stream: Long, rows: Int, bounds: Array[Long], output: Long): Unit =
+    JniExactReduction.filterRanges(stream, rows, bounds, output)
+
+  def filterPredicateTree(stream: Long, rows: Int, program: Array[Long], output: Long): Unit =
+    JniExactReduction.filterPredicateTree(stream, rows, program, output)
+
+  def runs(stream: Long, scratch: Long, n: Int, keys: Long, values: Long,
+      output: Long, stride: Long): Int =
+    JniExactReduction.runs(stream, scratch, n, keys, values, output, stride)
+
+  def runs2(stream: Long, scratch: Long, n: Int, keys0: Long, keys1: Long, values: Long,
+      output: Long, stride: Long): Int =
+    JniExactReduction.runs2(stream, scratch, n, keys0, keys1, values, output, stride)
+
+  def reduce(stream: Long, scratch: Long, capacity: Long, n: Int,
+      offsets: Array[Long], chars: Array[Long], terms: Array[Long]): Array[Long] =
+    JniExactReduction.reduce(stream, scratch, capacity, n, offsets, chars, terms)
+
+  def reduceMasked(stream: Long, scratch: Long, capacity: Long, n: Int, mask: Long,
       offsets: Array[Long], chars: Array[Long], cols: Array[Long], consts: Array[Double],
-      prog: Array[Int], progOff: Array[Int]): Array[Long]
-  @native def reduceGeneral(stream: Long, scratch: Long, capacity: Long, n: Int,
+      prog: Array[Int], progOff: Array[Int]): Array[Long] =
+    JniExactReduction.reduceMasked(stream, scratch, capacity, n, mask, offsets, chars,
+      cols, consts, prog, progOff)
+
+  def reduceGeneral(stream: Long, scratch: Long, capacity: Long, n: Int,
       kinds: Array[Int], data1: Array[Long], data2: Array[Long],
-      terms: Array[Long]): Array[Long]
-  @native def reduceGeneralMasked(stream: Long, scratch: Long, capacity: Long, n: Int,
+      terms: Array[Long]): Array[Long] =
+    JniExactReduction.reduceGeneral(stream, scratch, capacity, n, kinds, data1, data2, terms)
+
+  def reduceGeneralMasked(stream: Long, scratch: Long, capacity: Long, n: Int,
       mask: Long, kinds: Array[Int], data1: Array[Long], data2: Array[Long],
-      cols: Array[Long], consts: Array[Double], prog: Array[Int], progOff: Array[Int]): Array[Long]
+      cols: Array[Long], consts: Array[Double], prog: Array[Int],
+      progOff: Array[Int]): Array[Long] =
+    JniExactReduction.reduceGeneralMasked(stream, scratch, capacity, n, mask, kinds, data1,
+      data2, cols, consts, prog, progOff)
 }
 
 private[rapids] object ExactReduction {
-  // The experimental build embeds the kernel. Other builds keep the cuDF path.
   private[rapids] lazy val kernel: Option[ExactReduction] = try {
-    val streamOpt = Option(getClass.getResourceAsStream("/libcudf_spark_exact.so")).orElse {
-      Option(getClass.getClassLoader)
-        .flatMap(cl => Option(cl.getResourceAsStream("libcudf_spark_exact.so")))
-    }
-    streamOpt.map { in =>
-      withResource(in) { source =>
-        val lib = Files.createTempFile("cudf-spark-exact", ".so")
-        try {
-          Files.copy(source, lib, StandardCopyOption.REPLACE_EXISTING)
-          System.load(lib.toString)
-          new ExactReduction
-        } finally {
-          Files.deleteIfExists(lib)
-        }
-      }
-    }
+    val _ = classOf[JniExactReduction].getName
+    ai.rapids.cudf.NativeDepsLoader.loadNativeDeps()
+    Some(new ExactReduction)
   } catch {
-    case _: IOException | _: UnsatisfiedLinkError => None
+    case _: LinkageError => None
   }
 
   @scala.annotation.nowarn("cat=deprecation")
@@ -168,7 +171,7 @@ private[rapids] object ExactReduction {
     case class Bounds(width: Long = 0, lo: Long = Long.MinValue, hi: Long = Long.MaxValue)
     val bounds = scala.collection.mutable.LinkedHashMap.empty[Int, Bounds]
     val isNull = 8192L
-    val floatingFlag = 32L // Shared with filter_ranges in ExactReduction.cu.
+    val floatingFlag = 32L // Shared with exact_reduction.cu in cudf_spark_lib.
 
     def add(left: Expression, right: Expression, lower: Boolean, upper: Boolean,
         strict: Boolean = false): Boolean =
@@ -227,7 +230,7 @@ private[rapids] object ExactReduction {
       case _ => false
     }
 
-    // Match the bounded kernel arguments in ExactReduction.cu.
+    // Match the bounded kernel arguments in exact_reduction.cu.
     def compatible(index: Int, b: Bounds): Boolean = {
       val col = cb.column(index).asInstanceOf[GpuColumnVector].getBase
       col.getRowCount == cb.numRows() && (b.width == 0 ||
@@ -258,7 +261,7 @@ private[rapids] object ExactReduction {
 
     // In a filter made only of AND and OR, mapping UNKNOWN leaves to false preserves
     // exactly the TRUE rows. Merge bounds within a conjunction, never across an OR.
-    // Negative widths are postfix operators, matching filter_ranges in ExactReduction.cu.
+    // Negative widths are postfix operators, matching exact_reduction.cu.
     def program(): Option[Array[Long]] = {
       val maxInstructions = 63
       val fieldsPerInstruction = 5
@@ -297,7 +300,7 @@ private[rapids] object ExactReduction {
       }
 
       // Binary UTF-8 tests use one header followed by one descriptor per literal.
-      // These flags match filter_ranges in ExactReduction.cu.
+      // These flags match exact_reduction.cu.
       val stringSet = 512L
       val prefix = 1024L
       val suffix = 2048L

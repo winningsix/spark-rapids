@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, ColumnVector, Cuda, DeviceMemoryBuffer, DType,
   HostMemoryBuffer}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.jni.BloomFilter
+import com.nvidia.spark.rapids.jni.{BloomFilter, PackedPages => JniPackedPages}
 
 import org.apache.spark.sql.types.{BinaryType, NullType}
 
@@ -43,6 +43,12 @@ class GpuBloomFilter(buffer: DeviceMemoryBuffer) extends AutoCloseable {
     require(col.getType == DType.INT64, s"expected longs, got ${col.getType}")
     withResource(spillableBuffer.getDeviceBuffer()) { buffer =>
       BloomFilter.probe(buffer, col)
+    }
+  }
+
+  private[rapids] def mightContainColumn(col: ColumnVector, xxhashSeed: Long): ColumnVector = {
+    withResource(spillableBuffer.getDeviceBuffer()) { buffer =>
+      JniPackedPages.probeHybridBloom(buffer, col, xxhashSeed, false)
     }
   }
 
