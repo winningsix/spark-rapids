@@ -260,6 +260,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(false)
 
+  val ENABLE_PARTIAL_WINDOW_GROUP_LIMIT =
+    conf("spark.cudf.sql.window.groupLimit.partial.enabled")
+      .doc("Reduce Partial WindowGroupLimit candidates in batches up to batchSizeBytes " +
+          "instead of sorting the full partition.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val ENABLE_WINDOW_GROUP_LIMIT_OPT = conf("spark.cudf.sql.window.groupLimit.opt.enabled")
       .doc("Use batchSizeBytes to bound Partial WindowGroupLimit candidates instead of " +
           "sorting the entire partition. Also skip redundant Final WindowGroupLimit operators " +
