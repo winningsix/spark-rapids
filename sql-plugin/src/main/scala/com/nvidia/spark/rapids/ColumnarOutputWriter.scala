@@ -27,6 +27,7 @@ import ai.rapids.cudf.CudfColumnSizeOverflowException
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
+import com.nvidia.spark.rapids.fileio.{AbortableOutputStream, HostMemoryOutputStream => DirectHostMemoryOutputStream}
 import com.nvidia.spark.rapids.io.async.{AsyncOutputStream, TrafficController}
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, CpuSplitAndRetryOOM, GpuRetryOOM,
   GpuSplitAndRetryOOM}
@@ -93,6 +94,10 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   /** Returns length of the file written so far. */
   def getFileLength: Long = fileLength
 
+  /** True when backed by direct S3 CRT output (`S3CrtOutputStream`). */
+  def isDirectS3CrtOutput: Boolean =
+    outputStream != null && outputStream.getClass.getName.endsWith(".S3CrtOutputStream")
+
   protected val tableWriter: TableWriter
 
   // Formats opt in when their GPU encoding OOMs can be retried on the same native writer.
@@ -144,17 +149,21 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   // This is implemented as a method to make it easier to subclass
   // ColumnarOutputWriter in the tests, and override this behavior.
   protected def getOutputStream: OutputStream = {
-    if (useAsyncWrite) {
+    val rawStream = openOutputFile().create(false)
+    if (useAsyncWrite &&
+        !rawStream.getClass.getName.endsWith(".S3CrtOutputStream")) {
       logWarning("Async output write enabled")
-      AsyncOutputStream(() => openOutputFile().create(false), trafficController, statsTrackers)
+      closeOnExcept(rawStream) { s =>
+        AsyncOutputStream(() => s, trafficController, statsTrackers)
+      }
     } else {
-      openOutputFile().create(false)
+      rawStream
     }
   }
 
   protected val outputStream: OutputStream = getOutputStream
 
-  private[this] val tempBuffer = new Array[Byte](128 * 1024)
+  private[this] lazy val tempBuffer: Array[Byte] = new Array[Byte](128 * 1024)
   private[this] var anythingWritten = false
   private[this] val buffers = mutable.Queue[(HostMemoryBuffer, Long)]()
 
@@ -166,7 +175,12 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
 
   def writeBufferedData(): Long = {
     val start = System.nanoTime()
-    ColumnarOutputWriter.writeBufferedData(buffers, tempBuffer, outputStream)
+    outputStream match {
+      case directStream: DirectHostMemoryOutputStream =>
+        ColumnarOutputWriter.writeBufferedDataDirect(buffers, directStream)
+      case _ =>
+        ColumnarOutputWriter.writeBufferedData(buffers, tempBuffer, outputStream)
+    }
     System.nanoTime() - start
   }
 
@@ -375,6 +389,50 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   }
 
   /**
+   * Aborts an uncommitted writer on task failure without encoding an empty footer or completing
+   * partial remote uploads.
+   */
+  def abort(): Unit = {
+    GpuSemaphore.releaseIfNecessary(TaskContext.get())
+    var firstError: Throwable = null
+    try {
+      dropBufferedData()
+    } catch {
+      case t: Throwable => firstError = t
+    }
+    try {
+      tableWriter.close()
+    } catch {
+      case t: Throwable =>
+        if (firstError == null) firstError = t else if (firstError ne t) firstError.addSuppressed(t)
+    }
+    try {
+      dropBufferedData()
+    } catch {
+      case t: Throwable =>
+        if (firstError == null) firstError = t else if (firstError ne t) firstError.addSuppressed(t)
+    }
+    outputStream match {
+      case abortable: AbortableOutputStream =>
+        try {
+          abortable.abortStream()
+        } catch {
+          case t: Throwable =>
+            if (firstError == null) {
+              firstError = t
+            } else if (firstError ne t) {
+              firstError.addSuppressed(t)
+            }
+        }
+      case _ =>
+    }
+    closeOutputStreams(firstError)
+    if (firstError != null) {
+      throw firstError
+    }
+  }
+
+  /**
    * The file path to write. Invoked on the executor side.
    */
   def path(): String
@@ -390,24 +448,44 @@ object ColumnarOutputWriter {
     case _ => isRetryableByWithRetry(t.getCause)
   }
 
-  // write buffers to outputStream via tempBuffer and close buffers
-  def writeBufferedData(buffers: mutable.Queue[(HostMemoryBuffer, Long)],
-      tempBuffer: Array[Byte], outputStream: OutputStream): Unit = {
+  def writeBufferedDataDirect(
+      buffers: mutable.Queue[(HostMemoryBuffer, Long)],
+      directOutputStream: DirectHostMemoryOutputStream): Unit = {
     val toProcess = buffers.dequeueAll(_ => true)
     try {
       toProcess.foreach { case (buffer, len) =>
-        var offset: Long = 0
-        var left = len
-        while (left > 0) {
-          val toCopy = math.min(tempBuffer.length, left).toInt
-          buffer.getBytes(tempBuffer, 0, offset, toCopy)
-          outputStream.write(tempBuffer, 0, toCopy)
-          left = left - toCopy
-          offset = offset + toCopy
+        if (len > 0L) {
+          directOutputStream.writeFromHostBuffer(buffer, 0L, len)
         }
       }
     } finally {
       toProcess.map { case (buffer, _) => buffer }.safeClose()
+    }
+  }
+
+  // write buffers to outputStream via tempBuffer and close buffers
+  def writeBufferedData(buffers: mutable.Queue[(HostMemoryBuffer, Long)],
+      tempBuffer: Array[Byte], outputStream: OutputStream): Unit = {
+    outputStream match {
+      case directStream: DirectHostMemoryOutputStream =>
+        writeBufferedDataDirect(buffers, directStream)
+      case _ =>
+        val toProcess = buffers.dequeueAll(_ => true)
+        try {
+          toProcess.foreach { case (buffer, len) =>
+            var offset: Long = 0
+            var left = len
+            while (left > 0) {
+              val toCopy = math.min(tempBuffer.length, left).toInt
+              buffer.getBytes(tempBuffer, 0, offset, toCopy)
+              outputStream.write(tempBuffer, 0, toCopy)
+              left = left - toCopy
+              offset = offset + toCopy
+            }
+          }
+        } finally {
+          toProcess.map { case (buffer, _) => buffer }.safeClose()
+        }
     }
   }
 }

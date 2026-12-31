@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.fileio.iceberg;
 
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
+import com.nvidia.spark.rapids.jni.fileio.RapidsOutputStream;
 import org.apache.iceberg.io.OutputFile;
 
 import java.io.IOException;
@@ -34,7 +35,7 @@ public class IcebergOutputFile implements RapidsOutputFile {
   }
 
   @Override
-  public IcebergOutputStream create(boolean overwrite) throws IOException {
+  public RapidsOutputStream create(boolean overwrite) throws IOException {
     if (overwrite) {
       return new IcebergOutputStream(delegate.createOrOverwrite());
     }
@@ -44,5 +45,9 @@ public class IcebergOutputFile implements RapidsOutputFile {
   @Override
   public String getPath() {
     return delegate.location();
+  }
+
+  public OutputFile getDelegate() {
+    return delegate;
   }
 }

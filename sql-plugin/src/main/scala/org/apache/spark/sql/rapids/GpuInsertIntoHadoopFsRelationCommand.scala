@@ -115,11 +115,15 @@ case class GpuInsertIntoHadoopFsRelationCommand(
         fs, catalogTable.get, qualifiedOutputPath, matchingPartitions)
     }
 
-    val committer = FileCommitProtocol.instantiate(
+    val rapidsConf = new RapidsConf(sparkSession.sessionState.conf)
+    val committer = S3DirectWriteCommitProtocol.instantiateOrDefault(
       sparkSession.sessionState.conf.fileCommitProtocolClass,
       jobId = jobId,
-      outputPath = outputPath.toString,
-      dynamicPartitionOverwrite = dynamicPartitionOverwrite)
+      outputPath = qualifiedOutputPath.toString,
+      dynamicPartitionOverwrite = dynamicPartitionOverwrite,
+      hasCustomPartitionLocations = customPartitionLocations.nonEmpty,
+      rapidsConf = rapidsConf,
+      hadoopConf = hadoopConf)
 
     var deleteMatchingOutput = false
     val doInsertion = if (mode == SaveMode.Append) {

@@ -170,7 +170,24 @@ abstract class GpuFileFormatDataWriter(
       if (writer != null) {
         try {
           writer.close()
-          statsTrackers.foreach(_.closeFile(writer.path()))
+          val writtenPath = writer.path()
+          val knownS3Len = if (writer.isDirectS3CrtOutput) writer.getFileLength else -1L
+          statsTrackers.foreach {
+            case basic: BasicColumnarWriteTaskStatsTracker if knownS3Len >= 0L =>
+              basic.closeFileWithKnownLength(writtenPath, knownS3Len)
+            case other =>
+              other.closeFile(writtenPath)
+          }
+        } finally {
+          writer = null
+        }
+      }
+    }
+
+    final def abort(): Unit = {
+      if (writer != null) {
+        try {
+          writer.abort()
         } finally {
           writer = null
         }
@@ -205,6 +222,11 @@ abstract class GpuFileFormatDataWriter(
   def releaseResources(): Unit = {
     // Release current writer by default, as this is the only resource to be released.
     releaseOutWriter(currentWriterStatus)
+  }
+
+  /** Abort open writers without flushing cached batches or completing partial uploads. */
+  def abortResources(): Unit = {
+    currentWriterStatus.abort()
   }
 
   /** Write an iterator of column batch. */
@@ -263,7 +285,7 @@ abstract class GpuFileFormatDataWriter(
     var firstError: Throwable = null
     try {
       updateWritersNumber()
-      releaseResources()
+      abortResources()
     } catch {
       case t: Throwable =>
         firstError = t
@@ -1182,6 +1204,21 @@ class GpuDynamicPartitionDataConcurrentWriter(
     concurrentWriters.values.toSeq.safeClose()
     concurrentWriters.clear()
     super.releaseResources()
+  }
+
+  override def abortResources(): Unit = {
+    pendingBatches.safeClose()
+    pendingBatches.clear()
+    concurrentWriters.values.foreach { ws =>
+      try {
+        ws.abort()
+      } finally {
+        ws.tableCaches.safeClose()
+        ws.tableCaches.clear()
+      }
+    }
+    concurrentWriters.clear()
+    super.abortResources()
   }
 }
 

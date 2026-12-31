@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.fileio.hadoop;
 import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
+import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.spark.TaskContext;
@@ -65,7 +66,12 @@ public class HadoopFileIO implements RapidsFileIO {
 
     private RapidsInputFile createInputFile(Path path, long length) throws IOException {
         String scheme = path.toUri().getScheme();
-        if (scheme != null && scheme.startsWith("s3")) {
+        if (S3CrtAvailability.isS3Scheme(scheme)) {
+            if (S3CrtAvailability.isReadEnabled(scheme, hadoopConf.value())) {
+                return length >= 0
+                        ? S3CrtInputFile.create(path, hadoopConf.value(), length)
+                        : S3CrtInputFile.create(path, hadoopConf.value());
+            }
             if (RapidsInputFiles.isS3PerfEnabled()) {
                 return length >= 0
                         ? S3InputFile.create(path, hadoopConf.value(), length)
@@ -87,8 +93,19 @@ public class HadoopFileIO implements RapidsFileIO {
     }
 
     @Override
-    public HadoopOutputFile newOutputFile(String path) throws IOException {
+    public RapidsOutputFile newOutputFile(Path path) throws IOException {
         Objects.requireNonNull(path, "path can't be null");
-        return HadoopOutputFile.create(new Path(path), hadoopConf.value());
+        String scheme = path.toUri().getScheme();
+        if (S3CrtAvailability.isWriteEnabled(scheme, hadoopConf.value()) &&
+                !S3CrtAvailability.usesMagicCommitterStagingPath(path)) {
+            return S3CrtOutputFile.fromPath(path, hadoopConf.value());
+        }
+        return HadoopOutputFile.create(path, hadoopConf.value());
+    }
+
+    @Override
+    public RapidsOutputFile newOutputFile(String path) throws IOException {
+        Objects.requireNonNull(path, "path can't be null");
+        return newOutputFile(new Path(path));
     }
 }

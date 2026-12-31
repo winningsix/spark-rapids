@@ -949,6 +949,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         Seq(
           () => FileCache.shutdown(),
           () => GpuCoreDumpHandler.shutdown(),
+          () => com.nvidia.spark.rapids.fileio.hadoop.S3CrtAvailability.shutdownIfLoaded(),
           () => TrafficController.shutdown()))
   }
 

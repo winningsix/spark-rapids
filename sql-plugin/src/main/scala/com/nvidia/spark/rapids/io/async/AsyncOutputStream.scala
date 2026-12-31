@@ -17,10 +17,13 @@
 package com.nvidia.spark.rapids.io.async
 
 import java.io.{IOException, OutputStream}
-import java.util.concurrent.{Callable, ExecutionException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.Collections
+import java.util.concurrent.{Callable, ConcurrentHashMap, ExecutionException, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 
+import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.fileio.{AbortableOutputStream, HostMemoryOutputStream => DirectHostMemoryOutputStream}
 
 import org.apache.spark.sql.rapids.ColumnarWriteTaskStatsTracker
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
@@ -54,9 +57,14 @@ object AsyncOutputStream {
 }
 
 class AsyncOutputStream(openFn: Callable[OutputStream], executor: ThrottlingExecutor)
-  extends OutputStream {
+  extends OutputStream
+  with DirectHostMemoryOutputStream
+  with AbortableOutputStream {
 
   private var closed = false
+  private val aborted = new AtomicBoolean(false)
+  private val retainedHostSlices =
+    Collections.newSetFromMap(new ConcurrentHashMap[HostMemoryBuffer, java.lang.Boolean]())
 
   // Open the underlying stream asynchronously as soon as the AsyncOutputStream is constructed,
   // so that the open can be done in parallel with other operations. This could help with
@@ -163,6 +171,114 @@ class AsyncOutputStream(openFn: Callable[OutputStream], executor: ThrottlingExec
   }
 
   /**
+   * Zero-heap-copy asynchronous write from a [[HostMemoryBuffer]]. Retains an off-heap slice
+   * without copying bytes on the caller thread and guarantees slice closure under all background
+   * completion, error, and shutdown paths.
+   */
+  @throws[IOException]
+  override def writeFromHostBuffer(
+      buffer: HostMemoryBuffer,
+      offset: Long,
+      length: Long): Unit = {
+    if (buffer == null) {
+      throw new NullPointerException("buffer can't be null")
+    }
+    if (offset < 0L || length < 0L || offset + length > buffer.getLength) {
+      throw new IndexOutOfBoundsException(
+        s"offset=$offset, length=$length, bufferLength=${buffer.getLength}")
+    }
+    throwIfError()
+    ensureOpen()
+    if (length == 0L) {
+      return
+    }
+
+    var cursor = offset
+    var rem = length
+    while (rem > 0L) {
+      val chunkLen = math.min(rem, Int.MaxValue.toLong).toInt
+      val slice = buffer.slice(cursor, chunkLen)
+      retainedHostSlices.add(slice)
+      var scheduled = false
+      try {
+        metrics.numBytesScheduled += chunkLen
+        executor.submit(() => {
+          try {
+            if (!aborted.get()) {
+              throwIfError()
+              ensureOpen()
+              delegate match {
+                case direct: DirectHostMemoryOutputStream =>
+                  direct.writeFromHostBuffer(slice, 0L, chunkLen)
+                case out =>
+                  val scratch = new Array[Byte](math.min(chunkLen, 128 * 1024))
+                  var pos = 0L
+                  var left = chunkLen
+                  while (left > 0) {
+                    val step = math.min(scratch.length, left)
+                    slice.getBytes(scratch, 0, pos, step)
+                    out.write(scratch, 0, step)
+                    pos += step
+                    left -= step
+                  }
+              }
+              metrics.numBytesWritten.addAndGet(chunkLen)
+            }
+          } catch {
+            case t: Throwable =>
+              lastError.set(Some(t))
+          } finally {
+            if (retainedHostSlices.remove(slice)) {
+              slice.close()
+            }
+          }
+        }, chunkLen)
+        scheduled = true
+      } finally {
+        if (!scheduled && retainedHostSlices.remove(slice)) {
+          slice.close()
+        }
+      }
+      cursor += chunkLen
+      rem -= chunkLen
+    }
+  }
+
+  private def releaseRemainingHostSlices(): Unit = {
+    val iter = retainedHostSlices.iterator()
+    while (iter.hasNext) {
+      val buf = iter.next()
+      if (retainedHostSlices.remove(buf)) {
+        buf.safeClose()
+      }
+    }
+  }
+
+  @throws[IOException]
+  override def abortStream(): Unit = {
+    if (aborted.compareAndSet(false, true) && !closed) {
+      closed = true
+      try {
+        executor.shutdownNow(10, TimeUnit.SECONDS)
+      } finally {
+        releaseRemainingHostSlices()
+        if (openFuture.isDone && !openFuture.isCancelled) {
+          try {
+            val d = openFuture.get()
+            d match {
+              case a: AbortableOutputStream => a.abortStream()
+              case _ =>
+            }
+            d.safeClose()
+          } catch {
+            case _: Throwable =>
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Flushes all pending writes to the underlying stream. This method blocks until all pending
    * writes have been completed. If an error has occurred in the background thread, this method
    * will throw an IOException.
@@ -237,6 +353,7 @@ class AsyncOutputStream(openFn: Callable[OutputStream], executor: ThrottlingExec
           }
         },
         () => executor.shutdownNow(10, TimeUnit.SECONDS),
+        () => releaseRemainingHostSlices(),
         () => closed = true).safeClose()
     }
   }

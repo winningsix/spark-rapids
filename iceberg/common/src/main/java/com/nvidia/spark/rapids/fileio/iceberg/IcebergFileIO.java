@@ -18,8 +18,6 @@ package com.nvidia.spark.rapids.fileio.iceberg;
 
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
-import org.apache.iceberg.aws.s3.IcebergS3InputFile;
 import org.apache.iceberg.io.FileIO;
 
 import java.io.IOException;
@@ -50,7 +48,8 @@ public class IcebergFileIO implements RapidsFileIO {
 
   @Override
   public IcebergInputFile newInputFile(String path) throws IOException {
-    return IcebergS3InputFile.maybeCreate(delegate.newInputFile(path), delegate);
+    return IcebergS3CrtSupport.maybeCreateInputFile(
+        delegate.newInputFile(path), delegate, OptionalLong.empty());
   }
 
   /**
@@ -64,12 +63,13 @@ public class IcebergFileIO implements RapidsFileIO {
     if (length <= 0) {
       throw new IllegalArgumentException("length must be positive");
     }
-    return IcebergS3InputFile.maybeCreate(
+    return IcebergS3CrtSupport.maybeCreateInputFile(
         delegate.newInputFile(path, length), delegate, OptionalLong.of(length));
   }
 
   @Override
   public IcebergOutputFile newOutputFile(String path) throws IOException {
-    return new IcebergOutputFile(delegate.newOutputFile(path));
+    return IcebergS3CrtSupport.maybeCreateOutputFile(
+        delegate.newOutputFile(path), delegate);
   }
 }

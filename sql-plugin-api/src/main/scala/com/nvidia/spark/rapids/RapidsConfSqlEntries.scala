@@ -460,6 +460,97 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .stringConf
     .createWithDefault(FileIOConfig.HADOOP_IMPL)
 
+  val S3_CRT_WRITE_ENABLED = conf("spark.cudf.io.s3.crtWrite.enabled")
+    .doc("Enable direct off-heap S3 output writes backed by the AWS Common Runtime (CRT) " +
+      "async S3 client when AWS SDK v2 CRT classes are on the classpath.")
+    .internal()
+    .booleanConf
+    .createWithDefault(true)
+
+  val S3_CRT_WRITE_PART_SIZE_BYTES = conf("spark.cudf.io.s3.crtWrite.partSizeBytes")
+    .doc("Off-heap part slab size in bytes for streaming S3 CRT multipart uploads.")
+    .internal()
+    .bytesConf(ByteUnit.BYTE)
+    .checkValue(v => v >= 64L * 1024L && v <= 512L * 1024L * 1024L,
+      "S3 CRT write part size must be between 64 KiB and 512 MiB.")
+    .createWithDefault(16L * 1024L * 1024L)
+
+  val S3_CRT_WRITE_MULTIPART_THRESHOLD_BYTES =
+    conf("spark.cudf.io.s3.crtWrite.multipartThresholdBytes")
+      .doc("Files at or below this byte threshold are uploaded via a single PutObject " +
+        "request on close; larger files stream concurrent UploadPart requests.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 64L * 1024L && v <= 2L * 1024L * 1024L * 1024L,
+        "S3 CRT multipart threshold must be between 64 KiB and 2 GiB.")
+      .createWithDefault(32L * 1024L * 1024L)
+
+  val S3_CRT_WRITE_MAX_IN_FLIGHT_BYTES = conf("spark.cudf.io.s3.crtWrite.maxInFlightBytes")
+    .doc("Maximum off-heap direct buffer bytes held in flight per executor across concurrent " +
+      "S3 CRT output streams.")
+    .internal()
+    .bytesConf(ByteUnit.BYTE)
+    .checkValue(v => v > 0L, "S3 CRT max in-flight write bytes must be positive.")
+    .createWithDefault(4L * 1024L * 1024L * 1024L)
+
+  val S3_DIRECT_COMMIT_ENABLED = conf("spark.cudf.io.s3.directCommit.enabled")
+    .doc("Use direct S3 task output commit without staging renames or pending marker files " +
+      "when S3 CRT output writes are active and dynamic partition overwrite is disabled.")
+    .internal()
+    .booleanConf
+    .createWithDefault(true)
+
+  val S3_CRT_READ_ENABLED = conf("spark.cudf.io.s3.crtRead.enabled")
+    .doc("Enable high-throughput S3 vectored, tail, and prefetched stream reads backed by " +
+      "the AWS Common Runtime (CRT) async S3 client.")
+    .internal()
+    .booleanConf
+    .createWithDefault(true)
+
+  val S3_CRT_READ_MAX_RANGE_SPLIT_BYTES = conf("spark.cudf.io.s3.crtRead.maxRangeSplitBytes")
+    .doc("Maximum byte span per individual S3 GetObject range request in readVectored before " +
+      "splitting across concurrent CRT connections.")
+    .internal()
+    .bytesConf(ByteUnit.BYTE)
+    .checkValue(v => v >= 64L * 1024L, "S3 CRT max range split bytes must be at least 64 KiB.")
+    .createWithDefault(16L * 1024L * 1024L)
+
+  val S3_CRT_READ_PREFETCH_BLOCK_SIZE_BYTES =
+    conf("spark.cudf.io.s3.crtRead.prefetchBlockSizeBytes")
+      .doc("Block size in bytes for async ranged prefetch in S3CrtInputFile.open().")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 64L * 1024L && v <= 256L * 1024L * 1024L,
+        "S3 CRT prefetch block size must be between 64 KiB and 256 MiB.")
+      .createWithDefault(8L * 1024L * 1024L)
+
+  val S3_CRT_READ_PREFETCH_BLOCKS = conf("spark.cudf.io.s3.crtRead.prefetchBlocks")
+    .doc("Maximum number of concurrent prefetched blocks per open S3 seekable stream.")
+    .internal()
+    .integerConf
+    .checkValue(v => v >= 1 && v <= 64, "S3 CRT prefetch blocks must be between 1 and 64.")
+    .createWithDefault(4)
+
+  val S3_CRT_TARGET_THROUGHPUT_GBPS = conf("spark.cudf.io.s3.targetThroughputGbps")
+    .doc("Target network throughput in Gbps configured on the per-executor S3 CRT async client.")
+    .internal()
+    .doubleConf
+    .checkValue(v => v > 0.0, "S3 CRT target throughput must be positive.")
+    .createWithDefault(100.0)
+
+  val S3_CRT_MAX_CONCURRENCY = conf("spark.cudf.io.s3.maxConcurrency")
+    .doc("Maximum concurrent HTTP connections configured on the per-executor S3 CRT client.")
+    .internal()
+    .integerConf
+    .checkValue(v => v > 0, "S3 CRT max concurrency must be positive.")
+    .createWithDefault(512)
+
+  val S3_CRT_CHECKSUM_VALIDATION_ENABLED = conf("spark.cudf.io.s3.checksumValidation.enabled")
+    .doc("Enable software payload checksum calculation and validation in the S3 CRT client.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val MULTITHREAD_READ_NUM_THREADS = conf("spark.cudf.sql.multiThreadedRead.numThreads")
       .doc("The maximum number of threads on each executor to use for reading small " +
         "files in parallel. This can not be changed at runtime after the executor has " +

@@ -18,6 +18,7 @@ package org.apache.iceberg.aws.s3;
 
 import org.apache.iceberg.io.FileIOMetricsContext;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.metrics.Counter;
 import org.apache.iceberg.metrics.MetricsContext.Unit;
 
@@ -58,5 +59,36 @@ public final class IcebergS3InputFileAccess {
       return null;
     }
     return ((BaseS3File) inputFile).metrics().counter(FileIOMetricsContext.READ_BYTES, Unit.BYTES);
+  }
+
+  /**
+   * Returns the raw S3 bucket and key, in that order, or {@code null} for a non-S3 output file.
+   */
+  public static String[] s3BucketAndKey(OutputFile outputFile) {
+    if (!(outputFile instanceof BaseS3File)) {
+      return null;
+    }
+    S3URI uri = ((BaseS3File) outputFile).uri();
+    return new String[] {uri.bucket(), uri.key()};
+  }
+
+  /** Returns the Iceberg write-bytes counter for an S3 output file. */
+  public static Counter writeBytesCounter(OutputFile outputFile) {
+    if (!(outputFile instanceof BaseS3File)) {
+      return null;
+    }
+    return ((BaseS3File) outputFile)
+        .metrics()
+        .counter(FileIOMetricsContext.WRITE_BYTES, Unit.BYTES);
+  }
+
+  /** Returns the Iceberg write-operations counter for an S3 output file. */
+  public static Counter writeOperationsCounter(OutputFile outputFile) {
+    if (!(outputFile instanceof BaseS3File)) {
+      return null;
+    }
+    return ((BaseS3File) outputFile)
+        .metrics()
+        .counter(FileIOMetricsContext.WRITE_OPERATIONS, Unit.COUNT);
   }
 }
