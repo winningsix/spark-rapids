@@ -442,6 +442,11 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       val existingPeers = new ArrayBuffer[RapidsUcxPeerInfo]()
       val existingRefs = new ArrayBuffer[(String, RpcEndpointRef)]()
       val peerInfo = synchronized {
+        if (ucxPort < 0) {
+          capacities.clear()
+          executorEndpoints.clear()
+          rapidsPeers.clear()
+        }
         val prior = rapidsPeers.get(execId)
         val idx = if (prior != null) prior.peerIndex else nextPeerIdx.getAndIncrement()
         val info = RapidsUcxPeerInfo(execId, idx, host, ucxPort)
@@ -660,7 +665,8 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
           outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse,
             hostBudget, hostTee, StreamingStageGroupAdmission.deviceBudget(context)
               .getOrElse(Long.MaxValue), fenceDeviceWrites = needFence,
-            spillLateReaders = readerWaves)
+            spillLateReaders = readerWaves,
+            allowDiskOverflow = isSingleUse && !hostTee)
           pendingIds.clear()
           pendingPkts.clear()
           if (enforceBackpressure) {

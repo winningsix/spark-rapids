@@ -1508,7 +1508,8 @@ final class RapidsUcxOutputQueue(
       tee: Boolean = false,
       deviceBudget: Long = Long.MaxValue,
       fenceDeviceWrites: Boolean = false,
-      spillLateReaders: Boolean = false): Unit = {
+      spillLateReaders: Boolean = false,
+      allowDiskOverflow: Boolean = false): Unit = {
     val toSpill = new ArrayBuffer[RapidsUcxPacket]()
     require(!tee || (!isSingleUse && hostBudget != Long.MaxValue))
     var directToDisk = false
@@ -1551,7 +1552,8 @@ final class RapidsUcxOutputQueue(
             queues.iterator.map(_.residentBytes).sum - queuedBytes
           }
           if (hostReservation > hostBudget - resident - pendingHostBytes) {
-            if (spillLateReaders && isSingleUse && !retainForReplay && !tee) {
+            if ((spillLateReaders || allowDiskOverflow) &&
+                isSingleUse && !retainForReplay && !tee) {
               directToDisk = true
               hostReservation = 0L
             } else {
@@ -1572,17 +1574,28 @@ final class RapidsUcxOutputQueue(
       if (toSpill.nonEmpty) {
         // Always batch D2H + CPU LZ4 into host memory first (1 stream sync instead of 256);
         // only flush compressed host slices to disk if compressed bytes still exceed hostBudget.
-        RapidsUcxPacket.spillBatchToHost(
-          toSpill, if (isSingleUse && !directToDisk) Some(shuffleId) else None)
-        if (directToDisk) {
-          val compressedBytes = toSpill.iterator.map(_.residentSize).sum
-          val mustWriteDisk = lock.synchronized {
-            val residentNow = queues.iterator.map(_.residentBytes).sum - queuedBytes
-            compressedBytes > hostBudget - residentNow - pendingHostBytes
+        try {
+          RapidsUcxPacket.spillBatchToHost(
+            toSpill, if (isSingleUse && !directToDisk) Some(shuffleId) else None)
+          if (directToDisk) {
+            val compressedBytes = toSpill.iterator.map(_.residentSize).sum
+            val mustWriteDisk = lock.synchronized {
+              val residentNow = queues.iterator.map(_.residentBytes).sum - queuedBytes
+              compressedBytes > hostBudget - residentNow - pendingHostBytes
+            }
+            if (mustWriteDisk) {
+              toSpill.foreach(_.stageOnDisk())
+            }
           }
-          if (mustWriteDisk) {
+        } catch {
+          case _: PipelinedGroupLostException
+              if (spillLateReaders || allowDiskOverflow) &&
+                isSingleUse && !retainForReplay && !tee =>
             toSpill.foreach(_.stageOnDisk())
-          }
+            lock.synchronized {
+              pendingHostBytes -= hostReservation
+              hostReservation = 0L
+            }
         }
       } else if (fenceDeviceWrites && !tee) {
         // A batched spill already fences all preceding writes on this stream.

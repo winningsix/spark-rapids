@@ -277,12 +277,14 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
       return None
     }
     var shouldRetry = true
+    var outerRetries = 0
     var ret = Option.empty[HostMemoryBuffer]
-    while (shouldRetry) {
+    while (shouldRetry && outerRetries < 4) {
       val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false,
         allowPinnedFallback = allowPinnedFallback)
       ret = r
       shouldRetry = sr
+      outerRetries += 1
     }
     ret
   }

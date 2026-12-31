@@ -249,6 +249,8 @@ trait SparkShims {
 
   def collectBroadcastInput[T](plan: SparkPlan)(collect: SparkPlan => T): T = collect(plan)
 
+  def runColumnarWriteWithRecovery[T](plan: SparkPlan)(write: SparkPlan => T): T = write(plan)
+
   def applyShimLogicalPlanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = plan

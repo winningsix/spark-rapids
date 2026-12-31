@@ -197,6 +197,8 @@ object RapidsPipelinedExchangeUtils {
     case d: org.apache.spark.sql.execution.command.DataWritingCommandExec => Some(d.child)
     case v2: org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec =>
       v2.children.headOption
+    case gv2: org.apache.spark.sql.execution.datasources.v2.GpuV2TableWriteExec =>
+      Some(gv2.child)
     case c2r @ (_: ColumnarToRowExec | _: com.nvidia.spark.rapids.GpuColumnarToRowExec |
                 _: com.nvidia.spark.rapids.GpuBringBackToHost | _: RowToColumnarExec |
                 _: com.nvidia.spark.rapids.GpuRowToColumnarExec |
@@ -267,34 +269,44 @@ object RapidsPipelinedExchangeUtils {
         case v2: org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec =>
           hasWriteSink = true
           v2.children.foreach(c => out ++= passthroughShuffleFrontier(c, allowSort = true))
+        case gv2: org.apache.spark.sql.execution.datasources.v2.GpuV2TableWriteExec =>
+          hasWriteSink = true
+          out ++= passthroughShuffleFrontier(gv2.child, allowSort = true)
         case _ =>
       }
     }
     val supportsMixedBoundary = Option(SparkEnv.get)
       .flatMap(e => Option(e.pipelinedShuffleManager))
       .forall(_.supportsUnmaterializedRegularBoundary)
+    val replaceSmj = RapidsConf.ENABLE_REPLACE_SORTMERGEJOIN.get(root.conf)
     val internalOperatorSorts = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
-    def markInternalSort(node: SparkPlan): Unit = node match {
-      case s: SortExec => internalOperatorSorts.put(s, java.lang.Boolean.TRUE)
+    def markInternalSort(node: SparkPlan, unconditional: Boolean): Unit = node match {
+      case s: SortExec =>
+        if (unconditional || s.global || estimatedPlanBytes(s.child) < HEAVY_LOCAL_SORT_MIN_BYTES) {
+          internalOperatorSorts.put(s, java.lang.Boolean.TRUE)
+        }
       case gs: com.nvidia.spark.rapids.GpuSortExec =>
-        internalOperatorSorts.put(gs, java.lang.Boolean.TRUE)
+        if (unconditional || gs.global ||
+            estimatedPlanBytes(gs.child) < HEAVY_LOCAL_SORT_MIN_BYTES) {
+          internalOperatorSorts.put(gs, java.lang.Boolean.TRUE)
+        }
       case cb: com.nvidia.spark.rapids.GpuCoalesceBatches =>
-        markInternalSort(cb.child)
+        markInternalSort(cb.child, unconditional)
       case w @ (_: InputAdapter | _: WholeStageCodegenExec) =>
-        w.children.foreach(markInternalSort)
+        w.children.foreach(markInternalSort(_, unconditional))
       case _ =>
     }
     (root +: root.subqueriesAll).foreach { scope =>
       scope.foreach {
         case smj: org.apache.spark.sql.execution.joins.SortMergeJoinExec =>
-          markInternalSort(smj.left)
-          markInternalSort(smj.right)
+          markInternalSort(smj.left, unconditional = replaceSmj)
+          markInternalSort(smj.right, unconditional = replaceSmj)
         case sa: org.apache.spark.sql.execution.aggregate.SortAggregateExec =>
-          markInternalSort(sa.child)
+          markInternalSort(sa.child, unconditional = false)
         case w: WindowExec =>
-          markInternalSort(w.child)
+          markInternalSort(w.child, unconditional = false)
         case gw: com.nvidia.spark.rapids.window.GpuWindowExec =>
-          markInternalSort(gw.child)
+          markInternalSort(gw.child, unconditional = false)
         case _ =>
       }
       scope.foreach {
@@ -630,10 +642,26 @@ object RapidsPipelinedExchangeUtils {
       node
   }
 
+  private def v2ScanSizeInBytes(
+      v2: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase): Long = {
+    v2.scan match {
+      case s: org.apache.spark.sql.connector.read.SupportsReportStatistics =>
+        val sz = s.estimateStatistics().sizeInBytes()
+        if (sz.isPresent && sz.getAsLong > 0L && BigInt(sz.getAsLong) < MAX_REASONABLE_SCAN_BYTES) {
+          sz.getAsLong
+        } else {
+          0L
+        }
+      case _ => 0L
+    }
+  }
+
   private def maxRawFactScanBytes(node: SparkPlan): Long = node match {
     case _: org.apache.spark.sql.execution.adaptive.QueryStageExec |
          _: BroadcastExchangeLike => 0L
     case fs: FileSourceScanExec => fs.relation.location.sizeInBytes
+    case v2: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase =>
+      v2ScanSizeInBytes(v2)
     case other => other.children.map(maxRawFactScanBytes).foldLeft(0L)(math.max)
   }
 
@@ -941,11 +969,15 @@ object RapidsPipelinedExchangeUtils {
           if agg.groupingExpressions.isEmpty && agg.aggregateExpressions.length == 1 =>
         agg.aggregateExpressions.head.aggregateFunction match {
           case bf: BloomFilterAggregate =>
-            (bf.estimatedNumItemsExpression, bf.numBitsExpression) match {
+            val hasSelectiveFilter = agg.child.exists {
+              case FilterExec(cond, _) => countSelectiveConjuncts(cond) > 0
+              case _ => false
+            }
+            !hasSelectiveFilter && ((bf.estimatedNumItemsExpression, bf.numBitsExpression) match {
               case (Literal(items: Number, _), Literal(bits: Number, _)) =>
                 bits.longValue() > 0L && items.longValue() > bits.longValue() / 3L
               case _ => false
-            }
+            })
           case _ => checkSaturated(agg.child)
         }
       case ShuffleExchangeExec(_, child, _, _, _) => checkSaturated(child)
@@ -1431,6 +1463,16 @@ object RapidsPipelinedExchangeUtils {
                   case fs: HadoopFsRelation if fs.location.sizeInBytes >= MIN_CTE_FACT_BYTES =>
                     found = true
                   case _ =>
+                }
+              case v2s: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation =>
+                if (v2s.stats.sizeInBytes >= BigInt(MIN_CTE_FACT_BYTES) &&
+                    v2s.stats.sizeInBytes < MAX_REASONABLE_SCAN_BYTES) {
+                  found = true
+                }
+              case v2r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
+                if (v2r.stats.sizeInBytes >= BigInt(MIN_CTE_FACT_BYTES) &&
+                    v2r.stats.sizeInBytes < MAX_REASONABLE_SCAN_BYTES) {
+                  found = true
                 }
               case ref: CTERelationRef if !seenCtes.contains(ref.cteId) =>
                 defsById.get(ref.cteId).foreach { d =>
@@ -2492,7 +2534,9 @@ object RapidsPipelinedExchangeUtils {
 
     def directInnerShuffle(node: SparkPlan): Option[ShuffleExchangeExec] = node match {
       case s: ShuffleExchangeExec if s.outputPartitioning.numPartitions > 1 => Some(s)
-      case _: FileSourceScanExec | _: BroadcastExchangeLike => None
+      case _: FileSourceScanExec |
+           _: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase |
+           _: BroadcastExchangeLike => None
       case other if other.children.size == 1 => directInnerShuffle(other.children.head)
       case _ => None
     }
@@ -2549,7 +2593,21 @@ object RapidsPipelinedExchangeUtils {
     val skipPureSinkAndSort =
       RapidsConf.PIPELINED_SHUFFLE_SKIP_PURE_SINK_AND_BLOCKING_SORT_ENABLED.get(conf)
     if (ucx && skipPureSinkAndSort) {
-      val sinkOrSortCanons = pureSinkOrImmediateSortExchanges(cleaned)
+      val hostPoolBytes = org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+        .shuffleHostBytes(new RapidsConf(conf), 16L * 1024L * 1024L * 1024L)
+      val totalSlots = org.apache.spark.SparkContext.getActive.map { sc =>
+        val prof = sc.resourceProfileManager.defaultResourceProfile
+        math.max(1, sc.maxNumConcurrentTasks(prof))
+      }.getOrElse(16)
+      val oversizedMultiWave = (cleaned +: cleaned.subqueriesAll).flatMap { scope =>
+        scope.collect {
+          case s: ShuffleExchangeExec
+              if s.outputPartitioning.numPartitions > totalSlots * 2 &&
+                estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes) =>
+            s
+        }
+      }
+      val sinkOrSortCanons = (pureSinkOrImmediateSortExchanges(cleaned) ++ oversizedMultiWave)
         .map(regularCanonicalForm).toSet
       if (sinkOrSortCanons.nonEmpty) {
         tagExchangesForMaterialization(cleaned, sinkOrSortCanons)
@@ -2627,6 +2685,11 @@ object RapidsPipelinedExchangeUtils {
     val wantMulticastInCore = if (ucx) multicastReuseEnabled else true
     conf.setConfString(
       "spark.sql.adaptive.pipelinedShuffle.multicastReuse.enabled", wantMulticastInCore.toString)
+    if (ucx && StreamingStageGroupPlanning.readerWaves(cleaned) &&
+        conf.getConfString(
+          "spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio", null) == null) {
+      conf.setConfString("spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio", "12")
+    }
     val afterSinkSortOverride =
       if (hasExplicitSkipSink) {
         val skipVal =
@@ -2642,13 +2705,19 @@ object RapidsPipelinedExchangeUtils {
         cleaned
       }
     val dualPromoted = promoteDualSideJoinFrontiers(afterSinkSortOverride)
+    val writeTuned = if (ucx && conf.coalesceShufflePartitionsEnabled &&
+        conf.pipelinedShuffleFullPlanAQEEnabled && isWriteSinkSubtree(dualPromoted)) {
+      tuneWriteSinkStagePrep(dualPromoted, conf)
+    } else {
+      dualPromoted
+    }
     if (mayReuse && multicastReuseEnabled && conf.exchangeReuseEnabled &&
         conf.pipelinedShuffleFullPlanAQEEnabled &&
         StreamingStageGroup.enabled(conf) && RapidsConf.SQL_ENABLED.get(conf) &&
         PipelinedShuffleShims.isUcxPipelinedShuffleAvailable(new RapidsConf(conf))) {
-      StreamingExchangeReuse.defer(dualPromoted)
+      StreamingExchangeReuse.defer(writeTuned)
     } else {
-      dualPromoted
+      writeTuned
     }
   }
 
@@ -4190,7 +4259,109 @@ object RapidsPipelinedExchangeUtils {
     }
   }
 
+  private val WRITE_SINK_QUERY_TAG =
+    org.apache.spark.sql.catalyst.trees.TreeNodeTag[Boolean]("rapids.pipelined.writeSinkQuery")
+
+  private def stampWriteSinkSubtree(node: SparkPlan): Unit = {
+    node.foreach { n =>
+      n.setTagValue(WRITE_SINK_QUERY_TAG, true)
+      n.logicalLink.foreach(_.setTagValue(WRITE_SINK_QUERY_TAG, true))
+      n match {
+        case aqe: org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec =>
+          stampWriteSinkSubtree(aqe.inputPlan)
+        case _ =>
+      }
+    }
+  }
+
+  private def markWriteSinkQueries(plan: SparkPlan): Unit = {
+    plan.foreach {
+      case v2: org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec =>
+        v2.children.foreach(stampWriteSinkSubtree)
+      case gv2: org.apache.spark.sql.execution.datasources.v2.GpuV2TableWriteExec =>
+        stampWriteSinkSubtree(gv2.child)
+      case d: org.apache.spark.sql.execution.command.DataWritingCommandExec =>
+        stampWriteSinkSubtree(d.child)
+      case gd: com.nvidia.spark.rapids.GpuDataWritingCommandExec =>
+        stampWriteSinkSubtree(gd.child)
+      case wf: org.apache.spark.sql.execution.datasources.WriteFilesExecBase =>
+        wf.children.foreach(stampWriteSinkSubtree)
+      case gwf: org.apache.spark.sql.execution.datasources.GpuWriteFilesExec =>
+        stampWriteSinkSubtree(gwf.child)
+      case _ =>
+    }
+  }
+
+  private[exchange] def isWriteSinkSubtree(plan: SparkPlan): Boolean = {
+    unwrapWriteSinkChild(plan).isDefined || plan.exists { n =>
+      n.getTagValue(WRITE_SINK_QUERY_TAG).contains(true) ||
+        n.logicalLink.exists(_.getTagValue(WRITE_SINK_QUERY_TAG).contains(true))
+    }
+  }
+
+  private def tuneWriteSinkStagePrep(plan: SparkPlan, conf: SQLConf): SparkPlan = {
+    val advisory = math.max(1L, conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+    val defaultParts = conf.numShufflePartitions
+    if (defaultParts <= 8 || estimatedPlanBytes(plan) * 8 > BigInt(advisory)) {
+      return plan
+    }
+    val preview = org.apache.spark.sql.execution.adaptive.AQEEnablePipelinedShuffle.apply(plan)
+    val hasStage = preview.exists(
+      _.isInstanceOf[org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec])
+    if (hasStage ||
+        preview.exists(_.isInstanceOf[ReusedExchangeExec]) ||
+        preview.exists {
+          case s: ShuffleExchangeExec => !s.pipelined && s.outputPartitioning.numPartitions > 1
+          case _ => false
+        }) {
+      return plan
+    }
+
+    var hasPipelinedDefaultHash = false
+    var allDefaultResizable = true
+    preview.foreach {
+      case s: ShuffleExchangeExec if s.outputPartitioning.numPartitions == defaultParts =>
+        val validOrigin =
+          s.shuffleOrigin == ENSURE_REQUIREMENTS || s.shuffleOrigin == REPARTITION_BY_COL
+        if (!validOrigin || !s.outputPartitioning.isInstanceOf[HashPartitioning]) {
+          allDefaultResizable = false
+        } else if (s.pipelined) {
+          hasPipelinedDefaultHash = true
+        }
+      case _ =>
+    }
+    if (!hasPipelinedDefaultHash || !allDefaultResizable) {
+      return plan
+    }
+
+    val gpuTasks = RapidsConf.CONCURRENT_GPU_TASKS.get(conf).map(_.intValue()).getOrElse(2)
+    val gpuFloor = org.apache.spark.SparkContext.getActive.map { sc =>
+      val execCount = if (sc.isLocal) 1 else math.max(1, sc.getExecutorMemoryStatus.size - 1)
+      math.max(4, execCount * math.max(1, gpuTasks))
+    }.getOrElse(4)
+    val cfgMin = conf.getConf(SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM)
+      .map(_.intValue()).getOrElse(4)
+    val minParts = math.min(defaultParts, math.max(gpuFloor, cfgMin))
+    val inflatedBytes = estimatedPlanBytes(plan) * 4
+    val rawTarget =
+      ((inflatedBytes + BigInt(advisory) - 1) / BigInt(advisory)).min(BigInt(defaultParts)).toInt
+    val wantParts = math.max(minParts, rawTarget)
+    if (wantParts * 2 > defaultParts) {
+      plan
+    } else {
+      plan.transformUp {
+        case s @ ShuffleExchangeExec(hp: HashPartitioning, _, _, _, _)
+            if hp.numPartitions == defaultParts =>
+          val upd = s.copy(outputPartitioning = hp.copy(numPartitions = wantParts))
+          upd.copyTagsFrom(s)
+          upd.copyPipelinedTransportStateFrom(s)
+          upd
+      }
+    }
+  }
+
   def applyPreOverridePlanRules(plan: SparkPlan): SparkPlan = {
+    markWriteSinkQueries(plan)
     if (com.nvidia.spark.rapids.GpuOverrides.isInAqeQueryStagePrep) {
       // Tag the real exchange, not the temporary AQE placement node.
       plan.transformUp { case deferred: DeferredHashExchange => deferred.exchange }
@@ -4226,10 +4397,37 @@ object RapidsPipelinedExchangeUtils {
               org.apache.spark.sql.execution.adaptive.AQEEnablePipelinedShuffle.apply(input)
             }
           } else input
-          promoteDualSideJoinFrontiers(base)
+          val promoted = promoteDualSideJoinFrontiers(base)
+          if (skipSinkSort) {
+            val hostPoolBytes =
+              org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+                .shuffleHostBytes(new RapidsConf(conf), 16L * 1024L * 1024L * 1024L)
+            val totalSlots = org.apache.spark.SparkContext.getActive.map { sc =>
+              val prof = sc.resourceProfileManager.defaultResourceProfile
+              math.max(1, sc.maxNumConcurrentTasks(prof))
+            }.getOrElse(16)
+            promoted.transformUp {
+              case s: ShuffleExchangeExec
+                  if s.pipelined &&
+                    (s.logicalLink.exists(
+                      _.getTagValue(EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) ||
+                      (s.outputPartitioning.numPartitions > totalSlots * 2 &&
+                        estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes))) =>
+                val upd = s.copy(pipelined = false)
+                upd.copyTagsFrom(s)
+                upd
+            }
+          } else {
+            promoted
+          }
         }
         val reenabled = if (conf.pipelinedShuffleFullPlanAQEEnabled &&
             isUcxPipelinedEligible(withPushedBounds, conf)) {
+          if (StreamingStageGroupPlanning.readerWaves(withPushedBounds) &&
+              conf.getConfString(
+                "spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio", null) == null) {
+            conf.setConfString("spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio", "12")
+          }
           withPushedBounds match {
             // AQE owns this map-stage output. Only reconsider inline probes and
             // aggregates below it. Leave range sampling and broadcast roots alone.
@@ -4811,7 +5009,7 @@ object RapidsPipelinedExchangeUtils {
   private val MAX_JOIN_CONSUMER_STAGES_PER_GROUP: Int = 4
   private val MAX_PIPELINED_EXCHANGES_PER_SCOPE: Int = 8
 
-  private[exchange] def estimatedSubtreeBytes(node: SparkPlan): BigInt = estimatedPlanBytes(node)
+  private[sql] def estimatedSubtreeBytes(node: SparkPlan): BigInt = estimatedPlanBytes(node)
 
   private def promoteDualSideJoinFrontiers(plan: SparkPlan): SparkPlan = {
     import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final}
@@ -5089,21 +5287,29 @@ object RapidsPipelinedExchangeUtils {
       val r = estimatedPlanBytes(sj.right)
       combineShuffledJoinBytes(sj.joinType, l, r)
     case leaf if leaf.children.isEmpty =>
-      val base = leaf.logicalLink
+      val linkSizeOpt = leaf.logicalLink
         .map(_.stats.sizeInBytes)
         .filter(b => b > 0 && b < MAX_REASONABLE_SCAN_BYTES)
-        .getOrElse(DEFAULT_LEAF_SCAN_BYTES)
       leaf match {
         case fss: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+          val base = linkSizeOpt.getOrElse(DEFAULT_LEAF_SCAN_BYTES)
           val dataCols = math.max(1, fss.relation.dataSchema.length)
           val reqCols = math.max(1, fss.requiredSchema.length)
           if (reqCols < dataCols) (base * reqCols) / dataCols else base
         case fss: FileSourceScanExec =>
+          val base = linkSizeOpt.getOrElse(DEFAULT_LEAF_SCAN_BYTES)
           val dataCols = math.max(1, fss.relation.dataSchema.length)
           val reqCols = math.max(1, fss.requiredSchema.length)
           if (reqCols < dataCols) (base * reqCols) / dataCols else base
+        case v2: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase =>
+          linkSizeOpt
+            .orElse {
+              val v2Sz = v2ScanSizeInBytes(v2)
+              if (v2Sz > 0L) Some(BigInt(v2Sz)) else None
+            }
+            .getOrElse(DEFAULT_LEAF_SCAN_BYTES)
         case _ =>
-          base
+          linkSizeOpt.getOrElse(DEFAULT_LEAF_SCAN_BYTES)
       }
     case other =>
       other.children.map(estimatedPlanBytes).sum
@@ -5188,6 +5394,8 @@ object RapidsPipelinedExchangeUtils {
       g.relation.location.sizeInBytes >= LARGE_RAW_FACT_SCAN_MIN_BYTES
     case f: FileSourceScanExec =>
       f.relation.location.sizeInBytes >= LARGE_RAW_FACT_SCAN_MIN_BYTES
+    case v2: org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase =>
+      v2ScanSizeInBytes(v2) >= LARGE_RAW_FACT_SCAN_MIN_BYTES
     case other =>
       other.children.exists(hasLargeRawFactLeaf)
   }
