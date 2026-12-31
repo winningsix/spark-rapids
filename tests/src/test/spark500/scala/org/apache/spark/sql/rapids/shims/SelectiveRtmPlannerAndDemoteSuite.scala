@@ -467,11 +467,11 @@ class SelectiveRtmPlannerAndDemoteSuite extends AnyFunSuite with AdaptiveSparkPl
 
     val conf32 = new SparkConf().set("spark.executor.cores", "32").set("spark.task.cpus", "1")
     assert(RapidsUcxOutputQueueManager.executorTaskSlotCapacity(conf32) == 32)
-    assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf32), 1) == 24)
+    assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf32), 1) == 32)
     assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf32), 2) == 16)
 
     val conf64 = new SparkConf().set("spark.executor.cores", "64").set("spark.task.cpus", "1")
-    assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf64), 1) == 48)
+    assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf64), 1) == 64)
     assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(Some(conf64), 2) == 32)
 
     val confOverride = new SparkConf()
@@ -496,7 +496,7 @@ class SelectiveRtmPlannerAndDemoteSuite extends AnyFunSuite with AdaptiveSparkPl
       withCustomSession(sessionConf) { spark =>
         import spark.implicits._
         assert(RapidsUcxOutputQueueManager.maxPureProducersPerExecutor(
-          Some(SparkEnv.get.conf), 1) == 24)
+          Some(SparkEnv.get.conf), 1) == 32)
         val q = new RapidsUcxOutputQueue(77001, 16, 1024L * 1024L)
         try {
           var waited = 0

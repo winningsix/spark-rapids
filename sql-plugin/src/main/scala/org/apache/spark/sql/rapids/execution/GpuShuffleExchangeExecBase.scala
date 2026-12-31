@@ -522,11 +522,13 @@ object GpuShuffleExchangeExecBase {
       newPartitioning.isInstanceOf[GpuRangePartitioning]
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
     // The injected metrics will be serialized as the members of GpuPartitioning
+    val usePipelinedKudo = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(SQLConf.get) &&
+      RapidsConf.PIPELINED_SHUFFLE_KUDO_GPU_ENABLED.get(SQLConf.get)
     partitioner match {
       case pt: GpuPartitioning =>
         if (isPipelined) {
           if (useGPUShuffle) {
-            pt.setForceGpuShuffle()
+            pt.setForcePipelinedGpuShuffle(usePipelinedKudo)
           } else {
             pt.setForceHostSerialized()
           }

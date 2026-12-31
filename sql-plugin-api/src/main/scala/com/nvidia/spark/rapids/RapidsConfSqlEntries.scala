@@ -113,6 +113,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .checkValue(_ > 0, "must be positive")
       .createOptional
 
+  val PIPELINED_SHUFFLE_KUDO_GPU_ENABLED =
+    conf("spark.cudf.sql.pipelinedShuffle.kudoGpu.enabled")
+      .doc("Use GPU Kudo split-and-serialize and single-kernel device assembly for pipelined " +
+        "GPU shuffles instead of per-partition ContiguousTable splits and GPU LZ4 compression.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +

@@ -269,7 +269,9 @@ object RapidsStreamingChunkController {
 
   private[shuffle] def usePinnedStaging(tls: String): Boolean = {
     val parts = tls.split(",").map(_.trim).filter(_.nonEmpty)
+    val hasRdma = parts.exists(t => t == "ib" || t == "rc" || t == "dc" || t.contains("mlx"))
     !tls.startsWith("^") && (parts.contains("srd") ||
+      (parts.contains("tcp") && !hasRdma) ||
       (parts.nonEmpty && !parts.contains("cuda_ipc")))
   }
 

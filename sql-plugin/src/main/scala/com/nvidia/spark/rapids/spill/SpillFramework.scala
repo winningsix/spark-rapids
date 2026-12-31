@@ -2250,6 +2250,28 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
     }
   }
 
+  private[rapids] def stageHostOnDisk(buffer: HostMemoryBuffer): SpillableHostBufferHandle = {
+    val len = buffer.getLength
+    val handle = new SpillableHostBufferHandle(len)
+    closeOnExcept(handle) { _ =>
+      val diskBuilder = DiskHandleStore.makeBuilder
+      withResource(diskBuilder) { db =>
+        val outputChannel = db.getChannel
+        var offset = 0L
+        while (offset < len) {
+          val chunk = math.min(Int.MaxValue.toLong & ~4095L, len - offset).toInt
+          val bb = buffer.asByteBuffer(offset, chunk)
+          while (bb.hasRemaining) {
+            outputChannel.write(bb)
+          }
+          offset += chunk
+        }
+        handle.setDisk(db.build)
+        handle
+      }
+    }
+  }
+
   private class SpillableHostBufferHandleBuilderForDisk(
     var handle: SpillableHostBufferHandle)
       extends SpillableHostBufferHandleBuilder {

@@ -47,7 +47,7 @@ object StreamingStageGroupAdmission {
   // Only yield at a producer batch boundary, outside queue locks and without
   // holding the GPU. A slow consumer must never become a dependency of the scan.
   def yieldToConsumers(queue: RapidsUcxOutputQueue, beforeWait: () => Unit): Unit = {
-    if (waitingReadyConsumers.get() > 0 && queue.hasBufferedOutput) {
+    if (waitingReadyConsumers.get() > 0 && queue.isOverContinueThreshold) {
       beforeWait()
       waitingReadyConsumers.synchronized {
         if (waitingReadyConsumers.get() > 0) {

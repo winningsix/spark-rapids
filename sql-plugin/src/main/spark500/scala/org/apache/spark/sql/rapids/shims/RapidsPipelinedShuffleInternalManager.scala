@@ -98,7 +98,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       val numPartitions: Int,
       var multiplicity: Int,
       var replayRunsRemaining: Int,
-      var depOpt: Option[PipelinedShuffleDependency[_, _, _]] = None) {
+      @volatile var depOpt: Option[PipelinedShuffleDependency[_, _, _]] = None) {
     val completedMappers = new java.util.BitSet(math.max(1, numMaps))
     val activeJobEpochs = mutable.HashSet.empty[Int]
     val createdAtMs: Long = System.currentTimeMillis()
@@ -152,6 +152,15 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   def pendingOutput(id: Int): Boolean = {
     val state = shuffles.get(id)
     state != null && !state.broadcastedAllDone
+  }
+
+  def isWaveShuffle(id: Int): Boolean = {
+    val state = shuffles.get(id)
+    state != null && state.depOpt.exists {
+      case d: GpuPipelinedShuffleDependency[_, _, _] =>
+        d.streamingStageGroup.exists(_.readerWaves)
+      case _ => false
+    }
   }
 
   private val emptyIntArray = Array.emptyIntArray
@@ -642,12 +651,15 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
     try {
       val pendingIds = new ArrayBuffer[Int](numPartitions)
       var prevPid = -1
+      var batchNeedsDeviceFence = false
 
       def flushPendingBatch(): Unit = {
         if (pendingIds.nonEmpty) {
+          val needFence = batchNeedsDeviceFence
+          batchNeedsDeviceFence = false
           outputQueue.enqueueBatch(pendingIds.toArray, pendingPkts.toArray, isSingleUse,
             hostBudget, hostTee, StreamingStageGroupAdmission.deviceBudget(context)
-              .getOrElse(Long.MaxValue), fenceDeviceWrites = localTypes.isEmpty,
+              .getOrElse(Long.MaxValue), fenceDeviceWrites = needFence,
             spillLateReaders = readerWaves)
           pendingIds.clear()
           pendingPkts.clear()
@@ -667,7 +679,18 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
         prevPid = partId
         if (liveMaskOpt.forall(_(partId))) {
           val rows = cb.numRows()
-          val pktOpt: Option[RapidsUcxPacket] = if (localTypes.isDefined) {
+          val pktOpt: Option[RapidsUcxPacket] = if (cb.numCols() > 0 &&
+              cb.column(0).isInstanceOf[GpuKudoPackedColumn]) {
+            val kudoCol = cb.column(0).asInstanceOf[GpuKudoPackedColumn]
+            val kBuf = kudoCol.getTableBuffer
+            if (kBuf.getLength > 0L && rows > 0) {
+              Some(RapidsUcxPacket.fromKudoDevice(kBuf, rows, fromLocal = localTypes.isDefined))
+            } else if (rows > 0) {
+              Some(RapidsUcxPacket.fromKudoEmpty(rows, fromLocal = localTypes.isDefined))
+            } else {
+              None
+            }
+          } else if (localTypes.isDefined) {
             if (rows == 0) {
               None
             } else if (cb.numCols() == 0) {
@@ -689,6 +712,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
               Some(RapidsUcxPacket.fromLocal(held))
             }
           } else if (cb.numCols() > 0) {
+            batchNeedsDeviceFence = true
             cb.column(0) match {
               case _: GpuCompressedColumnVector =>
                 Some(RapidsUcxPacket.fromCompressedBatch(cb))
@@ -706,7 +730,7 @@ private[shims] final class RapidsUcxShuffleWriter[K, V](
                   s"Unexpected column vector in Rapids UCX writer: ${cb.column(0).getClass}")
             }
           } else if (rows > 0) {
-            Some(RapidsUcxPacket.fromDegenerateMeta(MetaUtils.buildDegenerateTableMeta(cb)))
+            Some(RapidsUcxPacket.fromKudoEmpty(rows, fromLocal = false))
           } else {
             None
           }
@@ -787,8 +811,9 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
     var pendingDevBytes = 0L
     val readerTargetBytes: Long = {
       val devMem = GpuDeviceManager.getMemorySize
-      val cap = if (devMem >= (80L << 30)) 512L << 20 else 256L << 20
-      math.max(64L << 10, math.min(targetBatchBytes, cap))
+      val cap = if (devMem >= (80L << 30)) 544L << 20 else 416L << 20
+      val desired = targetBatchBytes + (targetBatchBytes >>> 4)
+      math.max(64L << 10, math.min(desired, cap))
     }
     val maxAccumRows: Long = Int.MaxValue / 2
 
@@ -811,11 +836,11 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
         yielded = true
       }
     }
+    // Release any task-thread GPU permit before control RPCs and background UCX stream setup so
+    // all reader tasks on an executor open their streams and prefetch concurrently; the GPU
+    // semaphore is acquired only in `acquireForReadyBatch` once a full batch (or EOF) is ready.
+    beforeWait()
     val meta = fetchShuffleMeta(beforeWait)
-    if (yielded) {
-      GpuSemaphore.acquireIfNecessary(context)
-      yielded = false
-    }
     if (meta.allMappersDone) {
       RapidsUcxOutputQueueManager.markAllMappersDone(handle.shuffleId, meta.numPartitions)
     }
@@ -851,6 +876,11 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
       private var sourceExhausted = false
 
       onTaskCompletion(context) {
+        coalescedIter match {
+          case ac: AutoCloseable => ac.close()
+          case _ =>
+        }
+        coalescedIter = Iterator.empty
         while (!leftoverPackets.isEmpty) {
           leftoverPackets.removeFirst().close()
         }
@@ -860,7 +890,7 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
 
       private def recordPacketMetrics(pkt: RapidsUcxPacket): Unit = {
         val bytes = pkt.dataSize
-        if (pkt.isInProcess) {
+        if (pkt.isLocalRead) {
           readMetrics.incLocalBlocksFetched(1)
           readMetrics.incLocalBytesRead(bytes)
         } else {
@@ -882,24 +912,32 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
             }
             return false
           } else {
+            // Release any GPU permit held from processing the previous batch before accumulating
+            // the next batch off-GPU so waiting on incoming packets never blocks sibling tasks.
+            beforeWait()
             var accumEstBytes = 0L
+            var accumDataBytes = 0L
             var accumRows = 0L
-            var hitRowCap = false
-            while (!leftoverPackets.isEmpty && !hitRowCap && accumEstBytes < readerTargetBytes) {
+            var hitCap = false
+            val maxDataBytes = 1536L << 20
+            while (!leftoverPackets.isEmpty && !hitCap && accumEstBytes < readerTargetBytes) {
               val peek = leftoverPackets.peekFirst()
               val pRows = peek.rowCount
-              if (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows) {
-                hitRowCap = true
+              val pData = peek.dataSize
+              if (pendingPackets.nonEmpty &&
+                  (accumRows + pRows > maxAccumRows || accumDataBytes + pData > maxDataBytes)) {
+                hitCap = true
               } else {
                 val sp = leftoverPackets.removeFirst()
                 pendingPackets += sp
                 if (!sp.isInProcess && sp.currentDevBuf != null) pendingDevBytes += sp.dataSize
                 accumEstBytes += sp.uncompressedDataSize
+                accumDataBytes += pData
                 accumRows += pRows
                 recordPacketMetrics(sp)
               }
             }
-            while (!sourceExhausted && !hitRowCap &&
+            while (!sourceExhausted && !hitCap &&
                 accumEstBytes < readerTargetBytes &&
                 accumRows < maxAccumRows) {
               fanout match {
@@ -909,15 +947,19 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
                   pktOpt match {
                     case Some(pkt) =>
                       val pRows = pkt.rowCount
-                      if (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows) {
+                      val pData = pkt.dataSize
+                      if (pendingPackets.nonEmpty &&
+                          (accumRows + pRows > maxAccumRows ||
+                            accumDataBytes + pData > maxDataBytes)) {
                         leftoverPackets.addLast(pkt)
-                        hitRowCap = true
+                        hitCap = true
                       } else {
                         pendingPackets += pkt
                         if (!pkt.isInProcess && pkt.currentDevBuf != null) {
                           pendingDevBytes += pkt.dataSize
                         }
                         accumEstBytes += pkt.uncompressedDataSize
+                        accumDataBytes += pData
                         accumRows += pRows
                         recordPacketMetrics(pkt)
                       }
@@ -936,9 +978,12 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
                     while (i < pkts.length) {
                       val pkt = pkts(i)
                       val pRows = pkt.rowCount
-                      if (hitRowCap ||
-                          (pendingPackets.nonEmpty && accumRows + pRows > maxAccumRows)) {
-                        hitRowCap = true
+                      val pData = pkt.dataSize
+                      if (hitCap ||
+                          (pendingPackets.nonEmpty &&
+                            (accumRows + pRows > maxAccumRows ||
+                              accumDataBytes + pData > maxDataBytes))) {
+                        hitCap = true
                         leftoverPackets.addLast(pkt)
                       } else {
                         pendingPackets += pkt
@@ -946,6 +991,7 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
                           pendingDevBytes += pkt.dataSize
                         }
                         accumEstBytes += pkt.uncompressedDataSize
+                        accumDataBytes += pData
                         accumRows += pRows
                         recordPacketMetrics(pkt)
                       }
@@ -959,6 +1005,10 @@ private[shims] final class RapidsUcxShuffleReader[K, C](
               pendingPackets.clear()
               pendingDevBytes = 0L
               Arm.closeOnExcept(toBuild) { _ =>
+                RapidsUcxPacket.stageDiskPacketsToContiguousHost(toBuild)
+                if (sparkTypes.nonEmpty) {
+                  RapidsUcxPacket.decompressHostKudoBeforeSemaphore(toBuild)
+                }
                 StreamingStageGroupAdmission.acquireForReadyBatch(context)
                 yielded = false
               }
@@ -1190,7 +1240,12 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             val cleanupEp = new RapidsUcxExecutorCleanupEndpoint(
               env.rpcEnv,
               sid => localCleanupShuffle(sid),
-              peer => bridge.foreach(_.connectPeer(peer)))
+              peer => {
+                if (peer.executorId != env.executorId) {
+                  RapidsUcxOutputQueueManager.setHasRemotePeers(true)
+                }
+                bridge.foreach(_.connectPeer(peer))
+              })
             val ref = env.rpcEnv.setupEndpoint(
               s"RapidsRapidsUcxExec-${env.executorId}-${System.nanoTime()}", cleanupEp)
             execCleanupRef = Some(ref)
@@ -1204,6 +1259,7 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
           bridge.foreach(_.setLocalPeerIndex(reply.assignedPeerIndex))
           reply.existingPeers.foreach { peer =>
             if (peer.executorId != env.executorId) {
+              RapidsUcxOutputQueueManager.setHasRemotePeers(true)
               bridge.foreach(_.connectPeer(peer))
             }
           }
@@ -1462,22 +1518,37 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       reviveOpt.foreach { rm =>
         endpoint.setOnAllMappersDoneRevive(() => rm.invoke(scheduler))
       }
-      val hook2 = scheduler.getClass.getMethods.find(m =>
+      val hook3 = scheduler.getClass.getMethods.find(m =>
         m.getName == "installResidentShuffleWaves" &&
-          m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]], classOf[Function1[_, _]]))
-      hook2 match {
-        case Some(m2) =>
-          m2.invoke(
+          m.getParameterTypes.toSeq == Seq(
+            classOf[Function1[_, _]], classOf[Function1[_, _]], classOf[Function1[_, _]]))
+      hook3 match {
+        case Some(m3) =>
+          m3.invoke(
             scheduler,
             (id: Int) => endpoint.pendingOutput(id),
-            (id: Int) => endpoint.buildBlockerShuffleIds(id))
+            (id: Int) => endpoint.buildBlockerShuffleIds(id),
+            (id: Int) => endpoint.isWaveShuffle(id))
           true
         case None =>
-          val hook1 = scheduler.getClass.getMethods.find(m =>
+          val hook2 = scheduler.getClass.getMethods.find(m =>
             m.getName == "installResidentShuffleWaves" &&
-              m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]]))
-          hook1.foreach(_.invoke(scheduler, (id: Int) => endpoint.pendingOutput(id)))
-          hook1.isDefined
+              m.getParameterTypes.toSeq ==
+                Seq(classOf[Function1[_, _]], classOf[Function1[_, _]]))
+          hook2 match {
+            case Some(m2) =>
+              m2.invoke(
+                scheduler,
+                (id: Int) => endpoint.pendingOutput(id),
+                (id: Int) => endpoint.buildBlockerShuffleIds(id))
+              true
+            case None =>
+              val hook1 = scheduler.getClass.getMethods.find(m =>
+                m.getName == "installResidentShuffleWaves" &&
+                  m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]]))
+              hook1.foreach(_.invoke(scheduler, (id: Int) => endpoint.pendingOutput(id)))
+              hook1.isDefined
+          }
       }
     }
   }
