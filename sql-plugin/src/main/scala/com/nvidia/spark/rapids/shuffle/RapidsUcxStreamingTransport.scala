@@ -30,7 +30,9 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.jni.kudo.KudoGpuSerializer
 import com.nvidia.spark.rapids.spill.{SpillableHostBufferHandle, SpillFramework}
+import net.jpountz.lz4.LZ4Factory
 
 import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
@@ -45,14 +47,35 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  */
 final class RapidsUcxPacket(
     val tableMeta: TableMeta,
-    val serializedMeta: Array[Byte],
+    @volatile private var _serializedMeta: Array[Byte],
     @volatile private var _devBuf: DeviceMemoryBuffer,
     @volatile private var _hostBuf: HostMemoryBuffer,
-    val dataSize: Long,
+    @volatile private var _dataSize: Long,
     val atEnd: Boolean,
-    private val local: SpillableColumnarBatch = null) extends AutoCloseable {
+    private val local: SpillableColumnarBatch = null,
+    val kudoRowCount: Int = -1,
+    @volatile private var _fromLocalExecutor: Boolean = false,
+    @volatile private var _kudoLz4RawSize: Int = -1) extends AutoCloseable {
+
+  def serializedMeta: Array[Byte] = _serializedMeta
+
+  def dataSize: Long = _dataSize
+
+  def kudoLz4RawSize: Int = _kudoLz4RawSize
 
   def isInProcess: Boolean = local != null
+
+  def isKudoPacket: Boolean = kudoRowCount >= 0
+
+  def isKudoLz4: Boolean = _kudoLz4RawSize >= 0
+
+  def kudoRawSize: Long = if (_kudoLz4RawSize >= 0) _kudoLz4RawSize.toLong else _dataSize
+
+  def isLocalRead: Boolean = local != null || _fromLocalExecutor
+
+  def markFromLocalExecutor(): Unit = {
+    _fromLocalExecutor = true
+  }
 
   private val closed = new AtomicBoolean(false)
 
@@ -63,8 +86,30 @@ final class RapidsUcxPacket(
   private var disk: SpillableHostBufferHandle = _
 
   private[shuffle] def stageOnDisk(): Unit = {
-    disk = SpillFramework.stores.hostStore.stageOnDisk(_devBuf)
-    withResource(_devBuf) { _ => _devBuf = null }
+    if (_devBuf != null) {
+      disk = SpillFramework.stores.hostStore.stageOnDisk(_devBuf)
+      withResource(_devBuf) { _ => _devBuf = null }
+    } else if (_hostBuf != null) {
+      disk = SpillFramework.stores.hostStore.stageHostOnDisk(_hostBuf)
+      withResource(_hostBuf) { _ => _hostBuf = null }
+    }
+  }
+
+  private[shuffle] def hasDiskPayload: Boolean =
+    disk != null && _hostBuf == null && dataSize > 0L
+
+  private[shuffle] def stageDiskIntoSlice(dst: HostMemoryBuffer): Unit = {
+    if (!closed.get() && disk != null && _hostBuf == null) {
+      closeOnExcept(dst) { _ =>
+        withResource(disk.materialize()) { tmp =>
+          dst.copyFromHostBuffer(0L, tmp, 0L, dataSize)
+        }
+        withResource(disk) { _ => disk = null }
+        _hostBuf = dst
+      }
+    } else {
+      dst.close()
+    }
   }
 
   private[shuffle] def residentSize: Long = if (disk == null) dataSize else 0L
@@ -83,6 +128,8 @@ final class RapidsUcxPacket(
   def rowCount: Long = {
     if (isInProcess) {
       local.numRows().toLong
+    } else if (isKudoPacket) {
+      kudoRowCount.toLong
     } else if (tableMeta != null) {
       tableMeta.rowCount()
     } else {
@@ -93,6 +140,8 @@ final class RapidsUcxPacket(
   def uncompressedDataSize: Long = {
     if (isInProcess) {
       dataSize
+    } else if (isKudoPacket) {
+      kudoRawSize
     } else if (tableMeta != null && tableMeta.bufferMeta() != null &&
         tableMeta.bufferMeta().uncompressedSize() > 0L) {
       math.max(dataSize, tableMeta.bufferMeta().uncompressedSize())
@@ -135,11 +184,37 @@ final class RapidsUcxPacket(
    * Spill a newly created packet from GPU RMM memory to off-heap host memory before
    * inserting into `RapidsUcxOutputQueue`. Called only while thread-local to the writer thread.
    */
-  def attachSpilledHostSlice(hb: HostMemoryBuffer): Unit = {
+  def attachSpilledHostSlice(
+      hb: HostMemoryBuffer,
+      newDataSize: Long = -1L,
+      newMeta: Array[Byte] = null,
+      lz4RawSize: Int = -1): Unit = {
     if (!closed.get() && _devBuf != null && _hostBuf == null) {
       _devBuf.close()
       _devBuf = null
       _hostBuf = hb
+      if (newDataSize >= 0L) _dataSize = newDataSize
+      if (newMeta != null) _serializedMeta = newMeta
+      if (lz4RawSize >= 0) _kudoLz4RawSize = lz4RawSize
+    } else {
+      hb.close()
+    }
+  }
+
+  private[shuffle] def replaceWithDecompressedHostSlice(
+      hb: HostMemoryBuffer,
+      rawBytes: Long): Unit = {
+    if (!closed.get() && _devBuf == null) {
+      if (disk != null) {
+        withResource(disk) { _ => disk = null }
+      }
+      if (_hostBuf != null) {
+        _hostBuf.close()
+      }
+      _hostBuf = hb
+      _dataSize = rawBytes
+      _kudoLz4RawSize = -1
+      _serializedMeta = RapidsUcxPacket.encodeKudoMeta(kudoRowCount)
     } else {
       hb.close()
     }
@@ -156,12 +231,18 @@ final class RapidsUcxPacket(
       }
     } else if (d != null) {
       d.incRefCount()
-      new RapidsUcxPacket(tableMeta, serializedMeta, d, null, dataSize, atEnd)
+      new RapidsUcxPacket(tableMeta, _serializedMeta, d, null, _dataSize, atEnd,
+        kudoRowCount = kudoRowCount, _fromLocalExecutor = _fromLocalExecutor,
+        _kudoLz4RawSize = _kudoLz4RawSize)
     } else if (h != null) {
       h.incRefCount()
-      new RapidsUcxPacket(tableMeta, serializedMeta, null, h, dataSize, atEnd)
+      new RapidsUcxPacket(tableMeta, _serializedMeta, null, h, _dataSize, atEnd,
+        kudoRowCount = kudoRowCount, _fromLocalExecutor = _fromLocalExecutor,
+        _kudoLz4RawSize = _kudoLz4RawSize)
     } else {
-      new RapidsUcxPacket(tableMeta, serializedMeta, null, null, dataSize, atEnd)
+      new RapidsUcxPacket(tableMeta, _serializedMeta, null, null, _dataSize, atEnd,
+        kudoRowCount = kudoRowCount, _fromLocalExecutor = _fromLocalExecutor,
+        _kudoLz4RawSize = _kudoLz4RawSize)
     }
   }
 
@@ -170,6 +251,19 @@ final class RapidsUcxPacket(
       if (isInProcess) {
         RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
           local.getColumnarBatch()
+        }
+      } else if (isKudoPacket) {
+        if (sparkTypes.isEmpty) {
+          new ColumnarBatch(Array.empty, kudoRowCount)
+        } else if (kudoRowCount <= 0 || dataSize <= 0L) {
+          GpuColumnVector.emptyBatchFromTypes(sparkTypes)
+        } else {
+          if (isKudoLz4) {
+            RapidsUcxPacket.decompressHostKudoBeforeSemaphore(Array(this))
+          }
+          RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
+            RapidsUcxPacket.assembleKudoNonEmpty(Array(this), sparkTypes)
+          }
         }
       } else if (_devBuf != null) {
         val bufferMeta = tableMeta.bufferMeta()
@@ -263,12 +357,59 @@ private[rapids] final class UcxPinnedOverflow {
 object RapidsUcxPacket {
   private val MaxPinnedOverflow = 2L << 30
   private val overflow = new UcxPinnedOverflow
+  private val KUDO_PACKET_MAGIC: Int = 0x4B55444F // 'KUDO'
+  private val KUDO_LZ4_PACKET_MAGIC: Int = 0x4B554C5A // 'KULZ'
+
+  private[shuffle] def encodeKudoMeta(rows: Int): Array[Byte] = {
+    val arr = new Array[Byte](8)
+    ByteBuffer.wrap(arr).order(ByteOrder.LITTLE_ENDIAN)
+      .putInt(KUDO_PACKET_MAGIC)
+      .putInt(rows)
+    arr
+  }
+
+  private[shuffle] def encodeKudoLz4Meta(rows: Int, rawBytes: Int): Array[Byte] = {
+    val arr = new Array[Byte](12)
+    ByteBuffer.wrap(arr).order(ByteOrder.LITTLE_ENDIAN)
+      .putInt(KUDO_LZ4_PACKET_MAGIC)
+      .putInt(rows)
+      .putInt(rawBytes)
+    arr
+  }
+
+  private def decodeKudoMeta(metaBytes: Array[Byte]): (Int, Int) = {
+    if (metaBytes != null && metaBytes.length == 8) {
+      val bb = ByteBuffer.wrap(metaBytes).order(ByteOrder.LITTLE_ENDIAN)
+      if (bb.getInt(0) == KUDO_PACKET_MAGIC) (bb.getInt(4), -1) else (-1, -1)
+    } else if (metaBytes != null && metaBytes.length == 12) {
+      val bb = ByteBuffer.wrap(metaBytes).order(ByteOrder.LITTLE_ENDIAN)
+      if (bb.getInt(0) == KUDO_LZ4_PACKET_MAGIC) (bb.getInt(4), bb.getInt(8)) else (-1, -1)
+    } else {
+      (-1, -1)
+    }
+  }
+
+  def fromKudoDevice(
+      devBuf: DeviceMemoryBuffer,
+      rows: Int,
+      fromLocal: Boolean = false): RapidsUcxPacket = {
+    devBuf.incRefCount()
+    closeOnExcept(devBuf) { _ =>
+      new RapidsUcxPacket(null, encodeKudoMeta(rows), devBuf, null, devBuf.getLength,
+        atEnd = false, kudoRowCount = rows, _fromLocalExecutor = fromLocal)
+    }
+  }
+
+  def fromKudoEmpty(rows: Int, fromLocal: Boolean = false): RapidsUcxPacket = {
+    new RapidsUcxPacket(null, encodeKudoMeta(rows), null, null, 0L,
+      atEnd = false, kudoRowCount = rows, _fromLocalExecutor = fromLocal)
+  }
 
   // Takes one reference. No wire header, host staging buffer or raw device address.
   def fromLocal(batch: SpillableColumnarBatch): RapidsUcxPacket = {
     closeOnExcept(batch) { held =>
       new RapidsUcxPacket(null, Array.emptyByteArray, null, null, held.sizeInBytes,
-        atEnd = false, local = held)
+        atEnd = false, local = held, _fromLocalExecutor = true)
     }
   }
 
@@ -287,23 +428,35 @@ object RapidsUcxPacket {
 
   def fromDirectMetaBytes(metaBytes: Array[Byte], devBuf: DeviceMemoryBuffer): RapidsUcxPacket = {
     closeOnExcept(devBuf) { _ =>
-      val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
-      direct.put(metaBytes)
-      direct.flip()
-      val meta = TableMeta.getRootAsTableMeta(direct)
+      val (kRows, kRaw) = decodeKudoMeta(metaBytes)
       val sz = if (devBuf != null) devBuf.getLength else 0L
-      new RapidsUcxPacket(meta, metaBytes, devBuf, null, sz, atEnd = false)
+      if (kRows >= 0) {
+        new RapidsUcxPacket(null, metaBytes, devBuf, null, sz, atEnd = false,
+          kudoRowCount = kRows, _kudoLz4RawSize = kRaw)
+      } else {
+        val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
+        direct.put(metaBytes)
+        direct.flip()
+        val meta = TableMeta.getRootAsTableMeta(direct)
+        new RapidsUcxPacket(meta, metaBytes, devBuf, null, sz, atEnd = false)
+      }
     }
   }
 
   def fromHostMetaBytes(metaBytes: Array[Byte], hostBuf: HostMemoryBuffer): RapidsUcxPacket = {
     closeOnExcept(hostBuf) { _ =>
-      val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
-      direct.put(metaBytes)
-      direct.flip()
-      val meta = TableMeta.getRootAsTableMeta(direct)
+      val (kRows, kRaw) = decodeKudoMeta(metaBytes)
       val sz = if (hostBuf != null) hostBuf.getLength else 0L
-      new RapidsUcxPacket(meta, metaBytes, null, hostBuf, sz, atEnd = false)
+      if (kRows >= 0) {
+        new RapidsUcxPacket(null, metaBytes, null, hostBuf, sz, atEnd = false,
+          kudoRowCount = kRows, _kudoLz4RawSize = kRaw)
+      } else {
+        val direct = ByteBuffer.allocateDirect(metaBytes.length).order(ByteOrder.LITTLE_ENDIAN)
+        direct.put(metaBytes)
+        direct.flip()
+        val meta = TableMeta.getRootAsTableMeta(direct)
+        new RapidsUcxPacket(meta, metaBytes, null, hostBuf, sz, atEnd = false)
+      }
     }
   }
 
@@ -332,29 +485,42 @@ object RapidsUcxPacket {
     new RapidsUcxPacket(directMeta, bytes, null, null, 0L, atEnd = false)
   }
 
+  private def allocateHostStaging(
+      bytes: Long,
+      overflowShuffle: Option[Int]): HostMemoryBuffer = {
+    overflowShuffle match {
+      case Some(id) =>
+        val limit = math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
+        overflow.tryAllocate(bytes, limit).orElse(HostAlloc.tryAllocPageable(bytes))
+          .getOrElse(throw new PipelinedGroupLostException(id, "host staging budget exhausted"))
+      case None =>
+        HostAlloc.tryAllocPageable(bytes)
+          .getOrElse(HostMemoryBuffer.allocate(bytes, false))
+    }
+  }
+
   /**
    * Spill a batch of newly created packets into a single contiguous `HostMemoryBuffer`
-   * using asynchronous D2H copies and a single stream sync (avoiding per-partition `malloc` and
-   * `cudaStreamSynchronize` overhead when downstream consumer stages are still launching).
+   * using asynchronous D2H copies and a single stream sync, applying fast host-CPU LZ4
+   * compression to eligible Kudo partition slices so multi-wave and cross-node buffers shrink
+   * without consuming GPU SM or semaphore time.
    */
   def spillBatchToHost(packets: ArrayBuffer[RapidsUcxPacket],
       overflowShuffle: Option[Int] = None): Unit = {
     var totalBytes = 0L
+    var canCompressKudo = false
     var i = 0
     while (i < packets.length) {
-      totalBytes += packets(i).deviceDataSize
+      val p = packets(i)
+      val dbSz = p.deviceDataSize
+      totalBytes += dbSz
+      if (dbSz >= 2048L && dbSz <= (1L << 30) && p.isKudoPacket && !p.isKudoLz4 && !p.isInProcess) {
+        canCompressKudo = true
+      }
       i += 1
     }
-    if (totalBytes > 0L) {
-      val staging = overflowShuffle match {
-        case Some(id) =>
-          val limit = math.min(MaxPinnedOverflow, PinnedMemoryPool.getTotalPoolSizeBytes / 8)
-          overflow.tryAllocate(totalBytes, limit).orElse(HostAlloc.tryAllocPageable(totalBytes))
-            .getOrElse(throw new PipelinedGroupLostException(id, "host staging budget exhausted"))
-        case None =>
-          HostAlloc.tryAllocPageable(totalBytes)
-            .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))
-      }
+    if (totalBytes > 0L && !canCompressKudo) {
+      val staging = allocateHostStaging(totalBytes, overflowShuffle)
       withResource(staging) { superHost =>
         val slices = new ArrayBuffer[HostMemoryBuffer](packets.length)
         closeOnExcept(slices) { _ =>
@@ -373,7 +539,6 @@ object RapidsUcxPacket {
               k += 1
             }
           } finally {
-            // Fence earlier copies before returning slices to the pool on failure.
             Cuda.DEFAULT_STREAM.sync()
           }
         }
@@ -386,6 +551,178 @@ object RapidsUcxPacket {
             sIdx += 1
           }
           m += 1
+        }
+      }
+    } else if (totalBytes > 0L) {
+      val lz4 = LZ4Factory.fastestInstance().fastCompressor()
+      withResource(HostMemoryBuffer.allocate(totalBytes, false)) { rawHost =>
+        var off = 0L
+        var k = 0
+        var maxCompTotal = 0L
+        try {
+          while (k < packets.length) {
+            val p = packets(k)
+            val db = p.currentDevBuf
+            if (db != null && p.dataSize > 0L) {
+              withResource(rawHost.slice(off, p.dataSize)) { hs =>
+                hs.copyFromDeviceBufferAsync(db, Cuda.DEFAULT_STREAM)
+              }
+              off += p.dataSize
+              if (p.isKudoPacket && !p.isKudoLz4 &&
+                  p.dataSize >= 2048L && p.dataSize <= (1L << 30)) {
+                maxCompTotal += lz4.maxCompressedLength(p.dataSize.toInt).toLong
+              } else {
+                maxCompTotal += p.dataSize
+              }
+            }
+            k += 1
+          }
+        } finally {
+          Cuda.DEFAULT_STREAM.sync()
+        }
+        withResource(HostMemoryBuffer.allocate(maxCompTotal, false)) { compWork =>
+          val outLens = new ArrayBuffer[Long](packets.length)
+          val outRaws = new ArrayBuffer[Int](packets.length)
+          var srcOff = 0L
+          var dstOff = 0L
+          var c = 0
+          while (c < packets.length) {
+            val p = packets(c)
+            if (p.currentDevBuf != null && p.dataSize > 0L) {
+              val rawLenLong = p.dataSize
+              if (p.isKudoPacket && !p.isKudoLz4 &&
+                  rawLenLong >= 2048L && rawLenLong <= (1L << 30)) {
+                val rawLen = rawLenLong.toInt
+                val maxDst = lz4.maxCompressedLength(rawLen)
+                val compLen = lz4.compress(
+                  rawHost.asByteBuffer(srcOff, rawLen), 0, rawLen,
+                  compWork.asByteBuffer(dstOff, maxDst), 0, maxDst)
+                if (compLen < rawLen - (rawLen >>> 3)) {
+                  outLens += compLen.toLong
+                  outRaws += rawLen
+                  dstOff += compLen.toLong
+                } else {
+                  compWork.copyFromHostBuffer(dstOff, rawHost, srcOff, rawLenLong)
+                  outLens += rawLenLong
+                  outRaws += -1
+                  dstOff += rawLenLong
+                }
+              } else {
+                compWork.copyFromHostBuffer(dstOff, rawHost, srcOff, rawLenLong)
+                outLens += rawLenLong
+                outRaws += -1
+                dstOff += rawLenLong
+              }
+              srcOff += rawLenLong
+            }
+            c += 1
+          }
+          val finalHost = allocateHostStaging(dstOff, overflowShuffle)
+          withResource(finalHost) { fh =>
+            fh.copyFromHostBuffer(0L, compWork, 0L, dstOff)
+            val slices = new ArrayBuffer[HostMemoryBuffer](outLens.length)
+            closeOnExcept(slices) { _ =>
+              var fOff = 0L
+              var s = 0
+              while (s < outLens.length) {
+                val sl = outLens(s)
+                slices += fh.slice(fOff, sl)
+                fOff += sl
+                s += 1
+              }
+            }
+            var sIdx = 0
+            var m = 0
+            while (m < packets.length) {
+              val p = packets(m)
+              if (p.currentDevBuf != null && p.dataSize > 0L) {
+                val sl = outLens(sIdx)
+                val rw = outRaws(sIdx)
+                val meta = if (rw >= 0) encodeKudoLz4Meta(p.kudoRowCount, rw) else null
+                p.attachSpilledHostSlice(slices(sIdx), sl, meta, rw)
+                sIdx += 1
+              }
+              m += 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Decompress any host-LZ4 Kudo packets into a single contiguous `HostMemoryBuffer` on the
+   * consumer CPU thread BEFORE acquiring `GpuSemaphore`.
+   */
+  def decompressHostKudoBeforeSemaphore(packets: Array[RapidsUcxPacket]): Unit = {
+    var hasLz4 = false
+    var rawHostTotal = 0L
+    var i = 0
+    while (i < packets.length) {
+      val p = packets(i)
+      if (p.isKudoLz4) hasLz4 = true
+      if (!p.isInProcess && p.currentDevBuf == null && p.dataSize > 0L) {
+        rawHostTotal += p.kudoRawSize
+      }
+      i += 1
+    }
+    if (hasLz4 && rawHostTotal > 0L) {
+      val fastDec = LZ4Factory.fastestInstance().fastDecompressor()
+      val superDecomp = HostAlloc.tryAllocPageable(rawHostTotal)
+        .getOrElse(HostMemoryBuffer.allocate(rawHostTotal, false))
+      withResource(superDecomp) { sd =>
+        var off = 0L
+        var k = 0
+        while (k < packets.length) {
+          val p = packets(k)
+          if (p.isKudoLz4 && p.currentDevBuf == null && p.dataSize > 0L) {
+            val hb = p.currentHostBuf
+            val compLen = Math.toIntExact(p.dataSize)
+            val rawLen = p.kudoLz4RawSize
+            fastDec.decompress(
+              hb.asByteBuffer(0L, compLen), 0,
+              sd.asByteBuffer(off, rawLen), 0, rawLen)
+            val hs = sd.slice(off, rawLen.toLong)
+            p.replaceWithDecompressedHostSlice(hs, rawLen.toLong)
+            off += rawLen.toLong
+          } else if (!p.isInProcess && p.currentDevBuf == null && p.dataSize > 0L) {
+            val hb = p.currentHostBuf
+            val len = p.dataSize
+            sd.copyFromHostBuffer(off, hb, 0L, len)
+            val hs = sd.slice(off, len)
+            p.replaceWithDecompressedHostSlice(hs, len)
+            off += len
+          }
+          k += 1
+        }
+      }
+    }
+  }
+
+  def stageDiskPacketsToContiguousHost(packets: Array[RapidsUcxPacket]): Unit = {
+    var diskBytes = 0L
+    var i = 0
+    while (i < packets.length) {
+      val p = packets(i)
+      if (p.hasDiskPayload) {
+        diskBytes += p.dataSize
+      }
+      i += 1
+    }
+    if (diskBytes > 0L) {
+      val backing = HostAlloc.tryAllocPageable(diskBytes)
+        .getOrElse(HostMemoryBuffer.allocate(diskBytes, false))
+      withResource(backing) { superHost =>
+        var off = 0L
+        var k = 0
+        while (k < packets.length) {
+          val p = packets(k)
+          if (p.hasDiskPayload) {
+            val slice = superHost.slice(off, p.dataSize)
+            p.stageDiskIntoSlice(slice)
+            off += p.dataSize
+          }
+          k += 1
         }
       }
     }
@@ -403,6 +740,137 @@ object RapidsUcxPacket {
     }
   }
 
+  private final case class KudoPacketsToAssemble(packets: Array[RapidsUcxPacket])
+      extends AutoCloseable {
+    override def close(): Unit = packets.safeClose()
+  }
+
+  private def splitKudoPacketsFn: KudoPacketsToAssemble => Seq[KudoPacketsToAssemble] = { kp =>
+    closeOnExcept(kp) { _ =>
+      val arr = kp.packets
+      if (arr.length <= 1) {
+        throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
+          s"Cannot split a sequence of ${arr.length} Kudo packets")
+      }
+      val (l, r) = arr.splitAt(arr.length / 2)
+      Seq(KudoPacketsToAssemble(l), KudoPacketsToAssemble(r))
+    }
+  }
+
+  private[shuffle] def assembleKudoNonEmpty(
+      pkts: Array[RapidsUcxPacket],
+      sparkTypes: Array[DataType]): ColumnarBatch = {
+    val schema = GpuColumnVector.from(sparkTypes)
+    if (pkts.length == 1 && pkts(0).currentDevBuf != null) {
+      val db = pkts(0).currentDevBuf
+      val len = pkts(0).dataSize
+      withResource(HostMemoryBuffer.allocate(16L, false)) { offHost =>
+        offHost.setLong(0L, 0L)
+        offHost.setLong(8L, len)
+        withResource(DeviceMemoryBuffer.allocate(16L)) { offDev =>
+          offDev.copyFromHostBuffer(offHost)
+          withResource(KudoGpuSerializer.assembleFromDeviceRaw(schema, db, offDev)) { tbl =>
+            GpuColumnVector.from(tbl, sparkTypes)
+          }
+        }
+      }
+    } else {
+      val n = pkts.length
+      var totalBytes = 0L
+      var hostBytes = 0L
+      var hostCnt = 0
+      var i = 0
+      while (i < n) {
+        val p = pkts(i)
+        val len = p.dataSize
+        totalBytes += len
+        if (p.currentDevBuf == null) {
+          hostBytes += len
+          hostCnt += 1
+        }
+        i += 1
+      }
+      val offLen = 8L * (n + 1)
+      withResource(HostMemoryBuffer.allocate(offLen, false)) { offHost =>
+        var curOff = 0L
+        var j = 0
+        while (j < n) {
+          offHost.setLong(j * 8L, curOff)
+          curOff += pkts(j).dataSize
+          j += 1
+        }
+        offHost.setLong(n * 8L, totalBytes)
+        withResource(DeviceMemoryBuffer.allocate(totalBytes)) { mergedDev =>
+          withResource(DeviceMemoryBuffer.allocate(offLen)) { offDev =>
+            if (hostCnt == n) {
+              // All chunks reside on host: coalesce into a single staging buffer for one H2D DMA.
+              val hostStage = HostAlloc.tryAllocPageable(totalBytes)
+                .getOrElse(HostMemoryBuffer.allocate(totalBytes, false))
+              withResource(hostStage) { hs =>
+                var hOff = 0L
+                var k = 0
+                while (k < n) {
+                  val p = pkts(k)
+                  val hb = p.currentHostBuf
+                  hs.copyFromHostBuffer(hOff, hb, 0L, p.dataSize)
+                  hOff += p.dataSize
+                  k += 1
+                }
+                try {
+                  mergedDev.copyFromHostBufferAsync(0L, hs, 0L, totalBytes, Cuda.DEFAULT_STREAM)
+                  offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
+                } finally {
+                  Cuda.DEFAULT_STREAM.sync()
+                }
+              }
+            } else if (hostCnt == 0) {
+              // All chunks reside in GPU device memory: async D2D stream copies + offsets upload.
+              var dOff = 0L
+              var k = 0
+              try {
+                while (k < n) {
+                  val p = pkts(k)
+                  mergedDev.copyFromDeviceBufferAsync(
+                    dOff, p.currentDevBuf, 0L, p.dataSize, Cuda.DEFAULT_STREAM)
+                  dOff += p.dataSize
+                  k += 1
+                }
+                offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
+              } finally {
+                Cuda.DEFAULT_STREAM.sync()
+              }
+            } else {
+              // Mixed device + spilled/remote host chunks.
+              var mOff = 0L
+              var k = 0
+              try {
+                while (k < n) {
+                  val p = pkts(k)
+                  val db = p.currentDevBuf
+                  if (db != null) {
+                    mergedDev.copyFromDeviceBufferAsync(mOff, db, 0L, p.dataSize,
+                      Cuda.DEFAULT_STREAM)
+                  } else {
+                    val hb = p.currentHostBuf
+                    mergedDev.copyFromHostBufferAsync(mOff, hb, 0L, p.dataSize, Cuda.DEFAULT_STREAM)
+                  }
+                  mOff += p.dataSize
+                  k += 1
+                }
+                offDev.copyFromHostBufferAsync(0L, offHost, 0L, offLen, Cuda.DEFAULT_STREAM)
+              } finally {
+                Cuda.DEFAULT_STREAM.sync()
+              }
+            }
+            withResource(KudoGpuSerializer.assembleFromDeviceRaw(schema, mergedDev, offDev)) {
+              tbl => GpuColumnVector.from(tbl, sparkTypes)
+            }
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Coalesce and decompress an array of pre-fetched `RapidsUcxPacket`s into GPU `ColumnarBatch`es
    * under a single `GpuSemaphore` acquisition, uploading host-resident payloads in one contiguous
@@ -415,6 +883,58 @@ object RapidsUcxPacket {
       maxDecompressBatchMemory: Long): Iterator[ColumnarBatch] = {
     if (packets.isEmpty) {
       Iterator.empty
+    } else if (packets.forall(_.isKudoPacket)) {
+      if (sparkTypes.isEmpty) {
+        withResource(packets) { _ =>
+          val rows = packets.iterator.map(_.rowCount).sum
+          if (rows == 0L) {
+            Iterator.empty
+          } else {
+            Iterator.single(new ColumnarBatch(Array.empty, Math.toIntExact(rows)))
+          }
+        }
+      } else {
+        var sawZeroRow = false
+        val kept = new ArrayBuffer[RapidsUcxPacket](packets.length)
+        closeOnExcept(kept) { _ =>
+          var idx = 0
+          try {
+            while (idx < packets.length) {
+              val p = packets(idx)
+              if (p.rowCount <= 0L || p.dataSize <= 0L) {
+                if (p.rowCount == 0L) sawZeroRow = true
+                p.close()
+              } else {
+                kept += p
+              }
+              idx += 1
+            }
+          } catch {
+            case t: Throwable =>
+              while (idx < packets.length) {
+                packets(idx).safeClose(t)
+                idx += 1
+              }
+              throw t
+          }
+        }
+        if (kept.isEmpty) {
+          if (sawZeroRow) {
+            Iterator.single(GpuColumnVector.emptyBatchFromTypes(sparkTypes))
+          } else {
+            Iterator.empty
+          }
+        } else {
+          val keptArr = kept.toArray
+          if (keptArr.exists(_.isKudoLz4)) {
+            decompressHostKudoBeforeSemaphore(keptArr)
+          }
+          RmmRapidsRetryIterator.withRetry(
+              KudoPacketsToAssemble(keptArr), splitKudoPacketsFn) {
+            attempt => assembleKudoNonEmpty(attempt.packets, sparkTypes)
+          }
+        }
+      }
     } else if (packets.length == 1 && {
       val p = packets(0)
       p.isInProcess || p.tableMeta == null || p.tableMeta.bufferMeta() == null ||
@@ -867,6 +1387,8 @@ final class RapidsUcxOutputQueue(
 
   def hasBufferedOutput: Boolean = queuedBytes > 0L
 
+  def isOverContinueThreshold: Boolean = queuedBytes > continueBytes
+
   private def ensurePartitionsLocked(minParts: Int): Unit = {
     if (minParts > expectedPartitions) {
       expectedPartitions = minParts
@@ -1001,17 +1523,21 @@ final class RapidsUcxOutputQueue(
           retainForReplay = true
         }
         var projected = queuedBytes + pendingDeviceBytes
+        val effectiveDevCap = if (!tee && isSingleUse &&
+            (spillLateReaders || RapidsUcxOutputQueueManager.hasRemotePeers)) {
+          math.min(512L << 20, math.min(deviceBudget, maxOutputBufferBytes))
+        } else {
+          math.min(deviceBudget, maxOutputBufferBytes)
+        }
         var sIdx = 0
         while (sIdx < packets.length) {
           val pkt = packets(sIdx)
-          // Strictly cap GPU RMM residency per shuffle at maxOutputBufferBytes; spill only
-          // overflow above maxOutputBufferBytes into a single coalesced HostMemoryBuffer.
-          // Local batches count towards backpressure but SpillFramework owns their
-          // residency, including spill to disk when the host tier fills.
+          // Strictly cap GPU RMM residency per shuffle; on multi-peer or wave-deferred shuffles,
+          // spill and host-LZ4 compress early so cross-node TCP and host pools hold compact chunks.
           if (tee) {
             hostReservation += pkt.replayBytes
           } else if (!pkt.isInProcess && pkt.deviceDataSize > 0L &&
-              projected + pkt.deviceDataSize > math.min(deviceBudget, maxOutputBufferBytes)) {
+              projected + pkt.deviceDataSize > effectiveDevCap) {
             toSpill += pkt
             hostReservation += pkt.deviceDataSize
           } else {
@@ -1043,12 +1569,21 @@ final class RapidsUcxOutputQueue(
         packets.foreach(p => history += p.retainCopy())
         RapidsUcxPacket.spillBatchToHost(history)
       }
-      if (directToDisk) {
-        toSpill.foreach(_.stageOnDisk())
-      } else if (toSpill.nonEmpty) {
-        // Pageable D2H can block a producer on every partition. Prefer the bounded
-        // pinned pool for transient overflow, not for long-lived replay history.
-        RapidsUcxPacket.spillBatchToHost(toSpill, if (isSingleUse) Some(shuffleId) else None)
+      if (toSpill.nonEmpty) {
+        // Always batch D2H + CPU LZ4 into host memory first (1 stream sync instead of 256);
+        // only flush compressed host slices to disk if compressed bytes still exceed hostBudget.
+        RapidsUcxPacket.spillBatchToHost(
+          toSpill, if (isSingleUse && !directToDisk) Some(shuffleId) else None)
+        if (directToDisk) {
+          val compressedBytes = toSpill.iterator.map(_.residentSize).sum
+          val mustWriteDisk = lock.synchronized {
+            val residentNow = queues.iterator.map(_.residentBytes).sum - queuedBytes
+            compressedBytes > hostBudget - residentNow - pendingHostBytes
+          }
+          if (mustWriteDisk) {
+            toSpill.foreach(_.stageOnDisk())
+          }
+        }
       } else if (fenceDeviceWrites && !tee) {
         // A batched spill already fences all preceding writes on this stream.
         Cuda.DEFAULT_STREAM.sync()
@@ -1241,6 +1776,14 @@ final class RapidsUcxOutputQueue(
 object RapidsUcxOutputQueueManager extends Logging {
   val DEFAULT_MAX_OUTPUT_BUFFER_BYTES: Long = 1536L * 1024L * 1024L
 
+  @volatile private var _hasRemotePeers: Boolean = false
+
+  def hasRemotePeers: Boolean = _hasRemotePeers
+
+  def setHasRemotePeers(value: Boolean): Unit = {
+    _hasRemotePeers = value
+  }
+
   private val LocalMasterCoresRegex = """local\[(\d+)(?:,\s*\d+)?\]""".r
 
   def executorTaskSlotCapacity(conf: SparkConf): Int = {
@@ -1277,7 +1820,7 @@ object RapidsUcxOutputQueueManager extends Logging {
         if (activeWideShuffles >= 2) {
           math.max(4, slots / 2)
         } else {
-          math.max(8, (slots * 3) / 4)
+          slots
         }
     }
   }
@@ -1386,6 +1929,7 @@ object RapidsUcxOutputQueueManager extends Logging {
   }
 
   def clearAll(): Unit = {
+    _hasRemotePeers = false
     val it = queues.entrySet().iterator()
     while (it.hasNext) {
       val entry = it.next()
@@ -1778,7 +2322,13 @@ final class RapidsLocalIntraSource(
         inFlight = false
       }
       val done = batch.atEnd && endDelivered.compareAndSet(false, true)
-      exchangeQueue.enqueueBatch(batch.packets, done, 0L)
+      val pkts = batch.packets
+      var i = 0
+      while (i < pkts.length) {
+        pkts(i).markFromLocalExecutor()
+        i += 1
+      }
+      exchangeQueue.enqueueBatch(pkts, done, 0L)
       if (!batch.atEnd) {
         maybeRequestNext()
       }

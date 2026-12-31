@@ -84,7 +84,9 @@ private[shims] final class UcxPartitionFanout(
         if (context != null) StreamingStageGroupAdmission.acquireForReadyBatch(context)
         closeOnExcept(withRetryNoSplit[DeviceMemoryBuffer](handle.materialize())) { buffer =>
           new RapidsUcxPacket(packet.tableMeta, packet.serializedMeta, buffer, null,
-            packet.dataSize, packet.atEnd)
+            packet.dataSize, packet.atEnd,
+            kudoRowCount = packet.kudoRowCount, _fromLocalExecutor = packet.isLocalRead,
+            _kudoLz4RawSize = packet.kudoLz4RawSize)
         }
       case None => packet.retainCopy()
     }
@@ -128,7 +130,7 @@ private[shims] final class UcxPartitionFanout(
       throw new PipelinedGroupLostException(shuffleId, "receiver replay budget exhausted")
     }
     try {
-      if (localFanout && packet.currentDevBuf != null && packet.dataSize >= (16L << 20)) {
+      if (localFanout && packet.currentDevBuf != null) {
         val buffer = packet.currentDevBuf
         buffer.incRefCount()
         val handle = closeOnExcept(buffer)(b => SpillableDeviceBufferHandle(b))

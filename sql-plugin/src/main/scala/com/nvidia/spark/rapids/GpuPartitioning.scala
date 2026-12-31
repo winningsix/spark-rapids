@@ -58,15 +58,26 @@ trait GpuPartitioning extends Partitioning with Serializable {
 
   private[this] var forceHostSerialized: Boolean = false
   private[this] var forceGpuShuffle: Boolean = false
+  private[this] var forcePipelinedGpuShuffle: Boolean = false
+  private[this] var forcePipelinedKudo: Boolean = false
 
   def setForceHostSerialized(): Unit = {
     forceHostSerialized = true
     forceGpuShuffle = false
+    forcePipelinedGpuShuffle = false
+    forcePipelinedKudo = false
   }
 
   def setForceGpuShuffle(): Unit = {
     forceGpuShuffle = true
     forceHostSerialized = false
+  }
+
+  def setForcePipelinedGpuShuffle(useKudo: Boolean): Unit = {
+    forceGpuShuffle = true
+    forceHostSerialized = false
+    forcePipelinedGpuShuffle = true
+    forcePipelinedKudo = useKudo
   }
 
   def usesGPUShuffle: Boolean = forceGpuShuffle || (!forceHostSerialized && _useGPUShuffle)
@@ -96,7 +107,9 @@ trait GpuPartitioning extends Partitioning with Serializable {
             table.contiguousSplit(parts: _*)
           }
         }
-        GpuShuffleEnv.rapidsShuffleCodec match {
+        val effectiveCodec =
+          if (forcePipelinedGpuShuffle) None else GpuShuffleEnv.rapidsShuffleCodec
+        effectiveCodec match {
           case Some(codec) =>
             compressSplits(splits, codec, contiguousTables)
           case None =>
@@ -288,12 +301,87 @@ trait GpuPartitioning extends Partitioning with Serializable {
     }
   }
 
+  private def slicePipelinedKudoOnGpuAndClose(
+      numRows: Int,
+      partitionIndexes: Array[Int],
+      partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
+    if (numRows <= 0) {
+      partitionColumns.safeClose()
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
+      Array.empty[(ColumnarBatch, Int)]
+    } else {
+      partitionColumns.foreach(_.getBase.getNullCount)
+      val (dataDev, offsetsHost) = withResource(partitionColumns) { _ =>
+        withResource(new Table(partitionColumns.map(_.getBase): _*)) { table =>
+          val dmbs = gpuSplitAndSerialize(table, partitionIndexes.tail: _*)
+          val data = dmbs(0)
+          val offsets = dmbs(1)
+          withResource(offsets) { _ =>
+            closeOnExcept(data) { _ =>
+              val offHost = HostMemoryBuffer.allocate(offsets.getLength, false)
+              closeOnExcept(offHost) { _ =>
+                offHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
+                Cuda.DEFAULT_STREAM.sync()
+                (data, offHost)
+              }
+            }
+          }
+        }
+      }
+      GpuSemaphore.releaseIfNecessary(TaskContext.get())
+      withResource(dataDev) { _ =>
+        withResource(offsetsHost) { _ =>
+          val out = new ArrayBuffer[(ColumnarBatch, Int)](numPartitions)
+          closeOnExcept(new ArrayBuffer[ColumnarBatch](numPartitions)) { created =>
+            var prevRowIdx = 0
+            var i = 1
+            val limit = math.min(numPartitions, partitionIndexes.length)
+            while (i < limit) {
+              val curRowIdx = partitionIndexes(i)
+              val partRows = curRowIdx - prevRowIdx
+              if (partRows > 0) {
+                val byteStart = offsetsHost.getLong((i - 1) * 8L)
+                val byteEnd = offsetsHost.getLong(i * 8L)
+                val sliceLen = byteEnd - byteStart
+                if (sliceLen > 0L) {
+                  val sliceDev = dataDev.slice(byteStart, sliceLen)
+                  val cb = closeOnExcept(sliceDev)(s => GpuKudoPackedColumn.from(s, partRows))
+                  created += cb
+                  out += ((cb, i - 1))
+                }
+              }
+              prevRowIdx = curRowIdx
+              i += 1
+            }
+            val lastPartRows = numRows - prevRowIdx
+            if (lastPartRows > 0) {
+              val byteStart = offsetsHost.getLong((numPartitions - 1) * 8L)
+              val byteEnd = offsetsHost.getLong(numPartitions * 8L)
+              val sliceLen = byteEnd - byteStart
+              if (sliceLen > 0L) {
+                val sliceDev = dataDev.slice(byteStart, sliceLen)
+                val cb = closeOnExcept(sliceDev)(s => GpuKudoPackedColumn.from(s, lastPartRows))
+                created += cb
+                out += ((cb, numPartitions - 1))
+              }
+            }
+            out.toArray
+          }
+        }
+      }
+    }
+  }
+
   def sliceInternalGpuOrCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
       partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
     // Both GPU slicers build a cuDF Table, which cannot hold a rows-only batch. The CPU
     // slicer cuts one by row count, and every shuffle writer accepts its zero-column slices.
     val rowsOnly = partitionColumns.isEmpty
-    if (usesKudoGPUSlicing && !rowsOnly) {
+    if (forcePipelinedGpuShuffle && forcePipelinedKudo && !rowsOnly) {
+      NvtxRegistry.SLICE_INTERNAL_GPU {
+        slicePipelinedKudoOnGpuAndClose(numRows, partitionIndexes, partitionColumns)
+      }
+    } else if (usesKudoGPUSlicing && !rowsOnly) {
       sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns)
     } else {
       val sliceOnGpu = usesGPUShuffle && !rowsOnly

@@ -22,9 +22,11 @@ import com.nvidia.spark.rapids.shuffle.RapidsStreamingChunkController._
 import org.scalatest.funsuite.AnyFunSuite
 
 class SrdStagingSuite extends AnyFunSuite {
-  test("SRD wins over the CUDA mask only when explicitly enabled") {
+  test("SRD and non-RDMA TCP win over CUDA mask unless negated") {
     assert(usePinnedStaging("self,cuda_copy,cuda_ipc,tcp,srd"))
+    assert(usePinnedStaging("self,sm,cuda_ipc,cuda_copy,tcp"))
     assert(!usePinnedStaging("self,cuda_ipc,rc_mlx5,dc_mlx5"))
+    assert(!usePinnedStaging("self,cuda_ipc,tcp,rc_mlx5"))
     assert(!usePinnedStaging("^tcp,srd"))
   }
 
