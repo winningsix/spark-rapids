@@ -287,6 +287,16 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val SHUFFLE_UCX_STREAMING_NUM_LANES = conf("spark.cudf.shuffle.ucx.streaming.numLanes")
+    .doc("Optional number of parallel UCX worker and endpoint lanes per peer for streaming " +
+      "shuffle transport. When unset, defaults to 4 on non-RDMA pinned TCP to stripe across " +
+      "multi-queue NIC flows and 1 on CUDA IPC / RDMA / EFA SRD.")
+    .internal()
+    .startupOnly()
+    .integerConf
+    .checkValue(_ >= 1, "numLanes must be at least 1")
+    .createOptional
+
   val SHUFFLE_UCX_LISTENER_START_PORT = conf("spark.cudf.shuffle.ucx.listenerStartPort")
     .doc("Starting port to try to bind the UCX listener.")
     .internal()

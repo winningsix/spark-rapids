@@ -2448,6 +2448,7 @@ final class RapidsLocalIntraSource(
 
 trait RapidsUcxTransportBridge extends AutoCloseable {
   def startListener(bindHost: String): Int
+  def extraListenerPorts: Array[Int] = Array.emptyIntArray
   def setLocalPeerIndex(peerIndex: Int): Unit
   def connectPeer(peer: RapidsUcxPeerInfo): Unit
   def openRemoteSource(
