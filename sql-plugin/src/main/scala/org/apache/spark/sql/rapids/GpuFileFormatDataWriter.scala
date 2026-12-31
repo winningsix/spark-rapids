@@ -400,6 +400,149 @@ class GpuSingleDirectoryDataWriter(
 }
 
 /**
+ * Multiplexed single-directory data writer owning `numSubFiles` sub-partition file writers
+ * (`-c000`, `-c001`, ...) so a single live consumer task can drain `numSubFiles` pipelined
+ * shuffle partitions directly from GPU HBM while preserving exact output file counts and
+ * per-partition file boundaries.
+ */
+class GpuMultiplexedSingleDirectoryDataWriter(
+    description: GpuWriteJobDescription,
+    taskAttemptContext: TaskAttemptContext,
+    committer: FileCommitProtocol,
+    debugOutputBasePath: Option[String],
+    partitionIds: Array[Int])
+  extends GpuFileFormatDataWriter(description, taskAttemptContext, committer) {
+
+  override protected val reportSingleWriter: Boolean = false
+  private val slots: Array[WriterAndStatus] = Array.fill(partitionIds.length)(new WriterAndStatus())
+  private val maxConcurrentOpenSlots: Int = {
+    val wideSchema = description.dataColumns.length >= 24
+    val smallGpu = GpuDeviceManager.getMemorySize < (64L << 30)
+    if (wideSchema && smallGpu) 2 else Int.MaxValue
+  }
+  private val openSlotOrder = new scala.collection.mutable.ArrayBuffer[Int](8)
+  private var nextFileCounter: Int = 0
+  private var openedWritersCount: Int = 0
+
+  private def ensureSlotWriter(subIdx: Int): WriterAndStatus = {
+    val st = slots(subIdx)
+    if (st.writer != null) {
+      val pos = openSlotOrder.indexOf(subIdx)
+      if (pos >= 0 && pos != openSlotOrder.length - 1) {
+        openSlotOrder.remove(pos)
+        openSlotOrder += subIdx
+      }
+      st
+    } else {
+      while (openSlotOrder.length >= maxConcurrentOpenSlots) {
+        val victimIdx = openSlotOrder.remove(0)
+        releaseOutWriter(slots(victimIdx))
+      }
+      openSlotWriter(st)
+      openSlotOrder += subIdx
+      st
+    }
+  }
+
+  private def openSlotWriter(status: WriterAndStatus): Unit = {
+    status.recordsInFile = 0
+    releaseOutWriter(status)
+    val fc = nextFileCounter
+    nextFileCounter += 1
+    assert(fc <= MAX_FILE_COUNTER, s"File counter $fc is beyond max value $MAX_FILE_COUNTER")
+    status.fileCounter = fc
+    val ext = description.outputWriterFactory.getFileExtension(taskAttemptContext)
+    val currentPath = FileCommitProtocolShims.newTaskTempFile(
+      committer,
+      taskAttemptContext,
+      None,
+      f"-c$fc%03d" + ext)
+    val debugOutputPath = debugOutputBasePath.map { base =>
+      base + s"/DEBUG_${taskAttemptContext.getTaskAttemptID}_c$fc%03d_${System.nanoTime()}.debug"
+    }
+    status.writer = description.outputWriterFactory.newInstance(
+      path = currentPath,
+      dataSchema = description.dataColumns.toStructType,
+      context = taskAttemptContext,
+      statsTrackers = statsTrackers,
+      debugOutputPath = debugOutputPath,
+      fileIO = taskFileIO)
+    openedWritersCount += 1
+    statsTrackers.foreach(_.newFile(currentPath))
+  }
+
+  def writeSubPartition(subIdx: Int, batch: ColumnarBatch): Unit = {
+    val st = ensureSlotWriter(subIdx)
+    val maxRecordsPerFile = description.maxRecordsPerFile
+    val recordsInFile = st.recordsInFile
+    val scb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+    if (!shouldSplitToFitMaxRecordsPerFile(maxRecordsPerFile, recordsInFile, scb.numRows())) {
+      writeUpdateMetricsAndClose(scb, st)
+    } else {
+      val partBatches = splitToFitMaxRecordsAndCloseWithRetry(scb, maxRecordsPerFile, recordsInFile)
+      val needNewWriterForFirstPart = recordsInFile >= maxRecordsPerFile
+      closeOnExcept(partBatches) { _ =>
+        partBatches.zipWithIndex.foreach { case (partBatch, partIx) =>
+          if (partIx > 0 || needNewWriterForFirstPart) {
+            openSlotWriter(st)
+          }
+          partBatches(partIx) = null
+          writeUpdateMetricsAndClose(partBatch, st)
+        }
+      }
+    }
+  }
+
+  def writeMultiplexedIterator(iter: Iterator[(Int, ColumnarBatch)]): Unit = try {
+    val everOpened = new Array[Boolean](slots.length)
+    while (iter.hasNext) {
+      val (subIdx, cb) = iter.next()
+      everOpened(subIdx) = true
+      writeSubPartition(subIdx, cb)
+    }
+    // Preserve exact N-file output contract (and empty-job metadata file on partition 0):
+    var s = 0
+    while (s < slots.length) {
+      if (!everOpened(s) && (openedWritersCount > 0 || partitionIds(s) == 0)) {
+        while (openSlotOrder.length >= maxConcurrentOpenSlots) {
+          val victimIdx = openSlotOrder.remove(0)
+          releaseOutWriter(slots(victimIdx))
+        }
+        openSlotWriter(slots(s))
+        openSlotOrder += s
+      }
+      s += 1
+    }
+  } catch {
+    case f: FileAlreadyExistsException if SQLConf.get.fastFailFileFormatOutput =>
+      throw new TaskOutputFileAlreadyExistException(f)
+  }
+
+  override def write(batch: ColumnarBatch): Unit = {
+    writeSubPartition(0, batch)
+  }
+
+  override def releaseResources(): Unit = {
+    if (openedWritersCount > 0) {
+      statsTrackers.foreach(_.writersNumber(openedWritersCount))
+    }
+    var i = 0
+    while (i < slots.length) {
+      releaseOutWriter(slots(i))
+      i += 1
+    }
+  }
+
+  override def abortResources(): Unit = {
+    var i = 0
+    while (i < slots.length) {
+      slots(i).abort()
+      i += 1
+    }
+  }
+}
+
+/**
  * Dynamic partition writer with single writer, meaning only one writer is opened at any time
  * for writing, meaning this single function can write to multiple directories (partitions)
  * or files (bucketing). The data to be written are required to be sorted on partition and/or

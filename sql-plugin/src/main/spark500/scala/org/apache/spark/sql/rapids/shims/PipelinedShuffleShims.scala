@@ -860,6 +860,541 @@ object PipelinedShuffleShims {
     }
   }
 
+  private sealed trait MuxWriteSource
+  private final case class UnaryMuxSource(
+      exchange: org.apache.spark.rapids.shims.GpuShuffleExchangeExec,
+      unaryOps: Seq[SparkPlan]) extends MuxWriteSource
+  private final case class InnerJoinMuxSource(
+      join: com.nvidia.spark.rapids.GpuShuffledSymmetricHashJoinExec,
+      streamExchange: org.apache.spark.rapids.shims.GpuShuffleExchangeExec,
+      streamUnaryOps: Seq[SparkPlan],
+      buildStage: ShuffleQueryStageExec,
+      streamIsLeft: Boolean,
+      postJoinOps: Seq[SparkPlan]) extends MuxWriteSource
+
+  private def computeTargetLiveWriteTasks(
+      plan: SparkPlan,
+      numPartitions: Int,
+      hasUpstreamPipelinedParent: Boolean = false): Int = {
+    val scOpt = Option(plan.session).map(_.sparkContext)
+      .orElse(org.apache.spark.SparkContext.getActive)
+    val (executors, totalSlots) = scOpt.map { sc =>
+      val prof = sc.resourceProfileManager.defaultResourceProfile
+      val slots = math.max(1, sc.maxNumConcurrentTasks(prof))
+      val execs = if (sc.isLocal) {
+        1
+      } else {
+        val live = sc.getExecutorIds().size
+        if (live > 0) live else math.max(1, sc.conf.getInt("spark.executor.instances", 1))
+      }
+      (execs, slots)
+    }.getOrElse((1, 16))
+    val slotsPerExec = math.max(2, totalSlots / executors)
+    val maxGroups = Option(SparkEnv.get).flatMap(e => Option(e.pipelinedShuffleManager)).collect {
+      case _: RapidsPipelinedShuffleManagerLike =>
+        RapidsPipelinedShuffleInternalManager.groupCapacity.limit
+    }.getOrElse(1)
+    val perExecConsumers = if (maxGroups >= 2 || hasUpstreamPipelinedParent) {
+      math.max(2, math.min(4, slotsPerExec / 4))
+    } else if (slotsPerExec <= 8) {
+      math.max(2, slotsPerExec / 2 - 1)
+    } else {
+      math.max(2, math.min(6, (slotsPerExec * 3) / 8))
+    }
+    math.min(numPartitions, math.max(2, executors * perExecConsumers))
+  }
+
+  private def totalClusterDeviceMemory(plan: SparkPlan): Long = {
+    val rapidsConf = new RapidsConf(plan.conf)
+    val perGpu = rapidsConf.rmmExactAlloc
+      .orElse(RapidsPipelinedShuffleInternalManager.streamingStageGroupCapacity.map(_._1))
+      .orElse(Option(com.nvidia.spark.rapids.GpuDeviceManager.getMemorySize).filter(_ > 0L))
+      .getOrElse(24L << 30)
+    val execs = Option(plan.session).map(_.sparkContext)
+      .orElse(org.apache.spark.SparkContext.getActive)
+      .map { sc =>
+        if (sc.isLocal) 1 else math.max(1, sc.conf.getInt("spark.executor.instances", 1))
+      }.getOrElse(1)
+    perGpu * execs.toLong
+  }
+
+  private def matchUnaryPipelinedChain(
+      node: SparkPlan,
+      accTopDown: List[SparkPlan])
+      : Option[(org.apache.spark.rapids.shims.GpuShuffleExchangeExec, Seq[SparkPlan])] =
+    node match {
+      case g: org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+          if g.usesPipelinedGPUShuffle &&
+            !g.streamingStageGroup.exists(_.exchangeReuse) &&
+            g.replayOwner.isEmpty =>
+        // Execute unary operators bottom-up (closest to exchange first).
+        Some((g, accTopDown))
+      case cb: com.nvidia.spark.rapids.GpuCoalesceBatches =>
+        matchUnaryPipelinedChain(cb.child, accTopDown)
+      case proj: com.nvidia.spark.rapids.GpuProjectExec
+          if proj.projectList.forall(_.deterministic) =>
+        matchUnaryPipelinedChain(proj.child, proj :: accTopDown)
+      case filt: com.nvidia.spark.rapids.GpuFilterExec if filt.condition.deterministic =>
+        matchUnaryPipelinedChain(filt.child, filt :: accTopDown)
+      case _ => None
+    }
+
+  private def matchMuxWriteSource(
+      writeExec: org.apache.spark.sql.execution.datasources.GpuWriteFilesExec)
+      : Option[(MuxWriteSource, Int)] = {
+    if (writeExec.partitionColumns.nonEmpty || writeExec.bucketSpec.nonEmpty) {
+      return None
+    }
+    if (!StreamingStageGroup.enabled(writeExec.conf) ||
+        !Option(SparkEnv.get).exists(
+          _.pipelinedShuffleManager.isInstanceOf[RapidsPipelinedShuffleManagerLike])) {
+      return None
+    }
+    val scOpt = Option(writeExec.session).map(_.sparkContext)
+      .orElse(org.apache.spark.SparkContext.getActive)
+    val numExecs = scOpt.map { sc =>
+      if (sc.isLocal) 1 else math.max(1, sc.conf.getInt("spark.executor.instances", 1))
+    }.getOrElse(1)
+    val multiNodeSmallGpu = !scOpt.exists(_.isLocal) && numExecs >= 2 &&
+      (totalClusterDeviceMemory(writeExec) / math.max(1L, numExecs.toLong)) < (64L << 30)
+    matchUnaryPipelinedChain(writeExec.child, Nil) match {
+      case Some((ex, ops)) =>
+        val n = ex.outputPartitioning.numPartitions
+        val wideNestedSchema = ex.output.length > 32 ||
+          ex.output.exists(_.dataType.isInstanceOf[org.apache.spark.sql.types.StructType])
+        if (multiNodeSmallGpu && (n > 96 || wideNestedSchema)) {
+          return None
+        }
+        val multiHop = ex.child.exists {
+          case g: org.apache.spark.rapids.shims.GpuShuffleExchangeExec => g.usesPipelinedGPUShuffle
+          case _ => false
+        }
+        val k = computeTargetLiveWriteTasks(writeExec, n, hasUpstreamPipelinedParent = multiHop)
+        if (n > k) Some((UnaryMuxSource(ex, ops), k)) else None
+      case None =>
+        // Check Pattern B: [GpuProject / GpuCoalesceBatches]* ->
+        // GpuShuffledSymmetricHashJoin(Inner, None)
+        def peelPostJoin(
+            n: SparkPlan,
+            postBottomUp: List[SparkPlan])
+            : Option[(com.nvidia.spark.rapids.GpuShuffledSymmetricHashJoinExec, Seq[SparkPlan])] =
+          n match {
+            case j: com.nvidia.spark.rapids.GpuShuffledSymmetricHashJoinExec
+                if j.joinType == Inner && j.condition.isEmpty && !j.isSkewJoin =>
+              Some((j, postBottomUp))
+            case cb: com.nvidia.spark.rapids.GpuCoalesceBatches =>
+              peelPostJoin(cb.child, postBottomUp)
+            case proj: com.nvidia.spark.rapids.GpuProjectExec
+                if proj.projectList.forall(_.deterministic) =>
+              peelPostJoin(proj.child, proj :: postBottomUp)
+            case _ => None
+          }
+        peelPostJoin(writeExec.child, Nil).flatMap { case (join, postOps) =>
+          val leftStream = matchUnaryPipelinedChain(join.left, Nil)
+          val rightStream = matchUnaryPipelinedChain(join.right, Nil)
+          def unwrapMatStage(p: SparkPlan): Option[ShuffleQueryStageExec] = p match {
+            case sqs: ShuffleQueryStageExec if sqs.isMaterialized => Some(sqs)
+            case com.nvidia.spark.rapids.GpuCoalesceBatches(sqs: ShuffleQueryStageExec, _)
+                if sqs.isMaterialized => Some(sqs)
+            case com.nvidia.spark.rapids.GpuShuffleCoalesceExec(sqs: ShuffleQueryStageExec, _)
+                if sqs.isMaterialized => Some(sqs)
+            case _ => None
+          }
+          val candidateOpt = (leftStream, unwrapMatStage(join.right)) match {
+            case (Some((sEx, sOps)), Some(bStage)) =>
+              Some((sEx, sOps, bStage, true))
+            case _ =>
+              (rightStream, unwrapMatStage(join.left)) match {
+                case (Some((sEx, sOps)), Some(bStage)) =>
+                  Some((sEx, sOps, bStage, false))
+                case _ => None
+              }
+          }
+          candidateOpt.flatMap { case (sEx, sOps, bStage, streamIsLeft) =>
+            val n = sEx.outputPartitioning.numPartitions
+            val bParts = bStage.plan.outputPartitioning.numPartitions
+            val k = computeTargetLiveWriteTasks(writeExec, n)
+            val statsBytes = bStage.getRuntimeStatistics.sizeInBytes
+            val maxBuildBytes = BigInt((totalClusterDeviceMemory(writeExec) * 42L) / 100L)
+            if (n == bParts && n > k && statsBytes >= 0 && statsBytes <= maxBuildBytes) {
+              Some((InnerJoinMuxSource(join, sEx, sOps, bStage, streamIsLeft, postOps), k))
+            } else {
+              None
+            }
+          }
+        }
+    }
+  }
+
+  def multiplexedWriteTaskCount(plan: SparkPlan): Option[Int] = plan match {
+    case w: org.apache.spark.sql.execution.datasources.GpuWriteFilesExec =>
+      matchMuxWriteSource(w).map(_._2)
+    case _ => None
+  }
+
+  def tryExecuteMultiplexedColumnarWrite(
+      writePlan: SparkPlan,
+      child: SparkPlan,
+      description: org.apache.spark.sql.rapids.GpuWriteJobDescription,
+      committer: org.apache.spark.internal.io.FileCommitProtocol,
+      baseOutputDebugPath: Option[String],
+      excludeMetrics: Seq[GpuMetric])
+      : Option[RDD[org.apache.spark.sql.connector.write.WriterCommitMessage]] = {
+    val writeExec = writePlan match {
+      case w: org.apache.spark.sql.execution.datasources.GpuWriteFilesExec => w
+      case _ => return None
+    }
+    matchMuxWriteSource(writeExec).map { case (muxSource, numTasks) =>
+      val sc = writeExec.session.sparkContext
+      val jobTrackerID = org.apache.spark.internal.io.SparkHadoopWriterUtils.createJobTrackerID(
+        new java.util.Date())
+      val hostLocations: Array[String] = if (sc.isLocal) {
+        Array.empty[String]
+      } else {
+        sc.getExecutorMemoryStatus.keysIterator
+          .filterNot(_ == sc.conf.get("spark.driver.host", ""))
+          .map(hp => hp.split(':').head)
+          .filter(_.nonEmpty)
+          .toArray
+          .distinct
+          .sorted
+      }
+
+      def bindUnaryStep(op: SparkPlan): ColumnarBatch => Option[ColumnarBatch] = op match {
+        case proj: com.nvidia.spark.rapids.GpuProjectExec =>
+          val bound = com.nvidia.spark.rapids.GpuBindReferences.bindGpuReferences(
+            proj.projectList, proj.child.output, Map.empty[String, GpuMetric])
+          (cb: ColumnarBatch) =>
+            Some(com.nvidia.spark.rapids.GpuProjectExec.projectAndClose(
+              cb, bound, com.nvidia.spark.rapids.NoopMetric))
+        case filt: com.nvidia.spark.rapids.GpuFilterExec =>
+          val bound = com.nvidia.spark.rapids.GpuBindReferences.bindGpuReference(
+            filt.condition, filt.child.output, Map.empty[String, GpuMetric])
+          val noop = com.nvidia.spark.rapids.NoopMetric
+          (cb: ColumnarBatch) => {
+            val filtered = com.nvidia.spark.rapids.GpuFilter(cb, bound, noop, noop, noop)
+            if (filtered.numRows() > 0) {
+              Some(filtered)
+            } else {
+              filtered.close()
+              None
+            }
+          }
+        case other =>
+          throw new IllegalStateException(
+            s"Unsupported multiplexed unary operator: ${other.getClass}")
+      }
+
+      def applyUnaryChain(
+          cb: ColumnarBatch,
+          steps: Array[ColumnarBatch => Option[ColumnarBatch]]): Option[ColumnarBatch] = {
+        var cur: Option[ColumnarBatch] = Some(cb)
+        var i = 0
+        while (i < steps.length && cur.isDefined) {
+          cur = steps(i)(cur.get)
+          i += 1
+        }
+        cur
+      }
+
+      muxSource match {
+        case UnaryMuxSource(exchange, unaryOps) =>
+          val pipeDep = exchange.shuffleDependencyColumnar
+            .asInstanceOf[GpuPipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch]]
+          val totalParts = pipeDep.partitioner.numPartitions
+          val steps = unaryOps.map(bindUnaryStep).toArray
+          new MultiplexedPipelinedWriteRDD(
+            sc,
+            numTasks,
+            totalParts,
+            hostLocations,
+            Seq(pipeDep),
+            (splitIdx, partitionIds, context) => {
+              pipeDep.streamingStageGroup.foreach { g =>
+                com.nvidia.spark.rapids.StreamingStageGroupAdmission.register(
+                  context, g.keys, g.capacity)
+              }
+              val readMetrics = context.taskMetrics().createTempShuffleReadMetrics()
+              val rawIter = RapidsPipelinedShuffleInternalManager.readMultiplexedPartitions(
+                pipeDep, partitionIds, context, readMetrics)
+              val transformedIter = if (steps.isEmpty) {
+                rawIter
+              } else {
+                rawIter.flatMap { case (subIdx, cb) =>
+                  applyUnaryChain(cb, steps).map(out => (subIdx, out))
+                }
+              }
+              val ret = org.apache.spark.sql.rapids.GpuFileFormatWriter.executeMultiplexedTask(
+                description,
+                jobTrackerID,
+                context.stageId(),
+                splitIdx,
+                context.taskAttemptId().toInt & Int.MaxValue,
+                committer,
+                partitionIds,
+                transformedIter,
+                baseOutputDebugPath,
+                excludeMetrics)
+              Iterator.single(ret)
+            })
+
+        case InnerJoinMuxSource(join, streamEx, streamOps, buildStage, streamIsLeft, postOps) =>
+          val pipeDep = streamEx.shuffleDependencyColumnar
+            .asInstanceOf[GpuPipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch]]
+          val buildRdd = buildStage.executeColumnar()
+          val totalParts = pipeDep.partitioner.numPartitions
+          val streamSteps = streamOps.map(bindUnaryStep).toArray
+          val postSteps = postOps.map(bindUnaryStep).toArray
+          val (streamKeyExprs, streamAttrs, buildKeyExprs, buildAttrs) = if (streamIsLeft) {
+            (join.leftKeys, join.left.output, join.rightKeys, join.right.output)
+          } else {
+            (join.rightKeys, join.right.output, join.leftKeys, join.left.output)
+          }
+          val boundStreamKeys = com.nvidia.spark.rapids.GpuBindReferences.bindGpuReferences(
+            streamKeyExprs, streamAttrs, Map.empty[String, GpuMetric])
+          val boundBuildKeys = com.nvidia.spark.rapids.GpuBindReferences.bindGpuReferences(
+            buildKeyExprs, buildAttrs, Map.empty[String, GpuMetric])
+          val streamTypes = streamAttrs.map(_.dataType).toArray
+          val buildTypes = buildAttrs.map(_.dataType).toArray
+          val narrowBuildDep = new org.apache.spark.NarrowDependency[ColumnarBatch](buildRdd) {
+            override def getParents(partitionId: Int): Seq[Int] =
+              partitionId until totalParts by numTasks
+          }
+
+          new MultiplexedPipelinedWriteRDD(
+            sc,
+            numTasks,
+            totalParts,
+            hostLocations,
+            Seq(pipeDep, narrowBuildDep),
+            (splitIdx, partitionIds, context) => {
+              pipeDep.streamingStageGroup.foreach { g =>
+                com.nvidia.spark.rapids.StreamingStageGroupAdmission.register(
+                  context, g.keys, g.capacity)
+              }
+              val readMetrics = context.taskMetrics().createTempShuffleReadMetrics()
+              // Open multiplexed streaming queues FIRST so all partitions connect at t=0.
+              val rawStreamIter = RapidsPipelinedShuffleInternalManager.readMultiplexedPartitions(
+                pipeDep, partitionIds, context, readMetrics)
+              val numSub = partitionIds.length
+              val buildLoaded = new Array[Boolean](numSub)
+              val buildBatches = new Array[ColumnarBatch](numSub)
+              val buildKeyTables = new Array[ai.rapids.cudf.Table](numSub)
+              val buildHashJoins = new Array[ai.rapids.cudf.HashJoin](numSub)
+
+              def closeAllBuildState(): Unit = {
+                var i = 0
+                while (i < numSub) {
+                  if (buildHashJoins(i) != null) {
+                    try { buildHashJoins(i).close() } catch { case NonFatal(_) => }
+                    buildHashJoins(i) = null
+                  }
+                  if (buildKeyTables(i) != null) {
+                    try { buildKeyTables(i).close() } catch { case NonFatal(_) => }
+                    buildKeyTables(i) = null
+                  }
+                  if (buildBatches(i) != null) {
+                    try { buildBatches(i).close() } catch { case NonFatal(_) => }
+                    buildBatches(i) = null
+                  }
+                  i += 1
+                }
+              }
+
+              com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion(context) {
+                closeAllBuildState()
+              }
+
+              def ensureBuildLoaded(subIdx: Int): Boolean = {
+                if (!buildLoaded(subIdx)) {
+                  buildLoaded(subIdx) = true
+                  val pid = partitionIds(subIdx)
+                  // Release GPU semaphore before fetching materialized build blocks so sibling
+                  // tasks never block on disk/network shuffle read.
+                  GpuSemaphore.releaseIfNecessary(context)
+                  val partIter = buildRdd.iterator(buildRdd.partitions(pid), context)
+                  val spBuf =
+                    new mutable.ArrayBuffer[com.nvidia.spark.rapids.SpillableColumnarBatch]()
+                  com.nvidia.spark.rapids.Arm.closeOnExcept(spBuf) { _ =>
+                    while (partIter.hasNext) {
+                      val b = partIter.next()
+                      if (b.numRows() > 0) {
+                        spBuf += com.nvidia.spark.rapids.SpillableColumnarBatch(
+                          b, com.nvidia.spark.rapids.SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+                      } else {
+                        b.close()
+                      }
+                    }
+                  }
+                  GpuSemaphore.acquireIfNecessary(context)
+                  if (spBuf.nonEmpty) {
+                    val cbs = com.nvidia.spark.rapids.RapidsPluginImplicits
+                      .AutoCloseableProducingSeq(spBuf.toSeq).safeMap(_.getColumnarBatch())
+                    spBuf.foreach(_.close())
+                    val concatBatch = if (cbs.length == 1) {
+                      cbs.head
+                    } else {
+                      com.nvidia.spark.rapids.ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
+                        cbs.toArray, buildTypes)
+                    }
+                    com.nvidia.spark.rapids.Arm.closeOnExcept(concatBatch) { _ =>
+                      val keysCb = com.nvidia.spark.rapids.GpuProjectExec.project(
+                        concatBatch, boundBuildKeys)
+                      val keysTbl = try {
+                        com.nvidia.spark.rapids.GpuColumnVector.from(keysCb)
+                      } finally {
+                        keysCb.close()
+                      }
+                      com.nvidia.spark.rapids.Arm.closeOnExcept(keysTbl) { _ =>
+                        val hj = new ai.rapids.cudf.HashJoin(keysTbl, false)
+                        buildBatches(subIdx) = concatBatch
+                        buildKeyTables(subIdx) = keysTbl
+                        buildHashJoins(subIdx) = hj
+                      }
+                    }
+                  }
+                }
+                buildHashJoins(subIdx) != null
+              }
+
+              val joinedMuxIter: Iterator[(Int, ColumnarBatch)] = rawStreamIter.flatMap {
+                case (subIdx, rawStreamCb) =>
+                  applyUnaryChain(rawStreamCb, streamSteps) match {
+                    case None => Iterator.empty
+                    case Some(streamCb) =>
+                      val outBatches = new mutable.ArrayBuffer[(Int, ColumnarBatch)](2)
+                      com.nvidia.spark.rapids.Arm.withResource(streamCb) { sCb =>
+                        if (sCb.numRows() > 0 && ensureBuildLoaded(subIdx)) {
+                          val hj = buildHashJoins(subIdx)
+                          val bCb = buildBatches(subIdx)
+                          val sKeysCb = com.nvidia.spark.rapids.GpuProjectExec.project(
+                            sCb, boundStreamKeys)
+                          val maps = com.nvidia.spark.rapids.Arm.withResource(sKeysCb) { sk =>
+                            com.nvidia.spark.rapids.Arm.withResource(
+                              com.nvidia.spark.rapids.GpuColumnVector.from(sk)) { skTbl =>
+                              skTbl.innerJoinGatherMaps(hj)
+                            }
+                          }
+                          try {
+                            val matchedRows = maps(0).getRowCount
+                            if (matchedRows > 0L) {
+                              com.nvidia.spark.rapids.Arm.withResource(
+                                com.nvidia.spark.rapids.GpuColumnVector.from(sCb)) { sTbl =>
+                                com.nvidia.spark.rapids.Arm.withResource(
+                                  com.nvidia.spark.rapids.GpuColumnVector.from(bCb)) { bTbl =>
+                                  val maxChunk = 67108864
+                                  var rowOff = 0L
+                                  while (rowOff < matchedRows) {
+                                    val chunkLen = math.min(
+                                      maxChunk.toLong, matchedRows - rowOff).toInt
+                                    val gStreamBatch = com.nvidia.spark.rapids.Arm.withResource(
+                                      maps(0).toColumnView(rowOff, chunkLen)) { sv =>
+                                      val oob = ai.rapids.cudf.OutOfBoundsPolicy.DONT_CHECK
+                                      com.nvidia.spark.rapids.Arm.withResource(
+                                        sTbl.gather(sv, oob)) { gsTbl =>
+                                        com.nvidia.spark.rapids.GpuColumnVector.from(
+                                          gsTbl, streamTypes)
+                                      }
+                                    }
+                                    val joinedChunk = com.nvidia.spark.rapids.Arm.closeOnExcept(
+                                      gStreamBatch) { _ =>
+                                      val gBuildBatch = com.nvidia.spark.rapids.Arm.withResource(
+                                        maps(1).toColumnView(rowOff, chunkLen)) { bv =>
+                                        val oob = ai.rapids.cudf.OutOfBoundsPolicy.DONT_CHECK
+                                        com.nvidia.spark.rapids.Arm.withResource(
+                                          bTbl.gather(bv, oob)) { gbTbl =>
+                                          com.nvidia.spark.rapids.GpuColumnVector.from(
+                                            gbTbl, buildTypes)
+                                        }
+                                      }
+                                      val (lBatch, rBatch) = if (streamIsLeft) {
+                                        (gStreamBatch, gBuildBatch)
+                                      } else {
+                                        (gBuildBatch, gStreamBatch)
+                                      }
+                                      com.nvidia.spark.rapids.GpuColumnVector.combineColumns(
+                                        lBatch, rBatch)
+                                    }
+                                    applyUnaryChain(joinedChunk, postSteps).foreach { finalCb =>
+                                      outBatches += ((subIdx, finalCb))
+                                    }
+                                    rowOff += chunkLen.toLong
+                                  }
+                                }
+                              }
+                            }
+                          } finally {
+                            var mi = 0
+                            while (mi < maps.length) {
+                              if (maps(mi) != null) maps(mi).close()
+                              mi += 1
+                            }
+                          }
+                        }
+                      }
+                      outBatches.iterator
+                  }
+              }
+
+              try {
+                val ret = org.apache.spark.sql.rapids.GpuFileFormatWriter.executeMultiplexedTask(
+                  description,
+                  jobTrackerID,
+                  context.stageId(),
+                  splitIdx,
+                  context.taskAttemptId().toInt & Int.MaxValue,
+                  committer,
+                  partitionIds,
+                  joinedMuxIter,
+                  baseOutputDebugPath,
+                  excludeMetrics)
+                Iterator.single(ret)
+              } finally {
+                closeAllBuildState()
+              }
+            })
+      }
+    }
+  }
+
+  private final class MultiplexedWritePartition(
+      override val index: Int,
+      val partitionIds: Array[Int]) extends org.apache.spark.Partition
+
+  private final class MultiplexedPipelinedWriteRDD(
+      sc: org.apache.spark.SparkContext,
+      numMuxTasks: Int,
+      totalLogicalPartitions: Int,
+      preferredHosts: Array[String],
+      deps: Seq[org.apache.spark.Dependency[_]],
+      execFn: (Int, Array[Int], TaskContext) =>
+        Iterator[org.apache.spark.sql.connector.write.WriterCommitMessage])
+    extends RDD[org.apache.spark.sql.connector.write.WriterCommitMessage](sc, deps) {
+
+    override protected def getPartitions: Array[org.apache.spark.Partition] = {
+      Array.tabulate(numMuxTasks) { idx =>
+        new MultiplexedWritePartition(
+          idx, (idx until totalLogicalPartitions by numMuxTasks).toArray)
+      }
+    }
+
+    override protected def getPreferredLocations(split: org.apache.spark.Partition): Seq[String] = {
+      if (preferredHosts.isEmpty) {
+        Nil
+      } else {
+        Seq(preferredHosts(split.index % preferredHosts.length))
+      }
+    }
+
+    override def compute(
+        split: org.apache.spark.Partition,
+        context: TaskContext)
+        : Iterator[org.apache.spark.sql.connector.write.WriterCommitMessage] = {
+      val mp = split.asInstanceOf[MultiplexedWritePartition]
+      execFn(mp.index, mp.partitionIds, context)
+    }
+  }
+
   def newColumnarBatchSerializerInstance(
       metrics: Map[String, GpuMetric],
       dataTypes: Array[DataType],

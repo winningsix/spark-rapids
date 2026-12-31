@@ -736,4 +736,103 @@ class AqeHighPartitionPipeliningSuite extends AnyFunSuite with AdaptiveSparkPlan
       Utils.deleteRecursively(root.toFile)
     }
   }
+
+  test("multiplexed pipelined write and internal right-sizing run zero-D2H live GPU streaming") {
+    val root = Files.createTempDirectory("aqe-zero-d2h-mux")
+    val conf = new SparkConf().setMaster("local[8]").setAppName(getClass.getSimpleName + "-mux")
+      .set("spark.plugins", "com.nvidia.spark.SQLPlugin")
+      .set("spark.sql.extensions", classOf[RapidsSparkSqlExtensionPolicies].getName)
+      .set("spark.ui.enabled", "false")
+      .set("spark.sql.warehouse.dir", root.toUri.toString)
+      .set("spark.shuffle.manager", "com.nvidia.spark.rapids.spark500.RapidsShuffleManager")
+      .set("spark.shuffle.manager.incremental",
+        "com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager")
+      .set("spark.cudf.shuffle.mode", "MULTITHREADED")
+      .set("spark.cudf.shuffle.ucx.useWakeup", "false")
+      .set("spark.sql.shuffle.orderIndependentChecksum.enabled", "false")
+      .set("spark.sql.shuffle.orderIndependentChecksum.enableFullRetryOnMismatch", "false")
+      .set("spark.shuffle.checksum.enabled", "false")
+      .set("spark.cudf.sql.enabled", "false")
+      .set("spark.cudf.sql.streamingStageGroup.enabled", "true")
+      .set("spark.cudf.sql.streamingStageGroup.maxConcurrentStreamingGroups", "1")
+      .set("spark.cudf.sql.concurrentGpuTasks", "2")
+      .set("spark.cudf.sql.batchSizeBytes", "16m")
+      .set("spark.cudf.memory.pinnedPool.size", "1g")
+      .set("spark.cudf.memory.pageablePool.size", "3g")
+      .set("spark.cudf.memory.gpu.allocFraction", "0.35")
+      .set("spark.cudf.memory.gpu.maxAllocFraction", "0.45")
+      .set("spark.sql.files.maxPartitionBytes", "128k")
+      .set("spark.sql.shuffle.partitions", "64")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.shuffle.pipelined.nestedProbe.enabled", "true")
+      .set("spark.sql.join.preferSortMergeJoin", "false")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+      .set("spark.cudf.sql.pipelinedShuffle.skipPureSinkAndBlockingSort.enabled", "false")
+      .set("spark.cudf.sql.pipelinedShuffle.lowPermitSingleGpuGuard.enabled", "false")
+      .set("spark.sql.shuffle.pipelined.selectiveCostGate.enabled", "false")
+    val spark = SparkSession.builder().config(conf).getOrCreate()
+    try {
+      val leftIn = root.resolve("left_in").toUri.toString
+      val rightIn = root.resolve("right_in").toUri.toString
+      spark.range(0, 120000, 1, 16)
+        .selectExpr("id AS join_key", "pmod(id * 17 + 3, 100003) AS lv")
+        .write.parquet(leftIn)
+      spark.range(0, 120000, 1, 16)
+        .selectExpr("id AS join_key", "pmod(id * 29 + 5, 100019) AS rv")
+        .write.parquet(rightIn)
+
+      def buildPipeline(s: SparkSession) = {
+        val jk = org.apache.spark.sql.functions.col("join_key")
+        val l = s.read.parquet(leftIn).repartition(64, jk)
+        val r = s.read.parquet(rightIn).repartition(64, jk)
+        l.join(r.hint("shuffle_hash"), Seq("join_key"), "inner")
+          .groupBy("join_key")
+          .agg(org.apache.spark.sql.functions.sum(
+            org.apache.spark.sql.functions.col("lv") +
+              org.apache.spark.sql.functions.col("rv")).alias("metric"))
+          .selectExpr("pmod(join_key, 10007) AS bucket_key", "join_key", "metric")
+          .repartition(64, org.apache.spark.sql.functions.col("bucket_key"))
+      }
+
+      val cpuOut = root.resolve("cpu_out").toUri.toString
+      spark.conf.set("spark.cudf.sql.enabled", false)
+      spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", false)
+      buildPipeline(spark).write.parquet(cpuOut)
+      val expected = spark.read.parquet(cpuOut).collect().map(_.toString).sorted
+
+      RapidsPipelinedShuffleInternalManager.collectClusterRtmAudit(reset = true)
+      val gpuOut = root.resolve("gpu_out").toUri.toString
+      spark.conf.set("spark.cudf.sql.enabled", true)
+      spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", true)
+      buildPipeline(spark).write.parquet(gpuOut)
+
+      val audit = RapidsPipelinedShuffleInternalManager.collectClusterRtmAudit(reset = false)
+      val totalStreamBytes = audit.deviceDirectBytes + audit.hostSpilledPacketBytes
+      assert(audit.deviceDirectBytes > 0L, s"Expected positive deviceDirectBytes, got $audit")
+      val d2hRatio = audit.hostSpilledPacketBytes.toDouble / math.max(1L, totalStreamBytes).toDouble
+      assert(d2hRatio <= 0.05,
+        s"Expected <= 5% D2H spill ratio in live multiplexed mode, got $d2hRatio ($audit)")
+
+      val parquetFiles = Files.list(root.resolve("gpu_out")).iterator()
+      var partFileCount = 0
+      while (parquetFiles.hasNext) {
+        val p = parquetFiles.next().getFileName.toString
+        if (p.endsWith(".parquet")) partFileCount += 1
+      }
+      assert(partFileCount == 64, s"Expected exact 64 Parquet part files, got $partFileCount")
+
+      spark.conf.set("spark.cudf.sql.enabled", false)
+      spark.conf.set("spark.sql.shuffle.distributedPipelined.enabled", false)
+      val actual = spark.read.parquet(gpuOut).collect().map(_.toString).sorted
+      assert(actual.sameElements(expected))
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+      Utils.deleteRecursively(root.toFile)
+    }
+  }
 }

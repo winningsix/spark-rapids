@@ -2606,11 +2606,287 @@ object RapidsPipelinedExchangeUtils {
           eldest: java.util.Map.Entry[String, Set[SparkPlan]]): Boolean = size() > 8
     }
 
+  private def rawLeafFileScanBytes(plan: SparkPlan): Option[Long] = {
+    var total = 0L
+    var sawLeaf = false
+    def walk(p: SparkPlan): Boolean = p match {
+      case f: FileSourceScanExec =>
+        sawLeaf = true
+        total = math.min(Long.MaxValue / 2, total + math.max(0L, f.relation.location.sizeInBytes))
+        true
+      case g: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+        sawLeaf = true
+        total = math.min(Long.MaxValue / 2, total + math.max(0L, g.relation.location.sizeInBytes))
+        true
+      case _: org.apache.spark.sql.execution.adaptive.QueryStageExec => false
+      case other => other.children.forall(walk)
+    }
+    if (walk(plan) && sawLeaf) Some(total) else None
+  }
+
+  /**
+   * Fix 1: Slot-matched pipelined partition coalescing for internal exchanges (strictly below an
+   * ancestor `Aggregate` or `ShuffleExchangeExec` so output file counts are never altered) whose
+   * build side fits GPU VRAM, plus GPU `SortMergeJoin -> ShuffledHashJoin` promotion on 96 GB GPUs
+   * when `preferSortMergeJoin=false` so AQE materializes `BuildRight` and streams `left` live into
+   * multiplexed `GpuWriteFilesExec`.
+   */
+  private def optimizeLiveZeroD2hStagePrep(plan: SparkPlan, conf: SQLConf): SparkPlan = {
+    if (!StreamingStageGroupPlanning.hasZeroD2hLivePolicy(conf) ||
+        !isWriteSinkSubtree(plan) ||
+        !isUcxPipelinedEligible(plan, conf)) {
+      return plan
+    }
+    val scOpt = Option(plan.session).map(_.sparkContext)
+      .orElse(org.apache.spark.SparkContext.getActive)
+    val (executors, totalSlots) = scOpt.map { sc =>
+      val prof = sc.resourceProfileManager.defaultResourceProfile
+      val slots = math.max(2, sc.maxNumConcurrentTasks(prof))
+      val execs = if (sc.isLocal) {
+        1
+      } else {
+        val live = sc.getExecutorIds().size
+        if (live > 0) live else math.max(1, sc.conf.getInt("spark.executor.instances", 1))
+      }
+      (execs, slots)
+    }.getOrElse((1, 16))
+    val slotsPerExec = math.max(2, totalSlots / executors)
+    val rapidsConf = new RapidsConf(conf)
+    val perGpuBytes = rapidsConf.rmmExactAlloc
+      .orElse(org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+        .streamingStageGroupCapacity.map(_._1))
+      .orElse(Option(com.nvidia.spark.rapids.GpuDeviceManager.getMemorySize).filter(_ > 0L))
+      .getOrElse(24L << 30)
+    val clusterVramBytes = perGpuBytes * executors.toLong
+    // Count distinct stage boundaries so multi-hop pipelines (e.g. DualScan -> Join -> Agg)
+    // divide live consumer slots across concurrent consumer stages within totalSlots.
+    var consumerStagesEst = 0
+    plan.foreach {
+      case _: org.apache.spark.sql.execution.joins.ShuffledHashJoinExec |
+           _: org.apache.spark.sql.execution.joins.SortMergeJoinExec =>
+        consumerStagesEst += 1
+      case agg: org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+          if agg.children.headOption.exists {
+            case _: ShuffleExchangeExec => true
+            case _ => false
+          } =>
+        consumerStagesEst += 1
+      case _ =>
+    }
+    val stageDivisor = math.max(1, math.min(3, consumerStagesEst))
+    val writeSinkExtra = if (isWriteSinkSubtree(plan)) 1 else 0
+    val effStages = math.min(3, stageDivisor + writeSinkExtra)
+    val usableConsumerPool = math.max(2 * executors, totalSlots - executors * 3)
+    val perExecLive = if (effStages >= 2) {
+      math.max(2, math.min(4, usableConsumerPool / (executors * effStages)))
+    } else if (slotsPerExec <= 8) {
+      math.max(2, slotsPerExec / 2 - 1)
+    } else {
+      math.max(2, math.min(6, (slotsPerExec * 3) / 8))
+    }
+    val targetLiveParts = math.max(2, executors * perExecLive)
+    // Conservative compressed-to-GPU expansion bound: 4x raw file bytes <= 38% of cluster VRAM.
+    val maxInternalCompressedScanBytes = (clusterVramBytes * 38L) / 400L
+
+    // 1. When preferSortMergeJoin=false under a write sink, promote Inner SortMergeJoin to
+    //    ShuffledHashJoin when compressed build scan bytes fit within 32% of cluster VRAM
+    //    (GpuOverrides replaces SortMergeJoin with GpuShuffledSymmetricHashJoin anyway).
+    val maxPromoteScanBytes = (clusterVramBytes * 32L) / 100L
+    val afterJoinPromote = if (!conf.preferSortMergeJoin && isWriteSinkSubtree(plan)) {
+      plan.transformDown {
+        case smj: org.apache.spark.sql.execution.joins.SortMergeJoinExec
+            if smj.joinType == Inner && smj.condition.isEmpty && !smj.isSkewJoin =>
+          (smj.left, smj.right) match {
+            case (SortExec(_, false, lEx: ShuffleExchangeExec, _),
+                  SortExec(_, false, rEx: ShuffleExchangeExec, _)) =>
+              val rBytesOpt = rawLeafFileScanBytes(rEx.child)
+              val lBytesOpt = rawLeafFileScanBytes(lEx.child)
+              val buildRightOk = rBytesOpt.exists(_ <= maxPromoteScanBytes)
+              val buildLeftOk = lBytesOpt.exists(_ <= maxPromoteScanBytes)
+              if (buildRightOk || buildLeftOk) {
+                val buildSide = if (buildRightOk && lBytesOpt.forall(rBytesOpt.get <= _)) {
+                  org.apache.spark.sql.catalyst.optimizer.BuildRight
+                } else if (buildLeftOk) {
+                  org.apache.spark.sql.catalyst.optimizer.BuildLeft
+                } else {
+                  org.apache.spark.sql.catalyst.optimizer.BuildRight
+                }
+                val shj = org.apache.spark.sql.execution.joins.ShuffledHashJoinExec(
+                  smj.leftKeys, smj.rightKeys, Inner, buildSide, None, lEx, rEx,
+                  isSkewJoin = false)
+                shj.copyTagsFrom(smj)
+                shj
+              } else {
+                smj
+              }
+            case _ => smj
+          }
+      }
+    } else {
+      plan
+    }
+
+    // 2. Symmetrically right-size internal hash exchanges strictly underneath an ancestor
+    //    Aggregate or ShuffleExchangeExec when build-side scan fits single-pass GPU VRAM.
+    def resizeShuffleInUnaryChain(node: SparkPlan, newParts: Int): Option[SparkPlan] = node match {
+      case s: ShuffleExchangeExec
+          if s.outputPartitioning.isInstanceOf[HashPartitioning] &&
+            !s.logicalLink.exists(
+              _.getTagValue(EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) =>
+        val hp = s.outputPartitioning.asInstanceOf[HashPartitioning]
+        val upd = s.copy(outputPartitioning = hp.copy(numPartitions = newParts))
+        upd.copyTagsFrom(s)
+        upd.copyPipelinedTransportStateFrom(s)
+        Some(upd)
+      case p: ProjectExec =>
+        resizeShuffleInUnaryChain(p.child, newParts).map(c => p.copy(child = c))
+      case f: FilterExec =>
+        resizeShuffleInUnaryChain(f.child, newParts).map(c => f.copy(child = c))
+      case s: SortExec if !s.global =>
+        resizeShuffleInUnaryChain(s.child, newParts).map(c => s.copy(child = c))
+      case _ => None
+    }
+
+    def findHashExchangeParts(node: SparkPlan): Option[(Int, SparkPlan)] = node match {
+      case s: ShuffleExchangeExec if s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+        val hp = s.outputPartitioning.asInstanceOf[HashPartitioning]
+        Some((hp.numPartitions, s.child))
+      case p: ProjectExec => findHashExchangeParts(p.child)
+      case f: FilterExec => findHashExchangeParts(f.child)
+      case s: SortExec if !s.global => findHashExchangeParts(s.child)
+      case _ => None
+    }
+
+    def maxLeafScanBytesInSubtree(node: SparkPlan): Option[Long] = {
+      var maxB = 0L
+      var found = false
+      node.foreach {
+        case f: FileSourceScanExec =>
+          found = true
+          maxB = math.max(maxB, f.relation.location.sizeInBytes)
+        case g: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+          found = true
+          maxB = math.max(maxB, g.relation.location.sizeInBytes)
+        case _ =>
+      }
+      if (found) Some(maxB) else None
+    }
+
+    def walkInternal(
+        node: SparkPlan,
+        underRepartitionOrAgg: Boolean,
+        mustPreservePartCount: Boolean): SparkPlan = node match {
+      case agg: org.apache.spark.sql.execution.aggregate.BaseAggregateExec =>
+        val allowResizeHere =
+          !mustPreservePartCount && (underRepartitionOrAgg || !isWriteSinkSubtree(plan))
+        // An Aggregate without a child ShuffleExchange inherits its child's partitioning, so
+        // propagate mustPreservePartCount unless a ShuffleExchange sits in between.
+        val mapped = agg.mapChildren(walkInternal(_,
+          underRepartitionOrAgg = underRepartitionOrAgg || !isWriteSinkSubtree(plan),
+          mustPreservePartCount = mustPreservePartCount))
+        if (allowResizeHere) {
+          mapped.children.headOption.flatMap(findHashExchangeParts) match {
+            case Some((nParts, exChild))
+                if nParts > targetLiveParts &&
+                  maxLeafScanBytesInSubtree(exChild).exists(_ <= maxInternalCompressedScanBytes) =>
+              resizeShuffleInUnaryChain(mapped.children.head, targetLiveParts)
+                .map(nc => mapped.withNewChildren(Seq(nc)))
+                .getOrElse(mapped)
+            case _ => mapped
+          }
+        } else {
+          mapped
+        }
+      case s: ShuffleExchangeExec =>
+        // A ShuffleExchange establishes a new partitioning boundary, so its child need not
+        // preserve the parent's partition count.
+        s.mapChildren(walkInternal(_, underRepartitionOrAgg = true, mustPreservePartCount = false))
+      case u: UnionExec =>
+        u.mapChildren(walkInternal(_, underRepartitionOrAgg, mustPreservePartCount = true))
+      case shj: org.apache.spark.sql.execution.joins.ShuffledHashJoinExec =>
+        val mapped = shj.mapChildren(walkInternal(_,
+          underRepartitionOrAgg = underRepartitionOrAgg,
+          mustPreservePartCount = true))
+          .asInstanceOf[org.apache.spark.sql.execution.joins.ShuffledHashJoinExec]
+        if (underRepartitionOrAgg && !mustPreservePartCount) {
+          (findHashExchangeParts(mapped.left), findHashExchangeParts(mapped.right)) match {
+            case (Some((lp, lChild)), Some((rp, rChild)))
+                if lp == rp && lp > targetLiveParts =>
+              val minScanOpt = (rawLeafFileScanBytes(lChild), rawLeafFileScanBytes(rChild)) match {
+                case (Some(lb), Some(rb)) => Some(math.min(lb, rb))
+                case (Some(lb), None) => Some(lb)
+                case (None, Some(rb)) => Some(rb)
+                case _ => None
+              }
+              if (minScanOpt.exists(_ <= maxInternalCompressedScanBytes)) {
+                (resizeShuffleInUnaryChain(mapped.left, targetLiveParts),
+                  resizeShuffleInUnaryChain(mapped.right, targetLiveParts)) match {
+                  case (Some(nl), Some(nr)) =>
+                    val upd = mapped.copy(left = nl, right = nr)
+                    upd.copyTagsFrom(mapped)
+                    upd
+                  case _ => mapped
+                }
+              } else {
+                mapped
+              }
+            case _ => mapped
+          }
+        } else {
+          mapped
+        }
+      case smj: org.apache.spark.sql.execution.joins.SortMergeJoinExec =>
+        val mapped = smj.mapChildren(walkInternal(_,
+          underRepartitionOrAgg = underRepartitionOrAgg,
+          mustPreservePartCount = true))
+          .asInstanceOf[org.apache.spark.sql.execution.joins.SortMergeJoinExec]
+        if (underRepartitionOrAgg && !mustPreservePartCount) {
+          (findHashExchangeParts(mapped.left), findHashExchangeParts(mapped.right)) match {
+            case (Some((lp, lChild)), Some((rp, rChild)))
+                if lp == rp && lp > targetLiveParts =>
+              val minScanOpt = (rawLeafFileScanBytes(lChild), rawLeafFileScanBytes(rChild)) match {
+                case (Some(lb), Some(rb)) => Some(math.min(lb, rb))
+                case (Some(lb), None) => Some(lb)
+                case (None, Some(rb)) => Some(rb)
+                case _ => None
+              }
+              if (minScanOpt.exists(_ <= maxInternalCompressedScanBytes)) {
+                (resizeShuffleInUnaryChain(mapped.left, targetLiveParts),
+                  resizeShuffleInUnaryChain(mapped.right, targetLiveParts)) match {
+                  case (Some(nl), Some(nr)) =>
+                    val upd = mapped.copy(left = nl, right = nr)
+                    upd.copyTagsFrom(mapped)
+                    upd
+                  case _ => mapped
+                }
+              } else {
+                mapped
+              }
+            case _ => mapped
+          }
+        } else {
+          mapped
+        }
+      case other if other.children.size >= 2 =>
+        other.mapChildren(walkInternal(_, underRepartitionOrAgg, mustPreservePartCount = true))
+      case other =>
+        other.mapChildren(walkInternal(_, underRepartitionOrAgg, mustPreservePartCount))
+    }
+
+    val isWriteRoot = isWriteSinkSubtree(afterJoinPromote)
+    walkInternal(
+      afterJoinPromote,
+      underRepartitionOrAgg = !isWriteRoot,
+      mustPreservePartCount = isWriteRoot)
+  }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
+    markWriteSinkQueries(plan)
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
     val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
-    val cleaned = elideTinyScanBloomSubqueries(elidedAgg)
+    val cleanedRaw = elideTinyScanBloomSubqueries(elidedAgg)
+    val cleaned = optimizeLiveZeroD2hStagePrep(cleanedRaw, cleanedRaw.conf)
     val conf = cleaned.conf
     val ucx = isUcxPipelinedEligible(cleaned, conf)
     val multicastReuseEnabled = RapidsConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.get(conf)
@@ -4417,7 +4693,57 @@ object RapidsPipelinedExchangeUtils {
         // dimension stage) and runs `reOptimize`, newly planned ShuffleExchangeExec nodes in the
         // final ResultQueryStage start with `pipelined = false`. Re-run `AQEEnablePipelinedShuffle`
         // on that post-reOptimize CPU plan before `GpuOverrides` converts exchanges to GPU.
-        def reselect(input: SparkPlan, allowLeafSubstage: Boolean = false): SparkPlan = {
+        def reselect(rawInput: SparkPlan, allowLeafSubstage: Boolean = false): SparkPlan = {
+          val input = if (!conf.preferSortMergeJoin &&
+              StreamingStageGroupPlanning.hasZeroD2hLivePolicy(conf) &&
+              isWriteSinkSubtree(rawInput) && isUcxPipelinedEligible(rawInput, conf)) {
+            val rapidsConf = new RapidsConf(conf)
+            val perGpuBytes = rapidsConf.rmmExactAlloc
+              .orElse(org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+                .streamingStageGroupCapacity.map(_._1))
+              .orElse(Option(com.nvidia.spark.rapids.GpuDeviceManager.getMemorySize)
+                .filter(_ > 0L))
+              .getOrElse(24L << 30)
+            val execs = Option(rawInput.session).map(_.sparkContext)
+              .orElse(org.apache.spark.SparkContext.getActive)
+              .map { sc =>
+                if (sc.isLocal) 1 else math.max(1, sc.conf.getInt("spark.executor.instances", 1))
+              }.getOrElse(1)
+            val maxBuildStats = BigInt((perGpuBytes * execs.toLong * 45L) / 100L)
+            rawInput.transformDown {
+              case smj: org.apache.spark.sql.execution.joins.SortMergeJoinExec
+                  if smj.joinType == Inner && smj.condition.isEmpty && !smj.isSkewJoin =>
+                (smj.left, smj.right) match {
+                  case (SortExec(_, false,
+                          sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec, _),
+                        SortExec(_, false, rEx: ShuffleExchangeExec, _))
+                      if sqs.isMaterialized &&
+                        sqs.getRuntimeStatistics.sizeInBytes >= 0 &&
+                        sqs.getRuntimeStatistics.sizeInBytes <= maxBuildStats =>
+                    val shj = org.apache.spark.sql.execution.joins.ShuffledHashJoinExec(
+                      smj.leftKeys, smj.rightKeys, Inner,
+                      org.apache.spark.sql.catalyst.optimizer.BuildLeft,
+                      None, sqs, rEx, isSkewJoin = false)
+                    shj.copyTagsFrom(smj)
+                    shj
+                  case (SortExec(_, false, lEx: ShuffleExchangeExec, _),
+                        SortExec(_, false,
+                          sqs: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec, _))
+                      if sqs.isMaterialized &&
+                        sqs.getRuntimeStatistics.sizeInBytes >= 0 &&
+                        sqs.getRuntimeStatistics.sizeInBytes <= maxBuildStats =>
+                    val shj = org.apache.spark.sql.execution.joins.ShuffledHashJoinExec(
+                      smj.leftKeys, smj.rightKeys, Inner,
+                      org.apache.spark.sql.catalyst.optimizer.BuildRight,
+                      None, lEx, sqs, isSkewJoin = false)
+                    shj.copyTagsFrom(smj)
+                    shj
+                  case _ => smj
+                }
+            }
+          } else {
+            rawInput
+          }
           val skipSinkSort =
             RapidsConf.PIPELINED_SHUFFLE_SKIP_PURE_SINK_AND_BLOCKING_SORT_ENABLED.get(conf)
           val hasStage = allowLeafSubstage || input.exists {
