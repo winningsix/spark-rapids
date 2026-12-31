@@ -183,55 +183,61 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
 }
 
 object GpuColumnarBatchSerializer {
-  /**
-   * Detach a map-side partition slice into an independent host-serialized `ColumnarBatch`
-   * (`KudoSerializedTableColumn` or `SerializedTableColumn`) for in-process pipelined channel
-   * shuffle, where records bypass stream serialization and cross threads directly.
-   */
-  def detachBatchForChannel(
-      batch: ColumnarBatch,
-      serializerInstance: SerializerInstance): ColumnarBatch = {
-    if (batch.numCols() > 0 && batch.column(0).isInstanceOf[SlicedSerializedColumnVector]) {
-      val src = batch.column(0).asInstanceOf[SlicedSerializedColumnVector].getWrap
-      val totalSliceLen = src.getLength.toInt
-      val headerBytes = new Array[Byte](math.min(totalSliceLen, 64))
-      src.getBytes(headerBytes, 0, 0, headerBytes.length)
-      val bais = new ByteArrayInputStream(headerBytes)
-      val dIn = new DataInputStream(bais)
-      val header = KudoTableHeader.readFrom(dIn).orElseThrow(
-        () => new IllegalStateException("Missing KudoTableHeader in SlicedSerializedColumnVector"))
-      val consumedHeaderLen = headerBytes.length - bais.available()
-      val payloadLen = header.getTotalDataLen
-      if (header.getNumColumns > 0) {
-        val buf = withRetryNoSplit[HostMemoryBuffer] {
-          HostMemoryBuffer.allocate(payloadLen, false)
-        }
-        closeOnExcept(buf) { _ =>
-          if (payloadLen > 0) {
-            buf.copyFromHostBuffer(0, src, consumedHeaderLen, payloadLen)
-          }
-          KudoSerializedTableColumn.from(header, buf)
-        }
-      } else {
-        KudoSerializedTableColumn.from(header, null)
+  private final class ExposedByteArrayOutputStream extends ByteArrayOutputStream {
+    def toInputStream: ByteArrayInputStream = new ByteArrayInputStream(buf, 0, count)
+  }
+
+  private def allocKudo(h: KudoTableHeader, copy: HostMemoryBuffer => Unit): ColumnarBatch =
+    if (h.getNumColumns > 0) {
+      closeOnExcept(withRetryNoSplit[HostMemoryBuffer](
+          HostMemoryBuffer.allocate(h.getTotalDataLen, false))) { buf =>
+        if (h.getTotalDataLen > 0) copy(buf)
+        KudoSerializedTableColumn.from(h, buf)
       }
     } else {
-      val baos = new ByteArrayOutputStream()
-      val serStream = serializerInstance.serializeStream(baos)
-      try {
-        serStream.writeValue(batch)
-        serStream.flush()
-      } finally {
-        serStream.close()
+      KudoSerializedTableColumn.from(h, null)
+    }
+
+  /** Detach a map-side partition slice into an independently owned host `ColumnarBatch`. */
+  def detachBatchForChannel(
+      batch: ColumnarBatch, serializerInstance: SerializerInstance): ColumnarBatch = {
+    if (batch.numCols() > 0 && batch.column(0).isInstanceOf[SlicedSerializedColumnVector]) {
+      val src = batch.column(0).asInstanceOf[SlicedSerializedColumnVector].getWrap
+      val sliceLen = Math.toIntExact(src.getLength)
+      val bb = src.asByteBuffer(0, sliceLen)
+      val h = KudoTableHeader.readFrom(new DataInputStream(new InputStream {
+        override def read(): Int = if (bb.hasRemaining) bb.get() & 0xff else -1
+      })).orElseThrow(() => new IllegalStateException("Missing KudoTableHeader"))
+      val off = bb.position()
+      val len = h.getTotalDataLen
+      require(len >= 0 && off.toLong + len <= sliceLen, s"Slice $sliceLen < $off + $len")
+      if (serializerInstance.isInstanceOf[KudoGpuSerializerInstance]) {
+        serializerInstance.asInstanceOf[KudoGpuSerializerInstance].metrics(METRIC_DATA_SIZE) +=
+          sliceLen
       }
-      val bytes = baos.toByteArray
-      val deserStream = serializerInstance.deserializeStream(new ByteArrayInputStream(bytes))
-      try {
-        val kvIter = deserStream.asKeyValueIterator
-        require(kvIter.hasNext, "Detached channel batch produced empty serialized payload")
-        kvIter.next()._2.asInstanceOf[ColumnarBatch]
-      } finally {
-        deserStream.close()
+      allocKudo(h, _.copyFromHostBuffer(0, src, off, len))
+    } else {
+      val baos = new ExposedByteArrayOutputStream
+      withResource(serializerInstance.serializeStream(baos))(_.writeValue(batch))
+      val dIn = new DataInputStream(baos.toInputStream)
+      serializerInstance match {
+        case _: KudoSerializerInstance | _: KudoGpuSerializerInstance |
+            _: KudoHostStreamingSerializerInstance | _: KudoGpuStreamingSerializerInstance =>
+          val h = KudoTableHeader.readFrom(dIn).orElseThrow(
+            () => new IllegalStateException("Missing KudoTableHeader in detached payload"))
+          allocKudo(h, _.copyFromStream(0, dIn, h.getTotalDataLen))
+        case _ =>
+          val h = new SerializedTableHeader(dIn)
+          require(h.wasInitialized, "Missing SerializedTableHeader in detached payload")
+          if (h.getNumColumns > 0) {
+            closeOnExcept(withRetryNoSplit[HostMemoryBuffer](
+                HostMemoryBuffer.allocate(h.getDataLen, false))) { buf =>
+              JCudfSerialization.readTableIntoBuffer(dIn, h, buf)
+              SerializedTableColumn.from(h, buf)
+            }
+          } else {
+            SerializedTableColumn.from(h)
+          }
       }
     }
   }

@@ -34,10 +34,10 @@ import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
-import org.apache.spark.{Partition, Partitioner, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.{Partition, Partitioner, PipelinedShuffleDependency, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.rdd.{RDD, ShuffleReducePartitionMapping}
 import org.apache.spark.serializer.{Serializer, SerializerInstance}
-import org.apache.spark.shuffle.{RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
+import org.apache.spark.shuffle.{PipelinedShuffleManager, RapidsPipelinedShuffleManagerBase, ShuffleReader, ShuffleReadMetricsReporter, ShuffleWriteProcessor}
 import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, CaseWhen, Cast, EqualTo, EvalMode, Expression, Literal, Multiply, UnscaledValue, Upper}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, Min, Sum}
@@ -744,6 +744,22 @@ object PipelinedShuffleShims {
     Option(SparkEnv.get).exists { env =>
       env.pipelinedShuffleManager != null &&
         env.pipelinedShuffleManager.requiresDetachedRecords
+    }
+
+  def requiresDetachedRecords(dependency: ShuffleDependency[_, _, _]): Boolean =
+    isPipelinedDependency(dependency) && Option(SparkEnv.get).exists { env =>
+      env.shuffleManagerFor(dependency) match {
+        case p: PipelinedShuffleManager => p.requiresDetachedRecords
+        case _ => false
+      }
+    }
+
+  def liveReducePartitions(numPartitions: Int): Option[Array[Boolean]] =
+    Option(TaskContext.get()).flatMap(tc =>
+      Option(tc.getLocalProperty(SparkContext.SPARK_PIPELINED_LIVE_REDUCE_PARTITIONS))
+    ).map { prop =>
+      val live = prop.split(",").filter(_.nonEmpty).map(_.toInt).toSet
+      Array.tabulate(numPartitions)(live.contains)
     }
 
   def getShuffleReader[K, C](

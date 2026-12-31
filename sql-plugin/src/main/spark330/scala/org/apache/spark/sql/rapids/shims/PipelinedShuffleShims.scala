@@ -77,6 +77,10 @@ object PipelinedShuffleShims {
 
   def pipelinedShuffleRequiresDetachedRecords: Boolean = false
 
+  def requiresDetachedRecords(dependency: ShuffleDependency[_, _, _]): Boolean = false
+
+  def liveReducePartitions(numPartitions: Int): Option[Array[Boolean]] = None
+
   @scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
   def getShuffleReader[K, C](
       dependency: ShuffleDependency[_, _, _],
