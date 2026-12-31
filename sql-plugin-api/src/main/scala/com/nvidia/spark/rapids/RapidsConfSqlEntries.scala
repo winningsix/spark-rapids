@@ -121,6 +121,25 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val PIPELINED_SHUFFLE_UNCOMPRESSED_HOST_MIN_HEADROOM_BYTES =
+    conf("spark.cudf.sql.pipelinedShuffle.uncompressedHostMinHeadroomBytes")
+      .doc("Minimum available host staging headroom in bytes required on single-executor " +
+        "pipelined shuffles to keep spilled Kudo buffers uncompressed in host RAM without " +
+        "CPU LZ4 compression and decompression.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0L, "must be non-negative")
+      .createWithDefault(2L * 1024L * 1024L * 1024L)
+
+  val PIPELINED_SHUFFLE_CONSUMER_DRAIN_WATERMARK_BYTES =
+    conf("spark.cudf.sql.pipelinedShuffle.consumerDrainWatermarkBytes")
+      .doc("Queued shuffle bytes watermark per executor at which narrow multi-wave consumer " +
+        "stages signal the scheduler to launch a bounded drain wave alongside active producers.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0L, "must be positive")
+      .createWithDefault(4L * 1024L * 1024L * 1024L)
+
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +

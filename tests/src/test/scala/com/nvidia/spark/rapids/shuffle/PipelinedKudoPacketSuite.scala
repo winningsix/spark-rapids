@@ -182,4 +182,72 @@ class PipelinedKudoPacketSuite extends AnyFunSuite {
       assert(out.length == 1 && out(0).numRows() == 2048)
     }
   }
+
+  test("uncompressed host spill and multiBufferCopyAsync coalesce fragmented and mixed slices") {
+    val codecCfg = new TableCompressionCodecConfig(65536L, 65536L)
+    val n = 2048
+    val repeated = Array.fill(n)("uncompressed_ring_payload_0123456789")
+    val longs = Array.tabulate[java.lang.Long](n)(i => java.lang.Long.valueOf(i.toLong))
+    val types = Array[DataType](LongType, StringType)
+    val slices = withResource(CudfColumnVector.fromBoxedLongs(longs: _*)) { c0 =>
+      withResource(CudfColumnVector.fromStrings(repeated: _*)) { c1 =>
+        withResource(new Table(c0, c1)) { tbl =>
+          val dmbs = KudoGpuSerializer.splitAndSerializeToDevice(tbl, 256, 512, 768, 1024, 1536)
+          withResource(dmbs(0)) { dataDev =>
+            withResource(dmbs(1)) { offDev =>
+              withResource(HostMemoryBuffer.allocate(offDev.getLength, false)) { offH =>
+                offH.copyFromDeviceBufferAsync(offDev, Cuda.DEFAULT_STREAM)
+                Cuda.DEFAULT_STREAM.sync()
+                val counts = Array(256, 256, 256, 256, 512, 512)
+                counts.indices.map { i =>
+                  val s = offH.getLong(i * 8L)
+                  val e = offH.getLong((i + 1) * 8L)
+                  (dataDev.slice(s, e - s), counts(i))
+                }.toArray
+              }
+            }
+          }
+        }
+      }
+    }
+    try {
+      // Spill slices 0..4 with preferUncompressedHost = true (0 LZ4 compression) and keep slice 5
+      // on GPU device memory to exercise mixed coalesced H2D + D2D multiBufferCopyAsync assembly.
+      val spilled = new ArrayBuffer[RapidsUcxPacket](5)
+      (0 until 5).foreach { idx =>
+        spilled += withResource(slices(idx)._1) { b =>
+          RapidsUcxPacket.fromKudoDevice(b, slices(idx)._2, fromLocal = true)
+        }
+        slices(idx) = (null, 0)
+      }
+      RapidsUcxPacket.spillBatchToHost(spilled, preferUncompressedHost = true)
+      assert(spilled.forall(p => !p.isKudoLz4 && p.currentDevBuf == null))
+
+      // Fragment slices 1 and 3 into independent non-adjacent host allocations (>4 spans) so
+      // decompressHostKudoBeforeSemaphore exercises off-semaphore host coalescing.
+      Seq(1, 3).foreach { idx =>
+        val orig = spilled(idx)
+        val isolated = HostMemoryBuffer.allocate(orig.dataSize, false)
+        isolated.copyFromHostBuffer(0L, orig.currentHostBuf, 0L, orig.dataSize)
+        val meta = orig.serializedMeta
+        orig.close()
+        spilled(idx) = RapidsUcxPacket.fromHostMetaBytes(meta, isolated)
+      }
+
+      val devPkt = withResource(slices(5)._1) { b =>
+        RapidsUcxPacket.fromKudoDevice(b, slices(5)._2, fromLocal = true)
+      }
+      slices(5) = (null, 0)
+
+      val allPkts = (spilled :+ devPkt).toArray
+      RapidsUcxPacket.decompressHostKudoBeforeSemaphore(allPkts)
+      val out = RapidsUcxPacket.coalescePacketsToBatches(
+        allPkts, types, codecCfg, 128L << 20).toArray
+      withResource(out) { _ =>
+        assert(out.length == 1 && out(0).numRows() == n)
+      }
+    } finally {
+      slices.foreach { case (b, _) => if (b != null) b.close() }
+    }
+  }
 }

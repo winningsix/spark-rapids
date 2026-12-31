@@ -54,6 +54,15 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     else pinnedLimit + pageableLimit + nonPinnedLimit
   }
 
+  def getAvailablePageableAndNonPinnedBytes: Long = synchronized {
+    if (isUnlimited) {
+      Long.MaxValue
+    } else {
+      math.max(0L, (pageableLimit + nonPinnedLimit) -
+        (currentPageableAllocated + currentNonPinnedAllocated))
+    }
+  }
+
   /**
    * A callback class so we know when a non-pinned host buffer was released
    */
@@ -368,6 +377,9 @@ object HostAlloc extends Logging {
   // A pageable preference alone still borrows from the pinned pool under pressure.
   private[rapids] def tryAllocPageable(amount: Long): Option[HostMemoryBuffer] =
     getSingleton.tryAlloc(amount, preferPinned = false, allowPinnedFallback = false)
+
+  private[rapids] def availableHostBytes(): Long =
+    getSingleton.getAvailablePageableAndNonPinnedBytes
 
   def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
     getSingleton.alloc(amount, preferPinned)

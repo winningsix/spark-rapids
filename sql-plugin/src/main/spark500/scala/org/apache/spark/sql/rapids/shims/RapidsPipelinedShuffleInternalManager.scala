@@ -72,6 +72,8 @@ private[shims] object RapidsUcxBlockId {
   }
 }
 
+private[shims] final case class RapidsShuffleDrainNeeded(shuffleId: Int, needed: Boolean)
+
 private[shims] final class RapidsPipelinedUcxHandle[K, V, C](
     shuffleId: Int,
     val numMaps: Int,
@@ -128,6 +130,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   private val shuffles = new ConcurrentHashMap[Int, ShuffleControlState]()
   private val shuffleIdByReuseKey = new ConcurrentHashMap[Int, Integer]()
   private val buildReuseKeysByShuffleId = new ConcurrentHashMap[Int, Array[Int]]()
+  private val drainNeededShuffles = ConcurrentHashMap.newKeySet[Int]()
   @volatile private var onAllMappersDoneRevive: () => Unit = () => ()
   private val jobToShuffles = new ConcurrentHashMap[Int, mutable.HashSet[Int]]()
   private val execToShuffles = new ConcurrentHashMap[Long, mutable.HashSet[Int]]()
@@ -162,6 +165,9 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       case _ => false
     }
   }
+
+  def needsConsumerDrain(id: Int): Boolean =
+    drainNeededShuffles.contains(id) && pendingOutput(id)
 
   private val emptyIntArray = Array.emptyIntArray
 
@@ -340,6 +346,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
     }
     toCleanup.foreach { sid =>
       buildReuseKeysByShuffleId.remove(sid)
+      drainNeededShuffles.remove(sid)
       localCleanup(sid)
       broadcastCleanupToExecutors(sid)
     }
@@ -358,6 +365,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
       shuffles.remove(shuffleId) != null
     }
     buildReuseKeysByShuffleId.remove(shuffleId)
+    drainNeededShuffles.remove(shuffleId)
     localCleanup(shuffleId)
     broadcastCleanupToExecutors(shuffleId)
     existed
@@ -532,6 +540,17 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
         }
       }
       immediateReply.foreach(context.reply)
+  }
+
+  override def receive: PartialFunction[Any, Unit] = {
+    case RapidsShuffleDrainNeeded(shuffleId, needed) =>
+      if (needed) {
+        if (shuffles.containsKey(shuffleId) && drainNeededShuffles.add(shuffleId)) {
+          onAllMappersDoneRevive()
+        }
+      } else {
+        drainNeededShuffles.remove(shuffleId)
+      }
   }
 }
 
@@ -1302,6 +1321,13 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             }
           }
           registeredExecutor.set(true)
+          RapidsUcxOutputQueueManager.setDrainStateListener { (sid, needed) =>
+            try {
+              rawDriverCoordinatorRef.send(RapidsShuffleDrainNeeded(sid, needed))
+            } catch {
+              case NonFatal(_) =>
+            }
+          }
         }
       }
     }
@@ -1556,36 +1582,59 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
       reviveOpt.foreach { rm =>
         endpoint.setOnAllMappersDoneRevive(() => rm.invoke(scheduler))
       }
-      val hook3 = scheduler.getClass.getMethods.find(m =>
+      RapidsUcxOutputQueueManager.setDrainStateListener { (sid, needed) =>
+        try {
+          rawDriverCoordinatorRef.send(RapidsShuffleDrainNeeded(sid, needed))
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+      val hook4 = scheduler.getClass.getMethods.find(m =>
         m.getName == "installResidentShuffleWaves" &&
           m.getParameterTypes.toSeq == Seq(
-            classOf[Function1[_, _]], classOf[Function1[_, _]], classOf[Function1[_, _]]))
-      hook3 match {
-        case Some(m3) =>
-          m3.invoke(
+            classOf[Function1[_, _]], classOf[Function1[_, _]],
+            classOf[Function1[_, _]], classOf[Function1[_, _]]))
+      hook4 match {
+        case Some(m4) =>
+          m4.invoke(
             scheduler,
             (id: Int) => endpoint.pendingOutput(id),
             (id: Int) => endpoint.buildBlockerShuffleIds(id),
-            (id: Int) => endpoint.isWaveShuffle(id))
+            (id: Int) => endpoint.isWaveShuffle(id),
+            (id: Int) => endpoint.needsConsumerDrain(id))
           true
         case None =>
-          val hook2 = scheduler.getClass.getMethods.find(m =>
+          val hook3 = scheduler.getClass.getMethods.find(m =>
             m.getName == "installResidentShuffleWaves" &&
-              m.getParameterTypes.toSeq ==
-                Seq(classOf[Function1[_, _]], classOf[Function1[_, _]]))
-          hook2 match {
-            case Some(m2) =>
-              m2.invoke(
+              m.getParameterTypes.toSeq == Seq(
+                classOf[Function1[_, _]], classOf[Function1[_, _]], classOf[Function1[_, _]]))
+          hook3 match {
+            case Some(m3) =>
+              m3.invoke(
                 scheduler,
                 (id: Int) => endpoint.pendingOutput(id),
-                (id: Int) => endpoint.buildBlockerShuffleIds(id))
+                (id: Int) => endpoint.buildBlockerShuffleIds(id),
+                (id: Int) => endpoint.isWaveShuffle(id))
               true
             case None =>
-              val hook1 = scheduler.getClass.getMethods.find(m =>
+              val hook2 = scheduler.getClass.getMethods.find(m =>
                 m.getName == "installResidentShuffleWaves" &&
-                  m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]]))
-              hook1.foreach(_.invoke(scheduler, (id: Int) => endpoint.pendingOutput(id)))
-              hook1.isDefined
+                  m.getParameterTypes.toSeq ==
+                    Seq(classOf[Function1[_, _]], classOf[Function1[_, _]]))
+              hook2 match {
+                case Some(m2) =>
+                  m2.invoke(
+                    scheduler,
+                    (id: Int) => endpoint.pendingOutput(id),
+                    (id: Int) => endpoint.buildBlockerShuffleIds(id))
+                  true
+                case None =>
+                  val hook1 = scheduler.getClass.getMethods.find(m =>
+                    m.getName == "installResidentShuffleWaves" &&
+                      m.getParameterTypes.toSeq == Seq(classOf[Function1[_, _]]))
+                  hook1.foreach(_.invoke(scheduler, (id: Int) => endpoint.pendingOutput(id)))
+                  hook1.isDefined
+              }
           }
       }
     }
