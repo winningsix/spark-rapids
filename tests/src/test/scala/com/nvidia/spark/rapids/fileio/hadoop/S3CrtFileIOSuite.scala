@@ -813,4 +813,45 @@ class S3CrtFileIOSuite extends SparkQueryCompareTestSuite with BeforeAndAfterEac
       }
     })
   }
+
+  test("cross-file S3 CRT batch prefetcher coalesces small-file scans to 1 GetObject per file") {
+    withGpuSparkSession(spark => {
+      val sc = spark.sparkContext
+      sc.hadoopConfiguration.set("fs.s3a.impl", classOf[MetadataOnlyInMemoryS3Fs].getName)
+      sc.hadoopConfiguration.setBoolean("fs.s3a.impl.disable.cache", true)
+      sc.hadoopConfiguration.setBoolean("spark.cudf.io.s3.testAllowCustomFsImpl", true)
+
+      val outUri = "s3a://prefbkt/smallfiles"
+      // Write 24 small Parquet files into a single Spark scan partition (maxPartitionBytes = 64m)
+      val df = spark.range(0, 2400, 1, 24)
+        .selectExpr("id", "concat('payload_', cast(id as string)) as txt")
+      df.write.mode("overwrite").parquet(outUri)
+
+      val dataFiles = store.objects.keys().asScala.count {
+        case (b, k) => b == "prefbkt" && k.startsWith("smallfiles/part-")
+      }
+      assert(dataFiles == 24, s"Expected 24 small Parquet files, found $dataFiles")
+
+      store.getObjectCount.set(0)
+      store.headObjectCount.set(0)
+      spark.conf.set("spark.sql.files.maxPartitionBytes", "64m")
+      spark.conf.set("spark.sql.files.openCostInBytes", "4096")
+      spark.conf.set("spark.cudf.sql.format.parquet.reader.type", "MULTITHREADED")
+
+      val readBack = spark.read.schema(df.schema).parquet(outUri).collect().sortBy(_.getLong(0))
+      assertResult(2400)(readBack.length)
+      assertResult(0L)(readBack.head.getLong(0))
+      assertResult("payload_2399")(readBack.last.getString(1))
+      // Without cross-file whole-object prefetching, 24 files require 48 GetObject calls
+      // (24 footer tail reads + 24 column-chunk reads); with batch prefetching, <= 24 GetObjects!
+      assert(store.getObjectCount.get() == 24,
+        s"Expected 1 GetObject per small file (24 total), got ${store.getObjectCount.get()}")
+      assertResult(0L)(S3CrtBatchPrefetcher.currentInFlightBytes)
+
+      // Early GpuTopN limit close must release all prefetched buffers with 0 leaks.
+      val limited = spark.read.schema(df.schema).parquet(outUri).orderBy("id").limit(5).collect()
+      assertResult(5)(limited.length)
+      assertResult(0L)(S3CrtBatchPrefetcher.currentInFlightBytes)
+    })
+  }
 }

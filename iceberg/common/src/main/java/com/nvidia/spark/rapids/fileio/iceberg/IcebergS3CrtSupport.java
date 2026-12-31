@@ -62,6 +62,68 @@ final class IcebergS3CrtSupport {
   private IcebergS3CrtSupport() {
   }
 
+  static AutoCloseable prefetchSmallFiles(
+      FileIO fileIO, List<String> locations, long[] lengths) {
+    org.apache.spark.TaskContext tc = org.apache.spark.TaskContext.get();
+    if (tc == null || locations == null || lengths == null ||
+        locations.isEmpty() || locations.size() != lengths.length ||
+        !S3CrtAvailability.isRuntimeAvailable()) {
+      return () -> {};
+    }
+    java.util.ArrayList<String> buckets = new java.util.ArrayList<>(locations.size());
+    java.util.ArrayList<String> keys = new java.util.ArrayList<>(locations.size());
+    java.util.ArrayList<Long> sizes = new java.util.ArrayList<>(locations.size());
+    Configuration sampleConf = null;
+    for (int i = 0; i < locations.size(); i++) {
+      String loc = locations.get(i);
+      long len = lengths[i];
+      if (loc != null && len > 0L) {
+        try {
+          java.net.URI uri = java.net.URI.create(loc);
+          String scheme = uri.getScheme();
+          if (S3CrtAvailability.isS3Scheme(scheme)) {
+            String bucket = uri.getHost();
+            String key = uri.getPath() != null && uri.getPath().startsWith("/")
+                ? uri.getPath().substring(1) : uri.getPath();
+            if (bucket != null && !bucket.isEmpty() && key != null && !key.isEmpty()) {
+              Map<String, String> props = effectiveProperties(loc, fileIO);
+              if (!hasUnsupportedCommonS3Feature(props, bucket)) {
+                Configuration conf = buildBucketConf(bucket, props);
+                long maxBytes = S3CrtAvailability.getBytesConf(
+                    "spark.cudf.io.s3.crtRead.smallFilePrefetchMaxBytes",
+                    8L * 1024L * 1024L, conf);
+                if (len <= maxBytes && S3CrtAvailability.getBooleanConf(
+                    RapidsConf.S3_CRT_READ_ENABLED().key(), true, conf)) {
+                  if (sampleConf == null) {
+                    sampleConf = conf;
+                  }
+                  buckets.add(bucket);
+                  keys.add(key);
+                  sizes.add(len);
+                }
+              }
+            }
+          }
+        } catch (RuntimeException ignored) {
+          // Skip malformed URIs cleanly; individual newInputFile calls handle fallback.
+        }
+      }
+    }
+    if (buckets.isEmpty() || sampleConf == null) {
+      return () -> {};
+    }
+    long[] sizeArr = new long[sizes.size()];
+    for (int i = 0; i < sizes.size(); i++) {
+      sizeArr[i] = sizes.get(i);
+    }
+    return S3CrtAvailability.openJavaLocationSessionIfAvailable(
+        tc,
+        buckets.toArray(new String[0]),
+        keys.toArray(new String[0]),
+        sizeArr,
+        sampleConf);
+  }
+
   static IcebergInputFile maybeCreateInputFile(
       InputFile inputFile, FileIO fileIO, OptionalLong length) throws IOException {
     String[] bucketAndKey = IcebergS3InputFileAccess.s3BucketAndKey(inputFile);

@@ -34,6 +34,11 @@ import org.apache.spark.sql.internal.SQLConf
  * Avoids importing `software.amazon.awssdk.*` directly so non-S3 runtimes without AWS SDK JARs
  * on the classpath never trigger `NoClassDefFoundError`.
  */
+trait S3CrtPrefetchHandle extends AutoCloseable {
+  def bindCurrentThread(): Unit
+  def onFileFinished(pathStr: String): Unit
+}
+
 object S3CrtAvailability {
   private val STANDARD_S3A_FS_CLASS = "org.apache.hadoop.fs.s3a.S3AFileSystem"
   private val S3_ASYNC_CLIENT_CLASS = "software.amazon.awssdk.services.s3.S3AsyncClient"
@@ -164,8 +169,40 @@ object S3CrtAvailability {
     }
   }
 
+  def openSmallFilePrefetchSessionIfAvailable(
+      tc: org.apache.spark.TaskContext,
+      files: Array[org.apache.spark.sql.execution.datasources.PartitionedFile],
+      conf: Configuration): Option[S3CrtPrefetchHandle] = {
+    if (tc == null || files == null || files.isEmpty || !isRuntimeAvailable) {
+      None
+    } else {
+      val hasS3Small = files.exists { pf =>
+        pf.fileSize > 0L && {
+          val p = pf.filePath.toString()
+          p.startsWith("s3:") || p.startsWith("s3a:") || p.startsWith("s3n:")
+        }
+      }
+      if (!hasS3Small) None else S3CrtBatchPrefetcher.openSession(tc, files, conf)
+    }
+  }
+
+  def openJavaLocationSessionIfAvailable(
+      tc: org.apache.spark.TaskContext,
+      buckets: Array[String],
+      keys: Array[String],
+      lengths: Array[Long],
+      conf: Configuration): AutoCloseable = {
+    if (tc == null || buckets == null || keys == null || lengths == null ||
+        buckets.isEmpty || !isRuntimeAvailable) {
+      () => ()
+    } else {
+      S3CrtBatchPrefetcher.openJavaLocationSession(tc, buckets, keys, lengths, conf)
+    }
+  }
+
   def shutdownIfLoaded(): Unit = {
     if (managerLoaded.get()) {
+      S3CrtBatchPrefetcher.clearAll()
       S3CrtClientManager.shutdown()
     }
   }

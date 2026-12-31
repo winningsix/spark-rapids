@@ -72,4 +72,14 @@ public class IcebergFileIO implements RapidsFileIO {
     return IcebergS3CrtSupport.maybeCreateOutputFile(
         delegate.newOutputFile(path), delegate);
   }
+
+  /**
+   * Asynchronously prefetches upcoming small S3 objects (such as Iceberg Avro manifest files or
+   * small Parquet data files) into bounded off-heap buffers via the C++ AWS CRT client when
+   * running inside an active Spark {@code TaskContext}.
+   */
+  public AutoCloseable prefetchSmallFiles(
+      java.util.List<String> locations, long[] lengths) {
+    return IcebergS3CrtSupport.prefetchSmallFiles(delegate, locations, lengths);
+  }
 }
