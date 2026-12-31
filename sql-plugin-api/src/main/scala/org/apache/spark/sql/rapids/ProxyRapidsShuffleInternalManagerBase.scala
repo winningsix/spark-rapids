@@ -150,7 +150,21 @@ final case class RapidsUcxPeerInfo(
     executorId: String,
     peerIndex: Int,
     host: String,
-    ucxPort: Int) extends Serializable
+    ucxPort: Int,
+    extraUcxPorts: Array[Int] = Array.emptyIntArray) extends Serializable {
+  def allUcxPorts: Array[Int] = {
+    if (ucxPort <= 0) {
+      Array.emptyIntArray
+    } else if (extraUcxPorts == null || extraUcxPorts.isEmpty) {
+      Array(ucxPort)
+    } else {
+      val out = new Array[Int](1 + extraUcxPorts.length)
+      out(0) = ucxPort
+      System.arraycopy(extraUcxPorts, 0, out, 1, extraUcxPorts.length)
+      out
+    }
+  }
+}
 
 final case class RegisterRapidsUcxExecutor(
     executorId: String,
@@ -158,7 +172,8 @@ final case class RegisterRapidsUcxExecutor(
     ucxPort: Int,
     endpointRef: RpcEndpointRef,
     deviceBytes: Long,
-    hostBytes: Long) extends RapidsUcxCoordMessage
+    hostBytes: Long,
+    extraUcxPorts: Array[Int] = Array.emptyIntArray) extends RapidsUcxCoordMessage
 
 final case class RegisterRapidsUcxExecutorReply(
     assignedPeerIndex: Int,

@@ -74,17 +74,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     tlsEnv.split(",").exists(_.trim == "cuda_ipc") && cudaMemSupported
   private val hasCudaTransport = !pinnedTransport && cudaMemSupported
 
-  private val worker: UcpWorker = {
-    val wp = new UcpWorkerParams()
-    if (useWakeup) {
-      wp.requestWakeupTagSend()
-        .requestWakeupTagRecv()
-        .requestWakeupTX()
-        .requestWakeupRX()
-    }
-    context.newWorker(wp)
-  }
-
   private val hostReqParams =
     new UcpRequestParams().setMemoryType(UcsConstants.MEMORY_TYPE.UCS_MEMORY_TYPE_HOST)
   private val cudaReqParams =
@@ -94,13 +83,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
   @volatile private var localPeerIndex: Int = 0
   @volatile private var listenerHost: String = _
   @volatile private var sawRemoteHostPeer: Boolean = false
-  @volatile private var progressThreadRef: Thread = _
   private val streamCounter = new AtomicLong(1L)
   private val activeStreams = new AtomicInteger(0)
-  private val workQueue = new ConcurrentLinkedQueue[Runnable]()
-  private val outboundEndpoints = new ConcurrentHashMap[Int, UcpEndpoint]()
-  private val acceptedEndpoints = ConcurrentHashMap.newKeySet[UcpEndpoint]()
-  private val serverStreams = new ConcurrentHashMap[Long, RapidsUcxServerStream]()
   // A single packed table may exceed the slab size. Limit ordinary sends by both
   // slots and bytes; never park a UCX progress thread waiting for another send.
   private final class ShuffleSendCredits {
@@ -117,33 +101,45 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     sendCreditsByShuffle.computeIfAbsent(shuffleId, _ => new ShuffleSendCredits())
   private val registeredUcpMem = new ConcurrentLinkedQueue[UcpMemory]()
   private val createdStreams = new ConcurrentLinkedQueue[Cuda.Stream]()
-  private var listener: UcpListener = _
   private var boundPort: Int = -1
+  private var extraBoundPorts: Array[Int] = Array.emptyIntArray
 
   private def makeGpuThreadPool(namePrefix: String, numThreads: Int): ExecutorService = {
-    Executors.newFixedThreadPool(
-      numThreads,
+    val baseFactory = new ThreadFactoryBuilder()
+      .setNameFormat(s"$namePrefix-%d")
+      .setDaemon(true)
+      .build
+    val factory = if (GpuDeviceManager.getDeviceId().isDefined) {
       GpuDeviceManager.wrapThreadFactory(
-        new ThreadFactoryBuilder()
-          .setNameFormat(s"$namePrefix-%d")
-          .setDaemon(true)
-          .build,
+        baseFactory,
         null,
-        () => RmmSpark.removeAllCurrentThreadAssociation()))
+        () => RmmSpark.removeAllCurrentThreadAssociation())
+    } else {
+      baseFactory
+    }
+    Executors.newFixedThreadPool(numThreads, factory)
   }
-
-  private val progressExecutor = makeGpuThreadPool("rapids-ucx-communicator", 1)
-  private val sendPrepExecutor = makeGpuThreadPool("rapids-ucx-send-prep", 6)
-  private val recvPrepExecutor = makeGpuThreadPool("rapids-ucx-recv-prep", 6)
 
   private val sliceBytes = RapidsStreamingChunkController.SRD_SLICE_BYTES
   private val poolBytes =
     if (Cuda.memGetInfo().total < (16L << 30)) 64L << 20
     else if (Cuda.memGetInfo().total >= (80L << 30)) 1024L << 20
     else 512L << 20
-  private val slots = (poolBytes / sliceBytes).toInt
-  private val sendWindow = new RapidsStreamingChunkController.StagingWindow(slots)
-  private val recvWindow = new RapidsStreamingChunkController.StagingWindow(slots)
+  private val totalSlots = (poolBytes / sliceBytes).toInt
+  private val numLanes: Int = {
+    val defaultLanes = if (pinnedTransport && !strictSrdStaging) 4 else 1
+    val desired = rapidsConf.shuffleUcxStreamingNumLanes.getOrElse(defaultLanes)
+    math.max(1, math.min(desired, math.max(1, totalSlots / 2)))
+  }
+  private val slotsPerLane: Int = math.max(1, totalSlots / numLanes)
+  private val peerLaneCounts = new ConcurrentHashMap[Int, Integer]()
+
+  private val progressExecutor = makeGpuThreadPool("rapids-ucx-communicator", numLanes)
+  private val sendPrepExecutor =
+    makeGpuThreadPool("rapids-ucx-send-prep", math.max(6, numLanes * 2))
+  private val recvPrepExecutor =
+    makeGpuThreadPool("rapids-ucx-recv-prep", math.max(6, numLanes * 2))
+
   private var pinnedRegion: HostMemoryBuffer = _
   private var cudaRegion: CudaMemoryBuffer = _
   private def isLoopbackHost(h: String): Boolean =
@@ -176,7 +172,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  private def ensurePinnedRegion(): Unit = {
+  private def ensurePinnedRegion(): Unit = synchronized {
     if (pinnedRegion == null) {
       pinnedRegion = Option(PinnedMemoryPool.tryAllocate(2L * poolBytes)).getOrElse {
         if (strictSrdStaging) throw new IllegalStateException("Insufficient pinned SRD staging")
@@ -194,8 +190,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  // Called once on the progress thread, before peers can send an OPEN.
-  private def initializeRegion(): Unit = {
+  // Called once under synchronized startListener before any lane opens a listener.
+  private def initializeRegion(): Unit = synchronized {
     if ((hasCudaTransport || canUseCudaIpc) && cudaRegion == null) {
       cudaRegion = CudaMemoryBuffer.allocate(2L * poolBytes)
       val params = new UcpMemMapParams()
@@ -211,8 +207,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     if (!hasCudaTransport && !canUseCudaIpc) {
       ensurePinnedRegion()
     }
-    logInfo(s"UCX staging: CUDA=${hasCudaTransport || canUseCudaIpc}, " +
-      s"$slots x $sliceBytes bytes per direction")
+    logInfo(s"UCX staging: CUDA=${hasCudaTransport || canUseCudaIpc}, lanes=$numLanes, " +
+      s"$slotsPerLane x $sliceBytes bytes per lane/direction")
   }
 
   private final class ShuffleFetchGate(val maxInFlight: Int) {
@@ -241,13 +237,6 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  private val shuffleFetchGates = new ConcurrentHashMap[Int, ShuffleFetchGate]()
-
-  private def gateForShuffle(shuffleId: Int): ShuffleFetchGate = {
-    shuffleFetchGates.computeIfAbsent(
-      shuffleId, _ => new ShuffleFetchGate(MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE))
-  }
-
   private val endpointErrorHandler = new UcpEndpointErrorHandler {
     override def onError(ep: UcpEndpoint, errorCode: Int, errorString: String): Unit = {
       if (running) {
@@ -256,99 +245,253 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  enqueueWork(() => registerStreamOpenAmHandler())
-  progressExecutor.execute(() => runProgressLoop())
+  private final class UcxLane(val laneIndex: Int, val slotBase: Int, val laneSlots: Int) {
+    val worker: UcpWorker = {
+      val wp = new UcpWorkerParams()
+      if (useWakeup) {
+        wp.requestWakeupTagSend()
+          .requestWakeupTagRecv()
+          .requestWakeupTX()
+          .requestWakeupRX()
+      }
+      context.newWorker(wp)
+    }
+    val sendWindow = new RapidsStreamingChunkController.StagingWindow(laneSlots)
+    val recvWindow = new RapidsStreamingChunkController.StagingWindow(laneSlots)
+    val workQueue = new ConcurrentLinkedQueue[Runnable]()
+    val outboundEndpoints = new ConcurrentHashMap[Int, UcpEndpoint]()
+    val acceptedEndpoints = ConcurrentHashMap.newKeySet[UcpEndpoint]()
+    val serverStreams = new ConcurrentHashMap[Long, RapidsUcxServerStream]()
+    val shuffleFetchGates = new ConcurrentHashMap[Int, ShuffleFetchGate]()
+    @volatile var progressThreadRef: Thread = _
+    var listener: UcpListener = _
+    @volatile var laneBoundPort: Int = -1
 
-  private def signalProgress(): Unit = {
-    if (useWakeup) {
+    def gateForShuffle(shuffleId: Int): ShuffleFetchGate = {
+      val perLaneMax = math.max(8, (MAX_IN_FLIGHT_FETCHES_PER_SHUFFLE + numLanes - 1) / numLanes)
+      shuffleFetchGates.computeIfAbsent(shuffleId, _ => new ShuffleFetchGate(perLaneMax))
+    }
+
+    def signalProgress(): Unit = {
+      if (useWakeup) {
+        try {
+          worker.signal()
+        } catch {
+          case NonFatal(_) =>
+        }
+      } else {
+        val t = progressThreadRef
+        if (t != null) java.util.concurrent.locks.LockSupport.unpark(t)
+      }
+    }
+
+    def enqueueWork(r: Runnable): Unit = {
+      if (running) {
+        workQueue.offer(r)
+        signalProgress()
+      }
+    }
+
+    def registerAmHandlers(): Unit = {
+      worker.setAmRecvHandler(
+        AM_STREAM_OPEN,
+        (headerAddr: Long, headerSize: Long, amData: UcpAmData, replyEp: UcpEndpoint) => {
+          try {
+            if (headerSize == 8L && amData.isDataValid && amData.getLength >= 20L) {
+              val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
+              val payload = UcxUtils.getByteBufferView(amData.getDataAddress, 20)
+                .order(ByteOrder.LITTLE_ENDIAN)
+              val shuffleId = payload.getInt()
+              val numPartitions = payload.getInt()
+              val reduceId = payload.getInt()
+              val consumerPeerIdx = payload.getInt()
+              val singleUseFlag = payload.getInt()
+              val ep = if (replyEp != null) replyEp else outboundEndpoints.get(consumerPeerIdx)
+              if (ep != null) {
+                val srv = new RapidsUcxServerStream(
+                  this,
+                  ep,
+                  shuffleId,
+                  numPartitions,
+                  reduceId,
+                  singleUseFlag != 0,
+                  consumerPeerIdx,
+                  streamToken)
+                serverStreams.put(streamToken, srv)
+                srv.start()
+              } else {
+                logError("RapidsUcxStreamingCommunicator missing reply endpoint " +
+                  s"for peer=$consumerPeerIdx on lane=$laneIndex")
+              }
+            }
+          } catch {
+            case NonFatal(e) =>
+              logError("Error in Rapids AM_STREAM_OPEN handler", e)
+          }
+          UcsConstants.STATUS.UCS_OK
+        },
+        UcpConstants.UCP_AM_FLAG_WHOLE_MSG)
+
+      worker.setAmRecvHandler(
+        AM_BATCH_NEXT,
+        (headerAddr: Long, headerSize: Long, _: UcpAmData, _: UcpEndpoint) => {
+          try {
+            if (headerSize == 8L) {
+              val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
+              val srv = serverStreams.get(streamToken)
+              if (srv != null) srv.onClientRequestNextOnWorker()
+            } else if (headerSize == 16L) {
+              val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
+              val srv = serverStreams.get(streamToken)
+              if (srv != null) srv.cancelStagedStream()
+            }
+          } catch {
+            case NonFatal(e) =>
+              logError("Error in Rapids AM_BATCH_NEXT handler", e)
+          }
+          UcsConstants.STATUS.UCS_OK
+        },
+        UcpConstants.UCP_AM_FLAG_WHOLE_MSG)
+    }
+
+    def runProgressLoop(): Unit = {
+      progressThreadRef = Thread.currentThread()
+      GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+      while (running) {
+        try {
+          var item = workQueue.poll()
+          while (item != null && running) {
+            item.run()
+            worker.progress()
+            item = workQueue.poll()
+          }
+          var progressed = worker.progress()
+          while (progressed > 0 && running) {
+            progressed = worker.progress()
+          }
+          if (running && workQueue.isEmpty) {
+            if (activeStreams.get() > 0) {
+              Thread.`yield`()
+            } else if (useWakeup) {
+              worker.waitForEvents()
+            } else {
+              java.util.concurrent.locks.LockSupport.parkNanos(200000L)
+            }
+          }
+        } catch {
+          case NonFatal(e) =>
+            if (running) {
+              logWarning(s"Exception in UCX lane $laneIndex progress loop", e)
+            }
+        }
+      }
+      shutdownLaneOnWorker()
+    }
+
+    private def shutdownLaneOnWorker(): Unit = {
+      serverStreams.values().forEach(_.cancelStagedStream())
+      serverStreams.clear()
+      shuffleFetchGates.clear()
       try {
-        worker.signal()
+        worker.removeAmRecvHandler(AM_STREAM_OPEN)
       } catch {
         case NonFatal(_) =>
       }
-    } else {
-      val t = progressThreadRef
-      if (t != null) java.util.concurrent.locks.LockSupport.unpark(t)
-    }
-  }
-
-  private def enqueueWork(r: Runnable): Unit = {
-    if (running) {
-      workQueue.offer(r)
-      signalProgress()
-    }
-  }
-
-  private def runProgressLoop(): Unit = {
-    progressThreadRef = Thread.currentThread()
-    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
-    while (running) {
       try {
-        var item = workQueue.poll()
-        while (item != null && running) {
-          item.run()
-          worker.progress()
-          item = workQueue.poll()
-        }
-        var progressed = worker.progress()
-        while (progressed > 0 && running) {
-          progressed = worker.progress()
-        }
-        if (running && workQueue.isEmpty) {
-          if (activeStreams.get() > 0) {
-            Thread.`yield`()
-          } else if (useWakeup) {
-            worker.waitForEvents()
-          } else {
-            java.util.concurrent.locks.LockSupport.parkNanos(200000L)
-          }
-        }
+        worker.removeAmRecvHandler(AM_BATCH_NEXT)
       } catch {
-        case NonFatal(e) =>
-          if (running) {
-            logWarning("Exception in RapidsUcxStreamingCommunicator progress loop", e)
-          }
+        case NonFatal(_) =>
+      }
+      if (listener != null) {
+        try {
+          listener.close()
+        } catch {
+          case NonFatal(_) =>
+        }
+        listener = null
+      }
+      outboundEndpoints.values().forEach { ep =>
+        try {
+          ep.closeNonBlockingForce()
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+      outboundEndpoints.clear()
+      acceptedEndpoints.forEach { ep =>
+        try {
+          ep.closeNonBlockingForce()
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+      acceptedEndpoints.clear()
+      try {
+        worker.progress()
+      } catch {
+        case NonFatal(_) =>
+      }
+      try {
+        worker.close()
+      } catch {
+        case NonFatal(_) =>
       }
     }
-    shutdownOnWorkerThread()
   }
+
+  private val lanes: Array[UcxLane] = Array.tabulate(numLanes) { idx =>
+    val l = new UcxLane(idx, idx * slotsPerLane, slotsPerLane)
+    l.enqueueWork(() => l.registerAmHandlers())
+    progressExecutor.execute(() => l.runProgressLoop())
+    l
+  }
+
+  override def extraListenerPorts: Array[Int] = synchronized { extraBoundPorts }
 
   override def startListener(bindHost: String): Int = synchronized {
     if (boundPort > 0) {
       boundPort
     } else {
-      val latch = new CountDownLatch(1)
-      var err: Throwable = null
-      enqueueWork(() => {
-        try {
-          initializeRegion()
-          val resolvedHost = if (bindHost == null || bindHost.isEmpty) "0.0.0.0" else bindHost
-          listenerHost = resolvedHost
-          val lp = new UcpListenerParams()
-            .setSockAddr(new InetSocketAddress(resolvedHost, 0))
-            .setConnectionHandler((connReq: UcpConnectionRequest) => {
-              val epParams = new UcpEndpointParams().setConnectionRequest(connReq)
-              if (usePeerErrorMode) {
-                epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
-              }
-              val ep = worker.newEndpoint(epParams)
-              acceptedEndpoints.add(ep)
-            })
-          listener = worker.newListener(lp)
-          boundPort = listener.getAddress.getPort
-          logInfo(s"RapidsUcxStreamingCommunicator listening on $resolvedHost:$boundPort " +
-            s"(hasCudaTransport=$hasCudaTransport)")
-        } catch {
-          case t: Throwable => err = t
-        } finally {
-          latch.countDown()
-        }
-      })
+      initializeRegion()
+      val resolvedHost = if (bindHost == null || bindHost.isEmpty) "0.0.0.0" else bindHost
+      listenerHost = resolvedHost
+      val latch = new CountDownLatch(lanes.length)
+      @volatile var err: Throwable = null
+      lanes.foreach { lane =>
+        lane.enqueueWork(() => {
+          try {
+            val lp = new UcpListenerParams()
+              .setSockAddr(new InetSocketAddress(resolvedHost, 0))
+              .setConnectionHandler((connReq: UcpConnectionRequest) => {
+                val epParams = new UcpEndpointParams().setConnectionRequest(connReq)
+                if (usePeerErrorMode) {
+                  epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
+                }
+                val ep = lane.worker.newEndpoint(epParams)
+                lane.acceptedEndpoints.add(ep)
+              })
+            lane.listener = lane.worker.newListener(lp)
+            lane.laneBoundPort = lane.listener.getAddress.getPort
+          } catch {
+            case t: Throwable => err = t
+          } finally {
+            latch.countDown()
+          }
+        })
+      }
       latch.await(30, TimeUnit.SECONDS)
       if (err != null) {
         throw new IllegalStateException(
           "Failed starting RapidsUcxStreamingCommunicator listener", err)
       }
+      boundPort = lanes(0).laneBoundPort
+      extraBoundPorts = if (lanes.length > 1) {
+        lanes.drop(1).map(_.laneBoundPort)
+      } else {
+        Array.emptyIntArray
+      }
+      logInfo(s"RapidsUcxStreamingCommunicator listening on $resolvedHost:$boundPort " +
+        s"(extraPorts=${extraBoundPorts.mkString(",")}, hasCudaTransport=$hasCudaTransport)")
       boundPort
     }
   }
@@ -361,88 +504,44 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     if (!isSameHostPeer(peer.host)) {
       sawRemoteHostPeer = true
     }
-    if (peer.ucxPort > 0 && !outboundEndpoints.containsKey(peer.peerIndex)) {
-      val latch = new CountDownLatch(1)
-      enqueueWork(() => {
-        try {
-          outboundEndpoints.computeIfAbsent(peer.peerIndex, _ => {
-            val epParams = new UcpEndpointParams()
-              .setSocketAddress(new InetSocketAddress(peer.host, peer.ucxPort))
-            if (usePeerErrorMode) {
-              epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
-            }
-            worker.newEndpoint(epParams)
-          })
-        } catch {
-          case NonFatal(e) =>
-            logWarning(s"RapidsUcxStreamingCommunicator failed connecting to peer $peer", e)
-        } finally {
-          latch.countDown()
-        }
-      })
+    val ports = peer.allUcxPorts
+    if (ports.nonEmpty && !lanes(0).outboundEndpoints.containsKey(peer.peerIndex)) {
+      val connectCount = math.min(lanes.length, ports.length)
+      val latch = new CountDownLatch(connectCount)
+      var lIdx = 0
+      while (lIdx < connectCount) {
+        val lane = lanes(lIdx)
+        val targetPort = ports(lIdx)
+        lane.enqueueWork(() => {
+          try {
+            lane.outboundEndpoints.computeIfAbsent(peer.peerIndex, _ => {
+              val epParams = new UcpEndpointParams()
+                .setSocketAddress(new InetSocketAddress(peer.host, targetPort))
+              if (usePeerErrorMode) {
+                epParams.setPeerErrorHandlingMode().setErrorHandler(endpointErrorHandler)
+              }
+              lane.worker.newEndpoint(epParams)
+            })
+          } catch {
+            case NonFatal(e) =>
+              logWarning(s"RapidsUcxStreamingCommunicator lane=${lane.laneIndex} " +
+                s"failed connecting to peer $peer:$targetPort", e)
+          } finally {
+            latch.countDown()
+          }
+        })
+        lIdx += 1
+      }
       latch.await(15, TimeUnit.SECONDS)
+      var okLanes = 0
+      while (okLanes < connectCount &&
+          lanes(okLanes).outboundEndpoints.containsKey(peer.peerIndex)) {
+        okLanes += 1
+      }
+      if (okLanes > 0) {
+        peerLaneCounts.put(peer.peerIndex, Integer.valueOf(okLanes))
+      }
     }
-  }
-
-  private def registerStreamOpenAmHandler(): Unit = {
-    worker.setAmRecvHandler(
-      AM_STREAM_OPEN,
-      (headerAddr: Long, headerSize: Long, amData: UcpAmData, replyEp: UcpEndpoint) => {
-        try {
-          if (headerSize == 8L && amData.isDataValid && amData.getLength >= 20L) {
-            val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
-            val payload = UcxUtils.getByteBufferView(amData.getDataAddress, 20)
-              .order(ByteOrder.LITTLE_ENDIAN)
-            val shuffleId = payload.getInt()
-            val numPartitions = payload.getInt()
-            val reduceId = payload.getInt()
-            val consumerPeerIdx = payload.getInt()
-            val singleUseFlag = payload.getInt()
-            val ep = if (replyEp != null) replyEp else outboundEndpoints.get(consumerPeerIdx)
-            if (ep != null) {
-              val srv = new RapidsUcxServerStream(
-                ep,
-                shuffleId,
-                numPartitions,
-                reduceId,
-                singleUseFlag != 0,
-                consumerPeerIdx,
-                streamToken)
-              serverStreams.put(streamToken, srv)
-              srv.start()
-            } else {
-              logError("RapidsUcxStreamingCommunicator missing reply endpoint " +
-                s"for peer=$consumerPeerIdx")
-            }
-          }
-        } catch {
-          case NonFatal(e) =>
-            logError("Error in Rapids AM_STREAM_OPEN handler", e)
-        }
-        UcsConstants.STATUS.UCS_OK
-      },
-      UcpConstants.UCP_AM_FLAG_WHOLE_MSG)
-
-    worker.setAmRecvHandler(
-      AM_BATCH_NEXT,
-      (headerAddr: Long, headerSize: Long, _: UcpAmData, _: UcpEndpoint) => {
-        try {
-          if (headerSize == 8L) {
-            val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
-            val srv = serverStreams.get(streamToken)
-            if (srv != null) srv.onClientRequestNextOnWorker()
-          } else if (headerSize == 16L) {
-            val streamToken = UcxUtils.getByteBufferView(headerAddr, 8).getLong()
-            val srv = serverStreams.get(streamToken)
-            if (srv != null) srv.cancelStagedStream()
-          }
-        } catch {
-          case NonFatal(e) =>
-            logError("Error in Rapids AM_BATCH_NEXT handler", e)
-        }
-        UcsConstants.STATUS.UCS_OK
-      },
-      UcpConstants.UCP_AM_FLAG_WHOLE_MSG)
   }
 
   override def openRemoteSource(
@@ -453,10 +552,14 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       singleUse: Boolean,
       exchangeQueue: RapidsUcxExchangeQueue): RapidsExchangeSourceHandle = {
     connectPeer(peer)
+    val peerLanes = Option(peerLaneCounts.get(peer.peerIndex)).map(_.intValue()).getOrElse(1)
+    val laneIdx = ((shuffleId * 31 + reduceId) & 0x7FFFFFFF) % math.max(1, peerLanes)
+    val lane = lanes(laneIdx)
     val myIdx = localPeerIndex & 0x3FF
     val seqId = streamCounter.getAndIncrement() & 0xFFFFFFFL
     val streamToken = (myIdx.toLong << 28) | seqId
     val src = new RapidsUcxClientStream(
+      lane,
       peer,
       shuffleId,
       numPartitions,
@@ -479,7 +582,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       }
       sc.controller.close()
     }
-    shuffleFetchGates.remove(shuffleId)
+    lanes.foreach(_.shuffleFetchGates.remove(shuffleId))
   }
 
   private def allocateDeviceBufferOrNone(bytes: Long): Option[DeviceMemoryBuffer] = {
@@ -506,6 +609,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
    * Server-side super-packet push stream on the producer executor.
    */
   private final class RapidsUcxServerStream(
+      lane: UcxLane,
       endpoint: UcpEndpoint,
       shuffleId: Int,
       numPartitions: Int,
@@ -522,6 +626,8 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     private val shuffleCredits = creditsForShuffle(shuffleId)
     private var pending: RapidsPacketBatch = _
     private var credit: shuffleCredits.controller.CreditLease = _
+    private def enqueueWork(r: Runnable): Unit = lane.enqueueWork(r)
+    private def sendWindow = lane.sendWindow
 
     def start(): Unit = {
       activeStreams.incrementAndGet()
@@ -575,7 +681,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
 
     private def finishStream(): Unit = {
       discardStagedBatch()
-      serverStreams.remove(streamToken)
+      lane.serverStreams.remove(streamToken)
       if (closed.compareAndSet(false, true)) {
         releaseCredit()
         activeStreams.decrementAndGet()
@@ -711,7 +817,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           if (batch != null) batch.closeAll()
           sendWindow.release(slot)
         } else {
-          val start = slot * sliceBytes
+          val start = (lane.slotBase + slot).toLong * sliceBytes
           def abort(): Unit = {
             batch.closeAll()
             sendWindow.release(slot)
@@ -827,6 +933,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
    * Client-side super-packet receive state machine on the consumer executor.
    */
   private final class RapidsUcxClientStream(
+      lane: UcxLane,
       peer: RapidsUcxPeerInfo,
       shuffleId: Int,
       numPartitions: Int,
@@ -834,6 +941,13 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
       singleUse: Boolean,
       streamToken: Long,
       exchangeQueue: RapidsUcxExchangeQueue) extends RapidsExchangeSourceHandle {
+
+    private def worker: UcpWorker = lane.worker
+    private def recvWindow = lane.recvWindow
+    private def outboundEndpoints = lane.outboundEndpoints
+    private def progressThreadRef: Thread = lane.progressThreadRef
+    private def enqueueWork(r: Runnable): Unit = lane.enqueueWork(r)
+    private def gateForShuffle(sid: Int): ShuffleFetchGate = lane.gateForShuffle(sid)
 
     private val closed = new AtomicBoolean(false)
     private val resumeScheduled = new AtomicBoolean(false)
@@ -1188,7 +1302,7 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
 
       def post(): Unit = recvWindow.acquire { slot =>
         val range = slices.next()
-        val start = poolBytes + slot * sliceBytes
+        val start = poolBytes + (lane.slotBase + slot).toLong * sliceBytes
         def abort(reason: String): Unit = {
           recvWindow.release(slot)
           fail(reason)
@@ -1365,78 +1479,12 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
     }
   }
 
-  private def shutdownOnWorkerThread(): Unit = {
-    serverStreams.values().forEach(_.cancelStagedStream())
-    sendCreditsByShuffle.values().forEach(_.controller.close())
-    sendCreditsByShuffle.clear()
-    serverStreams.clear()
-    shuffleFetchGates.clear()
-    try {
-      worker.removeAmRecvHandler(AM_STREAM_OPEN)
-    } catch {
-      case NonFatal(_) =>
-    }
-    try {
-      worker.removeAmRecvHandler(AM_BATCH_NEXT)
-    } catch {
-      case NonFatal(_) =>
-    }
-    if (listener != null) {
-      try {
-        listener.close()
-      } catch {
-        case NonFatal(_) =>
-      }
-      listener = null
-    }
-    outboundEndpoints.values().forEach { ep =>
-      try {
-        ep.closeNonBlockingForce()
-      } catch {
-        case NonFatal(_) =>
-      }
-    }
-    outboundEndpoints.clear()
-    acceptedEndpoints.forEach { ep =>
-      try {
-        ep.closeNonBlockingForce()
-      } catch {
-        case NonFatal(_) =>
-      }
-    }
-    acceptedEndpoints.clear()
-    var mem = registeredUcpMem.poll()
-    while (mem != null) {
-      try {
-        mem.deregister()
-      } catch {
-        case NonFatal(_) =>
-      }
-      mem = registeredUcpMem.poll()
-    }
-    try {
-      worker.progress()
-    } catch {
-      case NonFatal(_) =>
-    }
-    try {
-      worker.close()
-    } catch {
-      case NonFatal(_) =>
-    }
-    try {
-      context.close()
-    } catch {
-      case NonFatal(_) =>
-    }
-  }
-
   override def close(): Unit = {
     if (running) {
       running = false
-      signalProgress()
+      lanes.foreach(_.signalProgress())
       progressExecutor.shutdown()
-      progressExecutor.awaitTermination(2, TimeUnit.SECONDS)
+      progressExecutor.awaitTermination(3, TimeUnit.SECONDS)
       sendPrepExecutor.shutdown()
       recvPrepExecutor.shutdown()
       sendPrepExecutor.awaitTermination(2, TimeUnit.SECONDS)
@@ -1445,6 +1493,22 @@ class RapidsUcxStreamingCommunicator(rapidsConf: RapidsConf)
           !recvPrepExecutor.isTerminated) {
         logWarning("Retaining UCX staging buffers while workers are still using them")
         return
+      }
+      sendCreditsByShuffle.values().forEach(_.controller.close())
+      sendCreditsByShuffle.clear()
+      var mem = registeredUcpMem.poll()
+      while (mem != null) {
+        try {
+          mem.deregister()
+        } catch {
+          case NonFatal(_) =>
+        }
+        mem = registeredUcpMem.poll()
+      }
+      try {
+        context.close()
+      } catch {
+        case NonFatal(_) =>
       }
       GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
       if (pinnedRegion != null) pinnedRegion.close()

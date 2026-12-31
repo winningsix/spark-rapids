@@ -934,6 +934,9 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val shuffleUcxUseWakeup: Boolean = get(SHUFFLE_UCX_USE_WAKEUP)
 
+  lazy val shuffleUcxStreamingNumLanes: Option[Int] =
+    get(SHUFFLE_UCX_STREAMING_NUM_LANES).map(_.intValue())
+
   lazy val shuffleUcxListenerStartPort: Int = get(SHUFFLE_UCX_LISTENER_START_PORT)
 
   lazy val shuffleUcxBounceBuffersSize: Long = get(SHUFFLE_UCX_BOUNCE_BUFFERS_SIZE)

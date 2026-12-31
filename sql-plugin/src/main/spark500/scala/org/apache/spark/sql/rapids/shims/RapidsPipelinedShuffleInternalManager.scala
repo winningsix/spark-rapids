@@ -446,7 +446,8 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
   }
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
-    case RegisterRapidsUcxExecutor(execId, host, ucxPort, ref, deviceBytes, hostBytes) =>
+    case RegisterRapidsUcxExecutor(
+        execId, host, ucxPort, ref, deviceBytes, hostBytes, extraUcxPorts) =>
       val existingPeers = new ArrayBuffer[RapidsUcxPeerInfo]()
       val existingRefs = new ArrayBuffer[(String, RpcEndpointRef)]()
       val peerInfo = synchronized {
@@ -457,7 +458,7 @@ private[shims] final class RapidsUcxPipelinedCoordinatorEndpoint(
         }
         val prior = rapidsPeers.get(execId)
         val idx = if (prior != null) prior.peerIndex else nextPeerIdx.getAndIncrement()
-        val info = RapidsUcxPeerInfo(execId, idx, host, ucxPort)
+        val info = RapidsUcxPeerInfo(execId, idx, host, ucxPort, extraUcxPorts)
         val pit = rapidsPeers.values().iterator()
         while (pit.hasNext) {
           val p = pit.next()
@@ -1306,11 +1307,13 @@ class RapidsPipelinedShuffleInternalManager(conf: SparkConf, val isDriver: Boole
             execCleanupRef = Some(ref)
             ref
           }
+          val extraPorts = bridge.map(_.extraListenerPorts).getOrElse(Array.emptyIntArray)
           val reply = rawDriverCoordinatorRef.askSync[RegisterRapidsUcxExecutorReply](
             RegisterRapidsUcxExecutor(env.executorId, bmId.host, execUcxPort, cleanupRef,
               GpuDeviceManager.getMemorySize,
               RapidsPipelinedShuffleInternalManager.shuffleHostBytes(rapidsConf,
-                GpuDeviceManager.getMemorySize)))
+                GpuDeviceManager.getMemorySize),
+              extraPorts))
           bridge.foreach(_.setLocalPeerIndex(reply.assignedPeerIndex))
           reply.existingPeers.foreach { peer =>
             if (peer.executorId != env.executorId) {
