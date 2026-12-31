@@ -156,43 +156,62 @@ trait GpuV2TableWriteExec extends V2CommandExec with UnaryExecNode with GpuExec 
   }
 
   protected def writeWithV2(batchWrite: BatchWrite): Seq[InternalRow] = {
-    val rdd: RDD[ColumnarBatch] = {
-      val tempRdd = finalQuery.executeColumnar()
-      // SPARK-23271 If we are attempting to write a zero partition rdd, create a dummy single
-      // partition rdd to make sure we at least set up one write task to write the metadata.
-      if (tempRdd.partitions.length == 0) {
-        sparkContext.parallelize(Array.empty[ColumnarBatch], 1)
-      } else {
-        tempRdd
-      }
-    }
     // introduce a local var to avoid serializing the whole class
     val task = writingTask
-    val writerFactory = batchWrite.createBatchWriterFactory(
-      PhysicalWriteInfoImpl(rdd.getNumPartitions))
     val useCommitCoordinator = batchWrite.useCommitCoordinator
-    val messages = new Array[WriterCommitMessage](rdd.partitions.length)
-    val totalNumRowsAccumulator = new LongAccumulator()
-
-    logInfo(s"Start processing data source write support: $batchWrite. " +
-      s"The input RDD has ${messages.length} partitions.")
-
     // Avoid object not serializable issue.
     val writeMetrics: Map[String, SQLMetric] = metrics
+    var lastMessages: Array[WriterCommitMessage] = Array.empty
 
     try {
-      sparkContext.runJob(
-        rdd,
-        (context: TaskContext, iter: Iterator[ColumnarBatch]) =>
-          task.run(writerFactory, context, iter, useCommitCoordinator, writeMetrics),
-        rdd.partitions.indices,
-        (index, result: DataWritingSparkTaskResult) => {
-          val commitMessage = result.writerCommitMessage
-          messages(index) = commitMessage
-          totalNumRowsAccumulator.add(result.numRows)
-          batchWrite.onDataWriterCommit(commitMessage)
+      val (committedMessages, totalRows) =
+        com.nvidia.spark.rapids.shims.SparkShimImpl.runColumnarWriteWithRecovery(finalQuery) {
+          selectedPlan =>
+          val rdd: RDD[ColumnarBatch] = {
+            val tempRdd = selectedPlan.executeColumnar()
+            // SPARK-23271 If we are attempting to write a zero partition rdd, create a dummy single
+            // partition rdd to make sure we at least set up one write task to write the metadata.
+            if (tempRdd.partitions.length == 0) {
+              sparkContext.parallelize(Array.empty[ColumnarBatch], 1)
+            } else {
+              tempRdd
+            }
+          }
+          val writerFactory = batchWrite.createBatchWriterFactory(
+            PhysicalWriteInfoImpl(rdd.getNumPartitions))
+          val messages = new Array[WriterCommitMessage](rdd.partitions.length)
+          lastMessages = messages
+          val totalNumRowsAccumulator = new LongAccumulator()
+
+          logInfo(s"Start processing data source write support: $batchWrite. " +
+            s"The input RDD has ${messages.length} partitions.")
+          try {
+            sparkContext.runJob(
+              rdd,
+              (context: TaskContext, iter: Iterator[ColumnarBatch]) =>
+                task.run(writerFactory, context, iter, useCommitCoordinator, writeMetrics),
+              rdd.partitions.indices,
+              (index, result: DataWritingSparkTaskResult) => {
+                val commitMessage = result.writerCommitMessage
+                messages(index) = commitMessage
+                totalNumRowsAccumulator.add(result.numRows)
+                batchWrite.onDataWriterCommit(commitMessage)
+              }
+            )
+            (messages, totalNumRowsAccumulator.value)
+          } catch {
+            case e: Throwable =>
+              try {
+                if (messages.exists(_ != null)) {
+                  batchWrite.abort(messages)
+                }
+              } catch {
+                case NonFatal(_) =>
+              }
+              java.util.Arrays.fill(messages.asInstanceOf[Array[AnyRef]], null)
+              throw e
+          }
         }
-      )
 
       // The write has executed and the AQE plan is settled; refresh the SQL UI so the
       // GPU plan is visible for this V2 write. Done before commit so the UI reflects the
@@ -201,14 +220,16 @@ trait GpuV2TableWriteExec extends V2CommandExec with UnaryExecNode with GpuExec 
 
       logInfo(s"Data source write support $batchWrite is committing.")
       // Spark 4.1+ forwards a WriteSummary (e.g. MergeSummary from GpuMergeRowsExec).
-      GpuV2WriteCommitShims.commit(batchWrite, messages, finalQuery)
+      GpuV2WriteCommitShims.commit(batchWrite, committedMessages, finalQuery)
       logInfo(s"Data source write support $batchWrite committed.")
-      commitProgress = Some(StreamWriterCommitProgress(totalNumRowsAccumulator.value))
+      commitProgress = Some(StreamWriterCommitProgress(totalRows))
     } catch {
       case cause: Throwable =>
         logError(s"Data source write support $batchWrite is aborting.")
         try {
-          batchWrite.abort(messages)
+          if (lastMessages.exists(_ != null)) {
+            batchWrite.abort(lastMessages)
+          }
         } catch {
           case t: Throwable =>
             logError(s"Data source write support $batchWrite failed to abort.")

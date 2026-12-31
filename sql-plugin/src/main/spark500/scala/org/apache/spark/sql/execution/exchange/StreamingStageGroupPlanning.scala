@@ -178,8 +178,17 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
       }
     }.getOrElse(1)
     val lowPermit = isLowPermitSingleExecutor(plan, conf)
-    val maxConsumerStages = if (lowPermit) 1 else Int.MaxValue
-    val maxExchanges = if (lowPermit && !readerWaves(plan)) 1 else Int.MaxValue
+    val singleGpuWaves =
+      executors <= 1 && effectiveConcurrentGpuTasks(conf) <= 2 && readerWaves(plan)
+    val isWriteQuery = RapidsPipelinedExchangeUtils.isWriteSinkSubtree(plan)
+    val maxConsumerStages = if (lowPermit) 1 else if (isWriteQuery) 3 else 6
+    val maxExchanges = if (lowPermit && !readerWaves(plan)) {
+      1
+    } else if (isWriteQuery) {
+      if (singleGpuWaves) 3 else 4
+    } else {
+      8
+    }
     StreamingStageGroupBudget(
       device / groups, host / groups, batch, executors, maxConsumerStages, maxExchanges)
   }
@@ -376,14 +385,25 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
         case other => other.runningTasks.toLong
       }.sum
       val running = scheduler.synchronized { competingTasks(scheduler.rootPool) }
-      capacity.acquire(groups, slots, total - running, execution) match {
-        case Some(release) =>
-          logInfo(s"Admitted $groups streaming groups ($slots slots)")
-          (plan, release)
-        case None =>
-          logInfo(s"Shedding $groups streaming groups to BSP " +
-            s"($slots slots, $running/$total busy, execution=$execution)")
-          (blocking(plan), () => ())
+      val hasMultiWaveGroup = plan.exists {
+        case g: GpuShuffleExchangeExec =>
+          g.pipelined && g.streamingStageGroup.exists(_.readerWaves)
+        case _ => false
+      }
+      if (running > 0 && hasMultiWaveGroup) {
+        logInfo(s"Shedding $groups multi-wave streaming groups to BSP under concurrent " +
+          s"tenant load ($running/$total busy, execution=$execution)")
+        (blocking(plan), () => ())
+      } else {
+        capacity.acquire(groups, slots, total - running, execution) match {
+          case Some(release) =>
+            logInfo(s"Admitted $groups streaming groups ($slots slots)")
+            (plan, release)
+          case None =>
+            logInfo(s"Shedding $groups streaming groups to BSP " +
+              s"($slots slots, $running/$total busy, execution=$execution)")
+            (blocking(plan), () => ())
+        }
       }
     }
   }
@@ -593,20 +613,63 @@ object StreamingStageGroupRecovery extends Logging {
     case _ => false
   }
 
+  private val lostShufflePattern =
+    "PipelinedGroupLostException: Streaming stage group lost shuffle (\\d+)".r
+
+  private def extractLostShuffleId(failure: Throwable): Option[Int] = {
+    val chain = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).toSeq
+    chain.collectFirst {
+      case e: PipelinedGroupLostException => e.shuffleId
+    }.orElse {
+      chain.iterator.flatMap(t => Option(t.getMessage)).flatMap { msg =>
+        lostShufflePattern.findFirstMatchIn(msg).map(_.group(1).toInt)
+      }.nextOption()
+    }
+  }
+
+  private def collectAllPipelinedExchanges(root: SparkPlan): Seq[GpuShuffleExchangeExec] = {
+    val found = mutable.ArrayBuffer.empty[GpuShuffleExchangeExec]
+    val seen = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
+    def visit(node: SparkPlan): Unit = {
+      if (seen.put(node, java.lang.Boolean.TRUE) == null) {
+        node match {
+          case g: GpuShuffleExchangeExec if g.pipelined =>
+            found += g
+            visit(g.child)
+          case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
+            found += g
+            visit(g.child)
+          case q: QueryStageExec =>
+            visit(q.plan)
+          case other =>
+            other.children.foreach(visit)
+        }
+        node.subqueries.foreach(visit)
+      }
+    }
+    visit(root)
+    found.toSeq
+  }
+
   private[sql] def recover(plan: SparkPlan, failure: Throwable): SparkPlan = {
-    val lost = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).collectFirst {
-      case e: PipelinedGroupLostException => e
-    }.getOrElse(throw failure)
-    val exchanges = plan.collect { case g: GpuShuffleExchangeExec if g.pipelined => g }
-    val group = exchanges.find(_.initializedShuffleId.contains(lost.shuffleId))
-      .flatMap(_.streamingStageGroup).getOrElse(throw failure)
-    val members = exchanges.filter(g => group.keys.contains(g.pipelinedReuseKey))
-    val ids = members.flatMap(_.initializedShuffleId).distinct
-    logWarning(s"Retrying streaming stage group $ids with blocking shuffle", lost)
+    val lostShuffleId = extractLostShuffleId(failure).getOrElse(throw failure)
+    val exchanges = collectAllPipelinedExchanges(plan)
+    val matched = exchanges.find(_.initializedShuffleId.contains(lostShuffleId))
+      .getOrElse(throw failure)
+    val keys = matched.streamingStageGroup.map(_.keys).getOrElse {
+      if (StreamingStageGroup.enabled(plan.conf)) {
+        Set(matched.pipelinedReuseKey)
+      } else {
+        throw failure
+      }
+    }
+    val members = exchanges.filter(g => keys.contains(g.pipelinedReuseKey))
+    val ids = (members.flatMap(_.initializedShuffleId) :+ lostShuffleId).distinct
+    logWarning(s"Retrying streaming stage group $ids with blocking shuffle", failure)
     // Only touch the incremental manager. A fresh regular dependency allocates a new
     // shuffle ID; no cached task, handle or map status may be reused for this group.
     ids.foreach(SparkEnv.get.pipelinedShuffleManager.unregisterShuffle)
-    StreamingStageGroupPlanning.demote(plan, group.keys)
+    StreamingStageGroupPlanning.demote(plan, keys)
   }
 
   def run[T](plan: SparkPlan)(action: SparkPlan => T): T = {
@@ -648,9 +711,16 @@ object StreamingStageGroupRecovery extends Logging {
     val session = exchange.session
     val sc = session.sparkContext
     val properties = Utils.cloneProperties(sc.getLocalProperties)
-    val first = sc.submitMapStage(exchange.shuffleDependencyColumnar)
-    exchange.futureAction.set(Some(first))
-    first.recoverWith { case NonFatal(e) if !first.isCancelled =>
+    var firstOpt: Option[org.apache.spark.FutureAction[MapOutputStatistics]] = None
+    val first: Future[MapOutputStatistics] = try {
+      val f = sc.submitMapStage(exchange.shuffleDependencyColumnar)
+      firstOpt = Some(f)
+      exchange.futureAction.set(Some(f))
+      f
+    } catch {
+      case NonFatal(e) => Future.failed(e)
+    }
+    first.recoverWith { case NonFatal(e) if !firstOpt.exists(_.isCancelled) =>
       val previous = sc.getLocalProperties
       sc.setLocalProperties(properties)
       try {
@@ -658,7 +728,7 @@ object StreamingStageGroupRecovery extends Logging {
           val fresh = recover(exchange, e).asInstanceOf[GpuShuffleExchangeExec]
           val dependency = fresh.shuffleDependencyColumnar
           exchange.synchronized {
-            if (first.isCancelled) throw e
+            if (firstOpt.exists(_.isCancelled)) throw e
             val retry = sc.submitMapStage(dependency)
             exchange.futureAction.set(Some(retry))
             install(fresh)

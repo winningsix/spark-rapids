@@ -117,6 +117,17 @@ object SparkShimImpl extends Spark420PlusShims {
   override def collectBroadcastInput[T](plan: SparkPlan)(collect: SparkPlan => T): T =
     StreamingStageGroupRecovery.run(plan)(collect)
 
+  override def runColumnarWriteWithRecovery[T](plan: SparkPlan)(write: SparkPlan => T): T = {
+    def resolveFinal(p: SparkPlan): SparkPlan = p match {
+      case aqe: org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec =>
+        resolveFinal(aqe.finalPhysicalPlan)
+      case rqs: org.apache.spark.sql.execution.adaptive.ResultQueryStageExec =>
+        rqs.plan
+      case other => other
+    }
+    StreamingStageGroupRecovery.run(resolveFinal(plan))(write)
+  }
+
   override def applyShimLogicalPlanMerging(
       plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan)
     : org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {

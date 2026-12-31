@@ -583,4 +583,181 @@ class SelectiveRtmPlannerAndDemoteSuite extends AnyFunSuite with AdaptiveSparkPl
       Utils.deleteRecursively(dir.toFile)
     }
   }
+
+  test("V2 scan statistics and heavy local WindowExec sorts are gated while SMJ sorts stay free") {
+    withCustomSession(baseGpuConf("local[4]", "MULTITHREADED")) { spark =>
+      import java.util.OptionalLong
+      import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference,
+        CurrentRow, RowNumber, SpecifiedWindowFrame, UnboundedPreceding, WindowExpression,
+        WindowSpecDefinition}
+      import org.apache.spark.sql.catalyst.plans.Inner
+      import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+      import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
+      import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics,
+        SupportsReportStatistics}
+      import org.apache.spark.sql.execution.SortExec
+      import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+      import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS,
+        RapidsPipelinedExchangeUtils, ShuffleExchangeExec}
+      import org.apache.spark.sql.execution.joins.SortMergeJoinExec
+      import org.apache.spark.sql.execution.window.WindowExec
+      import org.apache.spark.sql.types.{LongType, StructField, StructType}
+
+      val tblSchema = StructType(Seq(StructField("k", LongType), StructField("v", LongType)))
+      val attrs = Seq(
+        AttributeReference("k", LongType)(),
+        AttributeReference("v", LongType)())
+
+      def makeV2Scan(bytes: Long): BatchScanExec = {
+        val dummyTable = new Table {
+          override def name(): String = "v2_tbl"
+          override def schema(): StructType = tblSchema
+          override def capabilities(): java.util.Set[TableCapability] =
+            java.util.Collections.emptySet()
+        }
+        val dummyScan = new Scan with SupportsReportStatistics {
+          override def readSchema(): StructType = tblSchema
+          override def toBatch: Batch = null
+          override def estimateStatistics(): Statistics = new Statistics {
+            override def sizeInBytes(): OptionalLong = OptionalLong.of(bytes)
+            override def numRows(): OptionalLong = OptionalLong.empty()
+          }
+        }
+        BatchScanExec(attrs, dummyScan, Seq.empty, None, dummyTable, None)
+      }
+
+      val smallScan = makeV2Scan(64L * 1024L * 1024L)
+      val heavyScan = makeV2Scan(8L * 1024L * 1024L * 1024L)
+      assert(RapidsPipelinedExchangeUtils.estimatedSubtreeBytes(heavyScan) ==
+        BigInt(8L * 1024L * 1024L * 1024L))
+
+      val order = Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(attrs.head, Ascending))
+      val frame = SpecifiedWindowFrame(
+        org.apache.spark.sql.catalyst.expressions.RowFrame, UnboundedPreceding, CurrentRow)
+      val winSpec = WindowSpecDefinition(Seq(attrs.head), order, frame)
+      val rnExpr = Alias(WindowExpression(RowNumber(), winSpec), "rn")()
+
+      // Small (< 2 GiB) WindowExec local sort: NOT blocked
+      val smallEx = ShuffleExchangeExec(HashPartitioning(Seq(attrs.head), 16), smallScan,
+        ENSURE_REQUIREMENTS)
+      val smallWin = WindowExec(Seq(rnExpr), Seq(attrs.head), order,
+        SortExec(order, global = false, child = smallEx))
+      assert(!RapidsPipelinedExchangeUtils.isBlockedByPureSinkOrImmediateSort(
+        smallEx, smallWin, spark.sessionState.conf))
+
+      // Heavy (>= 2 GiB) WindowExec local sort: BLOCKED so AQE materializes ShuffleQueryStageExec
+      val heavyEx = ShuffleExchangeExec(HashPartitioning(Seq(attrs.head), 16), heavyScan,
+        ENSURE_REQUIREMENTS)
+      val heavyWin = WindowExec(Seq(rnExpr), Seq(attrs.head), order,
+        SortExec(order, global = false, child = heavyEx))
+      assert(RapidsPipelinedExchangeUtils.isBlockedByPureSinkOrImmediateSort(
+        heavyEx, heavyWin, spark.sessionState.conf))
+
+      // Heavy (>= 2 GiB) SortMergeJoinExec (which GpuOverrides replaces with HashJoin): NOT blocked
+      val heavyExL = ShuffleExchangeExec(HashPartitioning(Seq(attrs.head), 16), heavyScan,
+        ENSURE_REQUIREMENTS)
+      val heavyExR = ShuffleExchangeExec(HashPartitioning(Seq(attrs(1)), 16), heavyScan,
+        ENSURE_REQUIREMENTS)
+      val smj = SortMergeJoinExec(
+        Seq(attrs.head), Seq(attrs(1)), Inner, None,
+        SortExec(order, global = false, child = heavyExL),
+        SortExec(Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(attrs(1), Ascending)),
+          global = false, child = heavyExR))
+      assert(!RapidsPipelinedExchangeUtils.isBlockedByPureSinkOrImmediateSort(
+        heavyExL, smj, spark.sessionState.conf))
+    }
+  }
+
+  test("write-sink pipelined shuffles right-size tiny inputs while preserving 12x wave width") {
+    val dir = Files.createTempDirectory("rtm-writesink-parts")
+    val conf = baseGpuConf("local[16]", "UCX")
+      .set("spark.executor.cores", "16")
+      .set("spark.task.cpus", "1")
+      .set("spark.sql.shuffle.partitions", "192")
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+      .set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "268435456")
+      .set("spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled", "true")
+      .set("spark.sql.shuffle.pipelined.nestedProbe.enabled", "true")
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.shuffle.streaming.maxActiveProducers", "16")
+      .set("spark.cudf.shuffle.pipelined.reader.taskCpus", "1")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set(StreamingStageGroup.Enabled, "true")
+    try {
+      withCustomSession(conf) { spark =>
+        import spark.implicits._
+        val srcA = dir.resolve("src_a").toString
+        val srcB = dir.resolve("src_b").toString
+        val outTbl = dir.resolve("out_tbl").toString
+        spark.range(0, 300000, 1, 4)
+          .selectExpr("id as k", "id % 17 as g", "id * 2 as v",
+            "concat('payload_', cast(id as string)) as s1")
+          .write.option("compression", "none").parquet(srcA)
+        spark.range(0, 100000, 1, 4)
+          .selectExpr("id as k", "id * 3 as w")
+          .write.option("compression", "none").parquet(srcB)
+
+        // 1. Non-write .collect() query pipelines all 192 partitions (12x slot ratio!)
+        val dfCollect = spark.read.parquet(srcA).as("a")
+          .join(spark.read.parquet(srcB).as("b"), $"a.k" === $"b.k")
+          .groupBy($"a.g")
+          .agg(org.apache.spark.sql.functions.sum($"a.v" + $"b.w").as("s"))
+        val expected = sortedRows(dfCollect.collect())
+        val collectPipe = collectPipelinedExchanges(dfCollect.queryExecution.executedPlan)
+        assert(collectPipe.nonEmpty)
+        assert(collectPipe.forall(_.outputPartitioning.numPartitions == 192))
+
+        // 2. Tiny write-sink query right-sizes pipelined partitions (<= 8) and matches output
+        var writePlans = Seq.empty[SparkPlan]
+        val qeListener = new org.apache.spark.sql.util.QueryExecutionListener {
+          override def onSuccess(funcName: String,
+              qe: org.apache.spark.sql.execution.QueryExecution, durationNs: Long): Unit = {
+            writePlans :+= qe.executedPlan
+          }
+          override def onFailure(funcName: String,
+              qe: org.apache.spark.sql.execution.QueryExecution, exception: Exception): Unit = {}
+        }
+        spark.listenerManager.register(qeListener)
+        try {
+          spark.read.parquet(srcA).as("a")
+            .join(spark.read.parquet(srcB).as("b"), $"a.k" === $"b.k")
+            .groupBy($"a.g")
+            .agg(org.apache.spark.sql.functions.sum($"a.v" + $"b.w").as("s"))
+            .write.mode("overwrite").parquet(outTbl)
+          spark.sparkContext.listenerBus.waitUntilEmpty(5000)
+        } finally {
+          spark.listenerManager.unregister(qeListener)
+        }
+        assert(sortedRows(spark.read.parquet(outTbl).collect()) == expected)
+        val writePipe = writePlans.flatMap(collectPipelinedExchanges)
+        assert(writePipe.nonEmpty)
+        assert(writePipe.forall(_.outputPartitioning.numPartitions <= 8),
+          s"Expected right-sized <= 8 partitions on tiny write-sink query, got: " +
+            writePipe.map(_.outputPartitioning.numPartitions))
+
+        // 3. Larger (> advisory / 8) write-sink query preserves full 192 pipelined partitions
+        writePlans = Seq.empty[SparkPlan]
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1048576")
+        spark.listenerManager.register(qeListener)
+        try {
+          spark.read.parquet(srcA).as("a")
+            .join(spark.read.parquet(srcB).as("b"), $"a.k" === $"b.k")
+            .groupBy($"a.g")
+            .agg(org.apache.spark.sql.functions.sum($"a.v" + $"b.w").as("s"))
+            .write.mode("overwrite").parquet(outTbl)
+          spark.sparkContext.listenerBus.waitUntilEmpty(5000)
+        } finally {
+          spark.listenerManager.unregister(qeListener)
+        }
+        val largeWritePipe = writePlans.flatMap(collectPipelinedExchanges)
+        assert(largeWritePipe.nonEmpty)
+        assert(largeWritePipe.exists(_.outputPartitioning.numPartitions == 192),
+          s"Expected join exchanges to preserve 192 partitions, got: " +
+            largeWritePipe.map(_.outputPartitioning.numPartitions))
+      }
+    } finally {
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
 }
