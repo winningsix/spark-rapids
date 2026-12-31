@@ -566,6 +566,35 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .checkValue(v => v >= 1 && v <= 64, "S3 CRT prefetch blocks must be between 1 and 64.")
     .createWithDefault(4)
 
+  val S3_CRT_READ_SMALL_FILE_PREFETCH_MAX_BYTES =
+    conf("spark.cudf.io.s3.crtRead.smallFilePrefetchMaxBytes")
+      .doc("Maximum S3 object size in bytes eligible for cross-file whole-object asynchronous " +
+        "CRT batch prefetching in MultiFileCloudPartitionReaderBase (0 disables).")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 0L && v <= 64L * 1024L * 1024L,
+        "S3 CRT small-file prefetch max bytes must be between 0 and 64 MiB.")
+      .createWithDefault(8L * 1024L * 1024L)
+
+  val S3_CRT_READ_SMALL_FILE_PREFETCH_WINDOW =
+    conf("spark.cudf.io.s3.crtRead.smallFilePrefetchWindow")
+      .doc("Maximum number of upcoming small S3 files prefetched concurrently via non-blocking " +
+        "C++ CRT GetObject requests per multi-file partition reader.")
+      .internal()
+      .integerConf
+      .checkValue(v => v >= 1 && v <= 512,
+        "S3 CRT small-file prefetch window must be between 1 and 512.")
+      .createWithDefault(64)
+
+  val S3_CRT_READ_SMALL_FILE_MAX_IN_FLIGHT_BYTES =
+    conf("spark.cudf.io.s3.crtRead.smallFileMaxInFlightBytes")
+      .doc("Maximum off-heap host memory bytes held simultaneously per executor by cross-file " +
+        "S3 CRT small-file prefetches.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0L, "S3 CRT small-file max in-flight bytes must be positive.")
+      .createWithDefault(512L * 1024L * 1024L)
+
   val S3_CRT_TARGET_THROUGHPUT_GBPS = conf("spark.cudf.io.s3.targetThroughputGbps")
     .doc("Target network throughput in Gbps configured on the per-executor S3 CRT async client.")
     .internal()

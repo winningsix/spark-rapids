@@ -496,6 +496,8 @@ abstract class MultiFileCloudPartitionReaderBase(
   // like in the case of a limit call and we don't read all files
   private var fcs: CompletionService[RunnerResult] = _
   private lazy val completedReads = new LinkedBlockingQueue[Future[RunnerResult]]()
+  private var s3PrefetchSession: Option[
+    com.nvidia.spark.rapids.fileio.hadoop.S3CrtPrefetchHandle] = None
 
   // cancel(false) can win after a worker's last isDone check. FutureTask then discards
   // the result, so the worker must release it rather than handing it to the reader.
@@ -540,6 +542,8 @@ abstract class MultiFileCloudPartitionReaderBase(
     // limit the number we submit at once according to the config if set
     val limit = math.min(maxNumFileProcessed, inputFiles.length)
     val tc = TaskContext.get
+    s3PrefetchSession = com.nvidia.spark.rapids.fileio.hadoop.S3CrtAvailability
+      .openSmallFilePrefetchSessionIfAvailable(tc, inputFiles, conf)
     lazy val pool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
     if (!keepReadsInOrder) {
       logDebug("Not keeping reads in order")
@@ -568,12 +572,14 @@ abstract class MultiFileCloudPartitionReaderBase(
       val metrics = GpuTaskMetrics.get
       val taskId = tc.taskAttemptId()
       runner.addPreHook(() => {
+        s3PrefetchSession.foreach(_.bindCurrentThread())
         val onFlightTasks = MultiFileReaderThreadPool.runningTaskNum.incrementAndGet()
         metrics.updateMultithreadReaderMaxParallelism(onFlightTasks)
         logDebug(s"[$taskId] Starting a new task for file ${file.filePath} " +
           s"with $onFlightTasks tasks running in parallel")
       })
       runner.addPostHook(() => {
+        s3PrefetchSession.foreach(_.onFileFinished(file.filePath.toString()))
         val onFlightTasks = MultiFileReaderThreadPool.runningTaskNum.decrementAndGet()
         logDebug(s"[$taskId] Finished a task for file ${file.filePath} " +
           s"with $onFlightTasks tasks running in parallel")
@@ -1017,6 +1023,11 @@ abstract class MultiFileCloudPartitionReaderBase(
     // in cases close got called early for like limit() calls
     isDone = true
     batchIter = EmptyGpuColumnarBatchIterator
+    try {
+      s3PrefetchSession.foreach(_.close())
+    } finally {
+      s3PrefetchSession = None
+    }
 
     // clean up Async Readers being left over
     val needToClose = mutable.ArrayBuffer[BufferInfo]()

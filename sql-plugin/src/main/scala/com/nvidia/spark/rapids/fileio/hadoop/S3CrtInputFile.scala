@@ -175,6 +175,31 @@ final class S3CrtInputFile private (
   private val prefetchBlocks: Int = S3CrtAvailability.getIntConf(
     RapidsConf.S3_CRT_READ_PREFETCH_BLOCKS.key, 4, conf)
 
+  private val smallFilePrefetchMaxBytes: Long = S3CrtAvailability.getBytesConf(
+    RapidsConf.S3_CRT_READ_SMALL_FILE_PREFETCH_MAX_BYTES.key,
+    8L * 1024L * 1024L,
+    conf)
+
+  private val maxInFlightPrefetchBudget: Long = S3CrtAvailability.getBytesConf(
+    RapidsConf.S3_CRT_READ_SMALL_FILE_MAX_IN_FLIGHT_BYTES.key,
+    512L * 1024L * 1024L,
+    conf)
+
+  private def maybeEnsureSmallObjectPrefetched(): S3CrtBatchPrefetcher.PrefetchedSmallObject = {
+    val existing = S3CrtBatchPrefetcher.lookupCurrentTask(location.bucket, location.key)
+    if (existing != null) {
+      return existing
+    }
+    val tc = TaskContext.get()
+    val knownLen = cachedLength
+    if (tc != null && knownLen > 0L && knownLen <= smallFilePrefetchMaxBytes) {
+      S3CrtBatchPrefetcher.ensureInlineTaskObject(
+        tc, location, knownLen, conf, maxInFlightPrefetchBudget)
+    } else {
+      null
+    }
+  }
+
   private def recordBackendMetricIfInTask(): Unit = {
     if (TaskContext.get() != null) {
       GpuTaskMetrics.get.recordPerfioS3BackendOnce()
@@ -215,8 +240,14 @@ final class S3CrtInputFile private (
     if (len >= 0L) {
       len
     } else {
-      fetchHeadMetadata()
-      cachedLength
+      val prefetched = S3CrtBatchPrefetcher.lookupCurrentTask(location.bucket, location.key)
+      if (prefetched != null) {
+        cachedLength = prefetched.fileSize
+        cachedLength
+      } else {
+        fetchHeadMetadata()
+        cachedLength
+      }
     }
   }
 
@@ -234,6 +265,15 @@ final class S3CrtInputFile private (
 
   @throws[IOException]
   override def open(): SeekableInputStream = {
+    val prefetched = maybeEnsureSmallObjectPrefetched()
+    if (prefetched != null) {
+      val slice = prefetched.awaitRetainedSlice()
+      if (slice != null) {
+        cachedLength = prefetched.fileSize
+        recordBackendMetricIfInTask()
+        return new S3PrefetchedHostMemoryInputStream(slice, onBytesRead)
+      }
+    }
     val fileLen = getLength()
     val client = S3CrtClientManager.getClient(location.bucket, conf)
     recordBackendMetricIfInTask()
@@ -254,6 +294,42 @@ final class S3CrtInputFile private (
     Objects.requireNonNull(copyRanges, "copyRanges can't be null")
     if (copyRanges.isEmpty) {
       return
+    }
+    val prefetched = S3CrtBatchPrefetcher.claimCurrentTask(location.bucket, location.key)
+    if (prefetched != null) {
+      try {
+        val wholeBuf = prefetched.awaitBuffer()
+        var totalCopied = 0L
+        val iter = copyRanges.iterator()
+        while (iter.hasNext) {
+          val r = iter.next()
+          val inStart = r.getInputOffset
+          val len = r.getLength
+          val outStart = r.getOutputOffset
+          if (len < 0L) {
+            throw new IllegalArgumentException(s"Negative CopyRange length: $len")
+          }
+          if (outStart < 0L || outStart + len > output.getLength) {
+            throw new IllegalArgumentException(
+              s"CopyRange output [$outStart, ${outStart + len}) exceeds buffer ${output.getLength}")
+          }
+          if (inStart < 0L || inStart + len > wholeBuf.getLength) {
+            throw new EOFException(
+              s"Short S3 range read: [$inStart, ${inStart + len}) exceeds ${wholeBuf.getLength}")
+          }
+          if (len > 0L) {
+            output.copyFromHostBuffer(outStart, wholeBuf, inStart, len)
+            totalCopied += len
+          }
+        }
+        if (onBytesRead != null && totalCopied > 0L) {
+          onBytesRead.accept(totalCopied)
+        }
+        recordBackendMetricIfInTask()
+        return
+      } finally {
+        prefetched.close()
+      }
     }
     val subRanges = S3CrtInputFile.splitCopyRanges(copyRanges, maxRangeSplitBytes)
     if (subRanges.isEmpty) {
@@ -327,6 +403,22 @@ final class S3CrtInputFile private (
     if (length > output.getLength) {
       throw new IllegalArgumentException(
         s"Requested tail length $length exceeds output buffer length ${output.getLength}")
+    }
+
+    val prefetched = maybeEnsureSmallObjectPrefetched()
+    if (prefetched != null) {
+      val wholeBuf = prefetched.awaitBuffer()
+      val wholeLen = wholeBuf.getLength
+      cachedLength = wholeLen
+      if (wholeLen > 0L) {
+        val actualLen = math.min(length, wholeLen)
+        output.copyFromHostBuffer(0L, wholeBuf, wholeLen - actualLen, actualLen)
+        if (onBytesRead != null && actualLen > 0L) {
+          onBytesRead.accept(actualLen)
+        }
+      }
+      recordBackendMetricIfInTask()
+      return
     }
 
     val knownLen = cachedLength
@@ -471,6 +563,12 @@ final class S3CrtSeekableInputStream(
   private var closed: Boolean = false
   private val blockFutures = new ConcurrentHashMap[java.lang.Long, CompletableFuture[Array[Byte]]]()
 
+  // Eagerly initiate single-shot CRT fetch for small objects (such as Iceberg manifest Avro files)
+  // immediately upon stream creation so network TTFB overlaps before the caller invokes read().
+  if (fileLength > 0L && fileLength <= blockSize.toLong) {
+    triggerPrefetchWindow(0L)
+  }
+
   private def ensureOpen(): Unit = {
     if (closed) {
       throw new IOException(
@@ -611,6 +709,445 @@ final class S3CrtSeekableInputStream(
       closed = true
       blockFutures.values().asScala.foreach(_.cancel(true))
       blockFutures.clear()
+    }
+  }
+}
+
+private[hadoop] final class S3PrefetchedHostMemoryInputStream(
+    private var retainedBuf: HostMemoryBuffer,
+    onBytesRead: LongConsumer) extends SeekableInputStream {
+
+  private val totalLen: Long = retainedBuf.getLength
+  private var pos: Long = 0L
+  private var closed: Boolean = false
+
+  private def ensureOpen(): Unit = {
+    if (closed || retainedBuf == null) {
+      throw new IOException("Prefetched S3 stream is closed")
+    }
+  }
+
+  override def getPos(): Long = {
+    ensureOpen()
+    pos
+  }
+
+  override def seek(newPos: Long): Unit = {
+    ensureOpen()
+    if (newPos < 0L) {
+      throw new EOFException(s"Negative seek offset: $newPos")
+    }
+    pos = newPos
+  }
+
+  override def read(): Int = {
+    ensureOpen()
+    if (pos >= totalLen) {
+      return -1
+    }
+    val b = retainedBuf.getByte(pos) & 0xFF
+    pos += 1L
+    if (onBytesRead != null) {
+      onBytesRead.accept(1L)
+    }
+    b
+  }
+
+  override def read(b: Array[Byte], off: Int, len: Int): Int = {
+    if (b == null) {
+      throw new NullPointerException("b can't be null")
+    }
+    if (off < 0 || len < 0 || off > b.length - len) {
+      throw new IndexOutOfBoundsException(s"off=$off, len=$len, arrayLen=${b.length}")
+    }
+    ensureOpen()
+    if (len == 0) {
+      return 0
+    }
+    if (pos >= totalLen) {
+      return -1
+    }
+    val n = math.min(len.toLong, totalLen - pos).toInt
+    retainedBuf.getBytes(b, off, pos, n)
+    pos += n
+    if (onBytesRead != null && n > 0) {
+      onBytesRead.accept(n.toLong)
+    }
+    n
+  }
+
+  override def available(): Int = {
+    ensureOpen()
+    math.min(math.max(0L, totalLen - pos), Int.MaxValue.toLong).toInt
+  }
+
+  override def close(): Unit = synchronized {
+    if (!closed) {
+      closed = true
+      if (retainedBuf != null) {
+        retainedBuf.close()
+        retainedBuf = null
+      }
+    }
+  }
+}
+
+/**
+ * Cross-file asynchronous S3 CRT small-object batch prefetcher.
+ *
+ * Dispatches up to `windowSize` non-blocking C++ CRT `GetObject` requests ahead across upcoming
+ * small S3 files (`<= smallFilePrefetchMaxBytes`) within a strict executor off-heap memory cap,
+ * coalescing `readTail` (footer) + `readVectored` (column chunks) into a single S3 `GetObject`.
+ */
+object S3CrtBatchPrefetcher {
+  private val inFlightBytes = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val sessionsByTask = new ConcurrentHashMap[Long, S3CrtPrefetchSession]()
+  private val threadBoundSession = new ThreadLocal[S3CrtPrefetchSession]()
+
+  def currentInFlightBytes: Long = inFlightBytes.get()
+
+  private[hadoop] final class PrefetchedSmallObject(
+      val bucket: String,
+      val key: String,
+      val fileSize: Long,
+      private var buf: HostMemoryBuffer,
+      private val transformer: DirectHostMemoryResponseTransformer,
+      private val future: CompletableFuture[java.lang.Long]) extends AutoCloseable {
+
+    private val closed = new AtomicBoolean(false)
+    private val lock = new Object()
+
+    @throws[IOException]
+    def awaitBuffer(): HostMemoryBuffer = {
+      try {
+        future.get()
+      } catch {
+        case e: ExecutionException =>
+          throw S3CrtClientManager.toIOException(
+            s"Failed prefetched S3 CRT GetObject on s3://$bucket/$key", e.getCause)
+        case ie: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw new IOException(s"Interrupted prefetched S3 CRT GetObject on s3://$bucket/$key", ie)
+      } finally {
+        transformer.releaseRetainedSlice()
+      }
+      lock.synchronized {
+        if (closed.get() || buf == null) {
+          throw new IOException(s"Prefetched S3 buffer already released for s3://$bucket/$key")
+        }
+        buf
+      }
+    }
+
+    @throws[IOException]
+    def awaitRetainedSlice(): HostMemoryBuffer = {
+      val b = awaitBuffer()
+      lock.synchronized {
+        if (closed.get() || buf == null) null else b.slice(0L, fileSize)
+      }
+    }
+
+    override def close(): Unit = {
+      if (closed.compareAndSet(false, true)) {
+        future.cancel(true)
+        transformer.releaseRetainedSlice()
+        lock.synchronized {
+          if (buf != null) {
+            buf.close()
+            buf = null
+          }
+        }
+        inFlightBytes.addAndGet(-fileSize)
+      }
+    }
+  }
+
+  private def tryReserveBytes(bytes: Long, maxBudget: Long): Boolean = {
+    var cur = inFlightBytes.get()
+    while (cur + bytes <= maxBudget) {
+      if (inFlightBytes.compareAndSet(cur, cur + bytes)) {
+        return true
+      }
+      cur = inFlightBytes.get()
+    }
+    false
+  }
+
+  final class S3CrtPrefetchSession private[S3CrtBatchPrefetcher] (
+      val taskAttemptId: Long,
+      candidates: Array[(S3Location, Long)],
+      conf: Configuration,
+      windowSize: Int,
+      maxInFlightBudget: Long) extends S3CrtPrefetchHandle {
+
+    private val entries = new ConcurrentHashMap[(String, String), PrefetchedSmallObject]()
+    private[S3CrtBatchPrefetcher] val closed = new AtomicBoolean(false)
+    private var nextIdx: Int = 0
+
+    def startInitialWindow(): Unit = synchronized {
+      fillWindowLocked()
+    }
+
+    private def fillWindowLocked(): Unit = {
+      while (!closed.get() && entries.size() < windowSize && nextIdx < candidates.length) {
+        val (loc, fSize) = candidates(nextIdx)
+        val keyTuple = (loc.bucket, loc.key)
+        if (entries.containsKey(keyTuple)) {
+          nextIdx += 1
+        } else if (!tryReserveBytes(fSize, maxInFlightBudget)) {
+          return
+        } else {
+          nextIdx += 1
+          var started = false
+          var hmb: HostMemoryBuffer = null
+          var tr: DirectHostMemoryResponseTransformer = null
+          try {
+            hmb = HostMemoryBuffer.allocate(fSize, false)
+            tr = new DirectHostMemoryResponseTransformer(hmb, 0L, fSize, requireExactLength = true)
+            val client = S3CrtClientManager.getClient(loc.bucket, conf)
+            val req = GetObjectRequest.builder()
+              .bucket(loc.bucket)
+              .key(loc.key)
+              .range(s"bytes=0-${fSize - 1L}")
+              .build()
+            val fut = client.getObject(req, tr)
+            val entry = new PrefetchedSmallObject(loc.bucket, loc.key, fSize, hmb, tr, fut)
+            if (closed.get() || entries.putIfAbsent(keyTuple, entry) != null) {
+              entry.close()
+            }
+            started = true
+          } finally {
+            if (!started) {
+              if (tr != null) tr.releaseRetainedSlice()
+              if (hmb != null) hmb.close()
+              inFlightBytes.addAndGet(-fSize)
+            }
+          }
+        }
+      }
+    }
+
+    private[hadoop] def lookup(bucket: String, key: String): PrefetchedSmallObject =
+      entries.get((bucket, key))
+
+    private[hadoop] def claim(bucket: String, key: String): PrefetchedSmallObject = {
+      val removed = entries.remove((bucket, key))
+      if (removed != null && !closed.get()) {
+        synchronized { fillWindowLocked() }
+      }
+      removed
+    }
+
+    private[hadoop] def ensureInlineObject(
+        loc: S3Location,
+        fSize: Long): PrefetchedSmallObject = {
+      val keyTuple = (loc.bucket, loc.key)
+      val cur = entries.get(keyTuple)
+      if (cur != null || closed.get()) {
+        return cur
+      }
+      synchronized {
+        val again = entries.get(keyTuple)
+        if (again != null || closed.get()) {
+          return again
+        }
+        if (!tryReserveBytes(fSize, maxInFlightBudget)) {
+          return null
+        }
+        var started = false
+        var hmb: HostMemoryBuffer = null
+        var tr: DirectHostMemoryResponseTransformer = null
+        try {
+          hmb = HostMemoryBuffer.allocate(fSize, false)
+          tr = new DirectHostMemoryResponseTransformer(hmb, 0L, fSize, requireExactLength = true)
+          val client = S3CrtClientManager.getClient(loc.bucket, conf)
+          val req = GetObjectRequest.builder()
+            .bucket(loc.bucket)
+            .key(loc.key)
+            .range(s"bytes=0-${fSize - 1L}")
+            .build()
+          val fut = client.getObject(req, tr)
+          val entry = new PrefetchedSmallObject(loc.bucket, loc.key, fSize, hmb, tr, fut)
+          if (closed.get() || entries.putIfAbsent(keyTuple, entry) != null) {
+            entry.close()
+          }
+          started = true
+          entries.get(keyTuple)
+        } finally {
+          if (!started) {
+            if (tr != null) tr.releaseRetainedSlice()
+            if (hmb != null) hmb.close()
+            inFlightBytes.addAndGet(-fSize)
+          }
+        }
+      }
+    }
+
+    override def bindCurrentThread(): Unit = {
+      if (!closed.get()) {
+        threadBoundSession.set(this)
+      }
+    }
+
+    override def onFileFinished(pathStr: String): Unit = {
+      if (threadBoundSession.get() eq this) {
+        threadBoundSession.remove()
+      }
+      try {
+        val uri = new Path(pathStr).toUri
+        if (S3CrtAvailability.isS3Scheme(uri.getScheme)) {
+          val loc = S3CrtClientManager.parseS3Uri(uri)
+          val stale = entries.remove((loc.bucket, loc.key))
+          if (stale != null) {
+            stale.close()
+          }
+          if (!closed.get()) {
+            synchronized { fillWindowLocked() }
+          }
+        }
+      } catch {
+        case _: Throwable =>
+      }
+    }
+
+    override def close(): Unit = {
+      if (closed.compareAndSet(false, true)) {
+        sessionsByTask.remove(taskAttemptId, this)
+        val iter = entries.entrySet().iterator()
+        while (iter.hasNext) {
+          val e = iter.next()
+          iter.remove()
+          e.getValue.close()
+        }
+      }
+    }
+  }
+
+  def openSession(
+      tc: TaskContext,
+      files: Array[org.apache.spark.sql.execution.datasources.PartitionedFile],
+      conf: Configuration): Option[S3CrtPrefetchSession] = {
+    if (tc == null || files == null || files.isEmpty) {
+      return None
+    }
+    val maxSmallBytes = S3CrtAvailability.getBytesConf(
+      RapidsConf.S3_CRT_READ_SMALL_FILE_PREFETCH_MAX_BYTES.key, 8L * 1024L * 1024L, conf)
+    if (maxSmallBytes <= 0L) {
+      return None
+    }
+    val candidates = mutable.ArrayBuffer.empty[(S3Location, Long)]
+    val seen = mutable.HashSet.empty[(String, String)]
+    var i = 0
+    while (i < files.length) {
+      val pf = files(i)
+      val fSize = pf.fileSize
+      if (fSize > 0L && fSize <= maxSmallBytes) {
+        try {
+          val uri = new java.net.URI(pf.filePath.toString())
+          if (S3CrtAvailability.isReadEnabled(uri.getScheme, conf)) {
+            val loc = S3CrtClientManager.parseS3Uri(uri)
+            if (seen.add((loc.bucket, loc.key))) {
+              candidates += ((loc, fSize))
+            }
+          }
+        } catch {
+          case _: Throwable =>
+        }
+      }
+      i += 1
+    }
+    if (candidates.isEmpty) {
+      return None
+    }
+    openLocationSession(tc, candidates.toArray, conf)
+  }
+
+  def openJavaLocationSession(
+      tc: TaskContext,
+      buckets: Array[String],
+      keys: Array[String],
+      lengths: Array[Long],
+      conf: Configuration): AutoCloseable = {
+    val n = math.min(buckets.length, math.min(keys.length, lengths.length))
+    val candidates = new Array[(S3Location, Long)](n)
+    var i = 0
+    while (i < n) {
+      candidates(i) = (S3Location(buckets(i), keys(i)), lengths(i))
+      i += 1
+    }
+    openLocationSession(tc, candidates, conf).getOrElse((() => ()): AutoCloseable)
+  }
+
+  def openLocationSession(
+      tc: TaskContext,
+      candidates: Array[(S3Location, Long)],
+      conf: Configuration): Option[S3CrtPrefetchSession] = {
+    if (tc == null || candidates == null || candidates.isEmpty) {
+      return None
+    }
+    val window = S3CrtAvailability.getIntConf(
+      RapidsConf.S3_CRT_READ_SMALL_FILE_PREFETCH_WINDOW.key, 64, conf)
+    val maxInFlight = S3CrtAvailability.getBytesConf(
+      RapidsConf.S3_CRT_READ_SMALL_FILE_MAX_IN_FLIGHT_BYTES.key, 512L * 1024L * 1024L, conf)
+    val attemptId = tc.taskAttemptId()
+    val prev = sessionsByTask.remove(attemptId)
+    if (prev != null) prev.close()
+    val session = new S3CrtPrefetchSession(attemptId, candidates, conf, window, maxInFlight)
+    sessionsByTask.put(attemptId, session)
+    tc.addTaskCompletionListener[Unit](_ => session.close())
+    session.startInitialWindow()
+    Some(session)
+  }
+
+  private def activeSessionForCurrentThread(): S3CrtPrefetchSession = {
+    val bound = threadBoundSession.get()
+    if (bound != null && !bound.closed.get()) {
+      return bound
+    }
+    val tc = TaskContext.get()
+    if (tc == null) null else sessionsByTask.get(tc.taskAttemptId())
+  }
+
+  private[hadoop] def ensureInlineTaskObject(
+      tc: TaskContext,
+      loc: S3Location,
+      fSize: Long,
+      conf: Configuration,
+      maxBudget: Long): PrefetchedSmallObject = {
+    val active = activeSessionForCurrentThread()
+    if (active != null) {
+      return active.ensureInlineObject(loc, fSize)
+    }
+    val attemptId = tc.taskAttemptId()
+    var newlyCreated = false
+    val session = sessionsByTask.computeIfAbsent(attemptId, _ => {
+      newlyCreated = true
+      val window = S3CrtAvailability.getIntConf(
+        RapidsConf.S3_CRT_READ_SMALL_FILE_PREFETCH_WINDOW.key, 64, conf)
+      new S3CrtPrefetchSession(attemptId, Array.empty, conf, window, maxBudget)
+    })
+    if (newlyCreated) {
+      tc.addTaskCompletionListener[Unit](_ => session.close())
+    }
+    session.ensureInlineObject(loc, fSize)
+  }
+
+  private[hadoop] def lookupCurrentTask(bucket: String, key: String): PrefetchedSmallObject = {
+    val s = activeSessionForCurrentThread()
+    if (s == null) null else s.lookup(bucket, key)
+  }
+
+  private[hadoop] def claimCurrentTask(bucket: String, key: String): PrefetchedSmallObject = {
+    val s = activeSessionForCurrentThread()
+    if (s == null) null else s.claim(bucket, key)
+  }
+
+  def clearAll(): Unit = {
+    val it = sessionsByTask.entrySet().iterator()
+    while (it.hasNext) {
+      val e = it.next()
+      it.remove()
+      e.getValue.close()
     }
   }
 }
