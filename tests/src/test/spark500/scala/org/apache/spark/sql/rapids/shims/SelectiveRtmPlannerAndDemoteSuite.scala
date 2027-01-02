@@ -755,9 +755,105 @@ class SelectiveRtmPlannerAndDemoteSuite extends AnyFunSuite with AdaptiveSparkPl
         assert(largeWritePipe.exists(_.outputPartitioning.numPartitions == 192),
           s"Expected join exchanges to preserve 192 partitions, got: " +
             largeWritePipe.map(_.outputPartitioning.numPartitions))
+
+        // 4. Sub-advisory multi-wave write-sink shuffle (advisory = 16 MiB, input > advisory / 8
+        //    yet * 8 < 192 * advisory) materializes for AQE coalescing (< 192 partitions)
+        writePlans = Seq.empty[SparkPlan]
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "16777216")
+        spark.listenerManager.register(qeListener)
+        try {
+          spark.read.parquet(srcA).as("a")
+            .join(spark.read.parquet(srcB).as("b"), $"a.k" === $"b.k")
+            .groupBy($"a.g")
+            .agg(org.apache.spark.sql.functions.sum($"a.v" + $"b.w").as("s"))
+            .write.mode("overwrite").parquet(outTbl)
+          spark.sparkContext.listenerBus.waitUntilEmpty(5000)
+        } finally {
+          spark.listenerManager.unregister(qeListener)
+        }
+        assert(sortedRows(spark.read.parquet(outTbl).collect()) == expected)
+        val subAdvisoryExchanges = writePlans.flatMap { p =>
+          collect(p) { case g: GpuShuffleExchangeExec => g }
+        }
+        assert(subAdvisoryExchanges.nonEmpty)
+        assert(!subAdvisoryExchanges.exists(g =>
+          g.pipelined && g.outputPartitioning.numPartitions == 192),
+          s"Sub-advisory 192-part write-sink shuffles must materialize for AQE coalescing:\n" +
+            writePlans.mkString("\n"))
+
+        // 5. Range-partitioned write sink materializes immediate shuffle frontier below range
+        //    sketch while keeping deeper join exchanges pipelined
+        writePlans = Seq.empty[SparkPlan]
+        spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1048576")
+        spark.listenerManager.register(qeListener)
+        try {
+          spark.read.parquet(srcA).as("a")
+            .join(spark.read.parquet(srcB).as("b"), $"a.k" === $"b.k")
+            .groupBy($"a.g")
+            .agg(org.apache.spark.sql.functions.sum($"a.v" + $"b.w").as("s"))
+            .repartitionByRange(4, $"s".desc)
+            .write.mode("overwrite").parquet(outTbl)
+          spark.sparkContext.listenerBus.waitUntilEmpty(5000)
+        } finally {
+          spark.listenerManager.unregister(qeListener)
+        }
+        assert(sortedRows(spark.read.parquet(outTbl).collect()) == expected)
+        val rangeWritePlan = writePlans.last
+        val rangeExchanges = collect(rangeWritePlan) {
+          case g: GpuShuffleExchangeExec
+              if g.gpuOutputPartitioning
+                .isInstanceOf[com.nvidia.spark.rapids.shims.GpuRangePartitioning] =>
+            g
+        }
+        assert(rangeExchanges.nonEmpty, s"Expected GpuRangePartitioning in:\n$rangeWritePlan")
+        def immediateGpuShuffleFrontier(node: SparkPlan): Seq[GpuShuffleExchangeExec] =
+          node match {
+            case q: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
+              q.plan match {
+                case g: GpuShuffleExchangeExec => Seq(g)
+                case _ => Nil
+              }
+            case g: GpuShuffleExchangeExec => Seq(g)
+            case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) => Seq(g)
+            case _: org.apache.spark.sql.execution.exchange.Exchange => Nil
+            case other => other.children.flatMap(immediateGpuShuffleFrontier)
+          }
+        rangeExchanges.foreach { rEx =>
+          assert(!rEx.pipelined)
+          val immediateChildFrontier = immediateGpuShuffleFrontier(rEx.child)
+          assert(immediateChildFrontier.nonEmpty)
+          assert(immediateChildFrontier.forall(!_.pipelined),
+            s"Immediate frontier below GpuRangePartitioning must materialize:\n$rangeWritePlan")
+        }
+        assert(collectPipelinedExchanges(rangeWritePlan).nonEmpty,
+          s"Deeper join exchanges below materialized range frontier must still pipeline:\n" +
+            rangeWritePlan)
       }
     } finally {
       Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  test("blocking() demotes unannotated and ReusedExchangeExec pipelined shuffles") {
+    withCustomSession(baseGpuConf("local[4]", "UCX")
+        .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set(StreamingStageGroup.Enabled, "false")) { spark =>
+      val dir = Files.createTempDirectory("rtm-blocking-reused")
+      try {
+        val p = dir.resolve("in").toString
+        spark.range(0, 2000, 1, 2).selectExpr("id % 19 as k", "id as v").write.parquet(p)
+        val df = spark.read.parquet(p).groupBy("k").sum("v")
+        assert(df.collect().length == 19)
+        val plan = df.queryExecution.executedPlan
+        val pipeBefore = collectPipelinedExchanges(plan)
+        assert(pipeBefore.nonEmpty && pipeBefore.forall(_.streamingStageGroup.isEmpty))
+        val blocked = StreamingStageGroupPlanning.blocking(plan)
+        assert(collectPipelinedExchanges(blocked).isEmpty,
+          s"blocking() must demote pipelined exchanges even without streamingStageGroup:\n$blocked")
+      } finally {
+        Utils.deleteRecursively(dir.toFile)
+      }
     }
   }
 }

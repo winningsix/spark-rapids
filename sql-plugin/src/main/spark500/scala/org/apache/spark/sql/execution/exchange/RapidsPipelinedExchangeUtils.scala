@@ -2880,11 +2880,28 @@ object RapidsPipelinedExchangeUtils {
       mustPreservePartCount = isWriteRoot)
   }
 
+  private def immediateStageShuffleExchanges(node: SparkPlan): Seq[ShuffleExchangeExec] =
+    node match {
+      case _: org.apache.spark.sql.execution.adaptive.QueryStageExec |
+           _: BroadcastExchangeLike =>
+        Nil
+      case s: ShuffleExchangeExec =>
+        Seq(s)
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) =>
+        Seq(s)
+      case _: Exchange =>
+        Nil
+      case other =>
+        other.children.flatMap(immediateStageShuffleExchanges)
+    }
+
   def prepareAqeQueryStagePrep(plan: SparkPlan): SparkPlan = {
+    import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
     markWriteSinkQueries(plan)
     val unwrappedCte = elideRedundantCteRebalance(plan)
     val flipped = flipLargeFactBuildBroadcastJoins(unwrappedCte)
-    val elidedAgg = elideLinearHighArityPushedAggregates(flipped)
+    val preUcx = isUcxPipelinedEligible(flipped, flipped.conf)
+    val elidedAgg = if (preUcx) flipped else elideLinearHighArityPushedAggregates(flipped)
     val cleanedRaw = elideTinyScanBloomSubqueries(elidedAgg)
     val cleaned = optimizeLiveZeroD2hStagePrep(cleanedRaw, cleanedRaw.conf)
     val conf = cleaned.conf
@@ -2899,16 +2916,39 @@ object RapidsPipelinedExchangeUtils {
         val prof = sc.resourceProfileManager.defaultResourceProfile
         math.max(1, sc.maxNumConcurrentTasks(prof))
       }.getOrElse(16)
-      val oversizedMultiWave = (cleaned +: cleaned.subqueriesAll).flatMap { scope =>
+      val isWriteQuery = isWriteSinkSubtree(cleaned)
+      val advisory = math.max(1L, conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+      val exceedsTinyWriteFastPath = estimatedPlanBytes(cleaned) * 8 > BigInt(advisory)
+      val misSizedMultiWave = (cleaned +: cleaned.subqueriesAll).flatMap { scope =>
         scope.collect {
           case s: ShuffleExchangeExec
-              if s.outputPartitioning.numPartitions > totalSlots * 2 &&
-                estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes) =>
+              if (s.outputPartitioning.numPartitions > totalSlots * 2 &&
+                  estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes)) ||
+                (isWriteQuery &&
+                  exceedsTinyWriteFastPath &&
+                  conf.coalesceShufflePartitionsEnabled &&
+                  advisory >= 16L * 1024L * 1024L &&
+                  s.shuffleOrigin !=
+                    org.apache.spark.sql.execution.exchange.REPARTITION_BY_NUM &&
+                  s.outputPartitioning.numPartitions > totalSlots &&
+                  estimatedPlanBytes(s.child) * 8 <
+                    BigInt(s.outputPartitioning.numPartitions) * BigInt(advisory)) =>
             s
         }
       }
-      val sinkOrSortCanons = (pureSinkOrImmediateSortExchanges(cleaned) ++ oversizedMultiWave)
-        .map(regularCanonicalForm).toSet
+      val rangeSampledExchanges = (cleaned +: cleaned.subqueriesAll).flatMap { scope =>
+        scope.collect {
+          case rEx: ShuffleExchangeExec
+              if rEx.outputPartitioning.isInstanceOf[RangePartitioning] &&
+                rEx.outputPartitioning.numPartitions > 1 &&
+                (isWriteQuery ||
+                  estimatedPlanBytes(rEx.child) * 4 > BigInt(hostPoolBytes / 4L)) =>
+            rEx +: immediateStageShuffleExchanges(rEx.child)
+        }.flatten
+      }
+      val sinkOrSortCanons =
+        (pureSinkOrImmediateSortExchanges(cleaned) ++ misSizedMultiWave ++ rangeSampledExchanges)
+          .map(regularCanonicalForm).toSet
       if (sinkOrSortCanons.nonEmpty) {
         tagExchangesForMaterialization(cleaned, sinkOrSortCanons)
       }
@@ -4767,6 +4807,7 @@ object RapidsPipelinedExchangeUtils {
           } else input
           val promoted = promoteDualSideJoinFrontiers(base)
           if (skipSinkSort) {
+            import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
             val hostPoolBytes =
               org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
                 .shuffleHostBytes(new RapidsConf(conf), 16L * 1024L * 1024L * 1024L)
@@ -4774,13 +4815,36 @@ object RapidsPipelinedExchangeUtils {
               val prof = sc.resourceProfileManager.defaultResourceProfile
               math.max(1, sc.maxNumConcurrentTasks(prof))
             }.getOrElse(16)
+            val isWriteQuery = isWriteSinkSubtree(promoted)
+            val advisory = math.max(1L, conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+            val rangeSampledKeys = (promoted +: promoted.subqueriesAll).flatMap { scope =>
+              scope.collect {
+                case rEx: ShuffleExchangeExec
+                    if rEx.outputPartitioning.isInstanceOf[RangePartitioning] &&
+                      rEx.outputPartitioning.numPartitions > 1 &&
+                      (isWriteQuery ||
+                        estimatedPlanBytes(rEx.child) * 4 > BigInt(hostPoolBytes / 4L)) =>
+                  rEx.pipelinedReuseKey +:
+                    immediateStageShuffleExchanges(rEx.child).map(_.pipelinedReuseKey)
+              }.flatten
+            }.toSet
             promoted.transformUp {
               case s: ShuffleExchangeExec
                   if s.pipelined &&
-                    (s.logicalLink.exists(
-                      _.getTagValue(EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) ||
+                    (rangeSampledKeys.contains(s.pipelinedReuseKey) ||
+                      s.logicalLink.exists(
+                        _.getTagValue(
+                          EnablePipelinedShuffle.MATERIALIZE_FOR_REUSE).contains(true)) ||
                       (s.outputPartitioning.numPartitions > totalSlots * 2 &&
-                        estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes))) =>
+                        estimatedPlanBytes(s.child) * 4 > BigInt(hostPoolBytes)) ||
+                      (isWriteQuery &&
+                        conf.coalesceShufflePartitionsEnabled &&
+                        advisory >= 16L * 1024L * 1024L &&
+                        s.shuffleOrigin !=
+                          org.apache.spark.sql.execution.exchange.REPARTITION_BY_NUM &&
+                        s.outputPartitioning.numPartitions > totalSlots &&
+                        estimatedPlanBytes(s.child) * 8 <
+                          BigInt(s.outputPartitioning.numPartitions) * BigInt(advisory))) =>
                 val upd = s.copy(pipelined = false)
                 upd.copyTagsFrom(s)
                 upd
@@ -4809,6 +4873,32 @@ object RapidsPipelinedExchangeUtils {
                 _,
                 allowLeafSubstage = s.shuffleOrigin ==
                   org.apache.spark.sql.execution.exchange.REPARTITION_BY_NUM))
+            case rEx: ShuffleExchangeExec
+                if rEx.outputPartitioning
+                  .isInstanceOf[org.apache.spark.sql.catalyst.plans.physical.RangePartitioning] &&
+                  rEx.outputPartitioning.numPartitions > 1 =>
+              val hostPoolBytes =
+                org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager
+                  .shuffleHostBytes(new RapidsConf(conf), 16L * 1024L * 1024L * 1024L)
+              if (RapidsConf.PIPELINED_SHUFFLE_SKIP_PURE_SINK_AND_BLOCKING_SORT_ENABLED.get(conf) &&
+                  (isWriteSinkSubtree(rEx) ||
+                    estimatedPlanBytes(rEx.child) * 4 > BigInt(hostPoolBytes / 4L))) {
+                val frontierKeys =
+                  immediateStageShuffleExchanges(rEx.child).map(_.pipelinedReuseKey).toSet
+                if (frontierKeys.isEmpty) {
+                  rEx
+                } else {
+                  rEx.mapChildren(_.transformUp {
+                    case s: ShuffleExchangeExec
+                        if s.pipelined && frontierKeys.contains(s.pipelinedReuseKey) =>
+                      val upd = s.copy(pipelined = false)
+                      upd.copyTagsFrom(s)
+                      upd
+                  })
+                }
+              } else {
+                rEx
+              }
             case _: Exchange => withPushedBounds
             case other => reselect(other)
           }
@@ -5270,10 +5360,11 @@ object RapidsPipelinedExchangeUtils {
         } else {
           capConnectedPipelinedGroups(rewired, pipelinedKeys.toSet)
         }
+        val annotated = StreamingStageGroupPlanning.annotate(capped, allowDemote = false)
         originalPlan.getTagValue(gpuResultIdsTag).foreach { ids =>
-          capped.setTagValue(gpuResultIdsTag, ids)
+          annotated.setTagValue(gpuResultIdsTag, ids)
         }
-        capped
+        annotated
       }
     }
   }

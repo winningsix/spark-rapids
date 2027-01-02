@@ -361,9 +361,13 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
   }
 
   def blocking(plan: SparkPlan): SparkPlan = {
-    val keys = plan.collect {
-      case g: GpuShuffleExchangeExec if g.pipelined && g.streamingStageGroup.isDefined =>
-        g.pipelinedReuseKey
+    val keys = mutable.HashSet.empty[Int]
+    plan.foreach {
+      case g: GpuShuffleExchangeExec if g.pipelined =>
+        keys += g.pipelinedReuseKey
+      case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) if g.pipelined =>
+        keys += g.pipelinedReuseKey
+      case _ =>
     }
     demote(plan, keys.toSet)
   }
@@ -453,15 +457,34 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
           else manager.runningTasks.toLong
         case other => other.runningTasks.toLong
       }.sum
-      val running = scheduler.synchronized { competingTasks(scheduler.rootPool) }
+      def ownTasks(pool: Pool): Long = pool.schedulableQueue.iterator().asScala.map {
+        case nested: Pool => ownTasks(nested)
+        case manager: TaskSetManager =>
+          val props = manager.taskSet.properties
+          if (props != null && execution.exists(executionId(props.getProperty).contains)) {
+            manager.runningTasks.toLong
+          } else 0L
+        case _ => 0L
+      }.sum
+      val running = scheduler.synchronized {
+        val fromQueue = competingTasks(scheduler.rootPool)
+        val totalActive = scheduler match {
+          case tsi: org.apache.spark.scheduler.TaskSchedulerImpl =>
+            tsi.runningTasksByExecutors.valuesIterator.sum.toLong
+          case _ => fromQueue
+        }
+        math.max(fromQueue, math.max(0L, totalActive - ownTasks(scheduler.rootPool)))
+      }
       val hasMultiWaveGroup = plan.exists {
         case g: GpuShuffleExchangeExec =>
           g.pipelined && g.streamingStageGroup.exists(_.readerWaves)
+        case ReusedExchangeExec(_, g: GpuShuffleExchangeExec) =>
+          g.pipelined && g.streamingStageGroup.exists(_.readerWaves)
         case _ => false
       }
-      if (running > 0 && hasMultiWaveGroup) {
-        logInfo(s"Shedding $groups multi-wave streaming groups to BSP under concurrent " +
-          s"tenant load ($running/$total busy, execution=$execution)")
+      if (running > 0 && (hasMultiWaveGroup || slots * 2 > total - running)) {
+        logInfo(s"Shedding $groups streaming groups to BSP under concurrent " +
+          s"tenant load ($slots slots, $running/$total busy, execution=$execution)")
         (blocking(plan), () => ())
       } else {
         capacity.acquire(groups, slots, total - running, execution) match {
@@ -501,7 +524,7 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
 
   // Count shuffle hops on the final graph, after cuts and reuse rewiring. A join,
   // union or project within a narrow stage does not add a hop.
-  def annotate(rawPlan: SparkPlan): SparkPlan = {
+  def annotate(rawPlan: SparkPlan, allowDemote: Boolean = true): SparkPlan = {
     if (StreamingStageGroup.enabled(rawPlan.conf) &&
         Option(SparkEnv.get).exists(_.pipelinedShuffleManager
         .isInstanceOf[RapidsPipelinedShuffleManagerLike]) &&
@@ -514,7 +537,7 @@ private[sql] object StreamingStageGroupPlanning extends Logging {
       }.getOrElse(16)
       val maxLiveConsumerSlots = math.max(2, totalSlots - limits.executors * 2)
       val initialMuxCounts = multiplexedExchangeTaskCounts(rawPlan)
-      val plan = if (hasZeroD2hLivePolicy(rawPlan.conf)) {
+      val plan = if (allowDemote && hasZeroD2hLivePolicy(rawPlan.conf)) {
         // Demote any non-multiplexable pipelined exchange whose consumer partition count exceeds
         // live slot capacity AND whose estimated stream volume exceeds GPU HBM queue capacity
         // (so it executes on GPU nvcomp shuffle instead of spilling D2H to host RAM across waves).
